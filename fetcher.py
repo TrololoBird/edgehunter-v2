@@ -155,6 +155,10 @@ class MarketData:
     # Typical 15m move of price / OI (std of 15m changes, from the last heavy scan): Tier-0 z-scores
     ret_std: Optional[float] = None
     oi_std: Optional[float] = None
+    ret_center: Optional[float] = None
+    ret_scale: Optional[float] = None
+    oi_center: Optional[float] = None
+    oi_scale: Optional[float] = None
     # Mark / index price and basis from REST premiumIndex every 30s (no whole-market stream: bandwidth)
     mark_price: float = 0.0
     index_price: float = 0.0

@@ -31,6 +31,25 @@ def empty_raw_frame() -> pl.DataFrame:
     return pl.DataFrame(schema=RAW_SCHEMA)
 
 
+def robust_location_scale(values: Sequence[float], min_n: int = 20) -> Tuple[Optional[float], Optional[float]]:
+    clean = sorted(float(x) for x in values if x is not None and math.isfinite(float(x)))
+    if len(clean) < min_n:
+        return None, None
+    def quantile(p):
+        pos = (len(clean) - 1) * p
+        low = int(pos)
+        high = min(low + 1, len(clean) - 1)
+        return clean[low] + (clean[high] - clean[low]) * (pos - low)
+    center = statistics.median(clean)
+    mad = statistics.median(abs(x - center) for x in clean)
+    scale = 1.4826 * mad
+    if scale <= 0:
+        scale = (quantile(0.75) - quantile(0.25)) / 1.349
+    if scale <= 0:
+        scale = statistics.pstdev(clean)
+    return center, scale if scale > 0 and math.isfinite(scale) else 0.0
+
+
 def _safe_div(num: pl.Expr, den: pl.Expr) -> pl.Expr:
     return pl.when(den != 0).then(num / den).otherwise(None)
 
@@ -65,7 +84,9 @@ def compute_indicators_batch(frames: Dict[str, pl.DataFrame], funding: Dict[str,
     df = df.join(fund, on='symbol', how='left', maintain_order='left')
 
     close, high, low, quote_vol = pl.col('close'), pl.col('high'), pl.col('low'), pl.col('quote_volume')
-    delta = pl.col('taker_delta').fill_null(0.0)
+    raw_delta = pl.col('taker_delta')
+    delta = raw_delta.fill_null(0.0)
+    delta_coverage = _over(raw_delta.is_not_null().cast(pl.Int8).cum_min())
     # Average of the previous candles only, so a spike doesn't dilute its own baseline
     sma_vol = _over(quote_vol.shift(1).rolling_mean(window_size=cfg.rvol_window, min_samples=cfg.rvol_window // 2))
     bb_mid = _over(close.rolling_mean(window_size=20, min_samples=10))
@@ -78,9 +99,10 @@ def compute_indicators_batch(frames: Dict[str, pl.DataFrame], funding: Dict[str,
     candle_minutes = TIMEFRAME_MS / 60_000
 
     def flow(window: int) -> pl.Expr:
-        # Net taker flow over the window as a share of its volume: +0.1 = buyers took 55% of the volume
-        return _safe_div(_over(delta.rolling_sum(window_size=window, min_samples=1)),
-                         _over(quote_vol.rolling_sum(window_size=window, min_samples=1)))
+        numerator = _over(delta.rolling_sum(window_size=window, min_samples=1))
+        denominator = _over(quote_vol.rolling_sum(window_size=window, min_samples=1))
+        covered = _over(raw_delta.is_not_null().cast(pl.Int8).rolling_min(window_size=window, min_samples=1))
+        return pl.when(covered == 1).then(_safe_div(numerator, denominator)).otherwise(None)
 
     df = df.with_columns(
         sma_vol.alias('sma_vol_50'),
@@ -100,9 +122,9 @@ def compute_indicators_batch(frames: Dict[str, pl.DataFrame], funding: Dict[str,
         (low < prior_low).alias('pierced_recent_low'),
         (_safe_div(close - low, high - low) > 0.7).alias('long_lower_wick'),
         # Cumulative CVD over the frame: cvd[t] > cvd[t-1] exactly when candle t had net taker buying
-        _over(delta.cum_sum()).alias('cvd'),
+        pl.when(delta_coverage == 1).then(_over(delta.cum_sum())).otherwise(None).alias('cvd'),
         # Candle delta as a share of its volume: -0.2 means taker sells were 60% of the candle
-        _safe_div(pl.col('taker_delta'), quote_vol).alias('delta_ratio'),
+        pl.when(raw_delta.is_not_null()).then(_safe_div(raw_delta, quote_vol)).otherwise(None).alias('delta_ratio'),
         flow(cfg.price_flat_window).alias('flow_flat'),
         flow(cfg.cvd_divergence_lookback).alias('flow_divergence'),
         _over(open_interest.pct_change(cfg.oi_change_window)).alias('oi_change_pct'),
@@ -233,6 +255,10 @@ def calculate_tier0_metrics(
     whale_threshold_usd: float = 0.0,
     ret_std: Optional[float] = None,
     oi_std: Optional[float] = None,
+    ret_center: Optional[float] = None,
+    ret_scale: Optional[float] = None,
+    oi_center: Optional[float] = None,
+    oi_scale: Optional[float] = None,
     avg_minute_usd: Optional[float] = None,
 ) -> Dict[str, float]:
     """
@@ -260,7 +286,10 @@ def calculate_tier0_metrics(
         # The baseline must really be ~5m old (after a stream gap the first sample could be seconds old)
         if base is not None and base[0] <= now_ms - 0.8 * window_ms and base[1] > 0:
             metrics['price_change_5m'] = price_last / base[1] - 1
-            if ret_std:
+            if ret_scale is not None and ret_center is not None:
+                metrics['price_z'] = ((metrics['price_change_5m'] - ret_center) / (ret_scale / sqrt3)
+                                      if ret_scale > 0 else 0.0)
+            elif ret_std:
                 metrics['price_z'] = metrics['price_change_5m'] / (ret_std / sqrt3)
 
         avg_minute = avg_minute_usd or qv_24h / 1440
@@ -299,7 +328,10 @@ def calculate_tier0_metrics(
         base = oi_samples[idx] if idx >= 0 else None
         if base is not None and ts_oi - base[0] <= 1.6 * window_ms and base[1] > 0:
             metrics['oi_change_5m'] = oi_last / base[1] - 1
-            if oi_std:
+            if oi_scale is not None and oi_center is not None:
+                metrics['oi_z'] = ((metrics['oi_change_5m'] - oi_center) / (oi_scale / sqrt3)
+                                   if oi_scale > 0 else 0.0)
+            elif oi_std:
                 metrics['oi_z'] = metrics['oi_change_5m'] / (oi_std / sqrt3)
 
     return metrics

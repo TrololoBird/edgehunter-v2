@@ -143,21 +143,28 @@ def build(candles_1h: Sequence[Sequence[float]], price: Optional[float], now_ms:
           symbol: Optional[str] = None, volume_24h: Optional[float] = None,
           btc_candles_1h: Optional[Sequence[Sequence[float]]] = None,
           raw_levels: Optional[Sequence[RawLevel]] = None,
-          level_atr: Optional[float] = None) -> Optional[Dict]:
+          level_atr: Optional[float] = None, depth_slip_bps: Optional[float] = None,
+          tick_size: Optional[float] = None) -> Optional[Dict]:
     """
     The scenario card of one coin from its 1h candles (>= 50) and the live price.
     ``p_up_first`` is a driftless geometric baseline, not a calibrated probability.
     """
+    candles_1h = [c for c in candles_1h if c[0] + 3_600_000 <= now_ms]
+    candles_1d = [c for c in (candles_1d or []) if c[0] + 86_400_000 <= now_ms]
+    candles_1h_30d = [c for c in (candles_1h_30d or []) if c[0] + 3_600_000 <= now_ms]
+    btc_candles_1h = [c for c in (btc_candles_1h or []) if c[0] + 3_600_000 <= now_ms]
     if not candles_1h or len(candles_1h) < 50:
         return None
-    price = price or candles_1h[-1][4]
+    price = candles_1h[-1][4] if price is None else price
     atr = atr_of(candles_1h, 14)
     if not atr or not price:
         return None
     # The scanner supplies the canonical level catalog. Keep only price
     # structure and candle-volume references for this projection.
-    raw = [l for l in (raw_levels or ()) if l.layer in ('structure', 'volume')]
-    raw += [l for l in extra_levels if l.layer in ('structure', 'volume')]
+    raw = [l for l in (raw_levels or ()) if l.layer in ('structure', 'volume')
+           and getattr(l, 'confirmed_at', 0) <= now_ms]
+    raw += [l for l in extra_levels if l.layer in ('structure', 'volume')
+            and getattr(l, 'confirmed_at', 0) <= now_ms]
     htf = {}
     if candles_1d and len(candles_1d) >= 20:
         htf = htf_context(candles_1d, price)
@@ -180,8 +187,8 @@ def build(candles_1h: Sequence[Sequence[float]], price: Optional[float], now_ms:
     buf = 0.25 * atr
     # audit (2nd part): the coin's own slippage (liquidity model + measured book), as the entries' geometry.cost_of -
     # the flat base priced a thin coin's round trip like BTC's
-    from levels import slippage_bps
-    cost = (CONFIG.journal.fee_round_trip + 2 * slippage_bps(volume_24h, symbol) / 1e4) * price
+    from strategies.geometry import round_trip_cost
+    cost = round_trip_cost(price, symbol, volume_24h, depth_slip_bps)
 
     def rr(entry, stop, target):
         risk = abs(entry - stop)
@@ -194,7 +201,7 @@ def build(candles_1h: Sequence[Sequence[float]], price: Optional[float], now_ms:
     short_stop = (above[1]['hi'] if len(above) > 1 else above[0]['hi'] + atr) + buf
     short_targets = [react['hi'], below[0]['hi']] + ([below[1]['hi']] if len(below) > 1 else [])
     status = 'inside' if react['lo'] <= price <= react['hi'] else 'above' if price > react['hi'] else 'below'
-    return {
+    result = {
         'price': price, 'atr_1h': atr, 'status': status, 'price_state': 'in_level',
         'reaction': react, 'above': above, 'below': below,
         'long': {'trigger': f"закрытие 1h выше {react['hi']:.6g} и ретест", 'entry': long_entry, 'stop': long_stop,
@@ -204,6 +211,14 @@ def build(candles_1h: Sequence[Sequence[float]], price: Optional[float], now_ms:
                   'rr': [rr(short_entry, short_stop, t) for t in short_targets]},
         'p_up_first': round(prob['p_up'], 3), 'p_source': prob['source'], 'features': feats, 'htf': htf,
     }
+    if tick_size and tick_size > 0:
+        from symbols import snap_price
+        for side in ('long', 'short'):
+            plan = result.get(side)
+            if plan:
+                plan['entry'], plan['stop'] = snap_price(plan['entry'], tick_size), snap_price(plan['stop'], tick_size)
+                plan['targets'] = [snap_price(value, tick_size) for value in plan['targets']]
+    return result
 
 
 def label_first_touch(highs: Sequence[float], lows: Sequence[float], up: float, down: float) -> Optional[int]:

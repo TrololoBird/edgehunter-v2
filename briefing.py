@@ -577,8 +577,11 @@ class Briefing:
             # eng-168q: the pierce model measures swing_15m / swing_1h / equal / pdhl / round only - a zone of 4h / 1d
             # pivots takes swing_1h (the project's ZONE_KIND mapping); the source is kept and shown
             kind = 'swing_1h'
-            tol = min(overshoot(symbol, kind, z['price'], 'p50') or 0.1 * atr1h, 0.5 * atr1h)
-            pad = min(max(overshoot(symbol, kind, z['price'], 'p80') or 0.0, 0.5 * atr1h), atr1h)
+            p50 = overshoot(symbol, kind, z['price'], 'p50')
+            p80 = overshoot(symbol, kind, z['price'], 'p80')
+            tol_fallback, pad_fallback = p50 is None, p80 is None
+            tol = min(p50 if p50 is not None else 0.1 * atr1h, 0.5 * atr1h)
+            pad = min(max(p80 if p80 is not None else 0.0, 0.5 * atr1h), atr1h)
             tfs = '/'.join(z['tfs'])
             what = f"{z['touches']} касан{'ие' if z['touches'] == 1 else 'ия' if z['touches'] < 5 else 'ий'} ({tfs})"                 + (', смена роли' if z['flip'] else '') \
                 + (', свежий разворот (реакция ещё не досчитана)' if z.get('fresh') else '')
@@ -587,7 +590,8 @@ class Briefing:
                           'labels': list(dict.fromkeys(l.label for l in here_)),
                           'near': list(dict.fromkeys(f"{l.label} {l.price:g} ({d:.1f} ATR)" for l, d in beside if d >= 0.05)),
                           'tol': tol, 'pad': pad, 'sr_desc': what,
-                          'pierce_src': 'swing_1h' + (f" (для {'/'.join(higher)} нет своей статистики)" if higher else ''),
+                          'pierce_src': 'swing_1h' + (f" (для {'/'.join(higher)} нет своей статистики)" if higher else '')
+                          + ('; p50/p80 fallback' if tol_fallback or pad_fallback else ''),
                           'tfs': list(z['tfs'])})
         # eng-168w (trace, audit #7): the key levels of the map are zones of their OWN when no pivot cluster holds
         # them - the previous day / week high / low and today's extremes (pdhl), equal highs / lows (equal: resting
@@ -612,11 +616,13 @@ class Briefing:
             lo_, hi_ = l.price - half, l.price + half
             if l.body is not None and 0 < abs(l.body - l.price) <= atr1h:
                 lo_, hi_ = sorted((l.price, l.body))
-            tol_ = min(overshoot(symbol, pkind, l.price, 'p50') or 0.1 * atr1h, 0.5 * atr1h)
-            pad_ = min(max(overshoot(symbol, pkind, l.price, 'p80') or 0.0, 0.5 * atr1h), atr1h)
+            p50_, p80_ = overshoot(symbol, pkind, l.price, 'p50'), overshoot(symbol, pkind, l.price, 'p80')
+            tol_fallback_, pad_fallback_ = p50_ is None, p80_ is None
+            tol_ = min(p50_ if p50_ is not None else 0.1 * atr1h, 0.5 * atr1h)
+            pad_ = min(max(p80_ if p80_ is not None else 0.0, 0.5 * atr1h), atr1h)
             cands.append({'lo': lo_, 'hi': hi_, 'mid': l.price, 'strength': strength, 'labels': [l.label],
                           'near': [], 'tol': tol_, 'pad': pad_, 'sr_desc': 'уровень карты (без разворотов рядом)',
-                          'pierce_src': pkind, 'map_level': True,
+                          'pierce_src': pkind + ('; p50/p80 fallback' if tol_fallback_ or pad_fallback_ else ''), 'map_level': True,
                           'tfs': ['1h'] if (l.kind == 'equal' or l.label in ('day high', 'day low')) else ['1d']})
         if not cands:
             return price, []
@@ -624,8 +630,18 @@ class Briefing:
         # and 81 511-82 414 apart and the card drew one inside the other (2026-10-08 09:30)
         cands.sort(key=lambda m: m['lo'])
         merged = [cands[0]]
+        gap_floor = 0.35 * atr1h
         for m in cands[1:]:
             a = merged[-1]
+            if m['lo'] > a['hi'] and m['lo'] - a['hi'] < max(a.get('tol', 0.0), m.get('tol', 0.0), gap_floor):
+                a['hi'] = m['hi']
+                a['strength'] += m['strength']
+                a['labels'] = list(dict.fromkeys(a['labels'] + m['labels']))
+                a['near'] = list(dict.fromkeys(a.get('near', []) + m.get('near', [])))
+                a['tfs'] = list(dict.fromkeys(a.get('tfs', []) + m.get('tfs', [])))
+                a['tol'], a['pad'] = max(a['tol'], m['tol']), max(a['pad'], m['pad'])
+                a['side'], a['reaction_corridor'] = 0, True
+                continue
             if m['lo'] <= a['hi'] and m['hi'] <= a['hi']:
                 # entirely inside the previous zone: absorbed (a split would invert it - XAU '4 142 - 4 141')
                 a['strength'] += m['strength']
@@ -700,7 +716,9 @@ class Briefing:
         for side, group in ((1, above[::-1]), (0, [cur] if cur else []), (-1, below)):
             for m in group:
                 labels = sorted(m['labels'], key=_label_rank)
-                out.append({'lo': m['lo'], 'hi': m['hi'], 'mid': m['mid'], 'side': side, 'strength': m['strength'],
+                out.append({'lo': m['lo'], 'hi': m['hi'], 'mid': m['mid'],
+                            'side': 0 if m.get('reaction_corridor') else side, 'strength': m['strength'],
+                            'reaction_corridor': bool(m.get('reaction_corridor')),
                             'near': m.get('near', [])[:3], 'pierce_src': m.get('pierce_src'),
                             'conf_tf': conf_tf(m), 'tfs': m.get('tfs', []),
                             'tol': m['tol'],
@@ -734,7 +752,11 @@ class Briefing:
             lines.append(f"{tag} {_fmt(z['lo'])}–{_fmt(z['hi'])} [{z['strength']:.0f}] {z['label']}")
         tf = self.sc._tf_atrs(symbol)
         ath, days = self._history_high(md) if md else (None, 0)
-        p = briefing_chart.plan(price, zones, tf.get('1d'), ath, days, atr_1h=tf.get('1h'))
+        from symbols import price_tick_size
+        p = briefing_chart.plan(price, zones, tf.get('1d'), ath, days, atr_1h=tf.get('1h'),
+                                volume_24h=getattr(md, 'quote_volume_24h', None), symbol=symbol,
+                                depth_slip_bps=self.sc.scenario_depth_slip(symbol),
+                                tick_size=price_tick_size(self.sc.fetcher.futures_exchange, symbol))
         for side, name in (('long', 'Лонг'), ('short', 'Шорт')):
             sc = p[side]
             if sc:
@@ -775,7 +797,11 @@ class Briefing:
         tf = (src or {}).get('tf') or self.sc._tf_atrs(symbol, md)
         atr1d, atr1h = tf.get('1d'), tf.get('1h')
         ath, days = self._history_high(md)
-        p = briefing_chart.plan(price, zones, atr1d, ath, days, atr_1h=atr1h)
+        from symbols import price_tick_size
+        p = briefing_chart.plan(price, zones, atr1d, ath, days, atr_1h=atr1h,
+                                volume_24h=getattr(md, 'quote_volume_24h', None), symbol=symbol,
+                                depth_slip_bps=self.sc.scenario_depth_slip(symbol),
+                                tick_size=price_tick_size(self.sc.fetcher.futures_exchange, symbol))
         events = macro_today(datetime.now(MSK))
         d1c = [c for c in md.d1 if c[0] + 86_400_000 <= time.time() * 1000]       # closed days only (REST rows hold today's)
         now_ms = time.time() * 1000
@@ -914,6 +940,8 @@ class Briefing:
                 png = briefing_chart.render(f"{_short(symbol)}USDT", list(md.h1)[-72:], price,
                                             self.zones.get(symbol) or [], tf.get('1h'), bias_line, tf.get('1d'),
                                             candles_1h=list(md.h1), tf_label='1h',
+                                            tick_size=__import__('symbols').price_tick_size(
+                                                self.sc.fetcher.futures_exchange, symbol),
                                             ath=ath, ath_days=ath_days, hi24=hi24, lo24=lo24)
                 pos = self.positioning_line(symbol)
                 cap = f"<b>{_short(symbol)}</b> · {bias_line}" + (f"\n{pos}" if pos else '')
@@ -971,8 +999,12 @@ class Briefing:
                         continue
                     bias, st = self._bias_of(symbol)
                     ath, days = self._history_high(md)
+                    from symbols import price_tick_size
                     p = briefing_chart.plan(price, zones, self.sc._tf_atrs(symbol).get('1d'), ath, days,
-                                            atr_1h=self.sc._tf_atrs(symbol).get('1h'))
+                                            atr_1h=self.sc._tf_atrs(symbol).get('1h'),
+                                           volume_24h=getattr(md, 'quote_volume_24h', None), symbol=symbol,
+                                           depth_slip_bps=self.sc.scenario_depth_slip(symbol),
+                                           tick_size=price_tick_size(self.sc.fetcher.futures_exchange, symbol))
                 except Exception as e:
                     errors.report('briefing._save', e, f"Silent briefing record failed for {symbol}")
                     continue

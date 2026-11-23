@@ -127,6 +127,7 @@ class RawLevel:
     closes_beyond_1h: int = 0
     last_touch_at: int = 0
     id: str = ''
+    confirmed_at: int = 0
 
     def __post_init__(self):
         self.layer = self.layer or layer_for_kind(self.kind)
@@ -138,6 +139,7 @@ class RawLevel:
                            'external_estimates': 'external_account_data', 'model': 'derived_model',
                            'volume': 'ohlcv_estimate', 'structure': 'ohlcv_structure'}.get(self.layer, 'unknown')
         self.created_at = self.created_at or int(self.ts or 0)
+        self.confirmed_at = self.confirmed_at or self.created_at
         self.updated_at = self.updated_at or self.created_at
         self.status = self.status or ('swept' if self.swept else 'intact')
         self.id = self.id or f'{self.kind}:{self.timeframe}:{self.created_at}:{self.price:.12g}:{self.side}'
@@ -158,6 +160,7 @@ class Zone:
     origin: int = 0        # id() of the zone this one was trimmed from (geometry.htf_zones), 0 = itself
     layer_scores: Dict[str, float] = field(default_factory=dict)
     records: List[Dict] = field(default_factory=list)
+    confirmed_at: int = 0
 
     @property
     def label(self) -> str:
@@ -165,7 +168,8 @@ class Zone:
 
     def as_dict(self) -> Dict:
         return {'price': self.price, 'lo': self.lo, 'hi': self.hi, 'kinds': self.kinds, 'label': self.label,
-                'strength': round(self.strength, 2), 'ts': self.ts,
+                'strength': round(self.strength, 2), 'ts': self.ts, 'extreme_ts': self.ts,
+                'confirmed_at': self.confirmed_at,
                 'layer_scores': {k: round(v, 2) for k, v in self.layer_scores.items()},
                 'layers': sorted({r['layer'] for r in self.records}), 'records': self.records}
 
@@ -1114,7 +1118,8 @@ def merge(levels: Iterable[RawLevel], atr: float, symbol: Optional[str] = None,
             if l.label not in labels:
                 labels.append(l.label)
         records = [{'id': l.id, 'type': l.kind, 'layer': l.layer, 'timeframe': l.timeframe,
-                    'source': l.source, 'created_at': l.created_at, 'updated_at': l.updated_at,
+                    'source': l.source, 'created_at': l.created_at, 'confirmed_at': l.confirmed_at,
+                    'updated_at': l.updated_at, 'size': l.size,
                     'status': l.status, 'closes_beyond_1h': l.closes_beyond_1h,
                     'last_touch_at': l.last_touch_at, 'price': l.price, 'lo': _span(l)[0], 'hi': _span(l)[1],
                     'side': l.side, 'label': l.label} for l in group]
@@ -1123,7 +1128,8 @@ def merge(levels: Iterable[RawLevel], atr: float, symbol: Optional[str] = None,
                           sorted(per_kind, key=lambda k: -per_kind[k]), labels, strength,
                           min((int(l.ts) for l in group if l.ts), default=0),
                           [(l.kind, l.price, *_span(l), l.swept) for l in group],
-                          layer_scores=layer_scores, records=records))
+                          layer_scores=layer_scores, records=records,
+                          confirmed_at=max((int(l.confirmed_at) for l in group), default=0)))
 
     group_hi = float('-inf')
     cfg = CONFIG.zones
@@ -1136,8 +1142,17 @@ def merge(levels: Iterable[RawLevel], atr: float, symbol: Optional[str] = None,
     # provenance: higher/lower timeframe evidence should reinforce one zone.
     for layer in sorted({l.layer for l in levels}):
         layer_levels = [l for l in levels if l.layer == layer]
-        wide = [l for l in layer_levels if _span(l)[1] - _span(l)[0] > max_width(*_span(l))]
-        for l in wide:
+        point_kinds = {'equal', 'pdhl', 'pmhl', 'year', 'open', 'session'}
+        regular, wide = [], []
+        for level in layer_levels:
+            is_point = level.kind in point_kinds or level.kind.startswith(('swing_', 'flip_'))
+            if is_point and atr > 0:
+                cap = min(0.35 * atr, max_width(level.price, level.price) * 0.5)
+                body = level.body if level.body is not None else level.price
+                body = max(level.price - cap, min(body, level.price)) if level.side >= 0 else min(level.price + cap, max(body, level.price))
+                level = replace(level, body=body)
+            (wide if _span(level)[1] - _span(level)[0] > max_width(*_span(level)) else regular).append(level)
+        for l in (item for item in wide if not item.kind.startswith(('fvg_', 'ob_', 'breaker_'))):
             # Keep an over-wide source as its own level, clipped inward from its wick/edge.
             lo, hi = _span(l)
             cap = max_width(lo, hi)
@@ -1151,9 +1166,28 @@ def merge(levels: Iterable[RawLevel], atr: float, symbol: Optional[str] = None,
                 clipped = l
             group = [clipped]
             close_group()
+        # Broad ICT zones with at least 70% overlap represent one wide source in this layer.
+        ict = lambda item: item.kind.startswith(('fvg_', 'ob_', 'breaker_'))
+        wide_groups = []
+        for item in wide:
+            if ict(item):
+                lo_i, hi_i = _span(item)
+                match = next((g for g in wide_groups if ict(g[0]) and
+                              min(hi_i, max(_span(x)[1] for x in g)) - max(lo_i, min(_span(x)[0] for x in g))
+                              >= 0.70 * min(max(hi_i - lo_i, 1e-12),
+                                            max(max(_span(x)[1] for x in g) - min(_span(x)[0] for x in g), 1e-12))), None)
+                if match is not None:
+                    match.append(item)
+                else:
+                    wide_groups.append([item])
+            else:
+                wide_groups.append([item])
+        for broad in wide_groups:
+            group = broad
+            close_group()
         group = []
         group_lo = float('inf')
-        for l in sorted((l for l in layer_levels if not any(l is w for w in wide)), key=lambda l: _span(l)[0]):
+        for l in sorted(regular, key=lambda l: _span(l)[0]):
             lo, hi = _span(l)
             if measured:
                 gap = overshoot(symbol, measured_kind([l.kind]) or 'swing_15m', l.price, 'p50') or 0.0

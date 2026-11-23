@@ -53,7 +53,9 @@ def _pct(x: float, price: float) -> str:
 
 
 def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: Optional[float] = None,
-         ath_days: int = 0, atr_1h: Optional[float] = None) -> Dict:
+         ath_days: int = 0, atr_1h: Optional[float] = None, volume_24h: Optional[float] = None,
+         symbol: Optional[str] = None, depth_slip_bps: Optional[float] = None,
+         tick_size: Optional[float] = None) -> Dict:
     """
     The two scenarios of the card (eng-74, the 2026-10-07 review):
     - price INSIDE a zone: long = a 1h close above it + a retest, short = a 1h close below it + a retest;
@@ -65,6 +67,7 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
     edge); targets are real zones' near edges only - ATR steps only above the highest high of the history held
     (`ath`, price discovery), labelled; percentages from the ENTRY.
     """
+    from symbols import snap_price
     up = sorted([z for z in zones if z['side'] == 1], key=lambda z: z['lo'])          # near -> far
     dn = sorted([z for z in zones if z['side'] == -1], key=lambda z: -z['hi'])        # near -> far
     cur = next((z for z in zones if z['side'] == 0), None)
@@ -153,8 +156,8 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
         # The trade-grade scenarios (rr_ok) are preferred when choosing a variant and tallied apart.
         # eng-168z (audit #8): as a trade, net of the round trip (journal.fee_round_trip + 2 x levels.slippage_bps):
         # a gross R:R of ~1 is a losing trade after costs
-        from config import CONFIG
-        cost = worst * (CONFIG.journal.fee_round_trip + 2 * CONFIG.levels.slippage_bps / 1e4)
+        from strategies.geometry import round_trip_cost
+        cost = round_trip_cost(worst, symbol, volume_24h, depth_slip_bps)
         risk = abs(worst - stop)
         reward = max(side * (tg[0] - worst), 0.0)
         rr_ok = reward - cost >= risk + cost
@@ -170,6 +173,15 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
                 'cost_r': cost / risk if risk > 0 else None, 'required_edge_pp': required_edge_pp,
                 'empirical_winrate': None, 'p_base': None, 'p_breakeven': gate['p_breakeven'],
                 'ev_net': None, 'trade_gate': False}
+    def corridor_break(z, side):
+        if side > 0:
+            return scenario(1, z['hi'], z['hi'] + z.get('tol', 0.0), z['lo'] - z.get('pad', 0.0),
+                            f"закрытие выше коридора {_fmt(z['hi'])} и ретест снаружи",
+                            'выход выше коридора', zone=z)
+        return scenario(-1, z['lo'] - z.get('tol', 0.0), z['lo'], z['hi'] + z.get('pad', 0.0),
+                        f"закрытие ниже коридора {_fmt(z['lo'])} и ретест снаружи",
+                        'выход ниже коридора', zone=z)
+
     def bounce():
         """Long from the nearest support below: its test + a bullish 1h reaction candle."""
         if not dn:
@@ -190,6 +202,22 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
 
     if cur:
         tol, pad = cur.get('tol') or 0.0, cur.get('pad', 0.0)
+        if cur.get('reaction_corridor'):
+            out['long'] = scenario(1, cur['hi'], cur['hi'] + tol, cur['lo'] - pad,
+                                        f"закрытие выше коридора {_fmt(cur['hi'])} и ретест снаружи",
+                                        'выход выше коридора', zone=cur)
+            out['short'] = scenario(-1, cur['lo'] - tol, cur['lo'], cur['hi'] + pad,
+                                         f"закрытие ниже коридора {_fmt(cur['lo'])} и ретест снаружи",
+                                         'выход ниже коридора', zone=cur)
+            out['oco'] = True
+            if tick_size and tick_size > 0:
+                for side in ('long', 'short'):
+                    sc = out.get(side)
+                    if sc:
+                        sc['entry'] = tuple(snap_price(v, tick_size) for v in sc['entry'])
+                        sc['stop'] = snap_price(sc['stop'], tick_size)
+                        sc['targets'] = [snap_price(v, tick_size) for v in sc['targets']]
+            return out
         # eng-168n (audit #3): inside the current zone the variant follows WHERE the price is in it, not the best R:R
         # (the edge variants won by their short stop even with price pressed against the opposite edge). An edge-to-
         # edge trade only in a zone at least 1.5 1h-ATR wide (a narrower one is eaten by the reaction candle); its
@@ -247,14 +275,21 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
     else:
         if dn:
             z = dn[0]
-            out['long'] = scenario(1, z['lo'], z['hi'] + z.get('tol', 0.0), z['lo'] - z.get('pad', 0.0),
+            out['long'] = corridor_break(z, 1) if z.get('reaction_corridor') else scenario(1, z['lo'], z['hi'] + z.get('tol', 0.0), z['lo'] - z.get('pad', 0.0),
                                    f"{touch(1, z)} и бычья свеча 1h с закрытием выше "
                                    f"{_fmt(z['hi'] + z.get('tol', 0.0))}", 'отскок от поддержки', zone=z)
         if up:
             z = up[0]
-            out['short'] = scenario(-1, z['lo'] - z.get('tol', 0.0), z['hi'], z['hi'] + z.get('pad', 0.0),
+            out['short'] = corridor_break(z, -1) if z.get('reaction_corridor') else scenario(-1, z['lo'] - z.get('tol', 0.0), z['hi'], z['hi'] + z.get('pad', 0.0),
                                     f"{touch(-1, z)} и медвежья свеча 1h с закрытием ниже "
                                     f"{_fmt(z['lo'] - z.get('tol', 0.0))}", 'отказ от сопротивления', zone=z)
+    if tick_size and tick_size > 0:
+        for side in ('long', 'short'):
+            sc = out.get(side)
+            if sc:
+                sc['entry'] = tuple(snap_price(v, tick_size) for v in sc['entry'])
+                sc['stop'] = snap_price(sc['stop'], tick_size)
+                sc['targets'] = [snap_price(v, tick_size) for v in sc['targets']]
     return out
 
 
@@ -262,13 +297,13 @@ def render(name: str, candles: List[List[float]], price: float, zones: List[Dict
            bias_text: str = '', atr_1d: Optional[float] = None, source: str = 'Binance',
            candles_1h: Optional[List[List[float]]] = None, ath: Optional[float] = None, ath_days: int = 0,
            hi24: Optional[float] = None, lo24: Optional[float] = None, context_text: str = '',
-           tf_label: str = '4h') -> bytes:
+           tf_label: str = '4h', tick_size: Optional[float] = None) -> bytes:
     """`candles`: 4h candles drawn on the chart; `atr_1h`: the drawn timeframe's ATR (4h); `candles_1h` for the 24h
     change / high / low."""
     """PNG bytes of the card. `candles`: 1h [ts, o, h, l, c, ...], oldest first (the forming one may be last)."""
     # Render the exact same geometry as the API/text path.  Recomputing with
     # the daily-ATR fallback made PNG cards disagree with their scenario.
-    p = plan(price, zones, atr_1d, ath, ath_days, atr_1h=atr_1h)
+    p = plan(price, zones, atr_1d, ath, ath_days, atr_1h=atr_1h, tick_size=tick_size)
     c = candles[-BARS:]
     day = (candles_1h or [])[-24:] or candles[-6:]
     # the 24h extremes from the caller's minute candles when it has them (the 1h candles lag a minute after the hour:

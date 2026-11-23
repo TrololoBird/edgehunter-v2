@@ -91,12 +91,12 @@ def context_parts(sig: Dict) -> List[str]:
     if spot is not None and perp:
         source = " (spot includes 1m OHLCV taker aggregates)" if sig.get('spot_cvd_source') else ''
         parts.append(f"spot {'+' if spot >= 0 else '-'}{_usd(abs(spot))} / perp {'+' if perp >= 0 else '-'}{_usd(abs(perp))} 1h{source}")
-    liq_l, liq_s = sig.get('liq_long_5m') or 0.0, sig.get('liq_short_5m') or 0.0
-    if liq_l + liq_s >= 10_000:
+    liq_l, liq_s = sig.get('liq_long_5m'), sig.get('liq_short_5m')
+    if liq_l is not None and liq_s is not None and liq_l + liq_s >= 10_000:
         parts.append(f"force-order observations long-side {_usd(liq_l)} / short-side {_usd(liq_s)} 5m")
     if sig.get('depth_imb') is not None:
         parts.append(f"book {sig['depth_imb']:+.0%}")
-    if (sig.get('book_eaten') or 0) >= 1:
+    if sig.get('book_eaten') is not None and sig['book_eaten'] >= 1:
         parts.append(f"sweep ate {sig['book_eaten']:.1f}x book")
     ratios = [(name, sig.get(key)) for name, key in (('Binance', 'ls_global'), ('top', 'ls_top'), ('Bybit', 'ls_bybit'),
                                                        ('OKX', 'ls_okx')) if sig.get(key)]
@@ -748,11 +748,20 @@ class WebUI:
                 inflight.pop(symbol, None)
 
     async def _analysis_compute(self, b, symbol: str, cache: dict) -> dict:
-        cards = self._cards_of(symbol)
+        import copy
+        cards = copy.deepcopy(self._cards_of(symbol))
         sem = self.__dict__.setdefault('_analysis_sem', asyncio.Semaphore(1))      # one analysis thread at a time
         if symbol in self.scanner.market_data:
+            live = self.scanner.market_data[symbol]
+            md = copy.copy(live)
+            for name in ('h1', 'h4', 'd1', 'w1', 'minute_klines', 'spot_minute_klines'):
+                if hasattr(live, name):
+                    setattr(md, name, list(getattr(live, name)))
+            src = {'price': self.scanner._price_of(symbol),
+                   'levels': copy.deepcopy(self.scanner._levels_of(symbol) or []),
+                   'tf': dict(self.scanner._tf_atrs(symbol, md)), 'md': md}
             async with sem:
-                res = await asyncio.to_thread(b.analyze, symbol, None, None, cards)
+                res = await asyncio.to_thread(b.analyze, symbol, md, src, cards)
         else:
             # outside the universe: REST loads (cached 5 min, one at a time) - at most 12 NEW coins a minute; the slot
             # is taken before the await
@@ -768,6 +777,7 @@ class WebUI:
             if c is None:
                 return {'symbol': symbol, 'error': 'монета не найдена среди USDT-перпетуалов Binance или мало истории'}
             md, src = b.light_src(symbol, c['price'], c['h1'], c['h4'], c['d1'], c['w1'], c.get('fetched_at'))
+            md, src = copy.deepcopy(md), copy.deepcopy(src)
             async with sem:
                 res = await asyncio.to_thread(b.analyze, symbol, md, src, cards)
         if len(cache) > 200:

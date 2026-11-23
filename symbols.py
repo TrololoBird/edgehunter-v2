@@ -10,6 +10,7 @@ dropped (two different tokens sharing a ticker).
 """
 import logging
 import re
+from decimal import Decimal, ROUND_HALF_UP
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -18,6 +19,33 @@ from config import CONFIG
 logger = logging.getLogger(__name__)
 
 _NUMERIC_PREFIX = re.compile(r'^(1000000|100000|10000|1000|100)(?=[A-Z])')
+
+
+def snap_price(value: float, tick_size: float) -> float:
+    tick = Decimal(str(tick_size))
+    if tick <= 0:
+        return float(value)
+    units = (Decimal(str(value)) / tick).quantize(Decimal('1'), rounding=ROUND_HALF_UP)
+    return float(units * tick)
+
+
+def price_tick_size(exchange, symbol: str) -> Optional[float]:
+    market = (getattr(exchange, 'markets', None) or {}).get(symbol) if exchange else None
+    info = (market or {}).get('info') or {}
+    for item in info.get('filters') or []:
+        if item.get('filterType') == 'PRICE_FILTER':
+            try:
+                tick = float(item.get('tickSize') or 0)
+                if tick > 0:
+                    return tick
+            except (TypeError, ValueError):
+                pass
+    precision = (market or {}).get('precision') or {}
+    value = precision.get('price')
+    if isinstance(value, (int, float)) and value > 0:
+        mode = getattr(exchange, 'precisionMode', None)
+        return float(value) if mode == 4 else 10.0 ** -int(value) if float(value).is_integer() else float(value)
+    return None
 
 
 def split_base(base: str, venue: str = '') -> Tuple[str, float]:

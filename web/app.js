@@ -211,9 +211,9 @@ function reasonRu(r) {
   return r;
 }
 const KIND_COLORS = {
-  equal: '#b28cff', pdhl: '#ff9f43', poc: '#3cc7e8', va: '#3cc7e8', hvn: '#3cc7e8', lvn: '#2a8fa8', liq_est: '#ff5c8a',
-  liq_hit: '#ff8ac0', swing_1h: '#9aa6b8', swing_15m: '#6f7a8c', swing_1d: '#c9d1dd', wall: '#f5c542', vwap: '#5b8cff',
-  fib: '#8e7cc3', range: '#ff9f43', liq_hl: '#ff3b3b', book: '#e0a0ff', round: '#7d8590', open: '#d4a017', htf: '#c9d1dd',
+  equal: '#3B82F6', pdhl: '#F59E0B', poc: '#3B82F6', va: '#3B82F6', hvn: '#3B82F6', lvn: '#2a8fa8', liq_est: '#ff5c8a',
+  liq_hit: '#ff8ac0', swing_1h: '#9aa6b8', swing_15m: '#6f7a8c', swing_1d: '#c9d1dd', wall: '#F59E0B', vwap: '#5b8cff',
+  fib: '#8e7cc3', range: '#F59E0B', liq_hl: '#ff3b3b', book: '#e0a0ff', round: '#7d8590', open: '#d4a017', htf: '#c9d1dd',
 };
 // ICT zones by family (the timeframe is the suffix): order blocks orange, FVGs teal, breakers violet, BPR gold
 const ICT_COLORS = { ob: '#ff8c42', fvg: '#2ec4b6', breaker: '#a06cd5', bpr: '#e9c46a' };
@@ -796,6 +796,7 @@ function spark(key, color) {
 
 let coin = null, coinLoaded = 0, chart = null, series = null, tf = 15, coinData = null, priceLines = [], fibSeries = [];
 let shownZones = [];     // the zones drawn as boxes on the canvas (drawZoneBoxes)
+let chartBars = [], chartMode = 'scenario';
 let oiSeries = null, cvdSeries = null, cvdSpotSeries = null, demoTrades = [], seriesMarkers = null;
 const tzShift = -new Date().getTimezoneOffset() * 60;
 
@@ -818,7 +819,7 @@ function openCoin(symbol, leg) {
     chart.timeScale().subscribeVisibleLogicalRangeChange(() => requestAnimationFrame(drawHeat));
     // OI and CVD under the candles on their own scales (lightweight-charts 4 has no panes: overlay scales with margins)
     chart.subscribeCrosshairMove(zoneTip);
-    series = chart.addSeries(LightweightCharts.CandlestickSeries, { upColor: '#2ecc71', downColor: '#ff5c5c', borderVisible: false, wickUpColor: '#2ecc71', wickDownColor: '#ff5c5c', priceFormat: { type: 'price', precision: 6, minMove: 0.000001 } });
+    series = chart.addSeries(LightweightCharts.CandlestickSeries, { upColor: '#10B981', downColor: '#EF4444', borderVisible: false, wickUpColor: '#10B981', wickDownColor: '#EF4444', priceFormat: { type: 'price', precision: 6, minMove: 0.000001 } });
     seriesMarkers = LightweightCharts.createSeriesMarkers(series, []);
   }
   coinData = null;
@@ -922,9 +923,9 @@ function drawFlow(bars) {
   if (!oiSeries) {
     const opt = (color, title) => ({ color, lineWidth: 1, priceLineVisible: false, lastValueVisible: true, crosshairMarkerVisible: false, title,
       priceFormat: { type: 'volume' } });
-    oiSeries = chart.addSeries(LightweightCharts.LineSeries, opt('#f5c542', 'OI'), 1);
-    cvdSeries = chart.addSeries(LightweightCharts.LineSeries, opt('#3cc7e8', 'CVD фьюч'), 2);
-    cvdSpotSeries = chart.addSeries(LightweightCharts.LineSeries, opt('#b28cff', 'CVD спот'), 2);
+    oiSeries = chart.addSeries(LightweightCharts.LineSeries, opt('#F59E0B', 'OI'), 1);
+    cvdSeries = chart.addSeries(LightweightCharts.LineSeries, opt('#3B82F6', 'CVD фьюч'), 2);
+    cvdSpotSeries = chart.addSeries(LightweightCharts.LineSeries, opt('#3B82F6', 'CVD спот'), 2);
     const panes = chart.panes(), total = $('#chart').clientHeight;
     if (panes.length >= 3) { panes[1].setHeight(Math.round(total * 0.17)); panes[2].setHeight(Math.round(total * 0.17)); }
   }
@@ -962,6 +963,7 @@ function drawCoin(fit) {
     : tf === 240 ? (d.candles_4h && d.candles_4h.length ? d.candles_4h : aggregate(d.candles_1h || [], tf))
     : tf === 60 ? (d.candles_1h || []) : tf === 15 ? (d.candles_15m || []) : (d.candles_5m || []);
   const bars = raw.map(c => ({ time: Math.floor(c[0] / 1000) + tzShift, open: c[1], high: c[2], low: c[3], close: c[4] }));
+  chartBars = bars;
   const precision = d.price ? Math.min(10, Math.max(2, 4 - Math.floor(Math.log10(d.price)))) : 4;
   series.applyOptions({ priceFormat: { type: 'price', precision, minMove: Math.pow(10, -precision) } });
   series.setData(bars);
@@ -974,7 +976,7 @@ function drawCoin(fit) {
   const card0 = (d.cards || []).find(c => !c.finished) || (d.cards || [])[0];
   // «фибо»: the card's own grid (continuation) or, for any other chart, the visible leg - the window's high and low,
   // the later one is the leg's end (retracements 0.236..0.786 from it, extensions 1.272 / 1.618 beyond)
-  const fibCard = $('#fib-on').checked && card0 && card0.fib;
+  const fibCard = chartMode === 'all' && $('#fib-on').checked && card0 && card0.fib;
   const fibAuto = false;      // the visible-window grid is gone: «фибо» = the continuation card's own grid
   const fibOn = fibCard;
   // with the Fibonacci grid on, the map keeps only its strong zones: the grid is the story, the rest is noise
@@ -1006,7 +1008,7 @@ function drawCoin(fit) {
     // Unknown structural/volume levels are treated conservatively as 15m so they cannot leak onto HTF charts.
     return layers.some(layer => layer === 'structure' || layer === 'volume') ? TFR['15m'] : null;
   };
-  const allLv = $('#lv-all') && $('#lv-all').checked;
+  const allLv = chartMode === 'all';
   const evidence = z => {
     const s = z.layer_scores || {};
     const values = ['structure', 'volume', 'orderbook', 'observed_events', 'external_estimates'].map(k => Number(s[k] || 0));
@@ -1015,14 +1017,18 @@ function drawCoin(fit) {
   let hiP = -Infinity, loP = Infinity;
   for (const b of bars) { if (b.high > hiP) hiP = b.high; if (b.low < loP) loP = b.low; }
   const pad = (hiP - loP) * 0.5, px = d.price || (bars.length ? bars[bars.length - 1].close : 0);
-  const perSide = allLv ? 12 : 3;
-  const cand = (d.zones || []).filter(z => { const r = zoneRank(z); return r === null || r >= chartRank; })
+  const perSide = allLv ? 12 : 1;
+  const isScenarioNoise = z => (z.kinds || []).some(k => /^(bpr|hvn|lvn)(_|$)/.test(k));
+  const cand = (d.zones || []).filter(z => allLv || !isScenarioNoise(z))
+    .filter(z => { const r = zoneRank(z); return r === null || r >= chartRank; })
     .filter(z => allLv || evidence(z) >= 1)
     .filter(z => !bars.length || (z.hi >= loP - pad && z.lo <= hiP + pad));
   const pick = side => cand.filter(z => side > 0 ? z.lo > px : z.hi < px)
     .sort((a, b) => evidence(b) - evidence(a)).slice(0, perSide);
   const around = cand.filter(z => z.lo <= px && z.hi >= px).sort((a, b) => evidence(b) - evidence(a)).slice(0, 1);
-  const zones = [...pick(1), ...around, ...pick(-1)];
+  const zones = allLv ? [...pick(1), ...around, ...pick(-1)]
+    : around.length ? [...pick(1), ...around, ...pick(-1)]
+      : [...pick(1).slice(0, 2), ...pick(-1).slice(0, 2)];
   const usedKinds = new Set();
   let axisLabels = 0;
   const axisLabelLimit = allLv ? 12 : 4;
@@ -1040,10 +1046,10 @@ function drawCoin(fit) {
     } else if (strong || allLv) line(z.price, kindColor(kind), strong ? z.label.split(' · ')[0] : '', strong ? 0 : 2, score >= 4 ? 2 : 1, strong);
   }
   // order-book densities that stayed and price has not reached yet (webui.untaken_densities)
-  const dens = (d.densities || []).slice().sort((a, b) => b.usd - a.usd);
+  const dens = chartMode === 'all' ? (d.densities || []).slice().sort((a, b) => b.usd - a.usd) : [];
   for (const den of [...dens.filter(x => x.side > 0).slice(0, 2), ...dens.filter(x => x.side < 0).slice(0, 2)]) {
     const usd = den.usd >= 1e6 ? (den.usd / 1e6).toFixed(1) + 'M' : (den.usd / 1e3).toFixed(0) + 'k';
-    line(den.price, den.side > 0 ? '#2ecc71' : '#ff5c5c', `плотн. ${den.side > 0 ? 'bid' : 'ask'} $${usd}`, 1, 2);
+    line(den.price, den.side > 0 ? '#10B981' : '#EF4444', `плотн. ${den.side > 0 ? 'bid' : 'ask'} $${usd}`, 1, 2);
   }
   // The Fibonacci grid of a continuation card (the screenshots' layout): the impulse A -> B and the pullback B -> C as
   // dashed legs, the retracements with the OTE band 0.62-0.79, the trend-based extensions 1.0 / 1.2 / 1.272 / 1.618 from C
@@ -1067,9 +1073,9 @@ function drawCoin(fit) {
     line(f.a, '#7d8590', 'A · начало импульса', 2, 1); line(f.b, '#7d8590', 'B · конец импульса', 2, 1);
     for (const [r, p] of f.retr) {
       const ote = r >= 0.618;
-      line(p, ote ? '#f5c542' : '#7d8590', r === 0.705 ? 'OTE 0.705' : String(r), r === 0.705 ? 0 : 2, ote ? 2 : 1);
+      line(p, ote ? '#F59E0B' : '#7d8590', r === 0.705 ? 'OTE 0.705' : String(r), r === 0.705 ? 0 : 2, ote ? 2 : 1);
     }
-    for (const [k, p] of f.ext || []) line(p, '#2ecc71', `ext ${k}`, 1, k === 1.618 ? 2 : 1);
+    for (const [k, p] of f.ext || []) line(p, '#10B981', `ext ${k}`, 1, k === 1.618 ? 2 : 1);
     if (f.c !== undefined) line(f.c, '#9aa6b8', 'C · дно коррекции', 2, 1);
   }
   if (fibAuto) {
@@ -1081,36 +1087,36 @@ function drawCoin(fit) {
     line(a0, '#7d8590', 'фибо 1.0', 2, 1); line(b0, '#7d8590', 'фибо 0', 2, 1);
     for (const r of [0.236, 0.382, 0.5, 0.618, 0.786]) {
       const ote = r >= 0.618;
-      line(b0 - rng * r, ote ? '#f5c542' : '#8e7cc3', 'фибо ' + r, ote ? 0 : 2, ote ? 2 : 1);
+      line(b0 - rng * r, ote ? '#F59E0B' : '#8e7cc3', 'фибо ' + r, ote ? 0 : 2, ote ? 2 : 1);
     }
-    for (const k of [1.272, 1.618]) line(b0 + rng * (k - 1), '#2ecc71', 'ext ' + k, 1, 1);
+    for (const k of [1.272, 1.618]) line(b0 + rng * (k - 1), '#10B981', 'ext ' + k, 1, 1);
   }
-  const card = card0;
+  const card = chartMode === 'all' ? card0 : null;
   if (card) {
-    if (card.zone && card.zone[0] && !card.entered_at) {
+    if (chartMode === 'all' && card.zone && card.zone[0] && !card.entered_at) {
       const age = card.created && !card.finished ? ` · ждёт ${ago(nowSec() - card.created)}` : '';
-      line(card.zone[0], '#f5c542', 'зона' + age, 1, 2); line(card.zone[1], '#f5c542', 'зона', 1, 2);
+      line(card.zone[0], '#F59E0B', 'зона' + age, 1, 2); line(card.zone[1], '#F59E0B', 'зона', 1, 2);
     }
-    if (card.levels) {
+    if (chartMode === 'all' && card.levels) {
       const lv = card.levels;
       // a Turtle pyramid: unit 1 is the entry, units 2..4 dashed; the stop follows the LAST unit (2N below it)
       const units = card.units || [];
-      line(lv.entry, '#3cc7e8', units.length > 1 ? 'вход · юнит 1' : 'вход', 0, 2);
-      units.slice(1).forEach((u, i) => line(u, '#3cc7e8', `юнит ${i + 2}`, 2, 1, false));
+      line(lv.entry, '#3B82F6', units.length > 1 ? 'вход · юнит 1' : 'вход', 0, 2);
+      units.slice(1).forEach((u, i) => line(u, '#3B82F6', `юнит ${i + 2}`, 2, 1, false));
       const slNote = /from unit (\d)/.exec(lv.sl_src || ''), be = /break-even/.test(lv.sl_src || ''), tr = /trail/.test(lv.sl_src || '');
-      line(lv.sl, '#ff5c5c', slNote ? `стоп · 2N от юнита ${slNote[1]}` : be ? 'стоп · безубыток' : tr ? 'стоп · трейлинг' : 'стоп', 0, 2);
-      if (card.exit_level) line(card.exit_level, '#ff9f43', `выход · ${card.trail_days}-дн. ${card.direction > 0 ? 'минимум' : 'максимум'}`, 1, 2);
-      [lv.tp1, lv.tp2, lv.tp3].forEach((t, i) => line(t, '#2ecc71', 'TP' + (i + 1), 0, 2));
-    } else (card.targets || []).forEach((t, i) => line(t, '#2ecc71', 'TP' + (i + 1), 2, 1));
+      line(lv.sl, '#EF4444', slNote ? `стоп · 2N от юнита ${slNote[1]}` : be ? 'стоп · безубыток' : tr ? 'стоп · трейлинг' : 'стоп', 0, 2);
+      if (card.exit_level) line(card.exit_level, '#F59E0B', `выход · ${card.trail_days}-дн. ${card.direction > 0 ? 'минимум' : 'максимум'}`, 1, 2);
+      [lv.tp1, lv.tp2, lv.tp3].forEach((t, i) => line(t, '#10B981', 'TP' + (i + 1), 0, 2));
+    } else (card.targets || []).forEach((t, i) => line(t, '#10B981', 'TP' + (i + 1), 2, 1));
   }
-  if (!card && d.scenario) {
+  if (d.scenario) {
     const s = d.scenario;
     if (s.reaction) {
-      line(s.reaction.hi, '#4a8cff', 'уровень сценария', 2, 2);
-      line(s.reaction.lo, '#4a8cff', '', 2, 2, false);
+      line(s.reaction.hi, '#3B82F6', 'уровень сценария', 2, 2);
+      line(s.reaction.lo, '#3B82F6', '', 2, 2, false);
     }
-    s.above.forEach((z, i) => line(z.lo, '#ff5c5c', ['лок. сопр.', 'сопр.', 'глоб. сопр.'][i], 0, 2));
-    s.below.forEach((z, i) => line(z.hi, '#2ecc71', ['поддержка', 'ключ. поддержка'][i], 0, 2));
+    s.above.forEach((z, i) => line(z.lo, '#EF4444', ['лок. сопр.', 'сопр.', 'глоб. сопр.'][i], 0, 2));
+    s.below.forEach((z, i) => line(z.hi, '#10B981', ['поддержка', 'ключ. поддержка'][i], 0, 2));
   }
   // Journal events as markers on the bar they happened in
   const size = tf * 60;   // bar size in seconds (5 / 15 / 60 minutes)
@@ -1119,18 +1125,18 @@ function drawCoin(fit) {
   const markers = (d.journal || []).filter(r => r.kind !== 'structured' && (evOn || r.kind === 'entry')).map(r => {
     const t = Math.floor(r.ts_ms / 1000 / size) * size + tzShift;
     if (r.kind === 'setup') return { time: t, position: r.direction > 0 ? 'belowBar' : 'aboveBar', color: '#e0a0ff', shape: 'circle', text: (SETUP_RU[r.group_key] || r.group_key).split(' ')[0] };
-    if (r.kind === 'anomaly') return { time: t, position: r.direction < 0 ? 'aboveBar' : 'belowBar', color: r.direction > 0 ? '#2ecc71' : r.direction < 0 ? '#ff5c5c' : '#9aa6b8', shape: 'circle', text: r.group_key.split(' ')[0].slice(0, 6) };
-    if (r.kind === 'entry') return { time: t, position: r.direction > 0 ? 'belowBar' : 'aboveBar', color: r.vetoed ? '#9aa6b8' : '#3cc7e8', shape: r.direction > 0 ? 'arrowUp' : 'arrowDown', text: r.vetoed ? '✗' : 'вход' };
-    if (r.kind === 'card') return { time: t, position: 'aboveBar', color: '#f5c542', shape: 'square', text: r.group_key.split(' ')[0].toLowerCase() };
+    if (r.kind === 'anomaly') return { time: t, position: r.direction < 0 ? 'aboveBar' : 'belowBar', color: r.direction > 0 ? '#10B981' : r.direction < 0 ? '#EF4444' : '#9aa6b8', shape: 'circle', text: r.group_key.split(' ')[0].slice(0, 6) };
+    if (r.kind === 'entry') return { time: t, position: r.direction > 0 ? 'belowBar' : 'aboveBar', color: r.vetoed ? '#9aa6b8' : '#3B82F6', shape: r.direction > 0 ? 'arrowUp' : 'arrowDown', text: r.vetoed ? '✗' : 'вход' };
+    if (r.kind === 'card') return { time: t, position: 'aboveBar', color: '#F59E0B', shape: 'square', text: r.group_key.split(' ')[0].toLowerCase() };
     return null;
   }).filter(m => m && barTimes.has(m.time)).sort((a, b) => a.time - b.time);
   // the BingX demo trades of this coin: entry / exit markers colored by result
   for (const t of demoTrades) {
     const at = ms => Math.floor(ms / 1000 / size) * size + tzShift;
     const ti = at(t.opened_ms);
-    if (barTimes.has(ti)) markers.push({ time: ti, position: t.direction > 0 ? 'belowBar' : 'aboveBar', color: '#3cc7e8', shape: t.direction > 0 ? 'arrowUp' : 'arrowDown', text: 'демо' });
+    if (barTimes.has(ti)) markers.push({ time: ti, position: t.direction > 0 ? 'belowBar' : 'aboveBar', color: '#3B82F6', shape: t.direction > 0 ? 'arrowUp' : 'arrowDown', text: 'демо' });
     if (t.closed_ms && t.r !== null && barTimes.has(at(t.closed_ms)))
-      markers.push({ time: at(t.closed_ms), position: t.direction > 0 ? 'aboveBar' : 'belowBar', color: t.r >= 0 ? '#2ecc71' : '#ff5c5c', shape: 'square', text: `${t.r >= 0 ? '+' : ''}${t.r.toFixed(1)}R` });
+      markers.push({ time: at(t.closed_ms), position: t.direction > 0 ? 'aboveBar' : 'belowBar', color: t.r >= 0 ? '#10B981' : '#EF4444', shape: 'square', text: `${t.r >= 0 ? '+' : ''}${t.r.toFixed(1)}R` });
   }
   markers.sort((a, b) => a.time - b.time);
   // several events on one bar (a daily candle holds a whole day of them) stacked into an unreadable column and their
@@ -1240,13 +1246,15 @@ function drawZoneBoxes(ctx, box) {
     if (Number.isFinite(originMs) && originMs > 0) {
       const t = Math.floor(originMs / 1000 / (tf * 60)) * (tf * 60) + tzShift;
       const vr = ts.getVisibleRange();
-      if (vr && t <= vr.from) x0 = 0;                 // old origins begin at the visible chart edge
-      else if (vr && t > vr.to) continue;             // future origins are not on this chart yet
+      if (chartBars.length && (t <= chartBars[0].time || (vr && t <= vr.from))) x0 = 0;
+      else if (vr && t > vr.to) continue;
       else {
-        const x = ts.timeToCoordinate(t);
-        if (x !== null) x0 = Math.max(0, x);
-        else if (vr && t <= vr.from) x0 = 0;
-        else continue;
+        let lo = 0, hi = chartBars.length;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (chartBars[mid].time < t) lo = mid + 1; else hi = mid; }
+        if (lo >= chartBars.length) continue;
+        const x = ts.timeToCoordinate(chartBars[lo].time);
+        if (x === null) continue;
+        x0 = Math.max(0, x);
       }
     }
     if (x0 >= plotWidth) continue;
@@ -1270,6 +1278,46 @@ function drawZoneBoxes(ctx, box) {
   ctx.restore();
 }
 
+function drawTradeBox(ctx, paneHeight, plotWidth) {
+  if (chartMode !== 'scenario' || !coinData || !coinData.scenario) return;
+  const plans = [['ЛОНГ', coinData.scenario.long, '#10B981'], ['ШОРТ', coinData.scenario.short, '#EF4444']];
+  for (const [name, plan, color] of plans) {
+    if (!plan || plan.stop == null || plan.entry == null) continue;
+    const rows = [['Стоп', plan.stop], ['Вход', plan.entry], ...(plan.targets || []).slice(0, 2).map((p, i) => ['TP' + (i + 1), p])]
+      .map(([label, price]) => ({ label, price, y: series.priceToCoordinate(price) }))
+      .filter(x => x.y !== null).sort((a, b) => a.y - b.y);
+    let prev = -Infinity;
+    for (const row of rows) { row.y = Math.max(9, row.y, prev + 15); prev = row.y; }
+    for (const row of rows) row.y = Math.min(paneHeight - 9, row.y);
+    const x = Math.max(4, plotWidth - (name === 'ЛОНГ' ? 250 : 125));
+    ctx.font = '11px system-ui, sans-serif'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(11,17,27,.88)'; ctx.strokeStyle = color; ctx.lineWidth = 1;
+    for (const row of rows) {
+      const text = name + ' ' + row.label + ' ' + fp(row.price);
+      ctx.fillRect(x, row.y - 8, 120, 16); ctx.strokeRect(x + .5, row.y - 7.5, 119, 15);
+      ctx.fillStyle = color; ctx.fillText(text, x + 4, row.y); ctx.fillStyle = 'rgba(11,17,27,.88)';
+    }
+  }
+}
+
+function drawLiquidations(ctx, plotWidth) {
+  if (!$('#liq-on') || !$('#liq-on').checked || !coinData) return;
+  const points = [];
+  for (const z of coinData.zones || []) for (const r of z.records || []) {
+    if (r.layer !== 'external_estimates' || !(r.size > 0) || !Number.isFinite(coinData.price)) continue;
+    const y = series.priceToCoordinate(r.price);
+    if (y !== null && r.price !== coinData.price) points.push({ y, size: r.size, shortSide: r.price > coinData.price });
+  }
+  if (!points.length) return;
+  const max = Math.max(...points.map(p => p.size));
+  const x = plotWidth - 7;
+  for (const p of points) {
+    const width = 4 + 34 * Math.sqrt(p.size / max);
+    ctx.fillStyle = p.shortSide ? 'rgba(245,158,11,.42)' : 'rgba(59,130,246,.42)';
+    ctx.fillRect(x - width, p.y - 2, width, 4);
+  }
+}
+
 function drawHeat() {
   const canvas = $('#heat'); if (!canvas || !chart) return;
   const box = $('#chart').getBoundingClientRect();
@@ -1281,6 +1329,8 @@ function drawHeat() {
   const pane0 = chart.panes()[0], paneH = pane0 ? pane0.getHeight() : box.height;
   ctx.beginPath(); ctx.rect(0, 0, box.width, paneH); ctx.clip();
   drawZoneBoxes(ctx, box);
+  drawLiquidations(ctx, box.width - chart.priceScale('right').width());
+  drawTradeBox(ctx, paneH, box.width - chart.priceScale('right').width());
   const hm = coinData && coinData.heatmap;
   if (!hm || !hm.snapshots.length || !$('#heat-on').checked) return;   // (the zone boxes are drawn above)
   const size = tf * 60, bars = new Map();
@@ -1322,7 +1372,7 @@ function drawHeat() {
     if (!all && (strongBars.get(Math.round(y1) + (usd > 0 ? 'b' : 'a')) || 0) < 3) continue;
     const a = Math.min(0.7, 0.18 * Math.log2(ratio));
     if (a < 0.05) continue;
-    ctx.fillStyle = usd > 0 ? `rgba(46,204,113,${a})` : `rgba(255,92,92,${a})`;
+    ctx.fillStyle = usd > 0 ? `rgba(16,185,129,${a})` : `rgba(239,68,68,${a})`;
     ctx.fillRect(x - spacing / 2, Math.min(y1, y2), spacing, Math.max(1, Math.abs(y2 - y1)));
   }
   if (cy1 !== null && cy2 !== null) {
@@ -1333,7 +1383,12 @@ function drawHeat() {
 }
 $('#heat-on').addEventListener('change', drawHeat);
 $('#heat-all').addEventListener('change', drawHeat);
-$('#lv-all').addEventListener('change', () => drawCoin(false));
+document.querySelectorAll('[data-zmode]').forEach(b => b.addEventListener('click', () => {
+  chartMode = b.dataset.zmode;
+  document.querySelectorAll('[data-zmode]').forEach(x => x.classList.toggle('active', x === b));
+  drawCoin(false);
+}));
+$('#liq-on').addEventListener('change', drawHeat);
 $('#flow-on').addEventListener('change', () => drawCoin(false));
 // touch screens show no title tooltips: a tap on a toolbar label's «?» shows its explanation
 document.querySelectorAll('.heat-toggle[title]').forEach(l => {

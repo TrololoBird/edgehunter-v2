@@ -416,6 +416,8 @@ class Scanner:
             ret_scale = seasonal_scale(md.season, now_ms, 'ret')
             m = calculate_tier0_metrics(md.ticker_samples, md.oi_samples, md.minute_klines, now_ms,
                                         ret_std=md.ret_std * ret_scale if md.ret_std else md.ret_std, oi_std=md.oi_std,
+                                        ret_center=md.ret_center, ret_scale=md.ret_scale * ret_scale if md.ret_scale else md.ret_scale,
+                                        oi_center=md.oi_center, oi_scale=md.oi_scale,
                                         avg_minute_usd=md.avg_minute_usd * vol_scale if md.avg_minute_usd else md.avg_minute_usd)
             flow = snapshot.get(symbol) or {}
             mapped_venues = self.fetcher.flow_venues_of(symbol)
@@ -460,8 +462,9 @@ class Scanner:
             # side (Cont-Kukanov-Stoikov: short-horizon impact scales with the order-flow imbalance over the depth)
             m.update(self.fetcher.rush.stats(symbol, now_ms))
             from journal import present
-            cvd = present(m.get('agg_cvd_5m'), m.get('futures_cvd_5m')) or 0.0      # audit N12: a measured 0 stays 0
-            ratio = self.fetcher.depth.sweep_vs_depth(symbol, abs(cvd), 1 if cvd > 0 else -1, band=0.01) if cvd else None
+            cvd = present(m.get('agg_cvd_5m'), m.get('futures_cvd_5m'))
+            ratio = (self.fetcher.depth.sweep_vs_depth(symbol, abs(cvd), 1 if cvd > 0 else -1, band=0.01)
+                     if cvd is not None and cvd != 0 else None)
             m['flow_depth_5m'] = None if ratio is None else float(ratio) * (1 if cvd > 0 else -1)
             m['top_venue'] = flow.get('top_venue', '') if has_aggregate_flow else ''
             m['top_gross_venue'] = flow.get('top_gross_venue', '') if has_aggregate_flow else ''
@@ -783,8 +786,11 @@ class Scanner:
             logger.warning("Memory pressure: shedding heavy scanner pass (%s)", memory_snapshot())
         if signature != self._heavy_signature and not memory_shed:
             started = time.time()
-            futures_all, rows = await asyncio.to_thread(self._heavy_pass, spot_frames, futures_frames, funding,
-                                                        tier0, closed_until, self._agg_extras())
+            from copy import deepcopy
+            frame_snapshot = lambda frames: {key: value.clone() for key, value in frames.items()}
+            snapshot = (frame_snapshot(spot_frames), frame_snapshot(futures_frames), dict(funding),
+                        deepcopy(tier0), dict(closed_until), deepcopy(self._agg_extras()))
+            futures_all, rows = await asyncio.to_thread(self._heavy_pass, *snapshot)
             self._futures_closed, self._rows, self._heavy_signature = futures_all, rows, signature
             parts = await asyncio.to_thread(self._split_frame, futures_all)
             # Swap closed-candle frames as one snapshot after the heavy pass completes.
@@ -1041,6 +1047,12 @@ class Scanner:
                 'state': 'VALID_PARTIAL' if partial else 'VALID_COMPLETE',
                 'missing_optional_timeframes': [tf for tf, ok in (('1d', daily_ok), ('30d_1h', hourly_30d_ok)) if not ok]}
 
+    def scenario_depth_slip(self, symbol: str) -> Optional[float]:
+        notional = CONFIG.levels.slippage_notional_usd
+        values = [self.fetcher.depth.slippage_bps(symbol, notional, side) for side in (-1, 1)]
+        fresh = [value for value in values if value is not None and value >= 0]
+        return max(fresh) if fresh else None
+
     async def _build_scenario_if_history_stable(self, guard_symbol: str, *args, **kwargs):
         """Build a scenario from a stable history snapshot.
 
@@ -1052,7 +1064,9 @@ class Scanner:
         if md is None or not self._scenario_history_ready(guard_symbol):
             return None
         version = md.history_version
-        result = await asyncio.to_thread(scenarios.build, *args, **kwargs)
+        from copy import deepcopy
+        args_snapshot, kwargs_snapshot = deepcopy(args), deepcopy(kwargs)
+        result = await asyncio.to_thread(scenarios.build, *args_snapshot, **kwargs_snapshot)
         if md.history_version != version or not self._scenario_history_ready(guard_symbol):
             return None
         return result
@@ -1157,11 +1171,20 @@ class Scanner:
         """Typical 15m price / OI moves from the heavy pass (Tier-0 z-scores)."""
         if futures_all.is_empty() or 'ret_std' not in futures_all.columns:
             return
-        last = futures_all.group_by('symbol', maintain_order=True).agg(pl.col('ret_std').last(), pl.col('oi_std').last())
-        for symbol, ret_std, oi_std in last.iter_rows():
+        history = futures_all.group_by('symbol', maintain_order=True).agg(
+            pl.col('close').tail(97).alias('_close_history'),
+            pl.col('open_interest').tail(97).alias('_oi_history'))
+        from indicators import robust_location_scale
+        for symbol, closes, oi_values in history.iter_rows():
             md = self.market_data.get(symbol)
-            if md is not None:
-                md.ret_std, md.oi_std = ret_std, oi_std
+            if md is None:
+                continue
+            returns = [b / a - 1 for a, b in zip(closes, closes[1:]) if a and a > 0 and b is not None]
+            oi_returns = [b / a - 1 for a, b in zip(oi_values, oi_values[1:])
+                          if a is not None and b is not None and a > 0]
+            md.ret_center, md.ret_scale = robust_location_scale(returns)
+            md.oi_center, md.oi_scale = robust_location_scale(oi_returns)
+            md.ret_std, md.oi_std = None, None
 
     def _tf_atrs(self, symbol: str, md=None) -> Dict[str, float]:
         """Wilder's ATR14 (levels.atr_of, the bot's one ATR) of the coin's closed 1h / 4h / daily candles."""
@@ -1277,10 +1300,12 @@ class Scanner:
             out['inside_day'] = int(days[-1][2] <= days[-2][2] and days[-1][3] >= days[-2][3])
         h1 = [c for c in md.h1 if c[0] + 3_600_000 <= now_ms][-128:]
         if len(h1) >= 128:
-            tr = [max(c[2] - c[3], abs(c[2] - p[4]), abs(c[3] - p[4])) for p, c in zip(h1, h1[1:])]
-            atr = [sum(tr[i - 14:i]) / 14 for i in range(14, len(tr) + 1)]
-            base = sum(atr[-100:]) / 100
-            if base > 0:
+            from levels import wilder_of
+            tr = [max(c[2], p[4]) - min(c[3], p[4]) for p, c in zip(h1, h1[1:])]
+            atr = [wilder_of(tr[:i], 14) for i in range(14, len(tr) + 1)]
+            atr = [value for value in atr if value is not None]
+            base = sum(atr[-100:]) / min(100, len(atr)) if atr else 0.0
+            if base > 0 and atr:
                 ratio = atr[-1] / base
                 closes = [c[4] for c in h1[-15:]]
                 path = sum(abs(y - x) for x, y in zip(closes, closes[1:]))
@@ -1476,7 +1501,7 @@ class Scanner:
         vol = sig.get('vol_ratio')
         self.regime = rule_regime(trend=trend, volatility=vol)
         sig['regime'] = self.regime
-        if not sig.get('funding_rate'):
+        if sig.get('funding_rate') is None:
             sig['funding_rate'] = md.funding_rate
 
     def _coinbase_premium(self, md: MarketData) -> Optional[float]:
@@ -1800,6 +1825,8 @@ class Scanner:
                     (), self.macro.features(now * 1000) if CONFIG.fred_enabled else {}, scenario_inputs['daily'],
                     scenario_inputs['hourly_30d'], symbol=symbol,
                     volume_24h=md.quote_volume_24h or None,
+                    depth_slip_bps=self.scenario_depth_slip(symbol),
+                    tick_size=__import__('symbols').price_tick_size(self.fetcher.futures_exchange, symbol),
                     btc_candles_1h=list(btc.h1) if btc_valid and btc else None,
                     raw_levels=raw, level_atr=atr)
                 if md.history_version != start_history_version or not self._scenario_history_ready(symbol):

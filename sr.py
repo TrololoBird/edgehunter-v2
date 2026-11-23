@@ -43,14 +43,20 @@ def pivots(candles: Sequence[Sequence[float]], tf: str, width: int = 2, react_ba
         win = slice(i - width, i + width + 1)
         med = np.median(v[max(0, i - 20):i]) if i >= 5 else 0.0
         vol = float(v[i] / med) if med > 0 else 1.0
-        after = slice(i + 1, min(len(a), i + 1 + react_bars))
+        # Reaction magnitude is part of the level score, so it may use only bars already available
+        # when the fractal is confirmed (i + width), never a later outcome window.
+        after = slice(i + 1, i + width + 1)
         if h[i] == h[win].max() and (h[i] > h[i - width:i]).all() and (h[i] >= h[i + 1:i + width + 1]).all():
             react = (h[i] - l[after].min()) / atr[i] if after.stop > after.start else 0.0
-            out.append({'ts': ts[i], 'price': h[i], 'body': max(o[i], c[i]), 'side': 1, 'tf': tf,
+            confirmed_at = ts[i + width] + TF_MS[tf]
+            out.append({'ts': ts[i], 'extreme_ts': ts[i], 'confirmed_at': confirmed_at,
+                        'price': h[i], 'body': max(o[i], c[i]), 'side': 1, 'tf': tf,
                         'react': float(react), 'vol': vol, 'react_full': after.stop - after.start >= react_bars})
         if l[i] == l[win].min() and (l[i] < l[i - width:i]).all() and (l[i] <= l[i + 1:i + width + 1]).all():
             react = (h[after].max() - l[i]) / atr[i] if after.stop > after.start else 0.0
-            out.append({'ts': ts[i], 'price': l[i], 'body': min(o[i], c[i]), 'side': -1, 'tf': tf,
+            confirmed_at = ts[i + width] + TF_MS[tf]
+            out.append({'ts': ts[i], 'extreme_ts': ts[i], 'confirmed_at': confirmed_at,
+                        'price': l[i], 'body': min(o[i], c[i]), 'side': -1, 'tf': tf,
                         'react': float(react), 'vol': vol, 'react_full': after.stop - after.start >= react_bars})
     return out
 
@@ -69,7 +75,8 @@ def zones(candles: Dict[str, Sequence[Sequence[float]]], now_ms: float, tol: flo
         # a turn counts when price then moved away at least 1 ATR of that timeframe (Fidelity: 'the more significant
         # the bounce, the more important the level') - every 2-candle fractal of a range was a 'level'
         piv += [p for p in pivots(rows, tf, until_ms=now_ms)
-                if p['ts'] >= now_ms - lookback_days[tf] * 86_400_000 and p['react'] >= min_react]
+                if p['confirmed_at'] <= now_ms and p['ts'] >= now_ms - lookback_days[tf] * 86_400_000
+                and p['react'] >= min_react]
     if not piv:
         return []
     piv.sort(key=lambda p: p['price'])
@@ -94,7 +101,7 @@ def zones(candles: Dict[str, Sequence[Sequence[float]]], now_ms: float, tol: flo
         # (1 + react) factor per pivot, +0.5 per wick back incl. the pivots' own bars) and breaks through were free
         base, sides = 0.0, set()
         for p in g:
-            age_d = max(0.0, (now_ms - p['ts']) / 86_400_000)
+            age_d = max(0.0, (now_ms - p['confirmed_at']) / 86_400_000)
             decay = 0.5 ** (age_d / half_life_days)
             vol = 0.75 + 0.25 * min(p['vol'], 3.0)            # 1.0 at an average candle, 1.5 at 3x volume
             base += TF_WEIGHT[p['tf']] * vol * decay
@@ -114,6 +121,8 @@ def zones(candles: Dict[str, Sequence[Sequence[float]]], now_ms: float, tol: flo
                     'fresh': any(not p.get('react_full', True) for p in g),
                     'tfs': sorted({p['tf'] for p in g}, key=list(TF_MS).index),
                     'react': max(p['react'] for p in g), 'last_ts': max(p['ts'] for p in g),
+                    'extreme_ts': min(p['extreme_ts'] for p in g),
+                    'confirmed_at': max(p['confirmed_at'] for p in g),
                     'strength': strength})
     return out
 

@@ -9,10 +9,16 @@ from zones import POOL_KINDS, STRUCTURE_KINDS, Zone, layer_scores_for_records, l
 MEAN_KINDS = ('vwap', 'poc', 'va', 'hvn')
 
 
-def cost_of(price: float, volume_24h: Optional[float] = None, symbol: Optional[str] = None) -> float:
-    'Computes configured round-trip execution cost from fees and slippage inputs. The value is a model\nassumption, not a guarantee of realized venue cost.'
+def round_trip_cost(price: float, symbol: Optional[str] = None, volume_24h: Optional[float] = None,
+                    depth_slip_bps: Optional[float] = None) -> float:
     from levels import slippage_bps
-    return (CONFIG.journal.fee_round_trip + 2 * slippage_bps(volume_24h, symbol) / 1e4) * price
+    slip = depth_slip_bps if depth_slip_bps is not None and depth_slip_bps >= 0 else slippage_bps(volume_24h, symbol)
+    return (CONFIG.journal.fee_round_trip + 2 * slip / 1e4) * price
+
+
+def cost_of(price: float, volume_24h: Optional[float] = None, symbol: Optional[str] = None,
+            depth_slip_bps: Optional[float] = None) -> float:
+    return round_trip_cost(price, symbol, volume_24h, depth_slip_bps)
 
 
 from pierce import measured_kind, overshoot  # noqa: E402  (measured level pierce)

@@ -997,7 +997,17 @@ class RushBook:
         hist = valid & (age >= 30)
         np.add.at(base, (age[hist] // 30).clip(0, self.RING // 30 - 1), c[hist].sum(axis=1))
         base = base[1:]
-        z = (n30 - base.mean()) / max(base.std(), 0.5) if now_ms / 1000 - self.started >= self.RING else 0.0
+        history = base.tolist()
+        center = float(np.median(history)) if len(history) >= 20 else None
+        mad = float(np.median(np.abs(np.asarray(history) - center))) if center is not None else 0.0
+        scale = 1.4826 * mad
+        if center is not None and scale <= 0:
+            q25, q75 = np.quantile(history, [0.25, 0.75])
+            scale = float((q75 - q25) / 1.349)
+        if center is not None and scale <= 0:
+            scale = float(np.std(history))
+        z = ((n30 - center) / scale if center is not None and scale > 0 and now_ms / 1000 - self.started >= self.RING
+             else 0.0)
         out = {'rush_n_10s': n10, 'rush_n_30s': n30, 'rush_net_30s': net30, 'rush_usd_30s': usd30, 'rush_z_30s': float(z)}
         out['rush_fill_n_30s'] = fills30
         return out

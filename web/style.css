@@ -1,8 +1,8 @@
 :root {
-  --bg: #0e1117; --panel: #161b22; --panel2: #1c2330; --line: #2a3140; --text: #d7dde8; --dim: #8390a5;
-  --green: #2ecc71; --red: #ff5c5c; --yellow: #f5c542; --cyan: #3cc7e8; --violet: #b28cff; --orange: #ff9f43;
-  --green-bg: rgba(46, 204, 113, .12); --red-bg: rgba(255, 92, 92, .12); --yellow-bg: rgba(245, 197, 66, .14);
-  --cyan-bg: rgba(60, 199, 232, .14);
+  --bg: #0B111B; --panel: #131B29; --panel2: #131B29; --line: rgba(255,255,255,.07); --text: #D7DEE9; --dim: #8996AA;
+  --green: #10B981; --red: #EF4444; --yellow: #F59E0B; --cyan: #3B82F6; --violet: #3B82F6; --orange: #F59E0B;
+  --green-bg: rgba(16, 185, 129, .12); --red-bg: rgba(239, 68, 68, .12); --yellow-bg: rgba(245, 158, 11, .14);
+  --cyan-bg: rgba(59, 130, 246, .14);
   color-scheme: dark;
 }
 :root[data-theme="light"] {
@@ -89,7 +89,8 @@ aside#drawer.hidden { display: none; }
 #d-title { font-size: 16px; font-weight: 700; }
 #d-title small { color: var(--dim); font-weight: 400; margin-left: 8px; font-size: 12px; }
 .drawer-tools { display: flex; gap: 6px; }
-.tf.active { border-color: var(--cyan); color: var(--cyan); }
+.tf.active, .chart-mode.active { border-color: var(--cyan); color: var(--cyan); }
+.chart-mode { white-space: nowrap; background: transparent; }
 #chart { height: 430px; flex: none; position: relative; }
 #heat { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; }
 #chart > div { position: relative; z-index: 1; }
@@ -117,8 +118,8 @@ pre.rich { font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; l
 
 /* scenario card (scenarios.py) */
 .scen-long, .scen-short { border: 1px solid; border-radius: 6px; padding: 6px 10px; margin: 6px 0; }
-.scen-long { border-color: #2ecc71; }
-.scen-short { border-color: #ff5c5c; }
+.scen-long { border-color: #10B981; }
+.scen-short { border-color: #EF4444; }
 
 /* audit-80: zone tooltip, touch popover, equity curve, heat scale */
 #chart > .zone-tip, .zone-tip { position: absolute; z-index: 3; max-width: 220px; padding: 6px 8px; font-size: 12px; pointer-events: none;
