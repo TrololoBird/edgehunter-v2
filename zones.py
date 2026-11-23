@@ -1132,30 +1132,33 @@ def merge(levels: Iterable[RawLevel], atr: float, symbol: Optional[str] = None,
         ref = max((level_lo + level_hi) / 2, 0.0)
         return min(max_atr_w, cfg.max_merge_pct * ref) if ref else max_atr_w
     levels = [l for l in levels if include_broken or l.status != 'broken']
-    wide = [l for l in levels if _span(l)[1] - _span(l)[0] > max_width(*_span(l))]
-    for l in wide:
-        # eng-74: a level wider than a zone may be stays its own zone and absorbs nothing
-        group = [l]
-        close_group()
-    group = []
-    group_lo = float('inf')
-    for l in sorted((l for l in levels if not any(l is w for w in wide)), key=lambda l: _span(l)[0]):
-        lo, hi = _span(l)
-        if measured:
-            gap = overshoot(symbol, measured_kind([l.kind]) or 'swing_15m', l.price, 'p50') or 0.0
-        else:
-            gap = tol
-        # measured from the zone's FIRST level, not its growing edge: chaining A-B-C merged levels far apart into one
-        # zone covering half the chart (live eng-27: ETH's PWL + EQL + PDL + estimates 3%+ wide)
-        top = max([hi] + [_span(x)[1] for x in group])
-        inside = bool(group) and lo <= max(_span(x)[1] for x in group)     # overlaps a level already in the zone
-        if group and (l.layer != group[0].layer or l.timeframe != group[0].timeframe or (lo - group_hi > gap and not inside) or top - group_lo > max_width(group_lo, top)):
+    # Merge each semantic layer independently. Within a layer, timeframe is
+    # provenance: higher/lower timeframe evidence should reinforce one zone.
+    for layer in sorted({l.layer for l in levels}):
+        layer_levels = [l for l in levels if l.layer == layer]
+        wide = [l for l in layer_levels if _span(l)[1] - _span(l)[0] > max_width(*_span(l))]
+        for l in wide:
+            # A level wider than a zone stays its own zone and absorbs nothing.
+            group = [l]
             close_group()
-            group, group_hi = [], float('-inf')
-        if not group:
-            group_hi, group_lo = hi, lo
-        group.append(l)
-    close_group()
+        group = []
+        group_lo = float('inf')
+        for l in sorted((l for l in layer_levels if not any(l is w for w in wide)), key=lambda l: _span(l)[0]):
+            lo, hi = _span(l)
+            if measured:
+                gap = overshoot(symbol, measured_kind([l.kind]) or 'swing_15m', l.price, 'p50') or 0.0
+            else:
+                gap = tol
+            # Measure from the zone's first level to avoid chaining widely separated levels.
+            top = max([hi] + [_span(x)[1] for x in group])
+            inside = bool(group) and lo <= max(_span(x)[1] for x in group)
+            if group and ((lo - group_hi > gap and not inside) or top - group_lo > max_width(group_lo, top)):
+                close_group()
+                group, group_hi = [], float('-inf')
+            if not group:
+                group_hi, group_lo = hi, lo
+            group.append(l)
+        close_group()
     zones.sort(key=lambda z: z.lo)
     return zones
 

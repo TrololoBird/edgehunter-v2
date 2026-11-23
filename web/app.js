@@ -976,13 +976,13 @@ function drawCoin(fit) {
   const TFR = { '5m': 0, '15m': 1, '1h': 2, '4h': 3, '1d': 4, '1w': 5 };
   const chartRank = tf >= 1440 ? 4 : tf >= 240 ? 3 : tf === 60 ? 2 : tf === 15 ? 1 : 0;
   const LTF_UNTIMED = new Set(['vwap', 'round', 'book', 'liq_est', 'liq_hit', 'liq_hl', 'equal', 'hvn', 'lvn', 'wall']);
-  const zoneRank = z => {           // a merged zone is filtered by its youngest represented timeframe
-    let r = Infinity;
+  const zoneRank = z => {           // a merged zone keeps the highest represented timeframe
+    let r = -Infinity;
     for (const k of z.kinds || []) {
       const t = k.includes('_') ? k.split('_').pop() : null;
-      if (t in TFR) r = Math.min(r, TFR[t]); else if (LTF_UNTIMED.has(k)) r = Math.min(r, 1); else return null;
+      if (t in TFR) r = Math.max(r, TFR[t]); else if (LTF_UNTIMED.has(k)) r = Math.max(r, 1); else return null;
     }
-    return r === Infinity ? null : r;
+    return r === -Infinity ? null : r;
   };
   const allLv = $('#lv-all') && $('#lv-all').checked;
   const evidence = z => {

@@ -72,6 +72,8 @@ class VenueFlow:
             reasons.append('row_first')
         if not self.first_sec or a < self.first_sec - 60:
             reasons.append('ring_start')
+        if b > self.last_msg_sec + GAP_SEC:
+            reasons.append('last_msg_sec')
         if self.transport_down_since_sec is not None and b > self.transport_down_since_sec:
             reasons.append('transport_down')
         if any(not (e <= a or s >= b) for s, e in self.gaps):

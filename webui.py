@@ -689,7 +689,7 @@ class WebUI:
 
     async def _history(self, request):
         kind = request.query.get('kind', 'all')
-        if kind not in ('card', 'anomaly', 'entry', 'structured', 'setup', 'range_breakout', 'all'):
+        if kind not in ('card', 'anomaly', 'entry', 'structured', 'setup', 'range_breakout', 'rush', 'all'):
             kind = 'all'
         hours = self._hours(request, 'hours', 24.0, 24.0 * 31)
         symbol = request.query.get('symbol') or None
