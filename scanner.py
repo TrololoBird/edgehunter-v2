@@ -157,6 +157,7 @@ class Scanner:
         self._limits_synced = 0.0
         from extdata import ExternalData
         self.ext = ExternalData(self.fetcher)
+        self.fetcher.external_data = self.ext
         self.book = SignalBook()
         self.market_data: Dict[str, MarketData] = {}
         self._running = False
@@ -256,10 +257,14 @@ class Scanner:
     def start(self):
         self._running = True
         loops = [self.tier0_loop(), self.scan_loop(), self.universe_loop(), self.positioning_loop(), self.state_loop(),
-                 self.levels_loop(), self.macro_loop(), self.event_risk_loop()]
+                 self.levels_loop(), self.event_risk_loop()]
+        if CONFIG.fred_enabled:
+            loops.append(self.macro_loop())
+        # The WebUI's pinned analysis uses Briefing.analyze even in data-only
+        # mode; only its scheduled publication loop is controlled by enabled.
+        from briefing import Briefing
+        self.briefing = Briefing(self)
         if CONFIG.briefing.enabled:
-            from briefing import Briefing
-            self.briefing = Briefing(self)
             loops.append(self.briefing.loop())
         loops.append(self._panel_prewarm_loop())
         if self.demo.enabled:
@@ -413,7 +418,9 @@ class Scanner:
                                         ret_std=md.ret_std * ret_scale if md.ret_std else md.ret_std, oi_std=md.oi_std,
                                         avg_minute_usd=md.avg_minute_usd * vol_scale if md.avg_minute_usd else md.avg_minute_usd)
             flow = snapshot.get(symbol) or {}
-            flow_quality = self.fetcher.flow.quality(symbol, int(now_ms // 1000), CONFIG.tier0.window_sec)
+            mapped_venues = self.fetcher.flow_venues_of(symbol)
+            flow_quality = self.fetcher.flow.quality(
+                symbol, int(now_ms // 1000), CONFIG.tier0.window_sec, symbol_venues=mapped_venues)
             has_flow = bool(flow_quality.get('ok'))
             has_aggregate_flow = bool(flow_quality.get('aggregate_ok'))
             ticker_fresh = bool(md.ticker_samples and now_ms - md.ticker_samples[-1][0] <= 60_000)
@@ -467,6 +474,8 @@ class Scanner:
         journaled as a RUSH BUY / RUSH SELL row (kind 'rush': data only, never a card or an alert) - the journal's ret_*
         then show what followed the first seconds of an event."""
         cfg = CONFIG.tier0
+        if self.fetcher.symbol_warmup_remaining_sec(symbol) > 0:
+            return
         if not self.journal or m.get('rush_n_30s', 0) < cfg.rush_min_n or m.get('rush_z_30s', 0) < cfg.rush_z:
             return
         net = m.get('rush_net_30s', 0.0)
@@ -484,7 +493,11 @@ class Scanner:
         last[(symbol, d)] = now_ms
         # audit (2nd part): in a thread like every other journal write - the journal's lock held by the evaluation
         # thread blocked the Tier-0 loop here
-        def write(row=dict(m, volume_24h=md.quote_volume_24h or None)):
+        row = dict(m, volume_24h=md.quote_volume_24h or None)
+        row['top_ratio'] = self.positioning.ratios.get(symbol, {}).get('binance_top_pos')
+        row['oi_venues'] = self.fetcher.deriv_snapshot(symbol, now_ms).get('oi_venues')
+
+        def write(row=row):
             try:
                 self.journal.record_rush(symbol, d, price, row)
             except Exception as e:
@@ -826,7 +839,11 @@ class Scanner:
         written = None
         if self.journal:
             if warmed_up:
-                written = await self.journal.arecord(persistent, {symbol: self._price_of(symbol) for symbol, _ in persistent})
+                journal_persistent = [(symbol, sig) for symbol, sig in persistent
+                                      if self.fetcher.symbol_warmup_remaining_sec(symbol) <= 0]
+                written = await self.journal.arecord(
+                    journal_persistent,
+                    {symbol: self._price_of(symbol) for symbol, _ in journal_persistent})
                 for tracked in entries:
                     await self.journal.arecord_entry(tracked)
             for tracked in self.book.finished_now:
@@ -1780,7 +1797,7 @@ class Scanner:
                 scenario = await self._build_scenario_if_history_stable(
                     symbol, list(md.h1), price, now * 1000,
                     btc_closes if btc_valid or symbol.startswith('BTC/') else None,
-                    (), self.macro.features(now * 1000), scenario_inputs['daily'],
+                    (), self.macro.features(now * 1000) if CONFIG.fred_enabled else {}, scenario_inputs['daily'],
                     scenario_inputs['hourly_30d'], symbol=symbol,
                     volume_24h=md.quote_volume_24h or None,
                     btc_candles_1h=list(btc.h1) if btc_valid and btc else None,
@@ -1790,7 +1807,8 @@ class Scanner:
                     scenario_reason = 'history_changed_during_calculation'
                 if scenario is not None:
                     scenario_reason = None
-                    scenario['macro'] = self.macro.snapshot(now * 1000)
+                    if CONFIG.fred_enabled:
+                        scenario['macro'] = self.macro.snapshot(now * 1000)
                     scenario['data_quality'] = {'state': scenario_state,
                                                 'missing_optional_context': scenario_missing}
             else:
@@ -1980,6 +1998,9 @@ class Scanner:
                            'rest_book_status': {f"{key[0]}|{key[1]}": value
                                                 for key, value in self.ext.rest_book_status().items()},
                            'open_interest_status': self.fetcher.oi_diagnostics(),
+                           'flow_coverage': self.fetcher.flow.coverage_diagnostics(
+                               self.fetcher.universe_symbols, self.fetcher.flow_venues_of,
+                               window_sec=CONFIG.tier0.window_sec),
                            'kline_stream_status': self.fetcher.kline_diagnostics(),
                            'candle_history': candle_history,
                            'signals': getattr(self, 'signal_diagnostics', {'state': 'INITIALIZING'}),

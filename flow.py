@@ -43,11 +43,12 @@ class VenueFlow:
         self.data = np.zeros((history_sec, N_FIELDS, capacity), dtype=np.float32)
         self.counts = np.zeros((history_sec, capacity), dtype=np.int32)
         self.last_sec = 0
-        self.last_msg_sec = 0           # the second of the last real write (advance() also runs on reads)
-        self.gaps: list = []            # audit B11: [(from_sec, to_sec)] stretches with no message at all (a transport gap)
-        self.first_sec = 0              # audit D13: the second the ring started to be written (it holds data only from here)
-        # audit V06: row -> the second this venue first wrote that coin. The venue's own start is no coverage of a coin
-        # it began streaming later (a verified mapping, a new subscription): a coin's window counts from its first print
+        self.last_msg_sec = 0           # latest decoded venue message / flow write
+        self.gaps: list = []            # [(from_sec, to_sec)] confirmed periods with every venue socket disconnected
+        self.transport_connections: set = set()
+        self.transport_down_since_sec: Optional[int] = None
+        self.first_sec = 0              # second the venue stream began supplying decoded messages / flow data
+        # row -> first per-symbol market message or flow print; each subscription's coverage starts on its own evidence
         self.row_first: dict = {}
         self.messages = 0
         self.last_event_ms = 0
@@ -61,11 +62,42 @@ class VenueFlow:
             self.counts = np.concatenate([self.counts, np.zeros((self.H, extra), np.int32)], axis=1)
 
     def covers(self, a: int, b: int, row: Optional[int] = None) -> bool:
-        """Audit B11: [a, b) lies after the ring started and crosses no recorded transport gap; with `row` (audit V06)
-        also after this venue's first print of that coin."""
+        """[a, b) lies after stream start, has no confirmed all-sockets-down interval, and starts after row activity."""
+        return not self.coverage_reasons(a, b, row)
+
+    def coverage_reasons(self, a: int, b: int, row: Optional[int] = None) -> List[str]:
+        """Explain missing coverage without changing the existing flow gate."""
+        reasons = []
         if row is not None and (row not in self.row_first or a < self.row_first[row] - 60):
-            return False
-        return bool(self.first_sec) and a >= self.first_sec - 60 and b <= self.last_msg_sec + GAP_SEC and all(e <= a or s >= b for s, e in self.gaps)
+            reasons.append('row_first')
+        if not self.first_sec or a < self.first_sec - 60:
+            reasons.append('ring_start')
+        if self.transport_down_since_sec is not None and b > self.transport_down_since_sec:
+            reasons.append('transport_down')
+        if any(not (e <= a or s >= b) for s, e in self.gaps):
+            reasons.append('gaps')
+        return reasons
+
+    def note_activity(self, sec: int, row: Optional[int] = None):
+        """Record a decoded venue message; per-symbol market updates can prove a subscription is alive without trades."""
+        if sec > self.last_sec:
+            self.advance(sec)
+        self.last_msg_sec = max(self.last_msg_sec, sec)
+        if row is not None:
+            self.row_first.setdefault(row, sec)
+
+    def transport(self, connection_id: str, connected: bool, sec: int):
+        was_connected = bool(self.transport_connections)
+        if connected:
+            self.transport_connections.add(connection_id)
+            if not was_connected and self.transport_down_since_sec is not None:
+                if sec - self.transport_down_since_sec > GAP_SEC:
+                    self.gaps = (self.gaps + [(self.transport_down_since_sec, sec)])[-100:]
+                self.transport_down_since_sec = None
+        else:
+            self.transport_connections.discard(connection_id)
+            if was_connected and not self.transport_connections:
+                self.transport_down_since_sec = sec
 
     def clear_row(self, row: int):
         self.data[:, :, row] = 0
@@ -91,16 +123,12 @@ class VenueFlow:
                     self.counts[lo:hi] = 0
         self.last_sec = sec
 
-    def add(self, row: int, sec: int, field: int, usd: float, count: int = 0, track_gap: bool = True):
+    def add(self, row: int, sec: int, field: int, usd: float, count: int = 0):
         if sec > self.last_sec:
             self.advance(sec)
         elif sec <= self.last_sec - self.H:
             return  # older than the buffer
         if sec > self.last_msg_sec:
-            if track_gap and self.last_msg_sec and sec - self.last_msg_sec > GAP_SEC:
-                # a whole venue silent for this long is a dropped / stalled feed, not a quiet market: the stretch is
-                # unknown coverage (zeros in the ring there are 'no data', never 'no trades')
-                self.gaps = (self.gaps + [(self.last_msg_sec, sec)])[-100:]
             self.last_msg_sec = sec
         if row not in self.row_first:
             self.row_first[row] = sec
@@ -223,6 +251,18 @@ class FlowStore:
         key = (venue, symbol)
         self.seed_observations.setdefault(key, deque(maxlen=60)).append(
             (minute_ms, buy_usd, sell_usd, trades, 'rest_ohlcv_aggregate'))
+
+    def activity(self, venue: str, recv_ms: float, symbol: Optional[str] = None):
+        flow = self.venues.get(venue)
+        if flow is None:
+            return
+        row = self.rows.get(symbol) if symbol is not None else None
+        flow.note_activity(int(recv_ms // 1000), row)
+
+    def transport(self, venue: str, connection_id: str, connected: bool, ts_ms: float):
+        flow = self.venues.get(venue)
+        if flow is not None:
+            flow.transport(connection_id, connected, int(ts_ms // 1000))
 
     def trade(self, venue: str, symbol: str, ts_ms: int, usd: float, side: int, recv_ms: Optional[float] = None):
         row = self.rows.get(symbol)
@@ -360,14 +400,15 @@ class FlowStore:
             out[symbol] = metrics
         return out
 
-    def quality(self, symbol: str, now_sec: Optional[int] = None, window_sec: int = 300) -> Dict[str, object]:
+    def quality(self, symbol: str, now_sec: Optional[int] = None, window_sec: int = 300,
+                symbol_venues: Optional[Iterable[str]] = None) -> Dict[str, object]:
         """Return a real coverage verdict for a symbol's futures flow window.
 
         ``snapshot`` intentionally emits zero-valued metric keys for every registered symbol.  Key presence therefore
         cannot mean that a venue actually delivered data.  This method checks the ring-buffer start, per-symbol first
         print, transport gaps and the freshness bound for the requested window. ``ok`` is the legacy minimum gate
-        (Binance when present, otherwise at least half of the configured futures venues). ``aggregate_ok`` is stricter:
-        every configured futures venue included in cross-venue sums must be covered.
+        (Binance when present, otherwise at least half of the configured futures venues). ``aggregate_ok`` requires
+        coverage on every configured futures venue where this symbol is actually mapped; Binance remains mandatory.
         """
         now_sec = int(now_sec if now_sec is not None else time.time())
         row = self.rows.get(symbol)
@@ -375,7 +416,9 @@ class FlowStore:
             return {'ok': False, 'coverage': 0.0, 'reason': 'unregistered symbol', 'venues': []}
         start, end = now_sec - int(window_sec), now_sec + 1
         configured = set(CONFIG.venues.enabled) | {'binance'}
-        active = [v for v in FUTURES_VENUES if v in self.venues and v in configured]
+        mapped = set(symbol_venues) if symbol_venues is not None else configured
+        active = [v for v in FUTURES_VENUES if v in self.venues and v in configured
+                  and (v in mapped or v == 'binance')]
         covered = [v for v in active if self.venues[v].covers(start, end, row)]
         coverage = len(covered) / len(active) if active else 0.0
         binance_ok = 'binance' not in active or 'binance' in covered
@@ -385,8 +428,46 @@ class FlowStore:
         return {'ok': bool(enough), 'coverage': float(coverage), 'reason': reason, 'venues': covered,
                 'binance_ok': bool('binance' not in active or 'binance' in covered),
                 'aggregate_ok': aggregate_ok,
-                'aggregate_reason': None if aggregate_ok else 'incomplete configured venue coverage',
+                'aggregate_reason': None if aggregate_ok else 'incomplete mapped venue coverage',
                 'configured_venues': active}
+
+    def coverage_diagnostics(self, symbols: Iterable[str], symbol_map, now_sec: Optional[int] = None,
+                             window_sec: int = 300) -> Dict[str, object]:
+        """Per-symbol reasons for aggregate-flow gaps, intended for operational health only."""
+        symbols = sorted(set(symbols))
+        now_sec = int(now_sec if now_sec is not None else time.time())
+        start, end = now_sec - int(window_sec), now_sec + 1
+        failures = {}
+        by_venue: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        for symbol in symbols:
+            row = self.rows.get(symbol)
+            if row is None:
+                continue
+            mapped = symbol_map(symbol) if callable(symbol_map) else symbol_map.venues_of(symbol)
+            quality = self.quality(symbol, now_sec, window_sec, mapped)
+            if quality.get('aggregate_ok'):
+                continue
+            missing = {}
+            for venue in quality.get('configured_venues', []):
+                state = self.venues.get(venue)
+                if state is None:
+                    continue
+                reasons = state.coverage_reasons(start, end, row)
+                if reasons:
+                    missing[venue] = {
+                        'row_first_sec': state.row_first.get(row),
+                        'last_msg_sec': state.last_msg_sec or None,
+                        'gaps': [[int(a), int(b)] for a, b in state.gaps if not (b <= start or a >= end)],
+                        'reasons': reasons,
+                    }
+                    for reason in reasons:
+                        by_venue[venue][reason] += 1
+            if missing:
+                failures[symbol] = missing
+        return {'window_sec': int(window_sec), 'checked_symbols': len(symbols),
+                'aggregate_failure_symbols': len(failures),
+                'by_venue': {venue: dict(counts) for venue, counts in sorted(by_venue.items())},
+                'symbols': failures}
 
     def micro_features(self, symbol: str, minutes: Sequence[Sequence[float]], now_sec: Optional[int] = None,
                        window: int = 3600, buckets: int = 50) -> Dict[str, Optional[float]]:

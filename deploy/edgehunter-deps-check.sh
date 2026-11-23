@@ -4,7 +4,7 @@
 # transitive pins and development tools are intentionally omitted.
 set -euo pipefail
 
-APP=/opt/edgehunter
+APP=/opt/edgehunter-v2-live
 cd "$APP"
 OUT=$(.venv/bin/python - <<'PY'
 import json

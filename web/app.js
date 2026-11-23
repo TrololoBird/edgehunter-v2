@@ -622,14 +622,14 @@ function anCard(a) {
   const sc = ['long', 'short'].map(k => {
     const s = a.scenarios && a.scenarios[k];
     if (!s) return `<div class="box"><h4>${k === 'long' ? 'Лонг' : 'Шорт'}</h4><div class="dim">сценария нет</div></div>`;
-    const checks = s.checks.filter(([n]) => n !== 'R:R до TP1').map(([n, st, v]) => `<span>${esc(n)}</span><span class="${st === 'ok' ? 'good' : st === 'bad' ? 'bad' : 'warn'}">${esc(v)}</span>`).join('');
+    const checks = s.checks.filter(([n]) => n !== 'R:R до TP1' && n !== 'EV net').map(([n, st, v]) => `<span>${esc(n)}</span><span class="${st === 'ok' ? 'good' : st === 'bad' ? 'bad' : 'warn'}">${esc(v)}</span>`).join('');
     return `<div class="box"><h4>${esc(s.name)} <span class="pill ${verdictCls(s.verdict)}">${esc(s.verdict)}</span></h4>
       <div class="dim">${esc(s.cond)}</div>
       <div class="kv"><span>вход</span><span class="mono">${fp(s.entry[0])}–${fp(s.entry[1])}</span><span>стоп</span><span class="mono">${fp(s.stop)}</span>
       <span>цели</span><span class="mono">${s.targets.map(fp).join(' / ')}</span><span>R:R до TP1</span><span class="mono">${s.rr.toFixed(1)}</span>
       <span>безубыточная доля TP1 (с издержками)</span><span class="mono">${s.be_winrate >= 1 ? 'не окупается: цель ближе стопа' : (s.be_winrate * 100).toFixed(0) + '%'}</span>
       <span>EV net (нейтральная база 50%)</span><span class="mono ${s.trade_gate ? 'good' : 'bad'}">${s.trade_gate ? Number(s.ev_net || 0).toPrecision(4) : 'NO TRADE'}</span>
-      <span>базовая вероятность без издержек</span><span class="mono">${(s.rw_prob * 100).toFixed(0)}%</span>${checks}</div></div>`;
+      <span>геом. ориентир (без модели)</span><span class="mono">${s.trade_gate && s.rr > 0 ? (s.rw_prob * 100).toFixed(0) + '%' : '—'}</span>${checks}</div></div>`;
   }).join('');
   const T = (a.outcomes && a.outcomes.tally) || {};
   const NM = { tp1: 'TP1', stop: 'стоп', open: 'без исхода', expired_open: 'истёк в позиции', cancelled: 'отменён', no_entry: 'не сработал' };
@@ -645,7 +645,7 @@ function anCard(a) {
     ${(a.level_map && a.level_map.length) ? `<div class="box" style="margin:6px 0">${a.level_map.map(l => `<div>${esc(l)}</div>`).join('')}</div>` : ''}
     ${a.positioning ? `<div class="dim">${esc(a.positioning)}</div>` : ''}
     ${a.data_as_of && a.data_as_of.fetched_at ? `<div class="dim">загружено: ${new Date(a.data_as_of.fetched_at * 1000).toLocaleTimeString()} (цена — последнее значение текущей 1h на момент загрузки)</div>` : ''}
-    ${a.data_as_of && a.data_as_of.last_closed_1h ? `<div class="dim">данные: последняя закрытая 1h ${new Date(a.data_as_of.last_closed_1h).toLocaleString()} · ${a.data_as_of.source === 'binance_rest' ? 'REST Binance' : 'память бота'}</div>` : ''}
+    ${a.data_as_of && a.data_as_of.last_closed_1h ? `<div class="dim">данные: последняя закрытая 1h ${new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', dateStyle: 'short', timeStyle: 'short' }).format(new Date(a.data_as_of.last_closed_1h)) + ' МСК'} · ${a.data_as_of.source === 'binance_rest' ? 'REST Binance' : 'память бота'}</div>` : ''}
     ${a.macro && a.macro.length ? `<div class="warn">Макро сегодня (МСК): ${a.macro.map(esc).join(', ')}</div>` : ''}
     ${cards ? `<div>Карточки бота: ${cards}</div>` : ''}
     <div class="tablewrap"><table><tbody>${zones || '<tr><td class="dim">зон рядом нет</td></tr>'}</tbody></table></div>
@@ -976,13 +976,13 @@ function drawCoin(fit) {
   const TFR = { '5m': 0, '15m': 1, '1h': 2, '4h': 3, '1d': 4, '1w': 5 };
   const chartRank = tf >= 1440 ? 4 : tf >= 240 ? 3 : tf === 60 ? 2 : tf === 15 ? 1 : 0;
   const LTF_UNTIMED = new Set(['vwap', 'round', 'book', 'liq_est', 'liq_hit', 'liq_hl', 'equal', 'hvn', 'lvn', 'wall']);
-  const zoneRank = z => {           // geometry._zone_rank: the zone's highest timeframe; null = valid on every chart
-    let r = -1;
+  const zoneRank = z => {           // a merged zone is filtered by its youngest represented timeframe
+    let r = Infinity;
     for (const k of z.kinds || []) {
       const t = k.includes('_') ? k.split('_').pop() : null;
-      if (t in TFR) r = Math.max(r, TFR[t]); else if (LTF_UNTIMED.has(k)) r = Math.max(r, 1); else return null;
+      if (t in TFR) r = Math.min(r, TFR[t]); else if (LTF_UNTIMED.has(k)) r = Math.min(r, 1); else return null;
     }
-    return r < 0 ? null : r;
+    return r === Infinity ? null : r;
   };
   const allLv = $('#lv-all') && $('#lv-all').checked;
   const evidence = z => {
@@ -993,7 +993,7 @@ function drawCoin(fit) {
   let hiP = -Infinity, loP = Infinity;
   for (const b of bars) { if (b.high > hiP) hiP = b.high; if (b.low < loP) loP = b.low; }
   const pad = (hiP - loP) * 0.5, px = d.price || (bars.length ? bars[bars.length - 1].close : 0);
-  const perSide = allLv ? 12 : 4;
+  const perSide = allLv ? 12 : 3;
   const cand = (d.zones || []).filter(z => { const r = zoneRank(z); return r === null || r >= chartRank; })
     .filter(z => allLv || evidence(z) >= 1)
     .filter(z => !bars.length || (z.hi >= loP - pad && z.lo <= hiP + pad));
@@ -1002,6 +1002,8 @@ function drawCoin(fit) {
   const around = cand.filter(z => z.lo <= px && z.hi >= px).sort((a, b) => evidence(b) - evidence(a)).slice(0, 1);
   const zones = [...pick(1), ...around, ...pick(-1)];
   const usedKinds = new Set();
+  let axisLabels = 0;
+  const axisLabelLimit = allLv ? 12 : 4;
   shownZones = [];
   for (const z of zones) {
     const kind = z.kinds[0]; usedKinds.add(kind);
@@ -1009,8 +1011,10 @@ function drawCoin(fit) {
     if (z.hi > z.lo) {
       // a box: the price tag on the axis only (the line itself would cut through the box)
       shownZones.push(z);
+      const showAxisLabel = strong && axisLabels < axisLabelLimit;
+      if (showAxisLabel) axisLabels += 1;
       priceLines.push(series.createPriceLine({ price: z.price, color: kindColor(kind), lineVisible: false,
-        axisLabelVisible: strong, title: strong ? z.label.split(' · ')[0] : '' }));
+        axisLabelVisible: showAxisLabel, title: showAxisLabel ? z.label.split(' · ')[0] : '' }));
     } else line(z.price, kindColor(kind), strong ? z.label.split(' · ')[0] : '', strong ? 0 : 2, score >= 4 ? 2 : 1, strong);
   }
   // order-book densities that stayed and price has not reached yet (webui.untaken_densities)

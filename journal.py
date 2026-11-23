@@ -642,6 +642,16 @@ def _features(sig: Dict) -> Dict:
     return out
 
 
+def _db_value(value):
+    """SQLite stores NaN as NULL but preserves infinities; make all non-finite floats explicit NULLs."""
+    if isinstance(value, (float, np.floating)):
+        try:
+            return float(value) if math.isfinite(float(value)) else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return value
+
+
 # ---------------------------------------------------------------------- journal
 
 class SignalJournal:
@@ -765,7 +775,7 @@ class SignalJournal:
         columns = list(dict.fromkeys(c for r in rows for c in r))
         self.conn.executemany(
             f"INSERT INTO signals ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
-            [tuple(r.get(c) for c in columns) for r in rows],
+            [tuple(_db_value(r.get(c)) for c in columns) for r in rows],
         )
 
     @staticmethod
@@ -1013,9 +1023,9 @@ class SignalJournal:
                 self.conn.execute("UPDATE signals SET card_r = ?, best_tp = ?, trade_mfe_r = ?, trade_mae_r = ?, "
                                   "card_r_low = ?, exit_ts_ms = ? WHERE "
                                   "kind = 'entry' AND symbol = ? AND group_key = ? AND setup_ts_ms = ? AND vetoed IS NULL",
-                                  (tracked.final_r, row['best_tp'], getattr(tracked, 'trade_mfe_r', None),
+                                  tuple(_db_value(value) for value in (tracked.final_r, row['best_tp'], getattr(tracked, 'trade_mfe_r', None),
                                    getattr(tracked, 'trade_mae_r', None), row['card_r_low'], row['ts_ms'],
-                                   tracked.symbol, f"ENTRY {tracked.group_key}", int(tracked.created * 1000)))
+                                   tracked.symbol, f"ENTRY {tracked.group_key}", int(tracked.created * 1000))))
             self.conn.commit()
     def record_rush(self, symbol: str, direction: int, price: float, sig: Dict) -> None:
         """eng-89: a RUSH BUY / RUSH SELL row (kind 'rush'): data collection, evaluated by the ret_* horizons."""
@@ -1031,7 +1041,14 @@ class SignalJournal:
         if now - self._last_snapshot < CONFIG.journal.universe_snapshot_sec:
             return 0
         ts_ms = int(now * 1000)
-        rows = [(ts_ms, s, float(p)) for s, p in prices.items() if p]
+        rows = []
+        for s, price in prices.items():
+            try:
+                value = float(price)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if value > 0 and math.isfinite(value):
+                rows.append((ts_ms, s, value))
         if not rows:
             return 0    # no prices yet (right after a start): try again next scan, not in 15 min
         with self._lock:
@@ -1063,8 +1080,16 @@ class SignalJournal:
         """Partial public force-order observations, never a complete liquidation tape."""
         if not events:
             return
-        rows = [(ts, sym, float(price), float(usd), int(side), venue, 'PARTIAL_PUBLIC_STREAM')
-                for sym, ts, price, usd, side, venue in events]
+        rows = []
+        for sym, ts, price, usd, side, venue in events:
+            try:
+                price, usd, side, ts = float(price), float(usd), int(side), int(ts)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if price > 0 and usd >= 0 and math.isfinite(price) and math.isfinite(usd):
+                rows.append((ts, sym, price, usd, side, venue, 'PARTIAL_PUBLIC_STREAM'))
+        if not rows:
+            return
         with self._lock:
             self.conn.executemany("INSERT INTO liquidations (ts_ms, symbol, price, usd, side, venue, coverage) "
                                  "VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
@@ -1074,7 +1099,16 @@ class SignalJournal:
         """A snapshot of a coin's liquidation levels [(kind, price, side, usd)] and the price at the time."""
         if not levels:
             return
-        rows = [(ts_ms, symbol, kind, float(price), side, usd, ref_price) for kind, price, side, usd in levels]
+        rows = []
+        for kind, price, side, usd in levels:
+            try:
+                price, side, usd = float(price), int(side), float(usd)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if price > 0 and usd >= 0 and math.isfinite(price) and math.isfinite(usd):
+                rows.append((ts_ms, symbol, kind, price, side, _db_value(usd), _db_value(ref_price)))
+        if not rows:
+            return
         with self._lock:
             self.conn.executemany("INSERT INTO liq_levels (ts_ms, symbol, kind, price, side, usd, ref_price) "
                                   "VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
@@ -1300,7 +1334,8 @@ class SignalJournal:
             updates['outcome_h'] = minutes // 60
         sets = ', '.join(f"{col} = ?" for col in updates)
         with self._lock:
-            self.conn.execute(f"UPDATE signals SET {sets} WHERE id = ?", (*updates.values(), signal_id))
+            self.conn.execute(f"UPDATE signals SET {sets} WHERE id = ?",
+                              (*(_db_value(value) for value in updates.values()), signal_id))
             self.conn.commit()
     @staticmethod
     def _replay(row: Dict, window: List) -> Dict:

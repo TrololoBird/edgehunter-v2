@@ -6,12 +6,12 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=edgehunter
-WorkingDirectory=/opt/edgehunter
+WorkingDirectory=/opt/edgehunter-v2-live
 # secrets (BINGX_API_KEY / BINGX_API_SECRET, TELEGRAM_BOT_TOKEN): root-owned, mode 600; optional ('-')
 EnvironmentFile=-/etc/edgehunter.env
 # refuse to start a tree that does not import / lint (deploy/precheck.sh)
-ExecStartPre=/opt/edgehunter/deploy/precheck.sh
-ExecStart=/opt/edgehunter/.venv/bin/python main.py
+ExecStartPre=/opt/edgehunter-v2-live/deploy/precheck.sh
+ExecStart=/opt/edgehunter-v2-live/.venv/bin/python main.py
 # main.py shuts down gracefully on SIGTERM (saves cards / state, closes the journal); give it time
 KillSignal=SIGTERM
 TimeoutStopSec=90

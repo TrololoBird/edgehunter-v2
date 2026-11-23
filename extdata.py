@@ -16,7 +16,7 @@ import math
 import errors
 import os
 from datetime import datetime, timezone
-from typing import Dict, Optional
+from typing import Dict, Iterable, Optional
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -34,7 +34,7 @@ REST_BOOK_FRESH_TTL_SEC = REST_BOOK_POLL_INTERVAL_SEC + 15.0
 REST_BOOK_MAX_AGE_SEC = 120.0
 DERIBIT_TTL_SEC = 900.0
 FUNDING_TTL_SEC = 900.0
-ETF_FILE_TTL_SEC = 3600.0
+ETF_FILE_TTL_SEC = 30 * 3600.0
 TRADFI_TTL_SEC = 3 * 3600.0
 
 DERIBIT = 'https://www.deribit.com/api/v2/public'
@@ -182,15 +182,35 @@ class ExternalData:
     def rest_book_status(self, now: Optional[float] = None) -> Dict[tuple, Dict[str, object]]:
         """Expose the last REST-book stage results and derive freshness from receipt age."""
         now = time.time() if now is None else now
+        fetcher = getattr(self, 'fetcher', None)
+        universe = getattr(fetcher, 'universe_symbols', None)
+        if universe is None:
+            universe = getattr(fetcher, 'markets', {})
+        universe = set(universe)
         out = {}
         for key, state in self.book_status.items():
             row = dict(state)
+            row['in_universe'] = key[0] in universe
             received_at = row.get('received_at')
             row['age_sec'] = max(0.0, now - received_at) if isinstance(received_at, (int, float)) else None
             row['fresh'] = bool(row.get('valid_market_data') and row['age_sec'] is not None
                                 and row['age_sec'] <= REST_BOOK_FRESH_TTL_SEC)
             out[key] = row
         return out
+
+    def prune_book_status(self, active_symbols: Iterable[str]) -> int:
+        """Forget REST-book health for symbols no longer active in the depth subscription set."""
+        active = set(active_symbols)
+        removed = 0
+        for key in list(self.book_status):
+            if key[0] not in active:
+                self.book_status.pop(key, None)
+                removed += 1
+        states = getattr(self, 'quality_state', {})
+        for key in list(states):
+            if isinstance(key, tuple) and len(key) >= 2 and key[0] == 'book' and key[1] not in active:
+                states.pop(key, None)
+        return removed
 
     def _set_market(self, key: str, value, now: Optional[float] = None):
         if not hasattr(self, '_market_updated'):

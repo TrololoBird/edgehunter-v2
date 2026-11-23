@@ -44,4 +44,5 @@ smallcap_coins.json
 .claude/*.bak
 # Runtime-fetched official macro calendar; the tracked model is an immutable seed.
 data/official_calendar.json
-graphify-out/cache/
+graphify-out/
+.serena/

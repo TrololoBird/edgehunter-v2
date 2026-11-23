@@ -295,6 +295,9 @@ class VenueStream:
             self.decode_errors += 1
             return
         try:
+            on_message = getattr(self.sink, 'on_venue_message', None)
+            if callable(on_message):
+                on_message(self.venue, recv_ms)
             self.handle(payload, recv_ms)
             self.handler_completed += 1
             self.last_handler_ms = _now_ms()
@@ -344,6 +347,10 @@ class VenueStream:
                 self._transports.add(transport)
                 self.connected += 1
                 self.connection_opens += 1
+                transport_cb = getattr(self.sink, 'on_venue_transport', None)
+                connection_id = f'{self.name}:{index}:{int(dynamic)}'
+                if callable(transport_cb):
+                    transport_cb(self.venue, connection_id, True, _now_ms())
                 if self.ping_payload:
                     ping_task = asyncio.create_task(self._pinger(transport))
                 if dynamic:
@@ -380,6 +387,9 @@ class VenueStream:
                 if transport is not None:
                     self._transports.discard(transport)
                     self.connected -= 1
+                    transport_cb = getattr(self.sink, 'on_venue_transport', None)
+                    if callable(transport_cb):
+                        transport_cb(self.venue, f'{self.name}:{index}:{int(dynamic)}', False, _now_ms())
                 if dynamic:
                     self._dynamic_transport = None
                 elif self._conn_transport.get(index) is transport:
@@ -413,6 +423,12 @@ class VenueStream:
         }
 
     # ------------------------------------------------------------------ dynamic subscriptions
+
+    def dynamic_subscription_active(self, subscription: Any) -> bool:
+        """Whether a dynamic subscription is present on the currently connected transport."""
+        transport = self._dynamic_transport
+        return bool(transport is not None and not transport.is_disconnected
+                    and subscription in self._dynamic_active)
 
     async def set_dynamic(self, wanted: Iterable[Any]):
         """Make the dynamic connection subscribe exactly `wanted` (diffs are sent while connected)."""
@@ -649,6 +665,9 @@ class HyperliquidStream(VenueStream):
             market = self.symbols.lookup(self.venue, data.get('coin', ''))
             ctx = data.get('ctx') or {}
             if market:
+                on_message = getattr(self.sink, 'on_venue_message', None)
+                if callable(on_message):
+                    on_message(self.venue, recv_ms, market.key)
                 mark = _f(ctx.get('markPx'))
                 funding = ctx.get('funding')
                 self.sink.on_deriv(market, oi_usd=_f(ctx.get('openInterest')) * mark or None,
@@ -695,6 +714,13 @@ class BitgetStream(VenueStream):
         if 'event' in payload:
             if payload['event'] == 'error':
                 logger.warning(f"bitget reply: {payload.get('msg')}")
+            elif payload['event'] == 'subscribe':
+                arg = payload.get('arg') or {}
+                market = self.symbols.lookup(self.venue, arg.get('instId', ''))
+                if market:
+                    on_message = getattr(self.sink, 'on_venue_message', None)
+                    if callable(on_message):
+                        on_message(self.venue, recv_ms, market.key)
             return
         arg = payload.get('arg') or {}
         market = self.symbols.lookup(self.venue, arg.get('instId', ''))

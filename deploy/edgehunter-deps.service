@@ -1,0 +1,8 @@
+[Unit]
+Description=Weekly EdgeHunter v2 dependency check
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/local/bin/edgehunter-deps-check.sh
+ExecStopPost=/usr/local/bin/unit-alert.sh edgehunter-deps

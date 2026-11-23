@@ -151,8 +151,8 @@ def flow_confirmed(row) -> bool:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument('--signals', default='/opt/edgehunter/signals.db')
-    ap.add_argument('--demo', default='/opt/edgehunter/demo_trades.db')
+    ap.add_argument('--signals', default=str(PROJECT_ROOT / 'data' / 'signals_v2.db'))
+    ap.add_argument('--demo', default=str(PROJECT_ROOT / 'data' / 'demo_trades_v2.db'))
     ap.add_argument('--cutoff-ms', type=int, default=DEFAULT_CUTOFF_MS)
     ap.add_argument('--logic-version', default=DEFAULT_LOGIC_VERSION,
                     help='restrict both databases to one logic_version (for example eng-170c)')

@@ -607,6 +607,7 @@ class DataFetcher:
         self.venue_exchanges: Dict[str, ccxt.Exchange] = {}
         self.markets: Dict[str, MarketData] = {}
         self.universe_symbols: set = set()
+        self._symbol_added_at: Dict[str, float] = {}
         self._running = False
         self._tasks: List[asyncio.Task] = []
         self._task_failures: Dict[str, str] = {}
@@ -1702,6 +1703,8 @@ class DataFetcher:
     def create_market_data(self, symbols: List[str]) -> Dict[str, MarketData]:
         """Empty MarketData per symbol so streams can start before the REST history arrives."""
         self.markets = {s: self._new_market_data(s) for s in symbols}
+        added_at = time.monotonic()
+        self._symbol_added_at = {s: added_at for s in symbols}
         self.universe_symbols = set(symbols)
         self._history_status = {}
         self._history_status_versions = {}
@@ -1709,6 +1712,21 @@ class DataFetcher:
         self.flow.register(symbols)
         self.symbol_map.set_universe({s: self.futures_exchange.markets[s] for s in symbols})
         return self.markets
+
+    def symbol_warmup_remaining_sec(self, symbol: str, duration_sec: float = 60.0) -> float:
+        """Seconds remaining in this symbol's post-universe-add warmup window."""
+        added_at = self._symbol_added_at.get(symbol)
+        return max(0.0, float(duration_sec) - (time.monotonic() - added_at)) if added_at is not None else 0.0
+
+    def flow_venues_of(self, symbol: str) -> set:
+        """Mapped trade venues, excluding Hyperliquid unless its native trade channel is live."""
+        venues = set(self.symbol_map.venues_of(symbol))
+        hl_market = self.symbol_map.by_key.get(symbol, {}).get('hyperliquid')
+        hl_stream = self.venue_streams.get('hyperliquid')
+        if (hl_market is None or hl_stream is None
+                or not hl_stream.dynamic_subscription_active(('trades', hl_market.native))):
+            venues.discard('hyperliquid')
+        return venues
 
     def _active_market_data(self, symbol: str, md: MarketData) -> bool:
         """Reject a recovery result for an object that left the active universe while REST was in flight."""
@@ -1728,10 +1746,14 @@ class DataFetcher:
         added = [s for s in symbols if s not in self.markets]
         removed = [s for s in self.markets if s not in symbols and s not in keep]
         newly_active = set(symbols) - previous_universe
+        added_at = time.monotonic()
+        for s in newly_active:
+            self._symbol_added_at[s] = added_at
         for s in added:
             self.markets[s] = self._new_market_data(s)
         for s in removed:
             self.markets.pop(s, None)
+            self._symbol_added_at.pop(s, None)
             self.flow.unregister(s)
             self.depth.forget(s)
             self.footprint.disable(s)
@@ -1756,6 +1778,9 @@ class DataFetcher:
         self.flow.register(added)
         self.symbol_map.set_universe({s: self.futures_exchange.markets[s] for s in self.markets
                                       if s in self.futures_exchange.markets})
+        external_data = getattr(self, 'external_data', None)
+        if external_data is not None:
+            external_data.prune_book_status(self.depth.active())
         return added, removed
 
     async def _hourly_candles_loop(self):
@@ -2364,6 +2389,8 @@ class DataFetcher:
         """Compact health summary; detailed rows are capped to avoid large websocket/API payloads."""
         states, by_tf, unready = {}, {}, []
         expected = self.universe_symbols
+        now_ms = int(time.time() * 1000)
+        partial_symbols = []
         current_readings = {symbol: self._history_status.get(symbol) for symbol in expected}
         current_markets = [self.markets[s] for s in expected if s in self.markets]
         for symbol, reading in current_readings.items():
@@ -2371,6 +2398,20 @@ class DataFetcher:
                 reading = {'state': 'RECOVERING', 'ready': False, 'timeframes': {}}
             state = str(reading.get('state', 'UNKNOWN'))
             states[state] = states.get(state, 0) + 1
+            if state == 'VALID_PARTIAL':
+                md = self.markets.get(symbol)
+                listed_ms = int(getattr(md, 'listed_ms', 0) or 0) or None
+                timeframes = reading.get('timeframes') or {}
+                partial_symbols.append({
+                    'symbol': symbol,
+                    'listed_ms': listed_ms,
+                    'listing_age_days': round(max(0, now_ms - listed_ms) / 86_400_000, 3)
+                    if listed_ms else None,
+                    'incomplete_timeframes': {
+                        tf: {'quality': part.get('quality'), 'missing_bars': int(part.get('missing_bars', 0))}
+                        for tf, part in timeframes.items() if part.get('quality') != 'VALID_COMPLETE'
+                    },
+                })
             if not reading.get('timeframes') and len(unready) < 50:
                 unready.append({'symbol': symbol, 'timeframe': 'history', 'state': state,
                                 'missing_bars': 0, 'last_error': getattr(self.markets.get(symbol), 'baseline_error', None)})
@@ -2396,6 +2437,7 @@ class DataFetcher:
             overall = 'VALID_COMPLETE'
         return {'state': overall, 'ok': bool(expected) and overall in ('VALID_COMPLETE', 'VALID_PARTIAL'),
                 'symbols_expected': len(expected), 'symbols_assessed': sum(1 for s in expected if s in self._history_status),
+                'active_universe_count': len(expected), 'partial_symbols': partial_symbols,
                 'stale_status_entries': len(set(self._history_status) - expected), 'states': states,
                 'baseline_attempted': sum(bool(md.baseline_attempted) for md in current_markets),
                 'baseline_loading': sum(bool(md.baseline_loading) for md in current_markets),
@@ -3279,6 +3321,12 @@ class DataFetcher:
     def _binance_price(self, key: str) -> Optional[float]:
         md = self.markets.get(key)
         return md.last_price if md else None
+
+    def on_venue_message(self, venue: str, recv_ms: float, symbol: Optional[str] = None):
+        self.flow.activity(venue, recv_ms, symbol)
+
+    def on_venue_transport(self, venue: str, connection_id: str, connected: bool, ts_ms: float):
+        self.flow.transport(venue, connection_id, connected, ts_ms)
 
     def on_trade(self, market: VenueMarket, ts_ms: int, price: float, size: float, side: int, recv_ms: float):
         if not market.verified and not self.symbol_map.check_price(market, price, self._binance_price(market.key)):

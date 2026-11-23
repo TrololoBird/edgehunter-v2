@@ -3,7 +3,7 @@
 #   curl -O .../install.sh   (or copy the repo first)   then:   bash deploy/install.sh
 set -euo pipefail
 
-APP=/opt/edgehunter
+APP=/opt/edgehunter-v2-live
 USER_NAME=edgehunter   # eng-162 (audit EH-DEPLOY-001): the units run User=edgehunter
 
 # 1. system packages, time sync (signed exchange requests need an exact clock), a 2 GB swap file
@@ -43,8 +43,18 @@ ufw --force enable
 # 6. the service
 cp "$APP/deploy/edgehunter-bot.service" /etc/systemd/system/edgehunter-bot.service
 install -o root -g root -m 755 "$APP/deploy/edgehunter-deps-check.sh" /usr/local/bin/edgehunter-deps-check.sh
+install -o root -g root -m 755 "$APP/deploy/edgehunter-backup.sh" /usr/local/bin/edgehunter-backup.sh
+install -o root -g root -m 755 "$APP/deploy/unit-alert.sh" /usr/local/bin/unit-alert.sh
+for unit in edgehunter-farside.service edgehunter-farside.timer edgehunter-backup.service \
+            edgehunter-backup.timer edgehunter-deps.service edgehunter-deps.timer; do
+  install -o root -g root -m 644 "$APP/deploy/$unit" "/etc/systemd/system/$unit"
+done
+install -d -o root -g root -m 755 /etc/systemd/system/edgehunter-bot.service.d
+install -o root -g root -m 644 "$APP/deploy/edgehunter-bot-v2-logging.conf" \
+  /etc/systemd/system/edgehunter-bot.service.d/99-v2-log-level.conf
 systemctl daemon-reload
 systemctl enable edgehunter-bot
+systemctl enable edgehunter-farside.timer edgehunter-backup.timer edgehunter-deps.timer
 echo
 echo "Done. Put config.local.toml (the BingX demo keys, [web] open_browser = false) into $APP, then:"
 echo "  systemctl start edgehunter-bot && journalctl -u edgehunter-bot -f"

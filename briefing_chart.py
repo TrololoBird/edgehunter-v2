@@ -89,7 +89,7 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
             return f"цена уже у зоны {_fmt(z['lo'])}–{_fmt(z['hi'])} (допуск до {_fmt(lvl)})"
         return f"касание {_fmt(lvl)} ({rng} с допуском)"
 
-    def targets(side, entry, first=None):
+    def targets(side, entry, first=None, min_from=None):
         # eng-168v (audit #7, traced on 16 days of saved scenarios): the CURRENT zone (price inside it at the post) lay
         # between a support-bounce / resistance-fade entry and its TP1 in 125 entered scenarios, at a median 0.52R -
         # targets were taken from the resistances / supports only, so the first obstacle was skipped and 104 of them
@@ -97,13 +97,19 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
         pool = up if side > 0 else dn
         if cur is not None and side * ((cur['lo'] if side > 0 else cur['hi']) - entry) > 0:
             pool = sorted(pool + [cur], key=lambda z: z['lo'] if side > 0 else -z['hi'])
+        # Reject degenerate TP1s measured from the worst edge of the entry range; choose the next real zone instead.
+        origin = entry if min_from is None else min_from
+        min_reward = 0.3 * atr_1h if atr_1h else 0.0
         # a range trade's first target is the zone's opposite boundary (buy support, sell resistance)
-        tg = [first] if first is not None and side * (first - entry) > 0 else []
+        tg = [first] if first is not None and side * (first - origin) >= min_reward else []
         for z in pool:
             # the zone's near edge; when the entry already sits inside the zone, its level price, else its far edge
             # (ETH's short at 2 564 inside the support 2 484-2 568: the target is 2 484, not 2 397 beyond it)
             near, far = (z['lo'], z['hi']) if side > 0 else (z['hi'], z['lo'])
-            pick = next((p for p in (near, z.get('mid', near), far) if side * (p - entry) > z.get('tol', 0.0)), None)
+            # If entry is outside this obstacle, TP1 is its first boundary. Never move the target into the
+            # same zone just to clear the minimum reward; skip that zone and use the next one.
+            candidates = (far,) if z['lo'] <= origin <= z['hi'] else (near,)
+            pick = next((p for p in candidates if side * (p - origin) >= max(z.get('tol', 0.0), min_reward)), None)
             if pick is not None and (not tg or side * (pick - tg[-1]) > 0):
                 tg.append(pick)
             if len(tg) == 3:
@@ -138,11 +144,11 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
         cond = cond.replace('1h', tf)
         e = (e0 + e1) / 2
         stop = push_stop(side, stop)
-        tg, note = targets(side, e, first)
+        # eng-168k (audit): R:R and target clearance use the WORST price of the entry range.
+        worst = max(e0, e1) if side > 0 else min(e0, e1)
+        tg, note = targets(side, e, first, min_from=worst)
         if not tg:
             return None
-        # eng-168k (audit): R:R >= 1 from the WORST price of the entry range (the web checklist's measure too)
-        worst = max(e0, e1) if side > 0 else min(e0, e1)
         # eng-168x (the owner): the briefing is ANALYSIS - a possible scenario, not a trade order. A scenario whose TP1 is
         # closer than its stop (R:R < 1 from the worst entry) is still shown, marked 'as a trade: unfavourable'
         # (rr_ok False); it was dropped, and with the honest obstacle map (eng-168v) most cards had no scenario at all.

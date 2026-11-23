@@ -6,6 +6,7 @@ strategy is admitted, directional cards and phase classifications are empty;
 raw observations remain explicitly labelled as observations.
 """
 import asyncio
+import collections
 import io
 import logging
 import errors
@@ -462,7 +463,7 @@ class WebUI:
         self._sending: set = set()
         self._analysis_tasks: set = set()
         self._stats_tasks: Dict[tuple, asyncio.Task] = {}
-        self._stats_html_cache: dict = {}
+        self._stats_html_cache: collections.OrderedDict[tuple, str] = collections.OrderedDict()
 
     @property
     def url(self) -> str:
@@ -633,7 +634,9 @@ class WebUI:
         h['data_quality_ok'] = bool(candle.get('ok'))
         h['ok'] = (bool(h) and time.time() - h.get('ts', 0) < 180 and not h.get('down')
                    and h['data_quality_ok'])
-        return web.json_response(h, status=200 if h['ok'] else 503)
+        response = self._json(h)
+        response.set_status(200 if h['ok'] else 503)
+        return response
 
     async def _coin(self, request):
         symbol = request.query.get('symbol', '')
@@ -685,9 +688,9 @@ class WebUI:
         return self._json(detail)
 
     async def _history(self, request):
-        kind = request.query.get('kind', 'card')
+        kind = request.query.get('kind', 'all')
         if kind not in ('card', 'anomaly', 'entry', 'structured', 'setup', 'range_breakout', 'all'):
-            kind = 'card'
+            kind = 'all'
         hours = self._hours(request, 'hours', 24.0, 24.0 * 31)
         symbol = request.query.get('symbol') or None
         return self._json(await asyncio.to_thread(self.reader.history, kind, hours, symbol))
@@ -714,6 +717,10 @@ class WebUI:
         b = getattr(self.scanner, 'briefing', None)
         if b is None:
             return {'symbol': symbol, 'error': 'briefing off'}
+        health = getattr(self.scanner, 'health', None) or {}
+        candle = health.get('candle_history') or {}
+        if not candle.get('ok'):
+            return {'symbol': symbol, 'error': 'история свечей ещё загружается'}
         cache = self.__dict__.setdefault('_analysis_cache', {})
         hit = cache.get(symbol)
         if hit and time.time() - hit[0] < 60:
@@ -905,6 +912,7 @@ class WebUI:
         key = (days, include_degraded)
         cached = self._stats_html_cache.get(key)
         if cached is not None:
+            self._stats_html_cache.move_to_end(key)
             return web.Response(text=cached, content_type='text/html')
         task = self._stats_tasks.get(key)
         if task is None or task.done():
@@ -919,4 +927,7 @@ class WebUI:
         if self._stats_tasks.get(key) is task:
             self._stats_tasks.pop(key, None)
         self._stats_html_cache[key] = html
+        self._stats_html_cache.move_to_end(key)
+        while len(self._stats_html_cache) > 16:
+            self._stats_html_cache.popitem(last=False)
         return web.Response(text=html, content_type='text/html')

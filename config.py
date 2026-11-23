@@ -775,6 +775,7 @@ class RecorderConfig:
 
 @dataclass
 class AppConfig:
+    fred_enabled: bool = False
     exchange: ExchangeConfig = field(default_factory=ExchangeConfig)
     timeframe: TimeframeConfig = field(default_factory=TimeframeConfig)
     metrics: MetricsConfig = field(default_factory=MetricsConfig)
@@ -864,9 +865,14 @@ def _coerce(section: str, key: str, current: Any, value: Any) -> Any:
     raise ValueError(f"[{section}] {key}: cannot be overridden")
 
 
-def apply_overrides(config: AppConfig, overrides: Dict[str, Dict[str, Any]]) -> AppConfig:
-    """Return `config` with `overrides` ({section: {key: value}}) applied; raises ValueError on unknown/wrong input."""
+def apply_overrides(config: AppConfig, overrides: Dict[str, Any]) -> AppConfig:
+    """Apply typed section tables and scalar AppConfig switches; reject unknown or wrongly typed values."""
     for section, values in overrides.items():
+        if hasattr(config, section) and not isinstance(getattr(config, section), (dict,)) \
+                and not dataclasses.is_dataclass(getattr(config, section)):
+            current = getattr(config, section)
+            setattr(config, section, _coerce('app', section, current, values))
+            continue
         if not hasattr(config, section) or not isinstance(values, dict):
             raise ValueError(f"Unknown config section [{section}]")
         current = getattr(config, section)

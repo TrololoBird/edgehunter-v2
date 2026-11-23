@@ -108,7 +108,7 @@ def zones(candles: Dict[str, Sequence[Sequence[float]]], now_ms: float, tol: flo
         if len(g) == 1 and g[0]['tf'] == '1h' and g[0]['react'] < 2.0 and rejections == 0:
             continue                                   # one minor 1h turn, never revisited: not a level
         out.append({'lo': lo, 'hi': hi, 'price': (lo + hi) / 2, 'touches': len(g) + rejections,
-                    'pivots': len(g), 'rejections': rejections, 'flip': len(sides) == 2,
+                    'pivots': len(g), 'rejections': rejections, 'flip': len(sides) == 2, 'pivot_sides': sorted(sides),
                     'structure_score': round(structure, 2), 'reaction_stats': stats,
                     # eng-169 (audit #9): a pivot younger than its 10-bar reaction window - its reaction is preliminary
                     'fresh': any(not p.get('react_full', True) for p in g),

@@ -1149,7 +1149,7 @@ def merge(levels: Iterable[RawLevel], atr: float, symbol: Optional[str] = None,
         # zone covering half the chart (live eng-27: ETH's PWL + EQL + PDL + estimates 3%+ wide)
         top = max([hi] + [_span(x)[1] for x in group])
         inside = bool(group) and lo <= max(_span(x)[1] for x in group)     # overlaps a level already in the zone
-        if group and ((lo - group_hi > gap and not inside) or top - group_lo > max_width(group_lo, top)):
+        if group and (l.layer != group[0].layer or l.timeframe != group[0].timeframe or (lo - group_hi > gap and not inside) or top - group_lo > max_width(group_lo, top)):
             close_group()
             group, group_hi = [], float('-inf')
         if not group:

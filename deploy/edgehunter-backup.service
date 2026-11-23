@@ -1,0 +1,8 @@
+[Unit]
+Description=Backup of EdgeHunter v2 journals
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/local/bin/edgehunter-backup.sh
+ExecStopPost=/usr/local/bin/unit-alert.sh edgehunter-backup

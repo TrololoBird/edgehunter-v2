@@ -15,8 +15,8 @@
 ## Установка (Ubuntu 24.04, от root)
 
 ```bash
-git clone <ваш репозиторий> /opt/edgehunter        # или scp -r папку проекта (без .venv, data, history_cache)
-bash /opt/edgehunter/deploy/install.sh
+git clone <ваш репозиторий> /opt/edgehunter-v2-live        # или scp -r папку проекта (без .venv, data, history_cache)
+bash /opt/edgehunter-v2-live/deploy/install.sh
 ```
 
 Скрипт ставит пакеты, синхронизацию времени (chrony — подписанные запросы к BingX требуют точных часов), swap 2 ГБ,
@@ -28,8 +28,8 @@ Python 3.14 через uv, venv с зависимостями, фаервол (�
 При необходимости перенесите только локальные настройки без секретов:
 
 ```bash
-scp config.local.toml root@SERVER:/opt/edgehunter/          # локальные настройки; добавьте [web] open_browser = false
-chown -R edgehunter:edgehunter /opt/edgehunter
+scp config.local.toml root@SERVER:/opt/edgehunter-v2-live/  # локальные настройки; добавьте [web] open_browser = false
+chown -R edgehunter:edgehunter /opt/edgehunter-v2-live
 systemctl start edgehunter-bot
 ```
 
@@ -44,13 +44,13 @@ systemctl start edgehunter-bot
 | Что | Команда |
 |---|---|
 | статус | `systemctl status edgehunter-bot` |
-| лог в реальном времени | `journalctl -u edgehunter-bot -f` (и `/opt/edgehunter/scanner.log`) |
+| лог в реальном времени | `journalctl -u edgehunter-bot -f` (и `/opt/edgehunter-v2-live/scanner.log`) |
 | перезапуск (корректный, с сохранением) | `systemctl restart edgehunter-bot` |
-| обновление кода | `cd /opt/edgehunter && sudo -u edgehunter git pull && systemctl restart edgehunter-bot` |
+| обновление кода | `cd /opt/edgehunter-v2-live && sudo -u edgehunter git pull && systemctl restart edgehunter-bot` |
 | дашборд с ноутбука | `ssh -L 8765:127.0.0.1:8765 root@SERVER`, затем открыть http://127.0.0.1:8765 |
-| статистика | `cd /opt/edgehunter && sudo -u edgehunter .venv/bin/python stats.py --days 7` |
+| статистика | `cd /opt/edgehunter-v2-live && sudo -u edgehunter .venv/bin/python stats.py --days 7` |
 
-Всё после install.sh одной командой: `bash /opt/edgehunter/deploy/setup_server.sh` (свежий код, версии ключевых пакетов из constraints.txt — polars 2.0.0, ccxt 4.5.92 и др., конфиг,
+Всё после install.sh одной командой: `bash /opt/edgehunter-v2-live/deploy/setup_server.sh` (свежий код, версии ключевых пакетов из constraints.txt — polars 2.0.0, ccxt 4.5.92 и др., конфиг,
 публичный дашборд, запуск). Бот слушает только 127.0.0.1; Caddy открывает дашборд без логина по HTTPS на
 `https://<ip>.sslip.io` (`deploy/web_access.sh`). Публичные `/api/history` и `/api/demo` показывают журнал сигналов,
 цены и результаты демосделок, включая PnL в USD. Размещайте дашборд публично только если эта информация может быть
@@ -60,11 +60,7 @@ systemctl start edgehunter-bot
 
 ## Резервные копии
 
-Раз в сутки (cron от root):
-
-```bash
-0 4 * * * sqlite3 /opt/edgehunter/data/signals_v2.db ".backup /opt/edgehunter/backup/signals-v2-$(date +\%F).db" && find /opt/edgehunter/backup -mtime +14 -delete
-```
+Резервное копирование выполняет `edgehunter-backup.timer` (03:30 UTC), зависимости проверяет `edgehunter-deps.timer` (понедельник 06:00 UTC), ETF-потоки и биржевой календарь обновляет `edgehunter-farside.timer` (07:30 и 13:30 UTC). Не добавляйте параллельный cron для тех же файлов.
 
 ## Статус стратегий и демо
 

@@ -435,7 +435,7 @@ class Briefing:
         if r:
             parts.append(f"лонгов {r / (1 + r) * 100:.0f}% счетов (Binance)")
         if oi is not None:
-            parts.append(f"открытый интерес {oi * 100:+.1f}% за час")
+            parts.append(f"открытый интерес {0.0 if abs(oi * 100) < 0.05 else oi * 100:+.1f}% за час")
         return ('Позиционирование: ' + ', '.join(parts)) if parts else None
 
     def _bias_line(self, symbol: str, bias: Optional[str], st: Dict) -> str:
@@ -514,7 +514,7 @@ class Briefing:
         cap = atr1h                    # eng-74: ~1 1h-ATR thick (the owner's reference card), was half a daily ATR
         keep = []
         for l in levels or []:
-            if not _significant(l):
+            if not _significant(l) or getattr(l, 'status', None) == 'broken':
                 continue
             if l.body is not None and abs(l.body - l.price) > cap and l.kind.split('_')[0] not in ('fvg', 'ob', 'breaker', 'bpr'):
                 # a swing / previous-period extreme: the level IS its wick - a band of a 1h ATR from the wick inward
@@ -549,10 +549,24 @@ class Briefing:
         }
         zs = sr.zones(closed, now_ms, tol=0.6 * atr1h, max_width=1.5 * atr1h)
         zs = [z for z in zs if z['lo'] - price <= self.cfg.span_atr_1d * atr1d
-              and price - z['hi'] <= self.cfg.span_atr_1d * atr1d]
+              and price - z['hi'] <= self.cfg.span_atr_1d * atr1d
+              # Former swing lows above spot are broken supports, not proven resistance, absent a high-side pivot/flip.
+              and not (z['lo'] > price and z.get('pivot_sides') == [-1] and not z.get('flip'))]
+        # A map level labels only its nearest pivot cluster. Without ownership, one weekly extreme was copied
+        # into every SR cluster within 0.6 ATR, including unrelated resistance bands.
+        owners = {}
+        for l in keep:
+            llo, lhi = sorted((l.price, l.body if l.body is not None else l.price))
+            ranked = []
+            for zi, z in enumerate(zs):
+                distance = max(z['lo'] - lhi, llo - z['hi'], 0.0)
+                if distance <= 0.6 * atr1h:
+                    ranked.append((distance, zi))
+            if ranked:
+                owners[id(l)] = min(ranked)[1]
         cands: List[Dict] = []
-        for z in zs:
-            near = [l for l in keep if z['lo'] - 0.6 * atr1h <= l.price <= z['hi'] + 0.6 * atr1h]
+        for zi, z in enumerate(zs):
+            near = [l for l in keep if owners.get(id(l)) == zi]
             # eng-168q (audit #5): 'здесь же' only for a level whose price / band meets the zone; the others within
             # 0.6 ATR(1h) are 'рядом' with their distance (they were all called 'здесь же')
             def meets(l):
@@ -571,7 +585,7 @@ class Briefing:
             higher = [t for t in z['tfs'] if t != '1h']
             cands.append({'lo': z['lo'], 'hi': z['hi'], 'mid': z['price'], 'strength': z['strength'],
                           'labels': list(dict.fromkeys(l.label for l in here_)),
-                          'near': list(dict.fromkeys(f"{l.label} ({d:.1f} ATR)" for l, d in beside)),
+                          'near': list(dict.fromkeys(f"{l.label} {l.price:g} ({d:.1f} ATR)" for l, d in beside if d >= 0.05)),
                           'tol': tol, 'pad': pad, 'sr_desc': what,
                           'pierce_src': 'swing_1h' + (f" (для {'/'.join(higher)} нет своей статистики)" if higher else ''),
                           'tfs': list(z['tfs'])})
@@ -820,7 +834,7 @@ class Briefing:
                                f"{sc['ev_net']:+.5g}" if sc['trade_gate'] else 'NO TRADE'))
             if dist is not None:
                 checks.append(('Вход от цены', 'ok' if dist <= 1.5 else 'warn' if dist <= 4 else 'bad',
-                               f"{dist:.1f} ATR(1h)"))
+                               f"{'<0.1' if dist < 0.1 else f'{dist:.1f}'} ATR(1h)"))
             if events:
                 checks.append(('Макро сегодня', 'warn', ', '.join(n for _, n in events)[:80]))
             import macro_calendar

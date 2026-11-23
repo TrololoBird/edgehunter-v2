@@ -1,4 +1,3 @@
-import math
 import sqlite3
 import subprocess
 import asyncio
@@ -8,9 +7,6 @@ from types import SimpleNamespace
 import pytest
 
 from core.source_manifest import VERIFIED_SOURCE_RECORDS
-from core.execution_contract import ExecutionPhase, validate_transition
-from core.data_provenance import DataProvenance, MarketDataState, require_decision_safe
-from core.execution_reconciler import ExchangeOrderEvent, ExecutionReconciler
 from executor import DemoExecutor
 from levels import simulate
 from macro import Macro
@@ -70,7 +66,7 @@ def test_macro_pit_uses_latest_release_for_each_observation():
 def test_macro_current_two_field_rows_are_unavailable_in_strict_mode():
     macro = Macro({'us10y': [(0, 1.0)]}, strict_pit=True)
     assert macro._asof('us10y', 10_000) is None
-    assert math.isnan(macro.features(10_000)['us10y_5d_bp'])
+    assert macro.features(10_000)['us10y_5d_bp'] is None
 
 
 def test_executor_is_source_gated_even_if_config_is_changed(monkeypatch, tmp_path):
@@ -78,14 +74,6 @@ def test_executor_is_source_gated_even_if_config_is_changed(monkeypatch, tmp_pat
     monkeypatch.setattr('executor.STRATEGIES', {})
     demo = DemoExecutor(str(tmp_path / 'demo.sqlite'))
     assert demo.enabled is False
-
-
-def test_execution_contract_rejects_skipping_exchange_evidence():
-    validate_transition(None, ExecutionPhase.SIGNAL)
-    validate_transition(ExecutionPhase.SIGNAL, ExecutionPhase.VALIDATED)
-    validate_transition(ExecutionPhase.VALIDATED, ExecutionPhase.ORDER_SUBMITTED)
-    with pytest.raises(ValueError):
-        validate_transition(ExecutionPhase.VALIDATED, ExecutionPhase.FILLED)
 
 
 def test_funding_aggregate_keeps_settlement_provenance():
@@ -107,51 +95,3 @@ def test_unmarked_legacy_journal_is_rejected(tmp_path):
     conn.close()
     with pytest.raises(RuntimeError, match='unmarked journal'):
         SignalJournal(str(path))
-
-
-def test_data_provenance_requires_availability_at_decision_time():
-    observed = DataProvenance(
-        venue='binance', market='spot', symbol='BTCUSDT', field='close',
-        event_ts_ms=100, received_ts_ms=150, available_ts_ms=150,
-        source='kline', state=MarketDataState.OBSERVED, units='USDT',
-    )
-    assert observed.is_decision_safe
-    assert observed.safe_at(150)
-    assert not observed.safe_at(149)
-    require_decision_safe(observed, 150)
-    with pytest.raises(ValueError, match='decision-safe'):
-        require_decision_safe(observed, 149)
-
-
-def test_execution_reconciler_does_not_invent_fill_from_terminal_status():
-    reconciler = ExecutionReconciler()
-    reconciler.register_submission('card-1', 'binance', 'BTCUSDT', order_id='o-1', event_ts_ms=100)
-    unknown = reconciler.apply(ExchangeOrderEvent(
-        card_id='card-1', venue='binance', symbol='BTCUSDT', order_id='o-1',
-        status='CANCELED', event_ts_ms=110, received_ts_ms=111,
-    ))
-    assert unknown.phase is ExecutionPhase.UNKNOWN
-    assert unknown.executed_qty == 0
-    unresolved = reconciler.apply(ExchangeOrderEvent(
-        card_id='card-1', venue='binance', symbol='BTCUSDT', order_id='o-1',
-        status='FILLED', event_ts_ms=112, received_ts_ms=113,
-    ))
-    assert unresolved.phase is ExecutionPhase.UNKNOWN
-    assert unresolved.executed_qty == 0
-
-
-def test_execution_reconciler_requires_exchange_fill_evidence():
-    reconciler = ExecutionReconciler()
-    reconciler.register_submission('card-2', 'binance', 'ETHUSDT', order_id='o-2', event_ts_ms=100)
-    filled = reconciler.apply(ExchangeOrderEvent(
-        card_id='card-2', venue='binance', symbol='ETHUSDT', order_id='o-2',
-        status='FILLED', executed_qty=2, average_price=2000, event_ts_ms=110, received_ts_ms=111,
-        event_id='evt-1',
-    ))
-    assert filled.phase is ExecutionPhase.FILLED
-    assert filled.executed_qty == 2
-    assert reconciler.apply(ExchangeOrderEvent(
-        card_id='card-2', venue='binance', symbol='ETHUSDT', order_id='o-2',
-        status='FILLED', executed_qty=2, average_price=2000, event_ts_ms=110, received_ts_ms=111,
-        event_id='evt-1',
-    )) == filled

@@ -121,13 +121,13 @@ class Macro:
         i = len(observations) - 1 - int(back)
         return observations[i][1][0] if 0 <= i < len(observations) else None
 
-    def features(self, ts_ms: float) -> Dict[str, float]:
+    def features(self, ts_ms: float) -> Dict[str, Optional[float]]:
         out = {}
         for name, key, scale, pct in (('us10y', 'us10y_5d_bp', 100.0, False), ('dxy', 'dxy_5d', 100.0, True),
                                       ('brent', 'brent_5d', 100.0, True)):
             now, before = self._asof(name, ts_ms), self._asof(name, ts_ms, 5)
             if now is None or before is None:
-                out[key] = float('nan')
+                out[key] = None
             else:
                 out[key] = (now / before - 1) * scale if pct else (now - before) * scale
         return out
