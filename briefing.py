@@ -640,7 +640,7 @@ class Briefing:
                 a['near'] = list(dict.fromkeys(a.get('near', []) + m.get('near', [])))
                 a['tfs'] = list(dict.fromkeys(a.get('tfs', []) + m.get('tfs', [])))
                 a['tol'], a['pad'] = max(a['tol'], m['tol']), max(a['pad'], m['pad'])
-                a['side'], a['reaction_corridor'] = 0, True
+                a['reaction_corridor'] = True
                 continue
             if m['lo'] <= a['hi'] and m['hi'] <= a['hi']:
                 # entirely inside the previous zone: absorbed (a split would invert it - XAU '4 142 - 4 141')
@@ -715,9 +715,14 @@ class Briefing:
         out = []
         for side, group in ((1, above[::-1]), (0, [cur] if cur else []), (-1, below)):
             for m in group:
+                actual_side = 1 if m['lo'] > price else -1 if m['hi'] < price else 0
+                if actual_side == 0 and m is not cur:
+                    # A merged reaction corridor is neutral only while it contains the current price.
+                    # Outlying corridors remain on the appropriate ladder side.
+                    actual_side = side if side else (1 if m['mid'] > price else -1)
                 labels = sorted(m['labels'], key=_label_rank)
                 out.append({'lo': m['lo'], 'hi': m['hi'], 'mid': m['mid'],
-                            'side': 0 if m.get('reaction_corridor') else side, 'strength': m['strength'],
+                            'side': actual_side, 'strength': m['strength'],
                             'reaction_corridor': bool(m.get('reaction_corridor')),
                             'near': m.get('near', [])[:3], 'pierce_src': m.get('pierce_src'),
                             'conf_tf': conf_tf(m), 'tfs': m.get('tfs', []),

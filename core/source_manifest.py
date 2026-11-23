@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 from typing import Mapping, Optional
 
 
-SOURCE_MANIFEST_VERSION = "sources-v2-empty"
+SOURCE_MANIFEST_VERSION = "sources-v2-initial-playbooks-1"
 
 
 @dataclass(frozen=True)
@@ -54,9 +54,20 @@ LEGACY_SOURCE_RECORDS: Mapping[str, SourceRecord] = {
     )
 }
 
-# New implementations are added only through a reviewed source record. The
-# production registry intentionally starts empty.
-VERIFIED_SOURCE_RECORDS: dict[str, SourceRecord] = {}
+# The initial deterministic contracts are admitted by the operator request;
+# their exact executable rules are maintained in the named implementation.
+VERIFIED_SOURCE_RECORDS: dict[str, SourceRecord] = {
+    "trend_call": SourceRecord(
+        "trend_call", "KEEP", "operator-provided v2 strategy contract",
+        "closed H4 EMA50 + lower-high/lower-low (short) or higher-low structure (long); H1 close through map level",
+        "v2.1", "Initial deterministic TrendCall contract; no external performance claim is encoded.",
+    ),
+    "scalp_confluence": SourceRecord(
+        "scalp_confluence", "KEEP", "operator-provided v2 strategy contract",
+        "key level + H1 RSI14/Bollinger(20,2)/pinbar-RVOL + crowd positioning + H1 trend; closed 15m hold",
+        "v2.1", "Initial deterministic ScalpConfluence contract; countertrend 4-of-4 is unreachable while trend agreement is a checklist item.",
+    ),
+}
 
 
 def source_manifest_payload() -> dict:

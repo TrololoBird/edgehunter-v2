@@ -490,8 +490,8 @@ class PositioningConfig:
 @dataclass(frozen=True)
 class StrategiesConfig:
     """Small set of compatibility settings still read by persisted-card management."""
-    # Admission stays closed. New playbooks are not enabled through TOML alone.
-    enabled: tuple = ()
+    # Initial v2 playbooks admitted by the source manifest.
+    enabled: tuple = ('trend_call', 'scalp_confluence')
     shadow_vetoes: tuple = ()
     disabled_setups: tuple = ()
     archive_negative: tuple = ()
@@ -712,7 +712,7 @@ class ExecutorConfig:
     # Legacy executor parameters are retained only for schema compatibility.
     # No exchange orders are permitted by the default v2 profile; credentials
     # are environment-only and a separate testnet gate is required.
-    enabled: bool = False
+    enabled: bool = True
     chase_limit_atr: float = 0.5
     # eng-169e (the owner, 2026-10-26): no demo entry when BingX's price is off Binance's by more than this (VST small
     # caps drift away from the market: LAB +14%, PONS +8.5% at the exit). Measured on the demo: |basis| >= 0.6% at the

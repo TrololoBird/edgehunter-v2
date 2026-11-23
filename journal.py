@@ -706,6 +706,19 @@ class SignalJournal:
             self.conn.executemany("INSERT INTO journal_meta(key, value) VALUES (?, ?)", expected.items())
             self.conn.commit()
             return
+        # A strategy-registry expansion changes the manifest fingerprint. Preserve an
+        # existing v2 journal only when its complete prior provenance is the known
+        # empty-registry marker; row-level records retain their original source fields.
+        previous_empty = {
+            'source_manifest_version': 'sources-v2-empty',
+            'source_manifest_hash': '18278aab1ace0c42412837c9b15800079780196a0250ea35c3e184bc722ec372',
+        }
+        if all(rows.get(k) == v for k, v in previous_empty.items()) and all(
+                rows.get(k) == expected[k] for k in ('runtime', 'feature_schema_version', 'execution_model_version')):
+            self.conn.executemany('UPDATE journal_meta SET value=? WHERE key=?',
+                                  ((expected[k], k) for k in previous_empty))
+            self.conn.commit()
+            rows.update({k: expected[k] for k in previous_empty})
         mismatched = [k for k, v in expected.items() if rows.get(k) != v]
         if mismatched:
             raise RuntimeError(f"journal provenance mismatch: {', '.join(mismatched)}")

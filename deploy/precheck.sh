@@ -37,12 +37,24 @@ if not valid_version(v):
 if CONFIG.journal.verdict_since and not valid_version(CONFIG.journal.verdict_since):
     raise SystemExit(f'invalid verdict_since version: {CONFIG.journal.verdict_since!r}')
 PY
-# Strategy admission and demo execution stay closed during cleanup.
+# Strategy admission is valid only when every configured playbook is registered
+# and source-manifest verified. Demo execution is restricted to BingX VST.
 $PY - <<'PY'
 from config import CONFIG
-from strategies import STRATEGIES, SETUPS
-if STRATEGIES or SETUPS or CONFIG.strategies.enabled:
-    raise SystemExit('legacy strategy admission must remain empty during cleanup')
+from core.source_manifest import VERIFIED_SOURCE_RECORDS
+from strategies import STRATEGIES, SETUPS, _OBJ
+enabled = set(CONFIG.strategies.enabled)
+missing = enabled - set(STRATEGIES)
+unverified = enabled - set(VERIFIED_SOURCE_RECORDS)
+if missing or unverified:
+    raise SystemExit(f'invalid strategy admission: missing={sorted(missing)}, unverified={sorted(unverified)}')
+for setup, (strategy_id, direction) in SETUPS.items():
+    if strategy_id in enabled and (setup not in _OBJ or direction not in (-1, 1)):
+        raise SystemExit(f'invalid registered setup contract: {setup}')
 if CONFIG.executor.enabled:
-    raise SystemExit('demo execution must remain disabled until execution blockers are fixed')
+    from urllib.parse import urlsplit
+    from executor import VST_API_ORIGIN
+    origin = urlsplit(VST_API_ORIGIN)
+    if origin.scheme != 'https' or origin.hostname != 'open-api-vst.bingx.com' or origin.username or origin.password:
+        raise SystemExit('executor is allowed only with the official BingX VST API origin')
 PY

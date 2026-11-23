@@ -1,27 +1,28 @@
-"""Source-gated strategy registry.
-
-The registry is deliberately empty. Remaining modules under this package are
-shared market-data and persisted-position helpers; removed playbooks are not
-available as runtime fallbacks.
-
-To admit a v2 strategy, add a reviewed ``SourceRecord`` with a primary URL and
-the exact rule fragment used by the implementation, then register the new
-implementation here. Configuration alone can never enable an unverified
-strategy.
-"""
+"""Source-gated strategy registry for the initial v2 playbooks."""
 from __future__ import annotations
 
 from typing import Dict, Optional, Tuple
 
 from core.source_manifest import SOURCE_MANIFEST_VERSION, VERIFIED_SOURCE_RECORDS, source_manifest_hash
 from strategies.base import PlanInput, Strategy, finalize_card_levels
+from strategies.trend_call import TrendCall
+from strategies.scalp_confluence import ScalpConfluence
 
 
-# Deliberately empty during the rebuild. Old strategy classes are not a
-# fallback and are never made eligible by a configuration value.
-STRATEGIES: Dict[str, Strategy] = {}
-SETUPS: Dict[str, Tuple[str, int]] = {}
-_OBJ: Dict[str, Strategy] = {}
+_TREND_CALL = TrendCall()
+_SCALP_CONFLUENCE = ScalpConfluence()
+STRATEGIES: Dict[str, Strategy] = {
+    'trend_call': _TREND_CALL,
+    'scalp_confluence': _SCALP_CONFLUENCE,
+}
+SETUPS: Dict[str, Tuple[str, int]] = {
+    **{name: ('trend_call', direction) for name, direction in _TREND_CALL.setups.items()},
+    **{name: ('scalp_confluence', direction) for name, direction in _SCALP_CONFLUENCE.setups.items()},
+}
+_OBJ: Dict[str, Strategy] = {
+    **{name: _TREND_CALL for name in _TREND_CALL.setups},
+    **{name: _SCALP_CONFLUENCE for name in _SCALP_CONFLUENCE.setups},
+}
 
 
 def strategy_of(group_key: str) -> Optional[Strategy]:
