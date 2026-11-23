@@ -1,0 +1,364 @@
+"""Async-facing SQLite WAL repository isolated from the live v1 database."""
+
+import asyncio
+import json
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+from v2.core.types import AnomalyEvent, SignalPlan, Zone
+
+
+DEFAULT_DB_PATH = Path("data/edgehunter_v2_clean.db")
+SIGNAL_STATES = frozenset(
+    {"WATCHING", "FORMING", "PENDING", "IN_TRADE", "OUTCOME", "MISSED", "EXPIRED", "INVALIDATED"}
+)
+_ALLOWED_TRANSITIONS = {
+    "WATCHING": {"FORMING", "EXPIRED", "INVALIDATED"},
+    "FORMING": {"PENDING", "EXPIRED", "INVALIDATED"},
+    "PENDING": {"IN_TRADE", "MISSED", "EXPIRED", "INVALIDATED"},
+    "IN_TRADE": {"OUTCOME"},
+    "OUTCOME": set(),
+    "MISSED": set(),
+    "EXPIRED": set(),
+    "INVALIDATED": set(),
+}
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS assets_meta (
+    symbol TEXT PRIMARY KEY,
+    tick_size REAL,
+    step_size REAL,
+    min_notional REAL,
+    adv_24h REAL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS zones (
+    zone_id TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    low_price REAL NOT NULL,
+    high_price REAL NOT NULL,
+    side TEXT NOT NULL,
+    score REAL NOT NULL,
+    sources_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL,
+    touches INTEGER NOT NULL,
+    extreme_ts INTEGER,
+    confirmed_at INTEGER,
+    is_active INTEGER NOT NULL CHECK (is_active IN (0, 1)),
+    CHECK (low_price <= high_price)
+);
+CREATE INDEX IF NOT EXISTS idx_zones_symbol_active ON zones(symbol, is_active);
+CREATE TABLE IF NOT EXISTS anomalies (
+    event_id TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    z_score REAL,
+    value_usd REAL,
+    near_zone_id TEXT REFERENCES zones(zone_id),
+    near_zone_label TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_anomalies_symbol_ts ON anomalies(symbol, ts_ms);
+CREATE TABLE IF NOT EXISTS signals (
+    signal_id TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('WATCHING','FORMING','PENDING','IN_TRADE','OUTCOME','MISSED','EXPIRED','INVALIDATED')),
+    formed_at_ms INTEGER NOT NULL,
+    triggered_at_ms INTEGER,
+    entered_at_ms INTEGER,
+    closed_at_ms INTEGER,
+    entry_price REAL,
+    sl_price REAL,
+    tp1_price REAL,
+    tp2_price REAL,
+    cost_pct REAL,
+    rr_net REAL,
+    zone_id TEXT REFERENCES zones(zone_id),
+    tg_topic_id INTEGER,
+    tg_root_msg_id INTEGER,
+    reject_reason TEXT,
+    snapshot_ref TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_signals_symbol_formed ON signals(symbol, formed_at_ms);
+CREATE TABLE IF NOT EXISTS trades_outcomes (
+    id INTEGER PRIMARY KEY,
+    signal_id TEXT NOT NULL REFERENCES signals(signal_id),
+    track_type TEXT NOT NULL CHECK (track_type IN ('TRACK_A_BE','TRACK_B_HOLD')),
+    exit_ts_ms INTEGER NOT NULL,
+    exit_price REAL NOT NULL,
+    exit_reason TEXT NOT NULL,
+    pnl_pct_net REAL,
+    pnl_r_net REAL,
+    mfe_r REAL,
+    mae_r REAL,
+    bingx_order_id TEXT,
+    UNIQUE(signal_id, track_type)
+);
+CREATE TABLE IF NOT EXISTS macro_events (
+    event_id TEXT PRIMARY KEY,
+    ts_ms INTEGER NOT NULL,
+    currency TEXT NOT NULL,
+    event_name TEXT NOT NULL,
+    impact TEXT,
+    forecast TEXT,
+    previous TEXT,
+    actual TEXT,
+    tg_msg_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_macro_events_ts ON macro_events(ts_ms);
+"""
+
+
+class SQLiteRepo:
+    """SQLite repository whose public methods await blocking sqlite work in threads."""
+
+    def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
+        self.db_path = Path(db_path)
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self.db_path, timeout=10)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA synchronous=NORMAL")
+        connection.execute("PRAGMA foreign_keys=ON")
+        return connection
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        connection = self._connect()
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    async def initialize(self) -> None:
+        """Create the six-table schema and enable WAL mode."""
+        await asyncio.to_thread(self._initialize_sync)
+
+    def _initialize_sync(self) -> None:
+        with self._connection() as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.executescript(_SCHEMA)
+
+    async def upsert_asset_meta(
+        self,
+        symbol: str,
+        *,
+        tick_size: Optional[float],
+        step_size: Optional[float],
+        min_notional: Optional[float],
+        adv_24h: Optional[float],
+        updated_at_ms: int,
+    ) -> None:
+        await asyncio.to_thread(
+            self._upsert_asset_meta_sync,
+            symbol,
+            tick_size,
+            step_size,
+            min_notional,
+            adv_24h,
+            updated_at_ms,
+        )
+
+    def _upsert_asset_meta_sync(self, symbol: str, tick: Optional[float], step: Optional[float], minimum: Optional[float], adv: Optional[float], updated: int) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO assets_meta VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(symbol) DO UPDATE SET tick_size=excluded.tick_size,
+                   step_size=excluded.step_size, min_notional=excluded.min_notional,
+                   adv_24h=excluded.adv_24h, updated_at_ms=excluded.updated_at_ms""",
+                (symbol, tick, step, minimum, adv, updated),
+            )
+
+    async def upsert_zone(self, zone: Zone) -> None:
+        await asyncio.to_thread(self._upsert_zone_sync, zone)
+
+    def _upsert_zone_sync(self, zone: Zone) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO zones VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(zone_id) DO UPDATE SET symbol=excluded.symbol,
+                   low_price=excluded.low_price, high_price=excluded.high_price,
+                   side=excluded.side, score=excluded.score, sources_json=excluded.sources_json,
+                   tags_json=excluded.tags_json, touches=excluded.touches,
+                   extreme_ts=excluded.extreme_ts, confirmed_at=excluded.confirmed_at,
+                   is_active=excluded.is_active""",
+                (
+                    zone.zone_id, zone.symbol, zone.low, zone.high, zone.side, zone.score,
+                    json.dumps(zone.sources), json.dumps(zone.tags), zone.touches,
+                    zone.extreme_ts, zone.confirmed_at, int(zone.is_active),
+                ),
+            )
+
+    async def get_zone(self, zone_id: str) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_one_sync, "zones", "zone_id", zone_id)
+
+    async def write_anomaly(self, event: AnomalyEvent) -> None:
+        await asyncio.to_thread(self._write_anomaly_sync, event)
+
+    def _write_anomaly_sync(self, event: AnomalyEvent) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO anomalies VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(event_id) DO UPDATE SET symbol=excluded.symbol, ts_ms=excluded.ts_ms,
+                   kind=excluded.kind, z_score=excluded.z_score, value_usd=excluded.value_usd,
+                   near_zone_id=excluded.near_zone_id, near_zone_label=excluded.near_zone_label""",
+                (
+                    event.event_id, event.symbol, event.ts_ms, event.kind, event.z_score,
+                    event.value_usd, event.near_zone_id, event.near_zone_label,
+                ),
+            )
+
+    async def create_signal(
+        self,
+        plan: SignalPlan,
+        *,
+        entered_at_ms: Optional[int] = None,
+        closed_at_ms: Optional[int] = None,
+        tg_topic_id: Optional[int] = None,
+        tg_root_msg_id: Optional[int] = None,
+        snapshot_ref: Optional[str] = None,
+    ) -> None:
+        if plan.state not in SIGNAL_STATES:
+            raise ValueError(f"Неизвестное состояние сигнала: {plan.state}")
+        await asyncio.to_thread(
+            self._create_signal_sync,
+            plan,
+            entered_at_ms,
+            closed_at_ms,
+            tg_topic_id,
+            tg_root_msg_id,
+            snapshot_ref,
+        )
+
+    def _create_signal_sync(self, plan: SignalPlan, entered: Optional[int], closed: Optional[int], topic: Optional[int], root: Optional[int], snapshot: Optional[str]) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO signals (
+                    signal_id, symbol, strategy_id, direction, state, formed_at_ms,
+                    triggered_at_ms, entered_at_ms, closed_at_ms, entry_price, sl_price,
+                    tp1_price, tp2_price, cost_pct, rr_net, zone_id, tg_topic_id,
+                    tg_root_msg_id, reject_reason, snapshot_ref
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    plan.signal_id, plan.symbol, plan.strategy_id, plan.direction, plan.state,
+                    plan.formed_at_ms, plan.triggered_at_ms, entered, closed, plan.entry,
+                    plan.sl, plan.tp1, plan.tp2, plan.cost_pct, plan.rr_net, plan.zone_id,
+                    topic, root, plan.reject_reason, snapshot,
+                ),
+            )
+
+    async def update_signal_state(
+        self,
+        signal_id: str,
+        new_state: str,
+        *,
+        triggered_at_ms: Optional[int] = None,
+        entered_at_ms: Optional[int] = None,
+        closed_at_ms: Optional[int] = None,
+    ) -> None:
+        if new_state not in SIGNAL_STATES:
+            raise ValueError(f"Неизвестное состояние сигнала: {new_state}")
+        await asyncio.to_thread(
+            self._update_signal_state_sync,
+            signal_id,
+            new_state,
+            triggered_at_ms,
+            entered_at_ms,
+            closed_at_ms,
+        )
+
+    def _update_signal_state_sync(self, signal_id: str, new_state: str, triggered: Optional[int], entered: Optional[int], closed: Optional[int]) -> None:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT state FROM signals WHERE signal_id=?", (signal_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Сигнал не найден: {signal_id}")
+            old_state = row["state"]
+            if new_state != old_state and new_state not in _ALLOWED_TRANSITIONS[old_state]:
+                raise ValueError(f"Недопустимый переход состояния: {old_state} → {new_state}")
+            connection.execute(
+                """UPDATE signals SET state=?,
+                   triggered_at_ms=COALESCE(?, triggered_at_ms),
+                   entered_at_ms=COALESCE(?, entered_at_ms),
+                   closed_at_ms=COALESCE(?, closed_at_ms)
+                   WHERE signal_id=?""",
+                (new_state, triggered, entered, closed, signal_id),
+            )
+
+    async def get_signal(self, signal_id: str) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_one_sync, "signals", "signal_id", signal_id)
+
+    def _get_one_sync(self, table: str, key: str, value: str) -> Optional[dict[str, Any]]:
+        # Table and key are selected only by the repository's fixed public methods.
+        with self._connection() as connection:
+            row = connection.execute(f"SELECT * FROM {table} WHERE {key}=?", (value,)).fetchone()
+            return dict(row) if row is not None else None
+
+    async def record_outcome(
+        self,
+        *,
+        signal_id: str,
+        track_type: str,
+        exit_ts_ms: int,
+        exit_price: float,
+        exit_reason: str,
+        pnl_pct_net: Optional[float] = None,
+        pnl_r_net: Optional[float] = None,
+        mfe_r: Optional[float] = None,
+        mae_r: Optional[float] = None,
+        bingx_order_id: Optional[str] = None,
+    ) -> int:
+        if track_type not in {"TRACK_A_BE", "TRACK_B_HOLD"}:
+            raise ValueError("track_type должен быть TRACK_A_BE или TRACK_B_HOLD")
+        return await asyncio.to_thread(
+            self._record_outcome_sync,
+            signal_id, track_type, exit_ts_ms, exit_price, exit_reason,
+            pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id,
+        )
+
+    def _record_outcome_sync(self, signal_id: str, track_type: str, exit_ts_ms: int, exit_price: float, exit_reason: str, pnl_pct_net: Optional[float], pnl_r_net: Optional[float], mfe_r: Optional[float], mae_r: Optional[float], bingx_order_id: Optional[str]) -> int:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """INSERT INTO trades_outcomes (
+                    signal_id, track_type, exit_ts_ms, exit_price, exit_reason,
+                    pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (signal_id, track_type, exit_ts_ms, exit_price, exit_reason,
+                 pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id),
+            )
+            return int(cursor.lastrowid)
+
+    async def write_macro_event(
+        self,
+        *,
+        event_id: str,
+        ts_ms: int,
+        currency: str,
+        event_name: str,
+        impact: Optional[str] = None,
+        forecast: Optional[str] = None,
+        previous: Optional[str] = None,
+        actual: Optional[str] = None,
+        tg_msg_id: Optional[int] = None,
+    ) -> None:
+        await asyncio.to_thread(
+            self._write_macro_event_sync,
+            event_id, ts_ms, currency, event_name, impact, forecast, previous, actual, tg_msg_id,
+        )
+
+    def _write_macro_event_sync(self, event_id: str, ts_ms: int, currency: str, event_name: str, impact: Optional[str], forecast: Optional[str], previous: Optional[str], actual: Optional[str], tg_msg_id: Optional[int]) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO macro_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(event_id) DO UPDATE SET ts_ms=excluded.ts_ms,
+                   currency=excluded.currency, event_name=excluded.event_name,
+                   impact=excluded.impact, forecast=excluded.forecast,
+                   previous=excluded.previous, actual=excluded.actual, tg_msg_id=excluded.tg_msg_id""",
+                (event_id, ts_ms, currency, event_name, impact, forecast, previous, actual, tg_msg_id),
+            )
