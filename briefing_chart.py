@@ -173,6 +173,10 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
                 'cost_r': cost / risk if risk > 0 else None, 'required_edge_pp': required_edge_pp,
                 'empirical_winrate': None, 'p_base': None, 'p_breakeven': gate['p_breakeven'],
                 'ev_net': None, 'trade_gate': False}
+    def wide_zone(z):
+        unit = float(atr_1h or 0.0)
+        return unit > 0 and float(z['hi']) - float(z['lo']) >= 1.5 * unit
+
     def stop_for_corridor(side, z, edge, fallback):
         width = float(z['hi']) - float(z['lo'])
         unit = float(atr_1h or 0.0)
@@ -197,6 +201,12 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
         if not dn:
             return None
         z = dn[0]
+        if wide_zone(z):
+            edge = z['hi']
+            return scenario(1, edge, edge + z.get('tol', 0.0),
+                            stop_for_corridor(1, z, edge, z['lo'] - z.get('pad', 0.0)),
+                            f"ретест верхней границы поддержки {_fmt(edge)} и бычья свеча 1h",
+                            'отбой от широкой поддержки', zone=z)
         return scenario(1, z['lo'], z['hi'] + z.get('tol', 0.0), z['lo'] - z.get('pad', 0.0),
                         f"{touch(1, z)} и бычья свеча 1h с закрытием выше "
                         f"{_fmt(z['hi'] + z.get('tol', 0.0))}", 'отскок от поддержки', zone=z)
@@ -206,6 +216,12 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
         if not up:
             return None
         z = up[0]
+        if wide_zone(z):
+            edge = z['lo']
+            return scenario(-1, edge - z.get('tol', 0.0), edge,
+                            stop_for_corridor(-1, z, edge, z['hi'] + z.get('pad', 0.0)),
+                            f"ретест нижней границы сопротивления {_fmt(edge)} и медвежья свеча 1h",
+                            'отбой от широкого сопротивления', zone=z)
         return scenario(-1, z['lo'] - z.get('tol', 0.0), z['hi'], z['hi'] + z.get('pad', 0.0),
                         f"{touch(-1, z)} и медвежья свеча 1h с закрытием ниже "
                         f"{_fmt(z['lo'] - z.get('tol', 0.0))}", 'отказ от сопротивления', zone=z)
