@@ -776,19 +776,35 @@ class Briefing:
         return '\n'.join(lines)
 
     @staticmethod
-    def light_src(symbol: str, price: float, h1: List, h4: List, d1: List, w1: List, fetched_at: Optional[float] = None):
-        """A coin outside the universe, from REST candles only (rows [ts, o, h, l, c, ...]): the same shape key_zones /
-        htf_bias read. No flows, liquidations or level map - the zones are the swing clusters of sr.zones alone."""
+    def light_src(symbol: str, price: float, h1: List, h4: List, d1: List, w1: List,
+                  fetched_at: Optional[float] = None, candles_15m: Optional[List] = None):
+        """Build the same candle-derived structural map for an external Binance Futures contract."""
         import types
-        md = types.SimpleNamespace(symbol=symbol, h1=h1, h4=h4, d1=d1, w1=w1, last_price=price, minute_klines=[])
-        now = time.time() * 1000
-        tf: Dict[str, float] = {}
-        for k, rows, period in (('1h', h1, 3_600_000), ('4h', h4, 14_400_000), ('1d', d1, 86_400_000)):
-            closed = [r for r in rows[-200:] if r[0] + period <= now]
-            if len(closed) >= 15:
-                from levels import atr_of
-                tf[k] = atr_of(closed)                       # Wilder's ATR14, the bot's one ATR
-        return md, {'price': price, 'levels': [], 'tf': tf, 'md': md, 'fetched_at': fetched_at}
+        from levels import atr_of
+        from zones import build_raw
+
+        now_ms = time.time() * 1000
+        periods = {'15m': 900_000, '1h': HOUR_MS, '4h': 4 * HOUR_MS, '1d': 24 * HOUR_MS}
+        source_rows = {'15m': candles_15m or [], '1h': h1, '4h': h4, '1d': d1}
+        closed = {tf: [list(c) for c in rows if c[0] + periods[tf] <= now_ms]
+                  for tf, rows in source_rows.items()}
+        minimum = {'15m': 120, '1h': 120, '4h': 120, '1d': 60}
+        missing = [f'{tf} {len(closed[tf])}/{required}' for tf, required in minimum.items()
+                   if len(closed[tf]) < required]
+        if missing:
+            raise ValueError('Недостаточно закрытой истории Binance Futures: ' + ', '.join(missing))
+        tf = {}
+        for name in ('1h', '4h', '1d'):
+            tf[name] = atr_of(closed[name])
+        atr15 = atr_of(closed['15m'])
+        levels = build_raw(closed['15m'], closed['1h'], [], [], atr15, now_ms,
+                           candles_4d=closed['1h'][-96:], candles_1d=closed['1d'],
+                           candles_4h=closed['4h'], candles_1w=w1, symbol=symbol)
+        md = types.SimpleNamespace(symbol=symbol, h1=closed['1h'], h4=closed['4h'], d1=closed['1d'],
+                                   w1=w1, last_price=price, minute_klines=[], quote_volume_24h=None)
+        src = {'price': price, 'levels': levels, 'tf': tf, 'md': md, 'fetched_at': fetched_at,
+               'external_rest': True}
+        return md, src
 
     def analyze(self, symbol: str, md=None, src: Optional[Dict] = None, cards: Optional[List[Dict]] = None) -> Dict:
         """The web analysis of one coin (pinned or typed in): zones, higher-timeframe bias, the long / short scenarios
@@ -800,7 +816,10 @@ class Briefing:
         if not price or md is None:
             return {'symbol': symbol, 'error': 'нет данных'}
         if not zones:
-            return {'symbol': symbol, 'error': 'история ещё загружается или зон рядом нет'}
+            message = ('Внешний тикер: недостаточно структурных зон в закрытой истории Binance REST'
+                       if src is not None and symbol not in self.sc.market_data
+                       else 'история ещё загружается или зон рядом нет')
+            return {'symbol': symbol, 'error': message}
         limited = src is not None and symbol not in self.sc.market_data
         bias, st = self._bias_of(symbol, md)
         tf = (src or {}).get('tf') or self.sc._tf_atrs(symbol, md)
@@ -817,14 +836,12 @@ class Briefing:
         h1c = [c for c in md.h1 if c[0] + HOUR_MS <= now_ms]
         notices = []
         if limited:
-            # A ticker outside the live scanner universe receives candle-only analysis.
-            # no flow, pierce statistics of a liquidity group, no bot cards possible
-            notices.append('Ограниченный анализ: только свечи Binance (нет карты уровней, потоков и своей статистики '
-                           'проколов); монета вне контура сигналов бота')
+            notices.append('Внешний тикер: карта уровней и сценарии построены по закрытым свечам Binance REST; '
+                           'потоки, позиционирование и статистика сигналов бота недоступны')
         if bias is None and len([c for c in md.d1 if c[0] + 86_400_000 <= now_ms]) < 60:
             notices.append('Старший фон: недостаточно истории (нужно 60 закрытых дней)')
         out = {'symbol': symbol, 'base': _short(symbol), 'price': price, 'light': limited,
-               'scope': 'limited' if limited else 'full', 'notices': notices,
+               'scope': 'external' if limited else 'full', 'notices': notices,
                'data_as_of': {'last_closed_1h': int(h1c[-1][0] + HOUR_MS) if h1c else None,
                               'source': 'binance_rest' if limited else 'memory', 'generated_at': int(now_ms),
                               # eng-168q (audit #5): when the data set was actually fetched (REST rows come from a 5-min

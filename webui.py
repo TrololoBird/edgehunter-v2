@@ -317,6 +317,17 @@ def build_state(scanner) -> Dict:
                         'why': context_parts(sig), 'sig': _sig_view(sig)})
     vetoed = [{'symbol': sym, 'name': _name(sym), 'setup': gk, 'reason': reason, 'sig': _sig_view(sig)}
               for sym, gk, reason, sig in book.vetoed]
+    for item in getattr(scanner, 'strategy_vetoed', ()):
+        vetoed.append({'symbol': item['symbol'], 'name': _name(item['symbol']), 'setup': item['setup'],
+                       'reason': item['reason'], 'sig': _sig_view({'long_score': int(item['direction'] > 0),
+                                                                   'short_score': int(item['direction'] < 0)})})
+    for item in getattr(scanner, 'strategy_forming', ()):
+        forming.append({'symbol': item['symbol'], 'name': _name(item['symbol']), 'direction': item['direction'],
+                        'phases': [{'name': item['setup'], 'score': item.get('score', 0), 'max': item.get('max', 0)}],
+                        'why': item.get('reasons') or [item['reason']],
+                        'sig': _sig_view({'long_score': int(item['direction'] > 0),
+                                          'short_score': int(item['direction'] < 0)})})
+    strategy_funnel = getattr(scanner, 'strategy_funnel', {})
     anomalies = [{'symbol': a.symbol, 'name': _name(a.symbol), 'label': a.group_key, 'first_seen': a.first_seen,
                   'last_seen': a.last_seen, 'hits': a.hits, 'sig': _sig_view(a.sig), 'why': context_parts(a.sig),
                   'peak': {k: _num(v) for k, v in a.peak.items()},
@@ -343,6 +354,7 @@ def build_state(scanner) -> Dict:
         'timing': {'scan': scanner.last_scan_sec, 'heavy': scanner.last_heavy_sec, 'tier0': scanner.last_tier0_sec},
         'symbols': len(scanner.market_data), 'hot': len(scanner._hot),
         'cards': cards, 'forming': forming, 'vetoed': vetoed, 'anomalies': anomalies,
+        'strategy_funnel': strategy_funnel,
         'archive_negative': list(CONFIG.strategies.archive_negative),
         'registry': _registry(),
         'session': {'results': dict(results), 'r': [_num(r) for r in r_list]},
@@ -728,7 +740,7 @@ class WebUI:
             return {'symbol': symbol, 'error': 'briefing off'}
         health = getattr(self.scanner, 'health', None) or {}
         candle = health.get('candle_history') or {}
-        if not candle.get('ok'):
+        if symbol in self.scanner.market_data and not candle.get('ok'):
             return {'symbol': symbol, 'error': 'история свечей ещё загружается'}
         cache = self.__dict__.setdefault('_analysis_cache', {})
         hit = cache.get(symbol)
@@ -775,8 +787,11 @@ class WebUI:
             self._light_calls = recent
             c = await self.scanner.fetcher.light_candles(symbol)
             if c is None:
-                return {'symbol': symbol, 'error': 'монета не найдена среди USDT-перпетуалов Binance или мало истории'}
-            md, src = b.light_src(symbol, c['price'], c['h1'], c['h4'], c['d1'], c['w1'], c.get('fetched_at'))
+                return {'symbol': symbol, 'error': f'Контракт {symbol} не найден на Binance Futures'}
+            if c.get('error'):
+                return {'symbol': symbol, 'error': c['error'], 'history_counts': c.get('counts', {})}
+            md, src = b.light_src(symbol, c['price'], c['h1'], c['h4'], c['d1'], c['w1'],
+                                  c.get('fetched_at'), candles_15m=c.get('m15'))
             md, src = copy.deepcopy(md), copy.deepcopy(src)
             async with sem:
                 res = await asyncio.to_thread(b.analyze, symbol, md, src, cards)
@@ -787,28 +802,58 @@ class WebUI:
         return res
 
     async def _analysis(self, request):
+        import difflib
         import re
+
         raw = request.query.get('symbol', '').strip().upper().replace(' ', '')
-        base = raw.split('/')[0].removesuffix('USDT') if '/' not in raw else raw.split('/')[0]
-        symbol = raw if '/' in raw else f"{base}/USDT:USDT"
-        if not re.fullmatch(r'[A-Z0-9]{1,20}/USDT:USDT', symbol):
-            return self._json({'error': 'неверный тикер'})
-        mk = getattr(self.scanner.fetcher.futures_exchange, 'markets', None) or {}
-        # eng-168q (audit #5): every listed contract the input can mean (BASE and the 1000 / 10000 / 1000000 BASE
-        # contracts Binance lists for small-price coins); the exact one is analysed when it exists, the others are
-        # returned as alternatives for an explicit choice - never a silent substitution
-        alts = [f"{pre}{base}/USDT:USDT" for pre in ('1000', '10000', '1000000')]
-        listed = [x for x in [symbol] + alts if x in self.scanner.market_data or x in mk]
-        if symbol not in listed and listed:
-            if len(listed) > 1:
-                return self._json({'symbol': symbol, 'error': 'неоднозначный тикер: выберите контракт',
-                                   'alternatives': listed})
-            symbol = listed[0]
-        res = dict(await self._analysis_of(symbol))
-        others = [x for x in listed if x != symbol]
-        if others:
-            res['alternatives'] = others
-        return self._json(res)
+        base = raw.split('/')[0] if '/' in raw else raw.removesuffix('USDT')
+        if not re.fullmatch(r'[A-Z0-9]{1,20}', base):
+            return self._json({'symbol': raw[:40], 'error': 'неверный тикер'})
+        markets = getattr(self.scanner.fetcher.futures_exchange, 'markets', None) or {}
+
+        def market_base(symbol, market):
+            return str(market.get('base') or symbol.split('/')[0]).upper()
+
+        def family(name):
+            for prefix in ('1000000', '10000', '1000'):
+                if name.startswith(prefix) and len(name) > len(prefix):
+                    return name[len(prefix):]
+            return name
+
+        candidates = []
+        for symbol, market in markets.items():
+            if not symbol.endswith('/USDT:USDT'):
+                continue
+            listed_base = market_base(symbol, market)
+            if listed_base == base or family(listed_base) == family(base):
+                candidates.append(symbol)
+        requested_symbol = raw if raw in markets else None
+        if requested_symbol and requested_symbol.endswith('/USDT:USDT'):
+            selected = requested_symbol
+        elif candidates:
+            # Prefer the literal requested contract; otherwise prefer the most liquid listed multiplier.
+            def rank(symbol):
+                listed_base = market_base(symbol, markets[symbol])
+                try:
+                    volume = float(markets[symbol].get('quoteVolume') or 0)
+                except (TypeError, ValueError):
+                    volume = 0.0
+                return (listed_base == base, volume, listed_base)
+            selected = max(candidates, key=rank)
+        else:
+            bases = sorted({family(market_base(symbol, market)) for symbol, market in markets.items()
+                            if symbol.endswith('/USDT:USDT')})
+            suggestions = difflib.get_close_matches(family(base), bases, n=5, cutoff=.45)
+            contracts = [symbol for symbol, market in markets.items()
+                         if symbol.endswith('/USDT:USDT') and family(market_base(symbol, market)) in suggestions]
+            return self._json({'symbol': raw, 'error': f'Контракт {raw} не найден на Binance Futures',
+                               'suggestions': contracts[:5]})
+        result = dict(await self._analysis_of(selected))
+        alternatives = [symbol for symbol in candidates if symbol != selected]
+        result['requested_symbol'] = raw
+        if alternatives:
+            result['alternatives'] = alternatives
+        return self._json(result)
 
     async def _pinned(self, request):
         """The pinned coins' analysis, always (CONFIG.exchange.pinned_bases that are in the universe)."""

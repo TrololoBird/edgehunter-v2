@@ -2222,8 +2222,8 @@ class SignalBook:
         cap = CONFIG.strategies.crowd_max if limit is None else limit
         if cap <= 0:
             return False                 # eng-148, the owner: no position-count limit on the demo account
-        cfg = CONFIG.strategies
-        since = now - cfg.crowd_window_h * 3600 if cfg.crowd_window_h > 0 else float('-inf')
+        window_h = getattr(CONFIG.strategies, 'crowd_window_h', 0)
+        since = now - window_h * 3600 if window_h > 0 else float('-inf')
         n = sum(1 for o in self.signals.values() if o.entered_at and not o.finished and o.direction == direction
                 and o.entered_at >= since)
         return n >= cap

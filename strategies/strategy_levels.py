@@ -6,7 +6,8 @@ from typing import Iterable, Optional
 
 
 def closed_bars(rows: Iterable, duration_ms: int, now_ms: int):
-    return [list(r) for r in rows or () if len(r) >= 5 and int(r[0]) + duration_ms <= now_ms]
+    source = () if rows is None else rows
+    return [list(r) for r in source if len(r) >= 5 and int(r[0]) + duration_ms <= now_ms]
 
 
 def ls_share(value) -> Optional[float]:

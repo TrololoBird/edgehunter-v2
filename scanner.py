@@ -794,44 +794,84 @@ class Scanner:
         if not hasattr(self, '_v2_strategy_last'):
             self._v2_strategy_last = {}
         made = []
-        for symbol, md in list(self.market_data.items()):
+        names = ('trend_call', 'scalp_confluence')
+        seen = {name: {} for name in names}
+        def mark(name, stage, symbol):
+            seen[name].setdefault(stage, set()).add(symbol)
+        forming, rejected = [], []
+        symbols = list(self.market_data.items())
+        for name in names:
+            seen[name]['universe'] = {symbol for symbol, _ in symbols}
+        for symbol, md in symbols:
             levels = list(self._level_raw.get(symbol) or self._quick_raw.get(symbol) or [])
             if not levels:
+                for name in names: mark(name, 'no_level_map', symbol)
                 continue
+            for name in names: mark(name, 'level_map', symbol)
             h1 = closed_bars(md.h1, 3_600_000, now_ms)
             h4 = closed_bars(md.h4, 14_400_000, now_ms)
-            q15 = closed_bars(md.closed_klines.get('futures', ()), 900_000, now_ms)
+            q15 = closed_bars(md.m15_long, 900_000, now_ms)
             if len(h1) < 22 or len(h4) < 51 or len(q15) < 2:
+                for name in names: mark(name, 'insufficient_closed_bars', symbol)
                 continue
+            for name in names: mark(name, 'closed_bars', symbol)
             tick = price_tick_size(self.fetcher.futures_exchange, symbol)
             ratios = self.positioning.ratios.get(symbol, {})
             crowd = ls_share(ratios.get('binance_global'))
+            for name in names: mark(name, 'ls_global' if crowd is not None else 'missing_ls_global', symbol)
             # The raw level map is already confirmed as-of its closed-candle cut.
             pocs = [float(v.price) for v in levels if 'poc' in str(v.kind).lower() or 'poc' in str(v.label).lower()]
             atr = self._tf_atrs(symbol, md).get('1h')
-            if not pocs or not atr or atr <= 0:
+            if not atr or atr <= 0:
+                for name in names: mark(name, 'missing_atr_1h', symbol)
                 continue
-            poc = min(pocs, key=lambda p: abs(p - h1[-1][4]))
+            for name in names: mark(name, 'atr_1h', symbol)
+            poc = min(pocs, key=lambda p: abs(p - h1[-1][4])) if pocs else None
+            mark('trend_call', 'poc' if poc is not None else 'missing_poc', symbol)
 
             # TrendCall: closed H4 price/EMA50 and a two-swing directional structure, POC location,
             # opposite retail positioning, then a fresh closed H1 close through the nearest map barrier.
             h4c = [float(c[4]) for c in h4]
             ema50 = self._ema(h4c, 50)
-            if ema50 is not None and crowd is not None:
+            if ema50 is not None:
+                mark('trend_call', 'ema50_ready', symbol)
                 for direction in (1, -1):
                     structure = (h4[-1][3] > h4[-2][3] and h4[-2][3] > h4[-3][3]) if direction > 0 else \
                                 (h4[-1][2] < h4[-2][2] and h4[-2][2] < h4[-3][2])
                     trend_ok = h4[-1][4] > ema50 if direction > 0 else h4[-1][4] < ema50
-                    poc_ok = h1[-1][4] > poc if direction > 0 else h1[-1][4] < poc
-                    crowd_ok = crowd <= .38 if direction > 0 else crowd >= .62
-                    if not (structure and trend_ok and poc_ok and crowd_ok):
-                        continue
+                    poc_ok = poc is not None and (h1[-1][4] > poc if direction > 0 else h1[-1][4] < poc)
+                    crowd_ok = crowd is not None and (crowd <= .38 if direction > 0 else crowd >= .62)
+                    if structure and trend_ok:
+                        mark('trend_call', 'h4_trend_structure', symbol)
+                    if structure and trend_ok and poc_ok:
+                        mark('trend_call', 'context_without_ls', symbol)
+                    context_ok = structure and trend_ok and poc_ok and crowd_ok
+                    if context_ok: mark('trend_call', 'context', symbol)
                     prev, last = h1[-2], h1[-1]
                     barriers = [v for v in levels if (getattr(v, 'side', 0) == 1 if direction > 0
                                                        else getattr(v, 'side', 0) == -1)]
                     crossed = [v for v in barriers if direction * (float(v.price) - prev[4]) > 0
                                and direction * (last[4] - float(v.price)) > 0]
+                    if crossed: mark('trend_call', 'h1_breakout', symbol)
+                    if not context_ok:
+                        if crossed:
+                            failed = []
+                            if not structure: failed.append('нет H4 структуры')
+                            if not trend_ok: failed.append('нет совпадения H4 EMA50')
+                            if not poc_ok: failed.append('цена не по нужную сторону POC')
+                            if crowd is None: failed.append('нет ls_global')
+                            elif not crowd_ok: failed.append('ls_global не против толпы')
+                            rejected.append({'symbol': symbol, 'setup': 'TREND CALL LONG' if direction > 0 else 'TREND CALL SHORT',
+                                             'direction': direction, 'reason': '; '.join(failed)})
+                            mark('trend_call', 'rejected', symbol)
+                        continue
                     if not crossed:
+                        if barriers:
+                            barrier = min(barriers, key=lambda v: abs(float(v.price) - float(h1[-1][4])))
+                            forming.append({'symbol': symbol, 'setup': 'TREND CALL LONG' if direction > 0 else 'TREND CALL SHORT',
+                                'direction': direction, 'reason': f'контекст готов; ждём закрытие 1h за {float(barrier.price):g} ({barrier.label})',
+                                'score': 3, 'max': 4, 'reasons': ['✓ H4 EMA50 + структура', '✓ POC', '✓ ls_global против толпы']})
+                            mark('trend_call', 'forming', symbol)
                         continue
                     level = min(crossed, key=lambda v: abs(float(v.price) - prev[4]))
                     lo, hi = level_bounds(level)
@@ -840,6 +880,9 @@ class Scanner:
                                          if direction * (float(v.price) - last[4]) > 0},
                                         reverse=direction < 0)
                     if not candidates:
+                        rejected.append({'symbol': symbol, 'setup': 'TREND CALL LONG' if direction > 0 else 'TREND CALL SHORT',
+                                         'direction': direction, 'reason': 'пробой закрыт, но нет реальной цели'})
+                        mark('trend_call', 'rejected', symbol)
                         continue
                     targets = candidates[:3]
                     while len(targets) < 3:
@@ -858,28 +901,36 @@ class Scanner:
                         'alert_type': 'LONG' if direction > 0 else 'SHORT', 'event_ts': ts, 'anchor_ts': ts,
                         'anchor_close': entry, 'is_structured': False, 'data_quality_ok': md.tier0.get('data_quality_ok'),
                         'strategy_levels': {'entry': entry, 'stop': stop, 'targets': targets, 'level': float(level.price),
+                            'zone_lo': lo, 'zone_hi': hi,
                             'ts': ts, 'source': f"H1 close through {level.label}",
                             'target_sources': [str(v.label) for v in sorted(levels, key=lambda x: direction * float(x.price))
                                                if direction * (float(v.price) - entry) > 0][:3]},
                         'reason': ['closed H4 EMA50/structure', 'POC side', 'LS global contra-crowd'],
                         'long_score': int(direction > 0), 'short_score': int(direction < 0)}))
+                    mark('trend_call', 'generated', symbol)
 
             # ScalpConfluence uses closed H1 context; counter-trend candidates need a stronger
             # deterministic exhaustion signal instead of being excluded by the trend checklist.
             closes = [float(c[4]) for c in h1]
             ema20 = self._ema(closes, 20)
-            if ema20 is None or crowd is None:
+            if ema20 is None:
+                mark('scalp_confluence', 'missing_h1_ema', symbol)
                 continue
-            trend_dir = 1 if closes[-1] > ema20 and ema20 > self._ema(closes[-24:-4], 20) else \
-                        -1 if closes[-1] < ema20 and ema20 < self._ema(closes[-24:-4], 20) else 0
-            if not trend_dir:
+            prior_ema20 = self._ema(closes[-24:-4], 20)
+            if prior_ema20 is None:
+                mark('scalp_confluence', 'missing_h1_trend_window', symbol)
                 continue
+            trend_dir = 1 if closes[-1] > ema20 and ema20 > prior_ema20 else \
+                        -1 if closes[-1] < ema20 and ema20 < prior_ema20 else 0
+            if trend_dir: mark('scalp_confluence', 'h1_trend', symbol)
             last15 = q15[-1]
             key_levels = [v for v in levels if ('poc' in str(v.kind).lower() or 'poc' in str(v.label).lower()
                          or any(tag in str(v.label).upper() for tag in ('PDH', 'PDL', 'PWH', 'PWL', 'ASIA', 'LONDON', 'NEW YORK'))
                          or 'swing_1h' in str(v.kind).lower())]
-            for direction in (trend_dir, -trend_dir):
-                positioning_ok = crowd <= .38 if direction > 0 else crowd >= .62
+            if key_levels: mark('scalp_confluence', 'key_levels', symbol)
+            for direction in ((trend_dir, -trend_dir) if trend_dir else (1, -1)):
+                setup = 'SCALP LONG' if direction > 0 else 'SCALP SHORT'
+                positioning_ok = crowd is not None and (crowd <= .38 if direction > 0 else crowd >= .62)
                 extreme = h1_extreme_details(h1, direction)
                 extreme_ok = extreme['extreme']
                 aligned = direction == trend_dir
@@ -889,10 +940,27 @@ class Scanner:
                              float(last15[4]) <= float(v.price))]
                 if not held:
                     continue
+                mark('scalp_confluence', 'key_level_hold_15m', symbol)
                 level = min(held, key=lambda v: abs(float(v.price) - float(last15[4])))
                 confirmations = 1 + int(extreme_ok) + int(positioning_ok) + int(aligned or strong_reversal)
                 required = 3 if aligned else 4
-                if confirmations < required or (not aligned and not strong_reversal):
+                if confirmations >= 2: mark('scalp_confluence', 'confirmations_2plus', symbol)
+                qualifies = confirmations >= required and (aligned or strong_reversal)
+                if qualifies: mark('scalp_confluence', 'trigger_gate', symbol)
+                if not qualifies:
+                    if crowd is None:
+                        rejected.append({'symbol': symbol, 'setup': setup, 'direction': direction,
+                                         'reason': '15m удержание уровня, но отсутствует ls_global'})
+                        mark('scalp_confluence', 'rejected_missing_ls', symbol)
+                    elif confirmations >= 2:
+                        missing = []
+                        if not extreme_ok: missing.append('нет экстремума H1')
+                        if not aligned and not strong_reversal: missing.append('контртренд без сильного экстремума')
+                        if not positioning_ok: missing.append('ls_global не против толпы')
+                        forming.append({'symbol': symbol, 'setup': setup, 'direction': direction,
+                            'reason': 'уровень удержан на 15m; ' + '; '.join(missing or ['ждём подтверждение']),
+                            'score': confirmations, 'max': required, 'reasons': [f'✓ key level held: {level.label}']})
+                        mark('scalp_confluence', 'forming', symbol)
                     continue
                 lo, hi = level_bounds(level)
                 entry = float(last15[4])
@@ -901,6 +969,9 @@ class Scanner:
                 targets = sorted({float(v.price) for v in levels if direction * (float(v.price) - entry) > 0},
                                  reverse=direction < 0)[:2]
                 if not targets:
+                    rejected.append({'symbol': symbol, 'setup': setup, 'direction': direction,
+                                     'reason': '15m триггер сработал, но нет реальной цели'})
+                    mark('scalp_confluence', 'rejected_geometry', symbol)
                     continue
                 while len(targets) < 2:
                     targets.append(targets[-1])
@@ -909,6 +980,11 @@ class Scanner:
                     entry, stop = snap_price(entry, tick), snap_price(stop, tick)
                     targets = [snap_price(v, tick) for v in targets]
                 setup = 'SCALP LONG' if direction > 0 else 'SCALP SHORT'
+                if direction * (entry - stop) <= 0 or any(direction * (target - entry) <= 0 for target in targets):
+                    rejected.append({'symbol': symbol, 'setup': setup, 'direction': direction,
+                                     'reason': 'stop/target расположен не на допустимой стороне входа'})
+                    mark('scalp_confluence', 'rejected_geometry', symbol)
+                    continue
                 ts = int(last15[0]) + 900_000
                 key = (symbol, setup)
                 if self._v2_strategy_last.get(key) == ts:
@@ -925,10 +1001,16 @@ class Scanner:
                     'alert_type': 'LONG' if direction > 0 else 'SHORT', 'event_ts': ts, 'anchor_ts': ts,
                     'anchor_close': entry, 'is_structured': False, 'data_quality_ok': md.tier0.get('data_quality_ok'),
                     'strategy_levels': {'entry': entry, 'stop': stop, 'targets': targets, 'level': float(level.price),
+                            'zone_lo': lo, 'zone_hi': hi,
                         'ts': ts, 'source': f"15m close holds {level.label}",
                         'target_sources': [str(v.label) for v in levels if direction * (float(v.price) - entry) > 0][:2],
                         'reasons': reasons}, 'reason': reasons,
                     'long_score': int(direction > 0), 'short_score': int(direction < 0)}))
+                mark('scalp_confluence', 'generated', symbol)
+        self.strategy_funnel = {name: {stage: len(symbols_) for stage, symbols_ in values.items()}
+                                for name, values in seen.items()}
+        self.strategy_forming = forming[:200]
+        self.strategy_vetoed = rejected[:200]
         return made
 
     async def _perform_scan(self):
@@ -999,6 +1081,13 @@ class Scanner:
             persistent if warmed_up else [], _FrameLookup(self._frame_parts, self.market_data), self._price_of,
             self._minute_candles, now, confirm_of=self.fetcher.confirmations,
         )
+        funnel = getattr(self, 'strategy_funnel', {})
+        for name, setups in (('trend_call', ('TREND CALL LONG', 'TREND CALL SHORT')),
+                             ('scalp_confluence', ('SCALP LONG', 'SCALP SHORT'))):
+            gated = {symbol for symbol, setup, _, _ in self.book.vetoed if setup in setups}
+            if gated:
+                funnel.setdefault(name, {})['signalbook_vetoed'] = len(gated)
+        self.strategy_funnel = funnel
         written = None
         if self.journal:
             if warmed_up:
@@ -1032,6 +1121,7 @@ class Scanner:
             'journal_written_since_start': getattr(self, 'signal_diagnostics', {}).get(
                 'journal_written_since_start', 0) + (written or 0),
             'registered_strategies': len(STRATEGIES),
+            'strategy_funnel': getattr(self, 'strategy_funnel', {}),
         }
         if self.demo.enabled:
             # Demo orders off the scan: each call is a few REST round trips

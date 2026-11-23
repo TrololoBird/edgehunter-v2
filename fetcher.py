@@ -1641,8 +1641,7 @@ class DataFetcher:
                 'note': 'coin is not in the current universe: no level map'}
 
     async def light_candles(self, symbol: str) -> Optional[Dict]:
-        """1h / 4h / daily / weekly candles of any listed USDT perpetual for the web analysis (a coin outside the
-        universe), cached 5 min: [ts, o, h, l, c, quote volume] rows and the last price."""
+        """Fetch closed Binance Futures candles for an external analysis and report insufficient history explicitly."""
         hit = self._light_cache.get(symbol)
         if hit and time.time() - hit[0] < 300:
             return hit[1]
@@ -1650,23 +1649,35 @@ class DataFetcher:
         ex = self.futures_exchange
         if not binance_symbol or ex is None or symbol not in (ex.markets or {}):
             return None
-        # public endpoint: one load at a time, the lowest REST priority (the bot's own backfills never queue behind it)
         async with self._light_lock:
             hit = self._light_cache.get(symbol)
             if hit and time.time() - hit[0] < 300:
                 return hit[1]
             try:
-                ks = await asyncio.gather(*[
-                    self._fetch_klines('futures', symbol, tf, n, priority=3)
-                    for tf, n in (('1h', 499), ('4h', 499), ('1d', 399), ('1w', 99))])
-            except Exception as e:
-                errors.report('fetcher.light_candles', e, f"Light candles failed for {symbol}")
-                return None
-        rows = lambda r: [[int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[7])] for k in r or []]
-        h1, h4, d1, w1 = (rows(k) for k in ks)
-        if not all(ks) or len(h1) < 50 or len(d1) < 20:
-            return None
-        out = {'h1': h1, 'h4': h4, 'd1': d1, 'w1': w1, 'price': h1[-1][4], 'fetched_at': time.time()}
+                timeframes = (('15m', 499), ('1h', 499), ('4h', 499), ('1d', 399), ('1w', 99))
+                pages = await asyncio.gather(*[
+                    self._fetch_klines('futures', symbol, tf, limit, priority=3)
+                    for tf, limit in timeframes])
+            except Exception as exc:
+                errors.report('fetcher.light_candles', exc, f"Light candles failed for {symbol}")
+                return {'error': f'Не удалось загрузить историю Binance Futures для {symbol}'}
+        def rows(page):
+            return [[int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[7])]
+                    for k in (page or [])]
+        m15, h1, h4, d1, w1 = (rows(page) for page in pages)
+        now_ms = time.time() * 1000
+        widths = {'15m': 900_000, '1h': 3_600_000, '4h': 14_400_000, '1d': 86_400_000}
+        rows_by_tf = {'15m': m15, '1h': h1, '4h': h4, '1d': d1}
+        counts = {tf: sum(1 for candle in data if candle[0] + widths[tf] <= now_ms)
+                  for tf, data in rows_by_tf.items()}
+        required = {'15m': 120, '1h': 120, '4h': 120, '1d': 60}
+        missing = [f'{tf} {counts[tf]}/{minimum}' for tf, minimum in required.items()
+                   if counts[tf] < minimum]
+        if missing:
+            return {'error': 'Недостаточно закрытой истории Binance Futures: ' + ', '.join(missing),
+                    'counts': counts}
+        out = {'m15': m15, 'h1': h1, 'h4': h4, 'd1': d1, 'w1': w1,
+               'price': h1[-1][4], 'fetched_at': time.time(), 'counts': counts}
         if len(self._light_cache) > 64:
             self._light_cache.clear()
         self._light_cache[symbol] = (time.time(), out)

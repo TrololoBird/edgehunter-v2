@@ -18,10 +18,11 @@ class ScalpConfluence(Strategy):
         spec = sig.get('strategy_levels')
         if not isinstance(spec, dict) or not spec.get('targets'):
             return None
-        return {'strategy': self.name, 'setup': x.setup, 'symbol': x.symbol, 'tf': '15m', 'target_tf': '1h',
+        return {'strategy': self.name, 'setup': x.setup, 'symbol': x.symbol, 'tf': '15m', 'target_tf': '1h', 'trigger_minutes': 15,
                 'entry': 'confirm', 'confirm_only': True,
                 'confirmation_entry_price': float(spec['entry']), 'confirmation_ts': int(spec['ts']),
                 'anchor_close': float(spec['entry']), 'anchor': {'ts': int(spec['ts']), 'level': float(spec['level'])},
+                'zone_lo': float(spec['zone_lo']), 'zone_hi': float(spec['zone_hi']),
                 'stop': float(spec['stop']), 'targets': [float(v) for v in spec['targets']],
                 'volume_24h': sig.get('volume_24h'), 'zone_src': str(spec['source']),
                 'target_src': [str(v) for v in spec.get('target_sources', [])],

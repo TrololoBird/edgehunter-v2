@@ -461,7 +461,8 @@ async function renderAnom() {
   const [hist, summary] = await Promise.all([api(`/api/history?kind=anomaly&hours=${hours}`), api(`/api/anomaly_stats?hours=${hours}`, 60)]);
   const live = (S.anomalies || []).filter(matches);
   const h = hist.filter(matches);
-  return `<div class="toolbar">${hoursPicker()} ${filterBox()}</div>
+  return `<div class="hint anom-explainer">Аномалии (Tier-0) — резкие всплески потока, OI и цены в реальном времени. Это радар активности для наблюдения, а не торговые сигналы стратегий.</div>
+    <div class="toolbar">${hoursPicker()} ${filterBox()}</div>
     <h3>Сейчас <small>одна строка на монету, держится ${60}с после последнего срабатывания</small></h3>` +
     table('anom-live', [
       { k: 'Монета', v: r => `<b>${esc(r.name)}</b>`, s: r => r.name },
@@ -508,8 +509,14 @@ async function renderAnom() {
 
 function renderForming() {
   const f = (S.forming || []).filter(matches), v = (S.vetoed || []).filter(matches);
-  return `<div class="toolbar">${filterBox()}</div>
-    <h3>Формируются <small>фазы набрали часть баллов на закрытой 15m-свече, карточки ещё нет</small></h3>` +
+  const funnel = S.strategy_funnel || {};
+  const stage = (name, label, keys) => {
+    const row = funnel[name] || {};
+    return `${label}: ${keys.map(([key, title]) => `${title} ${row[key] ?? 0}`).join(' · ')}`;
+  };
+  const summary = `<div class="hint strategy-funnel">${esc(stage('trend_call', 'TrendCall', [['universe', 'вселенная'], ['context', 'контекст'], ['h1_breakout', 'H1 пробой'], ['generated', 'создано']]))}<br>${esc(stage('scalp_confluence', 'ScalpConfluence', [['universe', 'вселенная'], ['key_level_hold_15m', 'уровень 15m'], ['confirmations_2plus', '≥2 подтверждения'], ['trigger_gate', 'гейт'], ['generated', 'создано']]))}</div>`;
+  return `${summary}<div class="toolbar">${filterBox()}</div>
+    <h3>Формируются <small>контекст или часть подтверждений уже есть; карточки ещё нет</small></h3>` +
     table('forming', [
       { k: 'Монета', v: r => `<b>${esc(r.name)}</b> ${dirPill(r.direction)}`, s: r => r.name },
       { k: 'Фазы', v: r => r.phases.map(p => `${esc(p.name)} ${esc(p.score)}/${esc(p.max)}`).join(', '), s: r => Math.max(0, ...r.phases.map(p => p.score)), num: false },
@@ -652,7 +659,7 @@ function anCard(a) {
   const cards = (a.cards || []).map(c => `${esc(c.mode)} ${esc(c.setup)} ${c.direction > 0 ? '▲' : '▼'} ${esc(c.status)}`).join(' · ');
   return `<div class="box an-card"><h4>${esc(a.base)} <span class="mono">${fp(a.price)}</span>
       ${a.chg_day != null ? `<span class="${a.chg_day >= 0 ? 'good' : 'bad'}">${a.chg_day >= 0 ? '+' : ''}${a.chg_day.toFixed(2)}%</span>` : ''}
-      ${a.light ? '<span class="pill warn" title="монета вне вселенной бота: только свечи Binance, без потоков, ликвидаций и карты уровней">только свечи</span>' : ''}</h4>
+      ${a.scope === 'external' ? '<span class="pill warn" title="уровни и сценарии построены по REST-свечам Binance; потоки и статистика бота недоступны">внешний · REST</span>' : a.light ? '<span class="pill warn">только свечи</span>' : ''}</h4>
     <div class="dim">${esc(a.bias_line || '')}</div>
     ${(a.notices || []).map(n => `<div class="dim warn">${esc(n)}</div>`).join('')}
     ${altLine(a)}
@@ -805,11 +812,26 @@ function spark(key, color) {
 
 let coin = null, coinLoaded = 0, chart = null, series = null, tf = 15, coinData = null, priceLines = [], fibSeries = [];
 let shownZones = [];     // the zones drawn as boxes on the canvas (drawZoneBoxes)
-let chartBars = [], chartMode = 'scenario';
+let chartBars = [], chartMode = 'scenario', scenarioDirection = null;
+function defaultScenarioDirection(scenario, price) {
+  const available = ['long', 'short'].filter(side => scenario && scenario[side] && Number.isFinite(scenario[side].entry));
+  if (available.length < 2) return available[0] || 'long';
+  return available.sort((a, b) => {
+    const da = Math.abs(scenario[a].entry - price), db = Math.abs(scenario[b].entry - price);
+    if (da !== db) return da - db;
+    return (scenario[b].rr?.[0] ?? -Infinity) - (scenario[a].rr?.[0] ?? -Infinity);
+  })[0];
+}
+function syncScenarioSideToggle() {
+  const wrap = $('#scenario-side-toggle'); if (!wrap) return;
+  wrap.hidden = chartMode !== 'scenario';
+  wrap.querySelectorAll('[data-scenario-side]').forEach(b => b.classList.toggle('active', b.dataset.scenarioSide === scenarioDirection));
+}
 let oiSeries = null, cvdSeries = null, cvdSpotSeries = null, demoTrades = [], seriesMarkers = null;
 const tzShift = -new Date().getTimezoneOffset() * 60;
 
 function openCoin(symbol, leg) {
+  if (coin !== symbol) scenarioDirection = null;
   coin = symbol;
   if ($('#zone-tip')) $('#zone-tip').hidden = true;
   // The chart matches the card's leg: 1h candles for a 1h / 4h leg (the whole leg visible), 5m for the minute legs of
@@ -855,7 +877,10 @@ async function loadCoin(fit = false) {
     const data = await res.json();
     if (symbol !== coin || seq !== coinSeq) return;
     demoTrades = trades;
-    coinData = data; drawCoin(fit);
+    coinData = data;
+    if (scenarioDirection === null) scenarioDirection = defaultScenarioDirection(data.scenario, data.price);
+    syncScenarioSideToggle();
+    drawCoin(fit);
     // The 1h / 5m history is loading in the background: ask again shortly
     if (!data.htf_loaded && !data.note) htfTimer = setTimeout(() => { if (coin === symbol) loadCoin(false); }, 4000);
   } catch (err) { if (symbol === coin && seq === coinSeq) $('#d-body').innerHTML = `<div class="empty">Ошибка: ${esc(err.message)}</div>`; }
@@ -888,8 +913,8 @@ function scenarioHtml(s, price, quality) {
   rows += s.below.map((z, i) => zone(z, i === 0 ? 'следующая поддержка' : 'ключевая поддержка')).join('');
   const plan = (p, name, cls) => `<div class="${cls}"><b>${name}</b> <small>${esc(p.trigger)}</small><div class="kv">
     <span>вход</span><span>${fp(p.entry)}</span>
-    <span>цели</span><span>${p.targets.map((t, i) => `${fp(t)} ${pct(t / price - 1)} <small>R:R ${p.rr[i] ?? '—'}</small>`).join(' · ')}</span>
-    <span>стоп</span><span>${fp(p.stop)} ${pct(p.stop / price - 1)}</span></div></div>`;
+    <span>цели</span><span>${p.targets.map((t, i) => `${fp(t)} ${pct(t / p.entry - 1)} <small>R:R ${p.rr[i] ?? '—'}</small>`).join(' · ')}</span>
+    <span>стоп</span><span>${fp(p.stop)} ${pct(p.stop / p.entry - 1)}</span></div></div>`;
   const pu = s.p_up_first;
   const warn = s.status === 'inside' ? '<div class="hint">Цена внутри зоны реакции: ждём выхода и подтверждения, вход из середины диапазона не планируется.</div>' : '';
   const m = s.macro || {};
@@ -1289,24 +1314,35 @@ function drawZoneBoxes(ctx, box) {
 
 function drawTradeBox(ctx, paneHeight, plotWidth) {
   if (chartMode !== 'scenario' || !coinData || !coinData.scenario) return;
-  const plans = [['ЛОНГ', coinData.scenario.long, '#10B981'], ['ШОРТ', coinData.scenario.short, '#EF4444']];
-  for (const [name, plan, color] of plans) {
-    if (!plan || plan.stop == null || plan.entry == null) continue;
-    const rows = [['Стоп', plan.stop], ['Вход', plan.entry], ...(plan.targets || []).slice(0, 2).map((p, i) => ['TP' + (i + 1), p])]
-      .map(([label, price]) => ({ label, price, y: series.priceToCoordinate(price) }))
-      .filter(x => x.y !== null).sort((a, b) => a.y - b.y);
-    let prev = -Infinity;
-    for (const row of rows) { row.y = Math.max(9, row.y, prev + 15); prev = row.y; }
-    for (const row of rows) row.y = Math.min(paneHeight - 9, row.y);
-    const x = Math.max(4, plotWidth - (name === 'ЛОНГ' ? 250 : 125));
-    ctx.font = '11px system-ui, sans-serif'; ctx.textBaseline = 'middle';
-    ctx.fillStyle = 'rgba(11,17,27,.88)'; ctx.strokeStyle = color; ctx.lineWidth = 1;
-    for (const row of rows) {
-      const text = name + ' ' + row.label + ' ' + fp(row.price);
-      ctx.fillRect(x, row.y - 8, 120, 16); ctx.strokeRect(x + .5, row.y - 7.5, 119, 15);
-      ctx.fillStyle = color; ctx.fillText(text, x + 4, row.y); ctx.fillStyle = 'rgba(11,17,27,.88)';
-    }
+  const side = scenarioDirection || defaultScenarioDirection(coinData.scenario, coinData.price);
+  const plan = coinData.scenario[side];
+  if (!plan || plan.stop == null || plan.entry == null) return;
+  const color = side === 'long' ? '#10B981' : '#EF4444';
+  const rows = [['Стоп', plan.stop, '#EF4444'], ['Вход', plan.entry, '#3B82F6'],
+    ...(plan.targets || []).slice(0, 2).map((p, i) => ['TP' + (i + 1), p, '#10B981'])]
+    .map(([label, price, tone]) => ({ label, price, tone, y: series.priceToCoordinate(price) }))
+    .filter(x => x.y !== null && Number.isFinite(x.y)).sort((a, b) => a.y - b.y);
+  if (!rows.length) return;
+  ctx.save();
+  ctx.font = '10px system-ui, sans-serif'; ctx.textBaseline = 'middle';
+  const labelW = 82, labelH = 15, labelX = Math.max(3, plotWidth - labelW - 4);
+  let previous = -Infinity;
+  for (const row of rows) {
+    row.labelY = Math.max(labelH / 2 + 2, row.y, previous + labelH + 2);
+    previous = row.labelY;
   }
+  const overflow = rows.at(-1).labelY + labelH / 2 + 2 - paneHeight;
+  if (overflow > 0) for (const row of rows) row.labelY -= overflow;
+  for (const row of rows) {
+    ctx.strokeStyle = row.tone; ctx.globalAlpha = 0.7; ctx.lineWidth = row.label === 'Вход' ? 1.5 : 1;
+    ctx.setLineDash(row.label === 'Вход' ? [] : [4, 3]);
+    ctx.beginPath(); ctx.moveTo(0, row.y); ctx.lineTo(labelX - 3, row.y); ctx.stroke();
+    ctx.globalAlpha = 1; ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(11,17,27,.94)'; ctx.fillRect(labelX, row.labelY - labelH / 2, labelW, labelH);
+    ctx.strokeStyle = row.tone; ctx.strokeRect(labelX + .5, row.labelY - labelH / 2 + .5, labelW - 1, labelH - 1);
+    ctx.fillStyle = row.tone; ctx.fillText(`${row.label} ${fp(row.price)}`, labelX + 4, row.labelY, labelW - 8);
+  }
+  ctx.restore();
 }
 
 function drawLiquidations(ctx, plotWidth) {
@@ -1395,7 +1431,11 @@ $('#heat-all').addEventListener('change', drawHeat);
 document.querySelectorAll('[data-zmode]').forEach(b => b.addEventListener('click', () => {
   chartMode = b.dataset.zmode;
   document.querySelectorAll('[data-zmode]').forEach(x => x.classList.toggle('active', x === b));
+  syncScenarioSideToggle();
   drawCoin(false);
+}));
+document.querySelectorAll('[data-scenario-side]').forEach(b => b.addEventListener('click', () => {
+  scenarioDirection = b.dataset.scenarioSide; syncScenarioSideToggle(); drawHeat();
 }));
 $('#liq-on').addEventListener('change', drawHeat);
 $('#flow-on').addEventListener('change', () => drawCoin(false));
