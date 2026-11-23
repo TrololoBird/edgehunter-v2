@@ -82,11 +82,25 @@ tr.finished td { opacity: .6; }
 .an-card .kv { grid-template-columns: minmax(72px, .8fr) minmax(0, 1.2fr); gap: 4px 10px; }
 .an-card .kv > span { min-width: 0; overflow-wrap: anywhere; }
 .an-card .kv .an-entry-range { white-space: nowrap; overflow-wrap: normal; }
-.an-card .tablewrap { overflow-x: hidden; }
+.an-card .tablewrap { overflow-x: auto; }
 .an-card td.zone-name { white-space: normal; min-width: 0; max-width: 360px; overflow-wrap: anywhere; }
 .an-card td.zone-name .dim { overflow-wrap: anywhere; }
-.news-tag { display: inline-block; padding: 1px 6px; margin: 1px 2px; border: 1px solid var(--line);
+.an-zone-cards { display: none; }
+.an-zone-card { min-width: 0; padding: 7px 8px; border-bottom: 1px solid var(--line); }
+.an-zone-head { display: flex; align-items: baseline; gap: 7px; min-width: 0; flex-wrap: wrap; }
+.an-zone-range { white-space: nowrap; }
+.an-zone-tf { white-space: nowrap; font-size: 11px; }
+.an-zone-strength { margin-left: auto; }
+.an-zone-label, .an-zone-near { overflow-wrap: anywhere; word-break: normal; }
+.an-zone-label { margin-top: 3px; }
+.an-zone-near { font-size: 11.5px; }
+.scenario-cond, .scenario-macro { width: 100%; max-width: 100%; overflow-wrap: anywhere; }
+.stats-report-scroll { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.news-tag { display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; margin: 1px 2px; border: 1px solid var(--line);
   border-radius: 10px; background: var(--panel2); white-space: nowrap; }
+.news-tag::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--dim); }
+.news-tag.down::before { background: var(--red); } .news-tag.up::before { background: var(--green); }
+.news-tag.warning::before { background: var(--yellow); }
 
 aside#drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(1100px, 100vw); z-index: 10;
   background: var(--panel); border-left: 1px solid var(--line); box-shadow: -10px 0 30px rgba(0, 0, 0, .35);
@@ -116,6 +130,16 @@ pre.rich { font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; l
   #chart { height: min(320px, 48vh); }
   .drawer-head { flex-wrap: wrap; } .drawer-tools { flex-wrap: wrap; gap: 4px; }
   .heat-toggle { font-size: 11px; }
+  .an-zone-table { display: none; }
+  .an-zone-cards { display: grid; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+  .an-zone-head { gap: 5px; }
+  .an-zone-range { font-size: 11.5px; }
+  .an-zone-tf { font-size: 10.5px; }
+  .an-card .kv { grid-template-columns: minmax(72px, .8fr) minmax(max-content, 1.2fr); gap: 4px 8px; }
+  .an-card .kv .scenario-wide-label, .an-card .kv .scenario-wide-value { grid-column: 1 / -1; }
+  .an-card .kv .scenario-wide-value { margin: -2px 0 3px; }
+  .an-card .kv .an-entry-range { white-space: nowrap; min-width: max-content; font-size: 11.5px; }
+  .stats-report-scroll pre.rich { width: max-content; min-width: 100%; max-width: none; overflow: visible; font-size: 10px; line-height: 1.3; padding: 8px; }
 }
 /* the chart while /api/coin loads */
 /* a small badge in the corner, not a centered text over the candles and markers (it covered «вход» on 4h) */

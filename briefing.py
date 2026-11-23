@@ -801,6 +801,7 @@ class Briefing:
             return {'symbol': symbol, 'error': 'нет данных'}
         if not zones:
             return {'symbol': symbol, 'error': 'история ещё загружается или зон рядом нет'}
+        limited = src is not None and symbol not in self.sc.market_data
         bias, st = self._bias_of(symbol, md)
         tf = (src or {}).get('tf') or self.sc._tf_atrs(symbol, md)
         atr1d, atr1h = tf.get('1d'), tf.get('1h')
@@ -815,21 +816,21 @@ class Briefing:
         now_ms = time.time() * 1000
         h1c = [c for c in md.h1 if c[0] + HOUR_MS <= now_ms]
         notices = []
-        if src is not None:
-            # eng-168o (audit #4): a coin outside the universe is a LIMITED analysis - REST candles only, no level map,
+        if limited:
+            # A ticker outside the live scanner universe receives candle-only analysis.
             # no flow, pierce statistics of a liquidity group, no bot cards possible
             notices.append('Ограниченный анализ: только свечи Binance (нет карты уровней, потоков и своей статистики '
                            'проколов); монета вне контура сигналов бота')
         if bias is None and len([c for c in md.d1 if c[0] + 86_400_000 <= now_ms]) < 60:
             notices.append('Старший фон: недостаточно истории (нужно 60 закрытых дней)')
-        out = {'symbol': symbol, 'base': _short(symbol), 'price': price, 'light': src is not None,
-               'scope': 'limited' if src is not None else 'full', 'notices': notices,
+        out = {'symbol': symbol, 'base': _short(symbol), 'price': price, 'light': limited,
+               'scope': 'limited' if limited else 'full', 'notices': notices,
                'data_as_of': {'last_closed_1h': int(h1c[-1][0] + HOUR_MS) if h1c else None,
-                              'source': 'binance_rest' if src is not None else 'memory', 'generated_at': int(now_ms),
+                              'source': 'binance_rest' if limited else 'memory', 'generated_at': int(now_ms),
                               # eng-168q (audit #5): when the data set was actually fetched (REST rows come from a 5-min
                               # cache) and what the price is (the forming 1h candle's last close at that time)
                               'fetched_at': (src or {}).get('fetched_at'),
-                              'price_src': 'close of the forming 1h at fetch' if src is not None else 'live last price'},
+                              'price_src': 'close of the forming 1h at fetch' if limited else 'live last price'},
                'chg_day': (price / d1c[-1][4] - 1) * 100 if d1c else None,
                'bias': bias, 'bias_ru': BIAS_RU.get(bias, bias), 'bias_line': self._bias_line(symbol, bias, st),
                'atr1h': atr1h, 'atr1d': atr1d,
@@ -837,9 +838,9 @@ class Briefing:
                          for z in zones],
                # eng-168y: the if-then level map with its base view and the crowd (universe coins only)
                'level_map': self.level_map(price, zones, self.session_bias(md)),
-               'positioning': self.positioning_line(symbol) if src is None else None,
+               'positioning': self.positioning_line(symbol) if not limited else None,
                'macro': [f"{dt:%H:%M} {name}" for dt, name in events], 'scenarios': {}, 'cards': cards or []}
-        if src is None:
+        if not limited:
             out['outcomes'] = self.outcomes(symbol, 14, md)
         for side, d, name in (('long', 1, 'Лонг'), ('short', -1, 'Шорт')):
             sc = p.get(side)

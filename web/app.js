@@ -293,7 +293,7 @@ function renderHeader() {
   const NEWS = { binance_delist: ['делистинг Binance', 'down'], binance_listing: ['листинг Binance', 'up'],
     upbit_delist: ['делистинг Upbit', 'down'], upbit_warning: ['предупреждение Upbit', 'down'], upbit_listing: ['листинг Upbit KRW', 'up'], upbit_unwarn: ['Upbit снял предупреждение', 'up'] };
   const news = (S.news || []).filter(n => n.risk || nowSec() - n.ts < 172800);
-  if (news.length) html += `<span title="${esc(news.map(n => `${n.base}: ${(NEWS[n.kind] || [n.kind])[0]}, ${ago(nowSec() - n.ts)} назад${n.risk ? ' — лонги запрещены' : ''}`).join('\n'))}"><b>анонсы</b>${news.slice(0, 6).map(n => `<span class="news-tag ${(NEWS[n.kind] || ['', ''])[1]}">${esc(String(n.base || '').replace(/[△▵]/g, ''))}${n.risk ? ' ⚠' : ''}</span>`).join(' ')}${news.length > 6 ? ' …' : ''}</span>`;
+  if (news.length) html += `<span title="${esc(news.map(n => `${n.base}: ${(NEWS[n.kind] || [n.kind])[0]}, ${ago(nowSec() - n.ts)} назад${n.risk ? ' — лонги запрещены' : ''}`).join('\n'))}"><b>анонсы</b>${news.slice(0, 6).map(n => `<span class="news-tag ${(NEWS[n.kind] || ['', ''])[1]}${n.kind === 'upbit_warning' ? ' warning' : ''}">${esc(String(n.base || '').replace(/[△▵]/g, ''))}</span>`).join(' ')}${news.length > 6 ? ' …' : ''}</span>`;
   const down = Object.entries(S.venues || {}).filter(([, v]) => ['DISCONNECTED', 'STALE', 'UNKNOWN'].includes(v.health_state)).map(([k]) => k);
   html += `<span class="dim">${S.symbols} монет · скан ${(S.timing?.scan ?? 0).toFixed(2)}с${down.length ? ' · <span class="down">нет связи: ' + esc(down.join(', ')) + '</span>' : ''}</span>`;
   $('#market').innerHTML = html;
@@ -528,7 +528,7 @@ function renderForming() {
 async function renderStats() {
   const days = hours / 24;
   const [html, demo] = await Promise.all([api(`/api/stats?days=${days}`, 60), api('/api/demo', 60).catch(() => null)]);
-  return `<div class="toolbar">${hoursPicker()} <span class="dim">отчёт stats.py по текущей версии логики (${esc(S.logic_version)})</span></div>${demoHtml(demo)}${html}`;
+  return `<div class="toolbar">${hoursPicker()} <span class="dim">отчёт stats.py по текущей версии логики (${esc(S.logic_version)})</span></div>${demoHtml(demo)}<div class="stats-report-scroll">${html}</div>`;
 }
 
 // The BingX demo account: equity curve in R with its drawdown, and each strategy's total with a daily-R sparkline
@@ -614,11 +614,20 @@ const verdictCls = v => { const base = String(v || '').replace(/^огранич�
 function anCard(a) {
   const altLine = x => (x && x.alternatives && x.alternatives.length) ? `<div class="dim warn">другие контракты по этому тикеру: ${x.alternatives.map(esc).join(', ')}</div>` : '';
   if (!a || a.error) return `<div class="box"><h4>${esc((a && a.symbol) || '')}</h4><div class="empty">${esc((a && a.error) || 'нет данных')}</div>${altLine(a)}</div>`;
-  const zones = (a.zones || []).slice().sort((x, y) => y.lo - x.lo).map(z => {
+  const zoneItems = (a.zones || []).slice().sort((x, y) => y.lo - x.lo).map(z => {
     const tag = z.side > 0 ? '<span class="bad">сопр.</span>' : z.side < 0 ? '<span class="good">подд.</span>' : '<span class="cyan">цена в зоне</span>';
-    const near = (z.near && z.near.length) ? `<div class="dim">рядом: ${z.near.map(esc).join(', ')}</div>` : '';
-    return `<tr><td>${tag}</td><td class="mono">${fp(z.lo)}–${fp(z.hi)}<div class="dim">подтверждение ${esc(z.conf_tf || '1h')}</div></td><td class="mono">${Math.round(z.strength)}</td><td class="zone-name">${esc(z.label)}${near}</td></tr>`;
-  }).join('');
+    const nearText = (z.near && z.near.length) ? z.near.map(esc).join(', ') : '';
+    const range = `${fp(z.lo)}–${fp(z.hi)}`;
+    const tf = esc(z.conf_tf || '1h');
+    const strength = Math.round(z.strength);
+    const near = nearText ? `<div class="dim an-zone-near">рядом: ${nearText}</div>` : '';
+    return {
+      row: `<tr><td>${tag}</td><td class="mono">${range}<div class="dim">подтверждение ${tf}</div></td><td class="mono">${strength}</td><td class="zone-name">${esc(z.label)}${near}</td></tr>`,
+      card: `<article class="an-zone-card"><div class="an-zone-head">${tag}<span class="mono an-zone-range">${range}</span><span class="dim an-zone-tf">${tf}</span><span class="mono an-zone-strength">${strength}</span></div><div class="an-zone-label">${esc(z.label)}</div>${near}</article>`
+    };
+  });
+  const zones = zoneItems.map(z => z.row).join('');
+  const zoneCards = zoneItems.map(z => z.card).join('');
   const sc = ['long', 'short'].map(k => {
     const s = a.scenarios && a.scenarios[k];
     if (!s) return `<div class="box"><h4>${k === 'long' ? 'Лонг' : 'Шорт'}</h4><div class="dim">сценария нет</div></div>`;
@@ -627,14 +636,14 @@ function anCard(a) {
     const edge = Number.isFinite(s.required_edge_pp) ? '+' + s.required_edge_pp.toFixed(1) + ' п.п.' : '—';
     const geometric = Number.isFinite(s.rw_prob) ? (s.rw_prob * 100).toFixed(0) + '%' : '—';
     return `<div class="box"><h4>${esc(s.name)} <span class="pill ${verdictCls(s.verdict)}">${esc(s.verdict)}</span></h4>
-      <div class="dim">${esc(s.cond)}</div>
+      <div class="dim scenario-cond">${esc(s.cond)}</div>
       <div class="kv"><span>вход</span><span class="mono an-entry-range">${fp(s.entry[0])}–${fp(s.entry[1])}</span><span>стоп</span><span class="mono">${fp(s.stop)}</span>
       <span>цели</span><span class="mono">${s.targets.map(fp).join(' / ')}</span><span>R:R до TP1</span><span class="mono">${s.rr.toFixed(1)}</span>
       <span>Издержки</span><span class="mono">${costR}</span>
       <span>BE Win</span><span class="mono">${s.be_winrate >= 1 ? 'не окупается: цель ближе стопа' : (s.be_winrate * 100).toFixed(0) + '%'}</span>
       <span>Геом. шанс*</span><span class="mono">${geometric}</span>
       <span>Запас к BE</span><span class="mono">${edge}</span>
-      <span>EV</span><span class="dim">не оценён: нет эмпирической вероятности</span>${checks}</div></div>`;
+      <span class="scenario-wide-label">EV</span><span class="dim scenario-wide-value">не оценён: нет эмпирической вероятности</span>${checks}</div></div>`;
   }).join('');
   const T = (a.outcomes && a.outcomes.tally) || {};
   const NM = { tp1: 'TP1', stop: 'стоп', open: 'без исхода', expired_open: 'истёк в позиции', cancelled: 'отменён', no_entry: 'не сработал' };
@@ -651,9 +660,9 @@ function anCard(a) {
     ${a.positioning ? `<div class="dim">${esc(a.positioning)}</div>` : ''}
     ${a.data_as_of && a.data_as_of.fetched_at ? `<div class="dim">загружено: ${new Date(a.data_as_of.fetched_at * 1000).toLocaleTimeString()} (цена — последнее значение текущей 1h на момент загрузки)</div>` : ''}
     ${a.data_as_of && a.data_as_of.last_closed_1h ? `<div class="dim">данные: последняя закрытая 1h ${new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', dateStyle: 'short', timeStyle: 'short' }).format(new Date(a.data_as_of.last_closed_1h)) + ' МСК'} · ${a.data_as_of.source === 'binance_rest' ? 'REST Binance' : 'память бота'}</div>` : ''}
-    ${a.macro && a.macro.length ? `<div class="warn">Макро сегодня (МСК): ${a.macro.map(esc).join(', ')}</div>` : ''}
+    ${a.macro && a.macro.length ? `<div class="warn scenario-macro">Макро сегодня (МСК): ${a.macro.map(esc).join(', ')}</div>` : ''}
     ${cards ? `<div>Карточки бота: ${cards}</div>` : ''}
-    <div class="tablewrap"><table><tbody>${zones || '<tr><td class="dim">зон рядом нет</td></tr>'}</tbody></table></div>
+    <div class="tablewrap an-zone-table"><table><tbody>${zones || '<tr><td class="dim">зон рядом нет</td></tr>'}</tbody></table></div><div class="an-zone-cards">${zoneCards || '<div class="dim">зон рядом нет</div>'}</div>
     ${oc}<div class="grid">${sc}</div></div>`;
 }
 async function refreshAnalysis() {
