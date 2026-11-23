@@ -440,7 +440,7 @@ class ZonesConfig:
     liq_observed_min_usd: float = 250_000
     # Levels closer than this many ATR merge into one zone
     merge_atr: float = 0.3
-    # A merged local zone is limited in both volatility and price terms. Wide individual sources remain separate.
+    # Local zones and isolated wide sources have visual caps in ATR and price terms.
     max_merge_atr: float = 2.0
     max_merge_pct: float = 0.02
     # Descriptive display weights only. They are not calibrated probabilities or evidence that a level will hold.

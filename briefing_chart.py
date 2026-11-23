@@ -97,19 +97,17 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
         pool = up if side > 0 else dn
         if cur is not None and side * ((cur['lo'] if side > 0 else cur['hi']) - entry) > 0:
             pool = sorted(pool + [cur], key=lambda z: z['lo'] if side > 0 else -z['hi'])
-        # Reject degenerate TP1s measured from the worst edge of the entry range; choose the next real zone instead.
+        # The first real obstacle is always TP1, even when it is less than 0.3 ATR away.
+        # A close obstacle means the entry is against a wall; scenario() will mark its R:R and cost gate honestly.
         origin = entry if min_from is None else min_from
-        min_reward = 0.3 * atr_1h if atr_1h else 0.0
-        # a range trade's first target is the zone's opposite boundary (buy support, sell resistance)
-        tg = [first] if first is not None and side * (first - origin) >= min_reward else []
+        # A range trade's first target is the zone's opposite boundary (buy support, sell resistance).
+        tg = [first] if first is not None and side * (first - origin) > 0 else []
         for z in pool:
-            # the zone's near edge; when the entry already sits inside the zone, its level price, else its far edge
-            # (ETH's short at 2 564 inside the support 2 484-2 568: the target is 2 484, not 2 397 beyond it)
+            # Use the near edge as TP1 unless the entry is already inside this zone, then use its far edge.
             near, far = (z['lo'], z['hi']) if side > 0 else (z['hi'], z['lo'])
-            # If entry is outside this obstacle, TP1 is its first boundary. Never move the target into the
-            # same zone just to clear the minimum reward; skip that zone and use the next one.
             candidates = (far,) if z['lo'] <= origin <= z['hi'] else (near,)
-            pick = next((p for p in candidates if side * (p - origin) >= max(z.get('tol', 0.0), min_reward)), None)
+            # Never jump over a positive-distance obstacle just because it is close to the entry.
+            pick = next((p for p in candidates if side * (p - origin) > 0), None)
             if pick is not None and (not tg or side * (pick - tg[-1]) > 0):
                 tg.append(pick)
             if len(tg) == 3:
@@ -157,17 +155,21 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
         # a gross R:R of ~1 is a losing trade after costs
         from config import CONFIG
         cost = worst * (CONFIG.journal.fee_round_trip + 2 * CONFIG.levels.slippage_bps / 1e4)
-        rr_ok = side * (tg[0] - worst) - cost >= abs(worst - stop) + cost
+        risk = abs(worst - stop)
+        reward = max(side * (tg[0] - worst), 0.0)
+        rr_ok = reward - cost >= risk + cost
         from core.quant_gate import scenario_gate
-        gate = scenario_gate(0.5, side * (tg[0] - worst), abs(worst - stop), cost)
+        # No calibrated empirical win rate exists for these scenarios: compute break-even requirements only.
+        gate = scenario_gate(None, reward, risk, cost)
+        rw_prob = risk / (risk + reward) if risk + reward > 0 else None
+        required_edge_pp = ((gate['p_breakeven'] - rw_prob) * 100
+                            if gate['p_breakeven'] is not None and rw_prob is not None else None)
         return {'entry': (e0, e1), 'targets': tg, 'stop': stop, 'cond': cond, 'note': note, 'tag': tag, 'rr_ok': rr_ok,
                 'conf_tf': tf, 'zone': [zone['lo'], zone['hi']] if zone else None, 'atr1h': atr_1h,
-                # eng-168o / audit #9: the breakeven share on the same basis as the 'as a trade' check - the worst entry,
-                # NET of the round trip: (risk + cost) / (risk + reward)
-                'be_winrate': gate['p_breakeven'],
-                'rw_prob': abs(worst - stop) / (abs(worst - stop) + abs(tg[0] - worst)),
-                'p_base': gate['p_base'], 'p_breakeven': gate['p_breakeven'],
-                'ev_net': gate['ev_net'], 'trade_gate': gate['trade_gate']}
+                'be_winrate': gate['p_breakeven'], 'rw_prob': rw_prob,
+                'cost_r': cost / risk if risk > 0 else None, 'required_edge_pp': required_edge_pp,
+                'empirical_winrate': None, 'p_base': None, 'p_breakeven': gate['p_breakeven'],
+                'ev_net': None, 'trade_gate': False}
     def bounce():
         """Long from the nearest support below: its test + a bullish 1h reaction candle."""
         if not dn:
@@ -208,13 +210,17 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
                 c['cur_bound'] = True          # tied to the current zone: the pair cancels each other (OCO)
             return c
         up_break = lambda: mark(scenario(1, cur['hi'], cur['hi'] + tol, cur['lo'] - pad,
-                                         f"закрытие 1h выше {_fmt(cur['hi'])}, ретест и бычья свеча 1h с закрытием выше {_fmt(cur['hi'] + tol)}",
+                                         f"после закрытия 1h выше {_fmt(cur['hi'])} — лимитный вход на ретесте "
+                                         f"{_fmt(cur['hi'])}–{_fmt(cur['hi'] + tol)} и подтверждение бычьей свечой 1h "
+                                         f"с закрытием выше {_fmt(cur['hi'] + tol)}",
                                          'закрепление выше', zone=cur))
         from_low = lambda: mark(scenario(1, cur['lo'], cur['lo'] + band, cur['lo'] - pad,
                                          f"тест низа {_fmt(cur['lo'])} (допуск {_fmt(band)}) и бычья свеча 1h с закрытием выше {_fmt(cur['lo'] + band)}",
                                          'от низа зоны', first=cur['hi'], zone=cur)) if wide else None
         dn_break = lambda: mark(scenario(-1, cur['lo'] - tol, cur['lo'], cur['hi'] + pad,
-                                         f"закрытие 1h ниже {_fmt(cur['lo'])}, ретест и медвежья свеча 1h с закрытием ниже {_fmt(cur['lo'] - tol)}",
+                                         f"после закрытия 1h ниже {_fmt(cur['lo'])} — лимитный вход на ретесте "
+                                         f"{_fmt(cur['lo'] - tol)}–{_fmt(cur['lo'])} и подтверждение медвежьей свечой 1h "
+                                         f"с закрытием ниже {_fmt(cur['lo'] - tol)}",
                                          'закрепление ниже', zone=cur))
         from_top = lambda: mark(scenario(-1, cur['hi'] - band, cur['hi'], cur['hi'] + pad,
                                          f"тест верха {_fmt(cur['hi'])} (допуск {_fmt(band)}) и медвежья свеча 1h с закрытием ниже {_fmt(cur['hi'] - band)}",
@@ -370,14 +376,22 @@ def render(name: str, candles: List[List[float]], price: float, zones: List[Dict
         ax.plot(xs_[2:], ys_[2:], color=colr, lw=2.2, ls=(0, (3, 2)), zorder=5)
         ax.annotate('', xy=(xs_[-1], ys_[-1]), xytext=(xs_[-2], ys_[-2]),
                     arrowprops=dict(arrowstyle='->', color=colr, lw=2.2, ls='--'), zorder=5)
-    # scenario tags
+    # Scenario tags show break-even, round-trip cost in R and the required edge; no unmeasured EV is colored positive.
+    def scenario_note(sc):
+        if not sc.get('rr_ok', True):
+            return 'как сделка невыгодно: цель ближе стопа\nEV не оценён без эмпирической вероятности'
+        be = sc.get('be_winrate')
+        cost_r = sc.get('cost_r')
+        edge = sc.get('required_edge_pp')
+        return (f"BE TP1: {be * 100:.0f}% · издержки {cost_r:.2f}R\n"
+                f"к геом. базе нужно +{edge:.1f} п.п.; EV не оценён")
     if p['long']:
-        ax.text(xmax * 0.8, y1 - pad * 0.3, f"ЛОНГ СЦЕНАРИЙ\n({p['long']['tag']})\n" + (f"безубыточная доля TP1: {p['long']['be_winrate'] * 100:.0f}%" if p['long'].get('rr_ok', True) else 'как сделка невыгодно: цель ближе стопа'),
-                fontsize=9.5, weight='bold', color='white', ha='center', va='top', zorder=7, linespacing=1.3,
+        ax.text(xmax * 0.8, y1 - pad * 0.3, f"ЛОНГ СЦЕНАРИЙ\n({p['long']['tag']})\n" + scenario_note(p['long']),
+                fontsize=8.5, weight='bold', color='white', ha='center', va='top', zorder=7, linespacing=1.25,
                 bbox=dict(boxstyle='round,pad=0.5', fc=GREEN2, ec='none'))
     if p['short']:
-        ax.text(xmax * 0.8, y0 + pad * 0.3, f"ШОРТ СЦЕНАРИЙ\n({p['short']['tag']})\n" + (f"безубыточная доля TP1: {p['short']['be_winrate'] * 100:.0f}%" if p['short'].get('rr_ok', True) else 'как сделка невыгодно: цель ближе стопа'),
-                fontsize=9.5, weight='bold', color='white', ha='center', va='bottom', zorder=7, linespacing=1.3,
+        ax.text(xmax * 0.8, y0 + pad * 0.3, f"ШОРТ СЦЕНАРИЙ\n({p['short']['tag']})\n" + scenario_note(p['short']),
+                fontsize=8.5, weight='bold', color='white', ha='center', va='bottom', zorder=7, linespacing=1.25,
                 bbox=dict(boxstyle='round,pad=0.5', fc=RED, ec='none'))
     ax.text(1.5, y0 + pad * 0.15, source, fontsize=13, weight='bold', color='#d0d0d0', zorder=5)
     # axes: price ticks on the right, three dates under the candles

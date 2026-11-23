@@ -622,14 +622,19 @@ function anCard(a) {
   const sc = ['long', 'short'].map(k => {
     const s = a.scenarios && a.scenarios[k];
     if (!s) return `<div class="box"><h4>${k === 'long' ? 'Лонг' : 'Шорт'}</h4><div class="dim">сценария нет</div></div>`;
-    const checks = s.checks.filter(([n]) => n !== 'R:R до TP1' && n !== 'EV net').map(([n, st, v]) => `<span>${esc(n)}</span><span class="${st === 'ok' ? 'good' : st === 'bad' ? 'bad' : 'warn'}">${esc(v)}</span>`).join('');
+    const checks = s.checks.filter(([n]) => n !== 'R:R до TP1' && n !== 'Статистический EV').map(([n, st, v]) => `<span>${esc(n)}</span><span class="${st === 'ok' ? 'good' : st === 'bad' ? 'bad' : 'warn'}">${esc(v)}</span>`).join('');
+    const costR = Number.isFinite(s.cost_r) ? s.cost_r.toFixed(2) + ' R' : '—';
+    const edge = Number.isFinite(s.required_edge_pp) ? '+' + s.required_edge_pp.toFixed(1) + ' п.п.' : '—';
+    const geometric = Number.isFinite(s.rw_prob) ? (s.rw_prob * 100).toFixed(0) + '%' : '—';
     return `<div class="box"><h4>${esc(s.name)} <span class="pill ${verdictCls(s.verdict)}">${esc(s.verdict)}</span></h4>
       <div class="dim">${esc(s.cond)}</div>
       <div class="kv"><span>вход</span><span class="mono">${fp(s.entry[0])}–${fp(s.entry[1])}</span><span>стоп</span><span class="mono">${fp(s.stop)}</span>
       <span>цели</span><span class="mono">${s.targets.map(fp).join(' / ')}</span><span>R:R до TP1</span><span class="mono">${s.rr.toFixed(1)}</span>
-      <span>безубыточная доля TP1 (с издержками)</span><span class="mono">${s.be_winrate >= 1 ? 'не окупается: цель ближе стопа' : (s.be_winrate * 100).toFixed(0) + '%'}</span>
-      <span>EV net (нейтральная база 50%)</span><span class="mono ${s.trade_gate ? 'good' : 'bad'}">${s.trade_gate ? Number(s.ev_net || 0).toPrecision(4) : 'NO TRADE'}</span>
-      <span>геом. ориентир (без модели)</span><span class="mono">${s.trade_gate && s.rr > 0 ? (s.rw_prob * 100).toFixed(0) + '%' : '—'}</span>${checks}</div></div>`;
+      <span>Издержки round-trip</span><span class="mono">${costR}</span>
+      <span>Требуемый winrate BE</span><span class="mono">${s.be_winrate >= 1 ? 'не окупается: цель ближе стопа' : (s.be_winrate * 100).toFixed(0) + '%'}</span>
+      <span>Геом. ориентир (не измеренная вероятность)</span><span class="mono">${geometric}</span>
+      <span>Преимущество к BE сверх базы</span><span class="mono">${edge}</span>
+      <span>EV</span><span class="dim">не оценён: нет эмпирической вероятности</span>${checks}</div></div>`;
   }).join('');
   const T = (a.outcomes && a.outcomes.tally) || {};
   const NM = { tp1: 'TP1', stop: 'стоп', open: 'без исхода', expired_open: 'истёк в позиции', cancelled: 'отменён', no_entry: 'не сработал' };
@@ -975,14 +980,31 @@ function drawCoin(fit) {
   // with the Fibonacci grid on, the map keeps only its strong zones: the grid is the story, the rest is noise
   const TFR = { '5m': 0, '15m': 1, '1h': 2, '4h': 3, '1d': 4, '1w': 5 };
   const chartRank = tf >= 1440 ? 4 : tf >= 240 ? 3 : tf === 60 ? 2 : tf === 15 ? 1 : 0;
-  const LTF_UNTIMED = new Set(['vwap', 'round', 'book', 'liq_est', 'liq_hit', 'liq_hl', 'equal', 'hvn', 'lvn', 'wall']);
-  const zoneRank = z => {           // a merged zone keeps the highest represented timeframe
-    let r = -Infinity;
-    for (const k of z.kinds || []) {
-      const t = k.includes('_') ? k.split('_').pop() : null;
-      if (t in TFR) r = Math.max(r, TFR[t]); else if (LTF_UNTIMED.has(k)) r = Math.max(r, 1); else return null;
-    }
-    return r === -Infinity ? null : r;
+  const KIND_TFR = { pdh: 4, pdl: 4, day_high: 4, day_low: 4, day_open: 4,
+    pwh: 5, pwl: 5, week_high: 5, week_low: 5, week_open: 5,
+    pmh: 5, pml: 5, month_high: 5, month_low: 5, month_open: 5, year: 5,
+    session: 2, vwap: 2, poc: 2, va: 2, hvn: 2, lvn: 2, equal: 2, round: 2, open: 2 };
+  const timeframeRank = value => Object.hasOwn(TFR, value) ? TFR[value] : null;
+  const rankForLevel = (kind = '', label = '', timeframe = '') => {
+    const explicit = timeframeRank(timeframe);
+    if (explicit !== null) return explicit;
+    const suffix = /_(15m|1h|4h|1d|1w)$/.exec(kind);
+    if (suffix) return TFR[suffix[1]];
+    const text = (kind + ' ' + label).toLowerCase();
+    if (/(pwh|pwl|pmh|pml|week|month|year|52w)/.test(text)) return 5;
+    if (/(pdh|pdl|day)/.test(text)) return 4;
+    if (Object.hasOwn(KIND_TFR, kind)) return KIND_TFR[kind];
+    return null;
+  };
+  const zoneRank = z => {
+    const records = z.records || [];
+    const levels = records.length ? records : (z.kinds || []).map(type => ({ type, label: z.label, timeframe: z.timeframe }));
+    const ranks = levels.map(r => rankForLevel(r.type || r.kind || '', r.label || z.label || '', r.timeframe || z.timeframe || ''))
+      .filter(r => r !== null);
+    if (ranks.length) return Math.max(...ranks);
+    const layers = z.layers || Object.keys(z.layer_scores || {});
+    // Unknown structural/volume levels are treated conservatively as 15m so they cannot leak onto HTF charts.
+    return layers.some(layer => layer === 'structure' || layer === 'volume') ? TFR['15m'] : null;
   };
   const allLv = $('#lv-all') && $('#lv-all').checked;
   const evidence = z => {
@@ -1015,7 +1037,7 @@ function drawCoin(fit) {
       if (showAxisLabel) axisLabels += 1;
       priceLines.push(series.createPriceLine({ price: z.price, color: kindColor(kind), lineVisible: false,
         axisLabelVisible: showAxisLabel, title: showAxisLabel ? z.label.split(' · ')[0] : '' }));
-    } else line(z.price, kindColor(kind), strong ? z.label.split(' · ')[0] : '', strong ? 0 : 2, score >= 4 ? 2 : 1, strong);
+    } else if (strong || allLv) line(z.price, kindColor(kind), strong ? z.label.split(' · ')[0] : '', strong ? 0 : 2, score >= 4 ? 2 : 1, strong);
   }
   // order-book densities that stayed and price has not reached yet (webui.untaken_densities)
   const dens = (d.densities || []).slice().sort((a, b) => b.usd - a.usd);
@@ -1214,25 +1236,30 @@ function drawZoneBoxes(ctx, box) {
     const y1 = series.priceToCoordinate(z.hi), y2 = series.priceToCoordinate(z.lo);
     if (y1 === null || y2 === null) continue;
     let x0 = 0;
-    if (z.ts) {
-      const t = Math.floor(z.ts / 1000 / (tf * 60)) * (tf * 60) + tzShift;
-      const x = ts.timeToCoordinate(t);
-      if (x !== null) x0 = Math.max(0, x);
-      else { const vr = ts.getVisibleRange(); if (vr && t > vr.to) continue; }
+    const originMs = z.ts ?? z.since;
+    if (Number.isFinite(originMs) && originMs > 0) {
+      const t = Math.floor(originMs / 1000 / (tf * 60)) * (tf * 60) + tzShift;
+      const vr = ts.getVisibleRange();
+      if (vr && t <= vr.from) x0 = 0;                 // old origins begin at the visible chart edge
+      else if (vr && t > vr.to) continue;             // future origins are not on this chart yet
+      else {
+        const x = ts.timeToCoordinate(t);
+        if (x !== null) x0 = Math.max(0, x);
+        else if (vr && t <= vr.from) x0 = 0;
+        else continue;
+      }
     }
     if (x0 >= plotWidth) continue;
     const color = kindColor(z.kinds[0]);
     const strong = z.strength >= 2;
     const top = Math.min(y1, y2), h = Math.max(1, Math.abs(y2 - y1));
-    // a wide zone (> 2 ATR of the chart's 15m ATR, or > 18% of the chart's height) is drawn as its two edges only:
-    // filled, the 4h breakers / FVGs covered half the chart and hid the candles
+    // Broad zones keep a light fill so their band remains visible without obscuring price action.
     const wide = (coinData && coinData.atr && (z.hi - z.lo) > 2 * coinData.atr) || h > 0.18 * box.height;
-    if (!wide) {
-      ctx.fillStyle = hexA(color, strong ? 0.16 : 0.08);
-      ctx.fillRect(x0, top, plotWidth - x0, h);
-    }
+    // Keep every selected zone visible; use a lighter fill for broad zones instead of hiding their box.
+    ctx.fillStyle = hexA(color, wide ? (strong ? 0.10 : 0.045) : (strong ? 0.16 : 0.08));
+    ctx.fillRect(x0, top, plotWidth - x0, h);
     ctx.strokeStyle = hexA(color, strong ? 0.75 : 0.4); ctx.lineWidth = 1;
-    ctx.setLineDash(strong ? [] : [4, 3]);
+    ctx.setLineDash([]);
     ctx.strokeRect(x0 + 0.5, top + 0.5, plotWidth - x0 - 1, h - 1);
     if (h >= 12 && !labelYs.some(y => Math.abs(y - top) < 16)) {
       labelYs.push(top);

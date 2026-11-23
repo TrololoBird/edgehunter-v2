@@ -484,7 +484,7 @@ class WebUI:
         app.router.add_get('/api/pinned', self._pinned)
         app.router.add_get('/api/briefing', self._briefing)
         app.router.add_get('/api/briefing_card', self._briefing_card)
-        app.router.add_static('/static/', WEB_DIR)
+        app.router.add_get('/static/{filename:.*}', self._static)
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
         await web.TCPSite(self._runner, CONFIG.web.host, CONFIG.web.port).start()
@@ -540,9 +540,18 @@ class WebUI:
         with open(os.path.join(WEB_DIR, 'index.html'), encoding='utf-8') as fh:
             html = fh.read()
         for name in ('app.js', 'style.css'):
-            v = int(os.path.getmtime(os.path.join(WEB_DIR, name)))
+            v = os.stat(os.path.join(WEB_DIR, name)).st_mtime_ns
             html = html.replace(f'/static/{name}"', f'/static/{name}?v={v}"')
         return web.Response(text=html, content_type='text/html', headers={'Cache-Control': 'no-cache'})
+
+    async def _static(self, request):
+        base = os.path.realpath(WEB_DIR)
+        path = os.path.realpath(os.path.join(base, request.match_info['filename']))
+        if os.path.commonpath((base, path)) != base:
+            raise web.HTTPForbidden()
+        if not os.path.isfile(path):
+            raise web.HTTPNotFound()
+        return web.FileResponse(path, headers={'Cache-Control': 'no-cache'})
 
     async def _ws(self, request):
         ws = web.WebSocketResponse(heartbeat=30)

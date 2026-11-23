@@ -8,7 +8,7 @@ prices belong only to the selected accounts and are platform estimates.
 
 No level map is admitted as a v2 strategy contract by this module.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import math
 import os
@@ -1138,8 +1138,18 @@ def merge(levels: Iterable[RawLevel], atr: float, symbol: Optional[str] = None,
         layer_levels = [l for l in levels if l.layer == layer]
         wide = [l for l in layer_levels if _span(l)[1] - _span(l)[0] > max_width(*_span(l))]
         for l in wide:
-            # A level wider than a zone stays its own zone and absorbs nothing.
-            group = [l]
+            # Keep an over-wide source as its own level, clipped inward from its wick/edge.
+            lo, hi = _span(l)
+            cap = max_width(lo, hi)
+            if l.body is not None:
+                if abs(l.price - hi) <= abs(l.price - lo):
+                    clipped_body = max(lo, l.price - cap)
+                else:
+                    clipped_body = min(hi, l.price + cap)
+                clipped = replace(l, body=clipped_body)
+            else:
+                clipped = l
+            group = [clipped]
             close_group()
         group = []
         group_lo = float('inf')
