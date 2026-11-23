@@ -40,7 +40,7 @@ from task_supervisor import TaskSupervisor
 from signal_priority import SignalBatcher
 from signal_book import SignalBook, TrackedSignal
 from strategies.strategy_levels import closed_bars, level_bounds, ls_share
-from strategies.scalp_confluence import h1_extreme
+from strategies.scalp_confluence import h1_extreme_details
 
 logger = logging.getLogger(__name__)
 
@@ -864,8 +864,8 @@ class Scanner:
                         'reason': ['closed H4 EMA50/structure', 'POC side', 'LS global contra-crowd'],
                         'long_score': int(direction > 0), 'short_score': int(direction < 0)}))
 
-            # ScalpConfluence: trend-following direction only; its fourth checklist bit is
-            # trend agreement, so the specified counter-trend threshold 4/4 is unreachable by definition.
+            # ScalpConfluence uses closed H1 context; counter-trend candidates need a stronger
+            # deterministic exhaustion signal instead of being excluded by the trend checklist.
             closes = [float(c[4]) for c in h1]
             ema20 = self._ema(closes, 20)
             if ema20 is None or crowd is None:
@@ -874,56 +874,61 @@ class Scanner:
                         -1 if closes[-1] < ema20 and ema20 < self._ema(closes[-24:-4], 20) else 0
             if not trend_dir:
                 continue
-            direction = trend_dir
-            positioning_ok = crowd <= .38 if direction > 0 else crowd >= .62
-            extreme_ok = h1_extreme(h1, direction)
             last15 = q15[-1]
             key_levels = [v for v in levels if ('poc' in str(v.kind).lower() or 'poc' in str(v.label).lower()
                          or any(tag in str(v.label).upper() for tag in ('PDH', 'PDL', 'PWH', 'PWL', 'ASIA', 'LONDON', 'NEW YORK'))
                          or 'swing_1h' in str(v.kind).lower())]
-            held = [v for v in key_levels if (float(last15[3]) <= float(v.price) <= float(last15[4])
-                    and last15[4] >= float(v.price) if direction > 0 else
-                    float(last15[3]) <= float(v.price) <= float(last15[2]) and last15[4] <= float(v.price))]
-            if not held:
-                continue
-            level = min(held, key=lambda v: abs(float(v.price) - last15[4]))
-            confirmations = 1 + int(extreme_ok) + int(positioning_ok) + 1
-            if confirmations < 3:  # Trend alignment: 3 required; countertrend 4/4 is unreachable by definition.
-                continue
-            lo, hi = level_bounds(level)
-            entry = float(last15[4])
-            stop = (min(lo, float(last15[3])) - .05 * atr) if direction > 0 else \
-                   (max(hi, float(last15[2])) + .05 * atr)
-            targets = sorted({float(v.price) for v in levels if direction * (float(v.price) - entry) > 0},
-                             reverse=direction < 0)[:2]
-            if not targets:
-                continue
-            while len(targets) < 2:
+            for direction in (trend_dir, -trend_dir):
+                positioning_ok = crowd <= .38 if direction > 0 else crowd >= .62
+                extreme = h1_extreme_details(h1, direction)
+                extreme_ok = extreme['extreme']
+                aligned = direction == trend_dir
+                strong_reversal = bool(extreme['strong']) and not aligned
+                held = [v for v in key_levels if float(last15[3]) <= float(v.price) <= float(last15[2])
+                        and (float(last15[4]) >= float(v.price) if direction > 0 else
+                             float(last15[4]) <= float(v.price))]
+                if not held:
+                    continue
+                level = min(held, key=lambda v: abs(float(v.price) - float(last15[4])))
+                confirmations = 1 + int(extreme_ok) + int(positioning_ok) + int(aligned or strong_reversal)
+                required = 3 if aligned else 4
+                if confirmations < required or (not aligned and not strong_reversal):
+                    continue
+                lo, hi = level_bounds(level)
+                entry = float(last15[4])
+                stop = (min(lo, float(last15[3])) - .05 * atr) if direction > 0 else \
+                       (max(hi, float(last15[2])) + .05 * atr)
+                targets = sorted({float(v.price) for v in levels if direction * (float(v.price) - entry) > 0},
+                                 reverse=direction < 0)[:2]
+                if not targets:
+                    continue
+                while len(targets) < 2:
+                    targets.append(targets[-1])
                 targets.append(targets[-1])
-            targets.append(targets[-1])
-            if tick:
-                entry, stop = snap_price(entry, tick), snap_price(stop, tick)
-                targets = [snap_price(v, tick) for v in targets]
-            setup = 'SCALP LONG' if direction > 0 else 'SCALP SHORT'
-            ts = int(last15[0]) + 900_000
-            key = (symbol, setup)
-            if self._v2_strategy_last.get(key) == ts:
-                continue
-            self._v2_strategy_last[key] = ts
-            reasons = [f"✓ key level: {level.label}"]
-            if extreme_ok:
-                reasons.append('✓ H1 RSI/Bollinger/pinbar-RVOL extreme')
-            if positioning_ok:
-                reasons.append('✓ ls_global against crowd')
-            reasons.append('✓ agrees with H1 EMA trend')
-            made.append((symbol, {'is_setup': True, 'setup': setup, 'direction': direction,
-                'alert_type': 'LONG' if direction > 0 else 'SHORT', 'event_ts': ts, 'anchor_ts': ts,
-                'anchor_close': entry, 'is_structured': False, 'data_quality_ok': md.tier0.get('data_quality_ok'),
-                'strategy_levels': {'entry': entry, 'stop': stop, 'targets': targets, 'level': float(level.price),
-                    'ts': ts, 'source': f"15m close holds {level.label}",
-                    'target_sources': [str(v.label) for v in levels if direction * (float(v.price) - entry) > 0][:2],
-                    'reasons': reasons}, 'reason': reasons,
-                'long_score': int(direction > 0), 'short_score': int(direction < 0)}))
+                if tick:
+                    entry, stop = snap_price(entry, tick), snap_price(stop, tick)
+                    targets = [snap_price(v, tick) for v in targets]
+                setup = 'SCALP LONG' if direction > 0 else 'SCALP SHORT'
+                ts = int(last15[0]) + 900_000
+                key = (symbol, setup)
+                if self._v2_strategy_last.get(key) == ts:
+                    continue
+                self._v2_strategy_last[key] = ts
+                reasons = [f"✓ key level held: {level.label}"]
+                if extreme_ok:
+                    reasons.append(f"✓ H1 extreme (RSI {extreme['rsi']:.1f}; BB/pinbar)")
+                if positioning_ok:
+                    reasons.append('✓ ls_global against crowd')
+                reasons.append('✓ agrees with H1 EMA trend' if aligned else
+                               '✓ counter-trend exhaustion: RSI <=25/>=75 or BB touch + pinbar')
+                made.append((symbol, {'is_setup': True, 'setup': setup, 'direction': direction,
+                    'alert_type': 'LONG' if direction > 0 else 'SHORT', 'event_ts': ts, 'anchor_ts': ts,
+                    'anchor_close': entry, 'is_structured': False, 'data_quality_ok': md.tier0.get('data_quality_ok'),
+                    'strategy_levels': {'entry': entry, 'stop': stop, 'targets': targets, 'level': float(level.price),
+                        'ts': ts, 'source': f"15m close holds {level.label}",
+                        'target_sources': [str(v.label) for v in levels if direction * (float(v.price) - entry) > 0][:2],
+                        'reasons': reasons}, 'reason': reasons,
+                    'long_score': int(direction > 0), 'short_score': int(direction < 0)}))
         return made
 
     async def _perform_scan(self):

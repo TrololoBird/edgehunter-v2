@@ -709,9 +709,8 @@ class IcebergConfig:
 
 @dataclass(frozen=True)
 class ExecutorConfig:
-    # Legacy executor parameters are retained only for schema compatibility.
-    # No exchange orders are permitted by the default v2 profile; credentials
-    # are environment-only and a separate testnet gate is required.
+    # VST demo execution is enabled only with environment credentials and a
+    # BingX VST endpoint; the runtime gate rejects every non-VST origin.
     enabled: bool = True
     chase_limit_atr: float = 0.5
     # eng-169e (the owner, 2026-10-26): no demo entry when BingX's price is off Binance's by more than this (VST small

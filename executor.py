@@ -1,4 +1,4 @@
-"""Exchange execution adapter, disabled by the v2 default profile.
+"""BingX VST demo execution adapter with a strict test-account endpoint gate.
 
 The adapter separates order intent, acknowledgement, exchange fills and
 reconciliation. It must not be enabled for real or demo balances until a
@@ -354,20 +354,29 @@ class DemoExecutor:
 
     async def _market_of(self, symbol: str, price: float):
         """
-        The same contract on BingX, price-checked (a ticker can be a different token there), and the price scale
-        BingX's contract has against Binance's: 1000FLOKI on Binance is FLOKI on BingX (scale 1/1000), and the other way.
+        The same underlying and quote on BingX, price-checked (a ticker can be a different token there), and the
+        per-contract price scale against Binance's contract unit (including 1000x, 10000x and 1M contracts).
         Returns (BingX symbol, scale) or (None, reason).
         """
         ex = await self._exchange()
         self._quote = None
+        from symbols import split_base
         base, rest = symbol.split('/', 1)
         if base in BINGX_ALIAS:
             # eng-132: BingX rejects the NCCO* contracts in one-way mode (101414 'non-crypto symbol ... not support
             # openapi', XAG 15.10 and CL 15.10): NO_MARKET, not an ERROR after a round of ticker calls
             return None, 'TradFi contract: BingX openapi does not trade it (101414)'
-        bare = base[4:] if base.startswith('1000') else base
-        candidates = [(symbol, 1.0), (f"{bare}/{rest}", 1e-3 if bare != base else 1.0),
-                      (f"1000{bare}/{rest}", 1e3 if bare == base else 1.0)]
+        bare, canonical_multiplier = split_base(base)
+        candidates = [(symbol, 1.0)]
+        # Venue contracts may quote one coin, 1k, 10k or 1M units. Compare the
+        # common underlying and quote, then derive the exact price conversion.
+        for name in ex.markets:
+            venue_base, sep, venue_rest = name.partition('/')
+            if not sep or venue_rest != rest:
+                continue
+            venue_coin, venue_multiplier = split_base(venue_base)
+            if venue_coin == bare and name != symbol:
+                candidates.append((name, venue_multiplier / canonical_multiplier))
         # eng-93: Binance's TradFi perpetuals are BingX's NCCO* contracts (the session ORB trades gold, silver and oil;
         # the price check below still decides - VST silver sat 7.7% off Binance's XAG on 14.10)
         alias = BINGX_ALIAS.get(base)
@@ -2368,7 +2377,7 @@ class DemoExecutor:
         if pnl is not None and funding is not None:
             pnl += funding
         risk = trade.get('risk_usd') or 0
-        if not risk:
+        if not risk and reason != 'UNTRACKED':
             logger.warning(f"Demo {reason} {trade['symbol']}: risk_usd is 0 - R left empty")
         with self._db() as c:
             c.execute("UPDATE demo_trades SET closed_ms = ?, close_reason = ?, exit_avg = ?, fees_usd = ?, pnl_usd = ?, "

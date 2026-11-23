@@ -40,10 +40,9 @@ class ScalpConfluence(Strategy):
                 'tp2_src': 'next structural zone', 'tp3_src': 'repeated next structural zone'}
 
 
-def h1_extreme(bars, direction: int) -> bool:
-    """RSI(14), Bollinger(20, 2 population σ), or directional pin bar with RVOL >= 2."""
+def h1_extreme_details(bars, direction: int) -> Dict:
     if len(bars) < 21:
-        return False
+        return {'rsi': None, 'band': False, 'pin': False, 'extreme': False, 'strong': False}
     closes = [float(b[4]) for b in bars]
     changes = [b - a for a, b in zip(closes, closes[1:])]
     gains = sum(max(0.0, v) for v in changes[:14]) / 14
@@ -61,6 +60,14 @@ def h1_extreme(bars, direction: int) -> bool:
     rng = h - low
     wick = (min(o, c) - low) / rng if direction > 0 and rng > 0 else (h - max(o, c)) / rng if rng > 0 else 0
     vols = [float(b[5]) for b in bars[-21:-1] if len(b) > 5]
-    rvol = float(last[5]) / statistics.mean(vols) if len(last) > 5 and vols and statistics.mean(vols) > 0 else 0
+    base = statistics.mean(vols) if vols else 0.0
+    rvol = float(last[5]) / base if len(last) > 5 and base > 0 else 0.0
     pin = wick >= 0.5 and rvol >= 2 and ((c >= o) if direction > 0 else (c <= o))
-    return (rsi <= 30 if direction > 0 else rsi >= 70) or band or pin
+    rsi_extreme = rsi <= 30 if direction > 0 else rsi >= 70
+    strong_rsi = rsi <= 25 if direction > 0 else rsi >= 75
+    return {'rsi': rsi, 'band': band, 'pin': pin, 'extreme': rsi_extreme or band or pin,
+            'strong': strong_rsi or (band and pin)}
+
+
+def h1_extreme(bars, direction: int) -> bool:
+    return bool(h1_extreme_details(bars, direction)['extreme'])

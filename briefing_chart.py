@@ -173,12 +173,22 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
                 'cost_r': cost / risk if risk > 0 else None, 'required_edge_pp': required_edge_pp,
                 'empirical_winrate': None, 'p_base': None, 'p_breakeven': gate['p_breakeven'],
                 'ev_net': None, 'trade_gate': False}
+    def stop_for_corridor(side, z, edge, fallback):
+        width = float(z['hi']) - float(z['lo'])
+        unit = float(atr_1h or 0.0)
+        if unit > 0 and width >= 1.5 * unit:
+            pad = max(0.25 * unit, min(float(z.get('pad') or 0.0), 0.5 * unit))
+            return edge - side * pad
+        return fallback
+
     def corridor_break(z, side):
         if side > 0:
-            return scenario(1, z['hi'], z['hi'] + z.get('tol', 0.0), z['lo'] - z.get('pad', 0.0),
+            return scenario(1, z['hi'], z['hi'] + z.get('tol', 0.0),
+                            stop_for_corridor(1, z, z['hi'], z['lo'] - z.get('pad', 0.0)),
                             f"закрытие выше коридора {_fmt(z['hi'])} и ретест снаружи",
                             'выход выше коридора', zone=z)
-        return scenario(-1, z['lo'] - z.get('tol', 0.0), z['lo'], z['hi'] + z.get('pad', 0.0),
+        return scenario(-1, z['lo'] - z.get('tol', 0.0), z['lo'],
+                        stop_for_corridor(-1, z, z['lo'], z['hi'] + z.get('pad', 0.0)),
                         f"закрытие ниже коридора {_fmt(z['lo'])} и ретест снаружи",
                         'выход ниже коридора', zone=z)
 
@@ -203,10 +213,12 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
     if cur:
         tol, pad = cur.get('tol') or 0.0, cur.get('pad', 0.0)
         if cur.get('reaction_corridor'):
-            out['long'] = scenario(1, cur['hi'], cur['hi'] + tol, cur['lo'] - pad,
+            out['long'] = scenario(1, cur['hi'], cur['hi'] + tol,
+                                        stop_for_corridor(1, cur, cur['hi'], cur['lo'] - pad),
                                         f"закрытие выше коридора {_fmt(cur['hi'])} и ретест снаружи",
                                         'выход выше коридора', zone=cur)
-            out['short'] = scenario(-1, cur['lo'] - tol, cur['lo'], cur['hi'] + pad,
+            out['short'] = scenario(-1, cur['lo'] - tol, cur['lo'],
+                                         stop_for_corridor(-1, cur, cur['lo'], cur['hi'] + pad),
                                          f"закрытие ниже коридора {_fmt(cur['lo'])} и ретест снаружи",
                                          'выход ниже коридора', zone=cur)
             out['oco'] = True
@@ -237,7 +249,8 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
             if c:
                 c['cur_bound'] = True          # tied to the current zone: the pair cancels each other (OCO)
             return c
-        up_break = lambda: mark(scenario(1, cur['hi'], cur['hi'] + tol, cur['lo'] - pad,
+        up_break = lambda: mark(scenario(1, cur['hi'], cur['hi'] + tol,
+                                         stop_for_corridor(1, cur, cur['hi'], cur['lo'] - pad),
                                          f"после закрытия 1h выше {_fmt(cur['hi'])} — лимитный вход на ретесте "
                                          f"{_fmt(cur['hi'])}–{_fmt(cur['hi'] + tol)} и подтверждение бычьей свечой 1h "
                                          f"с закрытием выше {_fmt(cur['hi'] + tol)}",
@@ -245,7 +258,8 @@ def plan(price: float, zones: List[Dict], atr_1d: Optional[float] = None, ath: O
         from_low = lambda: mark(scenario(1, cur['lo'], cur['lo'] + band, cur['lo'] - pad,
                                          f"тест низа {_fmt(cur['lo'])} (допуск {_fmt(band)}) и бычья свеча 1h с закрытием выше {_fmt(cur['lo'] + band)}",
                                          'от низа зоны', first=cur['hi'], zone=cur)) if wide else None
-        dn_break = lambda: mark(scenario(-1, cur['lo'] - tol, cur['lo'], cur['hi'] + pad,
+        dn_break = lambda: mark(scenario(-1, cur['lo'] - tol, cur['lo'],
+                                         stop_for_corridor(-1, cur, cur['lo'], cur['hi'] + pad),
                                          f"после закрытия 1h ниже {_fmt(cur['lo'])} — лимитный вход на ретесте "
                                          f"{_fmt(cur['lo'] - tol)}–{_fmt(cur['lo'])} и подтверждение медвежьей свечой 1h "
                                          f"с закрытием ниже {_fmt(cur['lo'] - tol)}",

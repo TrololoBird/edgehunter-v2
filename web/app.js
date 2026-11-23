@@ -293,7 +293,7 @@ function renderHeader() {
   const NEWS = { binance_delist: ['делистинг Binance', 'down'], binance_listing: ['листинг Binance', 'up'],
     upbit_delist: ['делистинг Upbit', 'down'], upbit_warning: ['предупреждение Upbit', 'down'], upbit_listing: ['листинг Upbit KRW', 'up'], upbit_unwarn: ['Upbit снял предупреждение', 'up'] };
   const news = (S.news || []).filter(n => n.risk || nowSec() - n.ts < 172800);
-  if (news.length) html += `<span title="${esc(news.map(n => `${n.base}: ${(NEWS[n.kind] || [n.kind])[0]}, ${ago(nowSec() - n.ts)} назад${n.risk ? ' — лонги запрещены' : ''}`).join('\n'))}"><b>анонсы</b>${news.slice(0, 6).map(n => `<span class="${(NEWS[n.kind] || ['', ''])[1]}">${esc(n.base)}${n.risk ? '⚠' : ''}</span>`).join(' ')}${news.length > 6 ? ' …' : ''}</span>`;
+  if (news.length) html += `<span title="${esc(news.map(n => `${n.base}: ${(NEWS[n.kind] || [n.kind])[0]}, ${ago(nowSec() - n.ts)} назад${n.risk ? ' — лонги запрещены' : ''}`).join('\n'))}"><b>анонсы</b>${news.slice(0, 6).map(n => `<span class="news-tag ${(NEWS[n.kind] || ['', ''])[1]}">${esc(String(n.base || '').replace(/[△▵]/g, ''))}${n.risk ? ' ⚠' : ''}</span>`).join(' ')}${news.length > 6 ? ' …' : ''}</span>`;
   const down = Object.entries(S.venues || {}).filter(([, v]) => ['DISCONNECTED', 'STALE', 'UNKNOWN'].includes(v.health_state)).map(([k]) => k);
   html += `<span class="dim">${S.symbols} монет · скан ${(S.timing?.scan ?? 0).toFixed(2)}с${down.length ? ' · <span class="down">нет связи: ' + esc(down.join(', ')) + '</span>' : ''}</span>`;
   $('#market').innerHTML = html;
@@ -617,7 +617,7 @@ function anCard(a) {
   const zones = (a.zones || []).slice().sort((x, y) => y.lo - x.lo).map(z => {
     const tag = z.side > 0 ? '<span class="bad">сопр.</span>' : z.side < 0 ? '<span class="good">подд.</span>' : '<span class="cyan">цена в зоне</span>';
     const near = (z.near && z.near.length) ? `<div class="dim">рядом: ${z.near.map(esc).join(', ')}</div>` : '';
-    return `<tr><td>${tag}</td><td class="mono">${fp(z.lo)}–${fp(z.hi)}<div class="dim">подтверждение ${esc(z.conf_tf || '1h')}</div></td><td class="mono">${Math.round(z.strength)}</td><td>${esc(z.label)}${near}</td></tr>`;
+    return `<tr><td>${tag}</td><td class="mono">${fp(z.lo)}–${fp(z.hi)}<div class="dim">подтверждение ${esc(z.conf_tf || '1h')}</div></td><td class="mono">${Math.round(z.strength)}</td><td class="zone-name">${esc(z.label)}${near}</td></tr>`;
   }).join('');
   const sc = ['long', 'short'].map(k => {
     const s = a.scenarios && a.scenarios[k];
@@ -628,12 +628,12 @@ function anCard(a) {
     const geometric = Number.isFinite(s.rw_prob) ? (s.rw_prob * 100).toFixed(0) + '%' : '—';
     return `<div class="box"><h4>${esc(s.name)} <span class="pill ${verdictCls(s.verdict)}">${esc(s.verdict)}</span></h4>
       <div class="dim">${esc(s.cond)}</div>
-      <div class="kv"><span>вход</span><span class="mono">${fp(s.entry[0])}–${fp(s.entry[1])}</span><span>стоп</span><span class="mono">${fp(s.stop)}</span>
+      <div class="kv"><span>вход</span><span class="mono an-entry-range">${fp(s.entry[0])}–${fp(s.entry[1])}</span><span>стоп</span><span class="mono">${fp(s.stop)}</span>
       <span>цели</span><span class="mono">${s.targets.map(fp).join(' / ')}</span><span>R:R до TP1</span><span class="mono">${s.rr.toFixed(1)}</span>
-      <span>Издержки round-trip</span><span class="mono">${costR}</span>
-      <span>Требуемый winrate BE</span><span class="mono">${s.be_winrate >= 1 ? 'не окупается: цель ближе стопа' : (s.be_winrate * 100).toFixed(0) + '%'}</span>
-      <span>Геом. ориентир (не измеренная вероятность)</span><span class="mono">${geometric}</span>
-      <span>Преимущество к BE сверх базы</span><span class="mono">${edge}</span>
+      <span>Издержки</span><span class="mono">${costR}</span>
+      <span>BE Win</span><span class="mono">${s.be_winrate >= 1 ? 'не окупается: цель ближе стопа' : (s.be_winrate * 100).toFixed(0) + '%'}</span>
+      <span>Геом. шанс*</span><span class="mono">${geometric}</span>
+      <span>Запас к BE</span><span class="mono">${edge}</span>
       <span>EV</span><span class="dim">не оценён: нет эмпирической вероятности</span>${checks}</div></div>`;
   }).join('');
   const T = (a.outcomes && a.outcomes.tally) || {};

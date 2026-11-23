@@ -491,7 +491,7 @@ class Briefing:
         measured p80 pierce, at least zone_buffer_atr x the 1h ATR - Osler: stops cluster just beyond a level).
         """
         from pierce import overshoot
-        from data_contract import require_briefing_inputs
+        from data_contract import SystemValidityError, require_briefing_inputs
         # src: a coin outside the universe (the web analysis): {'price', 'levels', 'tf', 'md'} built from REST candles
         src = src or {}
         price = src['price'] if 'price' in src else self.sc._price_of(symbol)
@@ -500,7 +500,10 @@ class Briefing:
         try:
             require_briefing_inputs(symbol, price, levels, tf)
         except Exception as exc:
-            errors.report('briefing.data_gate', exc, symbol)
+            if isinstance(exc, SystemValidityError):
+                logger.info("briefing data unavailable for %s: %s", symbol, exc)
+            else:
+                errors.report('briefing.data_gate', exc, symbol)
             return price, []
         atr1d = tf['1d']
         atr1h = tf['1h']
