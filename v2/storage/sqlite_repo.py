@@ -98,6 +98,27 @@ CREATE TABLE IF NOT EXISTS trades_outcomes (
     bingx_order_id TEXT,
     UNIQUE(signal_id, track_type)
 );
+CREATE VIEW IF NOT EXISTS outcomes_ab AS
+SELECT a.signal_id,
+       a.exit_ts_ms AS track_a_exit_ts_ms,
+       a.exit_reason AS track_a_exit_reason,
+       a.pnl_r_net AS track_a_r,
+       b.exit_ts_ms AS track_b_exit_ts_ms,
+       b.exit_reason AS track_b_exit_reason,
+       b.pnl_r_net AS track_b_r,
+       CASE WHEN a.pnl_r_net IS NOT NULL AND b.pnl_r_net IS NOT NULL
+            THEN b.pnl_r_net - a.pnl_r_net ELSE NULL END AS delta_r,
+       CASE WHEN a.exit_reason IN ('BE','BREAK_EVEN')
+                  AND b.exit_reason IN ('TP2','TAKE_PROFIT_2')
+            THEN 1 ELSE 0 END AS be_whipsaw_flag,
+       MAX(a.mfe_r, b.mfe_r) AS mfe_r,
+       MIN(a.mae_r, b.mae_r) AS mae_r
+FROM trades_outcomes AS a
+JOIN trades_outcomes AS b
+  ON a.signal_id = b.signal_id
+ AND a.track_type = 'TRACK_A_BE'
+ AND b.track_type = 'TRACK_B_HOLD';
+
 CREATE TABLE IF NOT EXISTS macro_events (
     event_id TEXT PRIMARY KEY,
     ts_ms INTEGER NOT NULL,
@@ -340,6 +361,46 @@ class SQLiteRepo:
                  pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id),
             )
             return int(cursor.lastrowid)
+
+    async def record_ab_outcomes(
+        self,
+        *,
+        signal_id: str,
+        track_a: dict[str, Any],
+        track_b: dict[str, Any],
+    ) -> None:
+        """Persist paired track outcomes; outcomes_ab is a read-only derived view."""
+        await self._run_write(self._record_ab_outcomes_sync, signal_id, track_a, track_b)
+
+    def _record_ab_outcomes_sync(
+        self, signal_id: str, track_a: dict[str, Any], track_b: dict[str, Any]
+    ) -> None:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for track_type, outcome in (
+                ("TRACK_A_BE", track_a),
+                ("TRACK_B_HOLD", track_b),
+            ):
+                connection.execute(
+                    """INSERT INTO trades_outcomes (
+                        signal_id, track_type, exit_ts_ms, exit_price, exit_reason,
+                        pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(signal_id, track_type) DO UPDATE SET
+                        exit_ts_ms=excluded.exit_ts_ms, exit_price=excluded.exit_price,
+                        exit_reason=excluded.exit_reason, pnl_pct_net=excluded.pnl_pct_net,
+                        pnl_r_net=excluded.pnl_r_net, mfe_r=excluded.mfe_r,
+                        mae_r=excluded.mae_r, bingx_order_id=excluded.bingx_order_id""",
+                    (
+                        signal_id, track_type, outcome["exit_ts_ms"], outcome["exit_price"],
+                        outcome["exit_reason"], outcome.get("pnl_pct_net"),
+                        outcome.get("pnl_r_net"), outcome.get("mfe_r"),
+                        outcome.get("mae_r"), outcome.get("bingx_order_id"),
+                    ),
+                )
+
+    async def get_ab_outcome(self, signal_id: str) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_one_sync, "outcomes_ab", "signal_id", signal_id)
 
     async def write_macro_event(
         self,

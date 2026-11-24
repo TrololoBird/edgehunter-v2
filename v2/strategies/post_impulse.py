@@ -1,0 +1,263 @@
+"""Causal empirical analog statistics after confirmed price impulses."""
+
+from __future__ import annotations
+
+import math
+import statistics
+from dataclasses import dataclass
+from typing import Optional, Sequence
+
+from v2.core.types import Candle
+
+
+@dataclass(frozen=True, slots=True)
+class ProportionEstimate:
+    probability: Optional[float]
+    ci_low: Optional[float]
+    ci_high: Optional[float]
+    successes: int
+    n: int
+
+
+@dataclass(frozen=True, slots=True)
+class HorizonStats:
+    horizon_hours: float
+    n: int
+    update_extreme_before_half_retrace: ProportionEstimate
+    retrace_382: ProportionEstimate
+    retrace_50: ProportionEstimate
+    median_hours_to_retrace_382: Optional[float]
+    median_hours_to_retrace_50: Optional[float]
+    mfe_q25: Optional[float]
+    mfe_median: Optional[float]
+    mfe_q75: Optional[float]
+    mae_q25: Optional[float]
+    mae_median: Optional[float]
+    mae_q75: Optional[float]
+
+
+@dataclass(frozen=True, slots=True)
+class PostImpulseResult:
+    as_of_ms: int
+    impulse_ts_ms: int
+    direction: str
+    volume_regime: str
+    trend_1d: str
+    sigma_before_impulse: float
+    impulse_return: float
+    analog_count: int
+    horizons: tuple[HorizonStats, ...]
+    low_sample_warning: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Impulse:
+    index: int
+    direction: str
+    volume_regime: str
+    trend: str
+    move: float
+
+
+def _robust_sigma(returns: Sequence[float]) -> Optional[float]:
+    if len(returns) < 20 or any(not math.isfinite(value) for value in returns):
+        return None
+    median = statistics.median(returns)
+    mad = statistics.median(abs(value - median) for value in returns)
+    if mad > 0:
+        return 1.4826 * mad
+    quartiles = statistics.quantiles(returns, n=4, method="inclusive")
+    iqr = quartiles[2] - quartiles[0]
+    return iqr / 1.349 if iqr > 0 else None
+
+
+def wilson_interval(successes: int, n: int, confidence_z: float = 1.959963984540054) -> ProportionEstimate:
+    if n < 0 or successes < 0 or successes > n:
+        raise ValueError("Требуются 0 <= successes <= n")
+    if n == 0:
+        return ProportionEstimate(None, None, None, successes, 0)
+    p = successes / n
+    z2 = confidence_z * confidence_z
+    denominator = 1 + z2 / n
+    center = (p + z2 / (2 * n)) / denominator
+    radius = confidence_z * math.sqrt(p * (1 - p) / n + z2 / (4 * n * n)) / denominator
+    return ProportionEstimate(p, max(0.0, center - radius), min(1.0, center + radius), successes, n)
+
+
+def _quantile(values: Sequence[float], q: float) -> Optional[float]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = q * (len(ordered) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(ordered) - 1)
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo)
+
+
+def analyze_post_impulse(
+    candles: Optional[Sequence[Candle]],
+    *,
+    as_of_ms: int,
+    bar_interval_ms: int,
+    impulse_bars: int,
+    tier: int,
+    rvol: Optional[Sequence[Optional[float]]],
+    trend_1d: Optional[Sequence[Optional[str]]],
+    horizons_hours: Sequence[int] = (1, 4, 12, 24),
+) -> Optional[PostImpulseResult]:
+    """Match completed historical impulses to the latest closed impulse without lookahead.
+
+    Candle timestamps are bar-open times. The latest impulse is eligible only when its
+    closing timestamp is <= as_of_ms; its sigma uses returns strictly before its start.
+    """
+    if (
+        candles is None or rvol is None or trend_1d is None or bar_interval_ms <= 0
+        or impulse_bars < 1 or tier not in {1, 2, 3} or not horizons_hours
+    ):
+        return None
+    ordered = tuple(candles)
+    if any(
+        not all(math.isfinite(value) for value in (bar.open, bar.high, bar.low, bar.close))
+        or bar.close <= 0 or bar.high < bar.low
+        for bar in ordered
+    ):
+        return None
+    if any(ordered[i].ts_ms >= ordered[i + 1].ts_ms for i in range(len(ordered) - 1)):
+        raise ValueError("Свечи должны быть строго упорядочены по времени")
+    closed_count = 0
+    for candle in ordered:
+        if candle.ts_ms + bar_interval_ms <= as_of_ms:
+            closed_count += 1
+        else:
+            break
+    ordered = ordered[:closed_count]
+    if len(rvol) < len(ordered) or len(trend_1d) < len(ordered):
+        return None
+    returns = [math.log(ordered[i].close / ordered[i - 1].close) for i in range(1, len(ordered))]
+    minimum_history = 20
+    if len(ordered) < minimum_history + impulse_bars + 2:
+        return None
+    absolute_floor = 0.025 if tier == 1 else 0.03
+    max_horizon_bars = max(math.ceil(hours * 3_600_000 / bar_interval_ms) for hours in horizons_hours)
+    events: list[_Impulse] = []
+
+    for index in range(minimum_history + impulse_bars + 1, len(ordered)):
+        start_index = index - impulse_bars
+        pre_start_returns = returns[max(0, start_index - minimum_history * 4) : max(0, start_index - 1)]
+        sigma = _robust_sigma(pre_start_returns)
+        if sigma is None:
+            continue
+        start_close, end_close = ordered[start_index - 1].close, ordered[index].close
+        if start_close <= 0 or end_close <= 0:
+            continue
+        impulse_return = math.log(end_close / start_close)
+        if abs(impulse_return) < absolute_floor or abs(impulse_return) < 2.2 * sigma:
+            continue
+        volume = rvol[index]
+        trend = trend_1d[index]
+        if volume is None or not math.isfinite(volume) or trend not in {"UP", "DOWN", "SIDE"}:
+            continue
+        events.append(
+            _Impulse(index, "UP" if impulse_return > 0 else "DOWN",
+                     "HIGH" if volume >= 2.0 else "NORMAL", trend, abs(impulse_return))
+        )
+    if not events:
+        return None
+
+    current_index = len(ordered) - 1
+    current = next((event for event in reversed(events) if event.index == current_index), None)
+    if current is None:
+        return None
+    current_start = current_index - impulse_bars
+    current_sigma = _robust_sigma(
+        returns[max(0, current_start - minimum_history * 4) : max(0, current_start - 1)]
+    )
+    if current_sigma is None:
+        return None
+    current_return = math.log(ordered[current_index].close / ordered[current_start - 1].close)
+    analogs = [
+        event for event in events
+        if event.index != current.index
+        and event.index + max_horizon_bars < len(ordered)
+        and (event.direction, event.volume_regime, event.trend)
+        == (current.direction, current.volume_regime, current.trend)
+    ]
+
+    results: list[HorizonStats] = []
+    sign = 1 if current.direction == "UP" else -1
+    for hours in horizons_hours:
+        horizon_bars = math.ceil(hours * 3_600_000 / bar_interval_ms)
+        update_count = retrace_382_count = retrace_50_count = 0
+        retrace_382_times: list[float] = []
+        retrace_50_times: list[float] = []
+        mfes: list[float] = []
+        maes: list[float] = []
+        sample_count = 0
+        for event in analogs:
+            end_index = event.index + horizon_bars
+            if end_index >= len(ordered) or ordered[end_index].ts_ms + bar_interval_ms > as_of_ms:
+                continue
+            start_index = event.index - impulse_bars
+            start_close = ordered[start_index - 1].close
+            event_close = ordered[event.index].close
+            impulse_delta = event_close - start_close
+            amplitude = abs(impulse_delta)
+            if amplitude <= 0:
+                continue
+            peak = max(ordered[i].high for i in range(start_index, event.index + 1)) if sign > 0 else min(
+                ordered[i].low for i in range(start_index, event.index + 1)
+            )
+            half_line = event_close - sign * amplitude * 0.5
+            retrace38_line = event_close - sign * amplitude * 0.382
+            retrace50_line = half_line
+            hit38: Optional[int] = None
+            hit50: Optional[int] = None
+            updated_before_50 = False
+            mfe = mae = 0.0
+            for step, idx in enumerate(range(event.index + 1, end_index + 1), start=1):
+                bar = ordered[idx]
+                favorable = (bar.high - event_close) if sign > 0 else (event_close - bar.low)
+                adverse = (event_close - bar.low) if sign > 0 else (bar.high - event_close)
+                mfe = max(mfe, favorable / amplitude)
+                mae = max(mae, adverse / amplitude)
+                retrace38 = bar.low <= retrace38_line if sign > 0 else bar.high >= retrace38_line
+                retrace50 = bar.low <= retrace50_line if sign > 0 else bar.high >= retrace50_line
+                new_extreme = bar.high > peak if sign > 0 else bar.low < peak
+                # Intrabar order is unknown; if extension and 50% retrace share a bar,
+                # resolve conservatively as retrace-first rather than inventing a path.
+                if new_extreme and hit50 is None and not retrace50:
+                    updated_before_50 = True
+                    peak = bar.high if sign > 0 else bar.low
+                if retrace38 and hit38 is None:
+                    hit38 = step
+                if retrace50 and hit50 is None:
+                    hit50 = step
+            sample_count += 1
+            update_count += int(updated_before_50)
+            retrace_382_count += int(hit38 is not None)
+            retrace_50_count += int(hit50 is not None)
+            if hit38 is not None:
+                retrace_382_times.append(hit38 * bar_interval_ms / 3_600_000)
+            if hit50 is not None:
+                retrace_50_times.append(hit50 * bar_interval_ms / 3_600_000)
+            mfes.append(mfe)
+            maes.append(mae)
+        results.append(
+            HorizonStats(
+                float(hours), sample_count,
+                wilson_interval(update_count, sample_count),
+                wilson_interval(retrace_382_count, sample_count),
+                wilson_interval(retrace_50_count, sample_count),
+                statistics.median(retrace_382_times) if retrace_382_times else None,
+                statistics.median(retrace_50_times) if retrace_50_times else None,
+                _quantile(mfes, 0.25), _quantile(mfes, 0.5), _quantile(mfes, 0.75),
+                _quantile(maes, 0.25), _quantile(maes, 0.5), _quantile(maes, 0.75),
+            )
+        )
+    return PostImpulseResult(
+        as_of_ms, ordered[current_index].ts_ms, current.direction,
+        current.volume_regime, current.trend, current_sigma, current_return,
+        len(analogs), tuple(results), len(analogs) < 25,
+    )

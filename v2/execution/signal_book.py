@@ -1,0 +1,342 @@
+"""Paired deterministic SignalBook, non-network demo protocol, and A/B statistics."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import random
+import statistics
+from dataclasses import dataclass
+from typing import Any, Optional, Protocol, Sequence
+from statistics import NormalDist
+
+from v2.core.types import Candle, SignalPlan
+
+
+@dataclass(frozen=True, slots=True)
+class DemoReceipt:
+    client_order_id: str
+    accepted: bool
+    dry_run: bool = True
+    note: str = "Сетевой запрос не выполнялся"
+
+
+class DemoExecutorProtocol(Protocol):
+    async def execute(self, plan: SignalPlan) -> DemoReceipt: ...
+
+
+class DryRunDemoExecutor:
+    """Safe local executor: creates a receipt and never opens a network connection."""
+
+    async def execute(self, plan: SignalPlan) -> DemoReceipt:
+        if plan.state != "PENDING":
+            raise ValueError("В dry-run можно передать только план в состоянии PENDING")
+        digest = hashlib.sha256(plan.signal_id.encode("utf-8")).hexdigest()[:16]
+        return DemoReceipt(f"dry-run-{digest}", accepted=True)
+
+
+@dataclass(frozen=True, slots=True)
+class TrackOutcome:
+    track_type: str
+    exit_ts_ms: int
+    exit_price: float
+    exit_reason: str
+    pnl_pct_net: float
+    pnl_r_net: float
+    mfe_r: float
+    mae_r: float
+
+    def as_repository_dict(self) -> dict[str, Any]:
+        return {
+            "exit_ts_ms": self.exit_ts_ms,
+            "exit_price": self.exit_price,
+            "exit_reason": self.exit_reason,
+            "pnl_pct_net": self.pnl_pct_net,
+            "pnl_r_net": self.pnl_r_net,
+            "mfe_r": self.mfe_r,
+            "mae_r": self.mae_r,
+        }
+
+
+@dataclass(slots=True)
+class _Track:
+    track_type: str
+    remaining: float = 1.0
+    tp1_seen: bool = False
+    realized_pnl_pct: float = 0.0
+    realized_r: float = 0.0
+    exit_price_weighted: float = 0.0
+    outcome: Optional[TrackOutcome] = None
+
+
+@dataclass(slots=True)
+class _Trade:
+    plan: SignalPlan
+    entry_ms: int
+    entry: float
+    direction_sign: int
+    cost_pct: float
+    risk_pct: float
+    be_price: float
+    deadline_ms: int
+    timeframe_ms: int
+    tracks: dict[str, _Track]
+    mfe_r: float = 0.0
+    mae_r: float = 0.0
+    last_bar_end_ms: int = 0
+
+
+class SignalBook:
+    """Track A (partial + cost-adjusted BE) and B (hold) on the same closed bars."""
+
+    def __init__(self, repository: Optional[Any] = None) -> None:
+        self.repository = repository
+        self._trades: dict[str, _Trade] = {}
+
+    def open_trade(
+        self,
+        plan: SignalPlan,
+        *,
+        entry_ms: int,
+        entry_price: Optional[float] = None,
+        deadline_ms: int,
+        timeframe_ms: int = 900_000,
+    ) -> None:
+        if plan.state != "IN_TRADE" or plan.entry is None or plan.sl is None or plan.tp1 is None or plan.tp2 is None:
+            raise ValueError("SignalBook требует IN_TRADE с entry, sl, tp1 и tp2")
+        entry = entry_price if entry_price is not None else plan.entry
+        if not math.isfinite(entry) or entry <= 0 or timeframe_ms <= 0 or deadline_ms <= entry_ms:
+            raise ValueError("Некорректные параметры входа или TIME_STOP")
+        if plan.direction.upper() not in {"LONG", "BUY", "SHORT", "SELL"}:
+            raise ValueError("Направление сделки должно быть LONG или SHORT")
+        sign = 1 if plan.direction.upper() in {"LONG", "BUY"} else -1
+        if plan.cost_pct is None or not math.isfinite(plan.cost_pct):
+            raise ValueError("Для парного учёта необходима измеренная оценка издержек")
+        cost = plan.cost_pct
+        risk = abs(entry - plan.sl) / entry + cost
+        if risk <= 0:
+            raise ValueError("NetRisk должен быть положительным")
+        be_price = entry + sign * cost * entry
+        if plan.signal_id in self._trades:
+            raise ValueError(f"Сделка уже есть в SignalBook: {plan.signal_id}")
+        self._trades[plan.signal_id] = _Trade(
+            plan, entry_ms, entry, sign, cost, risk, be_price,
+            deadline_ms, timeframe_ms,
+            {
+                "TRACK_A_BE": _Track("TRACK_A_BE"),
+                "TRACK_B_HOLD": _Track("TRACK_B_HOLD"),
+            },
+        )
+
+    async def on_closed_candle(
+        self, signal_id: str, candle: Candle, *, as_of_ms: int
+    ) -> Optional[dict[str, Any]]:
+        trade = self._trades.get(signal_id)
+        if trade is None:
+            raise KeyError(f"Активная сделка не найдена: {signal_id}")
+        close_ts = candle.ts_ms + trade.timeframe_ms
+        if close_ts > as_of_ms:
+            raise ValueError("Незакрытая свеча не может обновлять SignalBook")
+        if close_ts <= trade.last_bar_end_ms or candle.ts_ms < trade.entry_ms:
+            raise ValueError("Свечи должны поступать строго по времени после входа")
+        trade.last_bar_end_ms = close_ts
+        self._update_excursions(trade, candle)
+        for track in trade.tracks.values():
+            if track.outcome is not None:
+                continue
+            self._advance_track(trade, track, candle, close_ts)
+        if all(track.outcome is not None for track in trade.tracks.values()):
+            a = trade.tracks["TRACK_A_BE"].outcome
+            b = trade.tracks["TRACK_B_HOLD"].outcome
+            assert a is not None and b is not None
+            result = {
+                "signal_id": signal_id,
+                "track_a": a,
+                "track_b": b,
+                "delta_r": b.pnl_r_net - a.pnl_r_net,
+                "be_whipsaw_flag": a.exit_reason == "BE" and b.exit_reason == "TP2",
+            }
+            if self.repository is not None:
+                await self.repository.record_ab_outcomes(
+                    signal_id=signal_id,
+                    track_a=a.as_repository_dict(),
+                    track_b=b.as_repository_dict(),
+                )
+            del self._trades[signal_id]
+            return result
+        return None
+
+    def _update_excursions(self, trade: _Trade, candle: Candle) -> None:
+        favorable = (
+            (candle.high - trade.entry) if trade.direction_sign > 0
+            else (trade.entry - candle.low)
+        )
+        adverse = (
+            (trade.entry - candle.low) if trade.direction_sign > 0
+            else (candle.high - trade.entry)
+        )
+        trade.mfe_r = max(trade.mfe_r, favorable / trade.entry / trade.risk_pct)
+        trade.mae_r = min(trade.mae_r, -adverse / trade.entry / trade.risk_pct)
+
+    def _advance_track(self, trade: _Trade, track: _Track, candle: Candle, ts_ms: int) -> None:
+        plan, sign = trade.plan, trade.direction_sign
+        sl, tp1, tp2 = plan.sl, plan.tp1, plan.tp2
+        assert sl is not None and tp1 is not None and tp2 is not None
+        stop_touched = candle.low <= sl if sign > 0 else candle.high >= sl
+        tp1_touched = candle.high >= tp1 if sign > 0 else candle.low <= tp1
+        tp2_touched = candle.high >= tp2 if sign > 0 else candle.low <= tp2
+
+        if not track.tp1_seen:
+            if stop_touched:
+                self._finish_leg(trade, track, 1.0, sl, "SL", ts_ms)
+                return
+            if tp1_touched:
+                track.tp1_seen = True
+                if track.track_type == "TRACK_A_BE":
+                    self._finish_leg(trade, track, 0.5, tp1, "TP1", ts_ms, terminal=False)
+                    track.remaining = 0.5
+                    be_touched = candle.low <= trade.be_price if sign > 0 else candle.high >= trade.be_price
+                    if be_touched:
+                        self._finish_leg(trade, track, track.remaining, trade.be_price, "BE", ts_ms)
+                        return
+                    if tp2_touched:
+                        self._finish_leg(trade, track, track.remaining, tp2, "TP2", ts_ms)
+                        return
+                elif tp2_touched:
+                    self._finish_leg(trade, track, 1.0, tp2, "TP2", ts_ms)
+                    return
+        else:
+            if track.track_type == "TRACK_A_BE":
+                be_touched = candle.low <= trade.be_price if sign > 0 else candle.high >= trade.be_price
+                if be_touched:
+                    self._finish_leg(trade, track, track.remaining, trade.be_price, "BE", ts_ms)
+                    return
+                if tp2_touched:
+                    self._finish_leg(trade, track, track.remaining, tp2, "TP2", ts_ms)
+                    return
+            else:
+                if stop_touched:
+                    self._finish_leg(trade, track, 1.0, sl, "SL", ts_ms)
+                    return
+                if tp2_touched:
+                    self._finish_leg(trade, track, 1.0, tp2, "TP2", ts_ms)
+                    return
+
+        if ts_ms >= trade.deadline_ms:
+            self._finish_leg(trade, track, track.remaining, candle.close, "TIME_STOP", ts_ms)
+
+    def _finish_leg(
+        self,
+        trade: _Trade,
+        track: _Track,
+        fraction: float,
+        price: float,
+        reason: str,
+        ts_ms: int,
+        *,
+        terminal: bool = True,
+    ) -> None:
+        sign = trade.direction_sign
+        net_pct = sign * (price - trade.entry) / trade.entry - trade.cost_pct
+        leg_r = net_pct / trade.risk_pct
+        track.realized_pnl_pct += fraction * net_pct
+        track.realized_r += fraction * leg_r
+        track.exit_price_weighted += fraction * price
+        track.remaining = max(0.0, track.remaining - fraction)
+        if terminal:
+            track.outcome = TrackOutcome(
+                track.track_type,
+                ts_ms,
+                track.exit_price_weighted / (1.0 - track.remaining),
+                reason,
+                track.realized_pnl_pct,
+                track.realized_r,
+                trade.mfe_r,
+                trade.mae_r,
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class ABVerdict:
+    status: str
+    n: int
+    delta_mean: Optional[float]
+    ci_low: Optional[float]
+    ci_high: Optional[float]
+    p_value: Optional[float]
+    method: str = "paired BCa 95% + Monte Carlo Sign-Flip"
+
+
+def _quantile(sorted_values: Sequence[float], probability: float) -> float:
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    position = probability * (len(sorted_values) - 1)
+    lower = int(position)
+    fraction = position - lower
+    upper = min(lower + 1, len(sorted_values) - 1)
+    return sorted_values[lower] * (1 - fraction) + sorted_values[upper] * fraction
+
+
+def _bca_interval(values: Sequence[float], *, resamples: int, seed: int) -> tuple[float, float]:
+    n = len(values)
+    observed = statistics.mean(values)
+    rng = random.Random(seed)
+    bootstrap = sorted(
+        statistics.mean(rng.choice(values) for _ in range(n))
+        for _ in range(resamples)
+    )
+    less = sum(value < observed for value in bootstrap)
+    proportion = min(1 - 1 / (2 * resamples), max(1 / (2 * resamples), (less + 0.5) / resamples))
+    normal = NormalDist()
+    z0 = normal.inv_cdf(proportion)
+    jackknife = [statistics.mean(values[:i] + values[i + 1 :]) for i in range(n)]
+    jack_mean = statistics.mean(jackknife)
+    diffs = [jack_mean - value for value in jackknife]
+    denominator = 6 * (sum(value * value for value in diffs) ** 1.5)
+    acceleration = sum(value**3 for value in diffs) / denominator if denominator else 0.0
+    adjusted = []
+    for alpha in (0.025, 0.975):
+        z_alpha = normal.inv_cdf(alpha)
+        divisor = 1 - acceleration * (z0 + z_alpha)
+        adjusted_z = z0 + (z0 + z_alpha) / divisor if divisor else z_alpha
+        adjusted.append(min(1.0, max(0.0, normal.cdf(adjusted_z))))
+    return _quantile(bootstrap, adjusted[0]), _quantile(bootstrap, adjusted[1])
+
+
+def _sign_flip_p_value(values: Sequence[float], *, resamples: int, seed: int) -> float:
+    observed = abs(statistics.mean(values))
+    rng = random.Random(seed)
+    exceed = 0
+    for _ in range(resamples):
+        permuted = abs(sum(value if rng.getrandbits(1) else -value for value in values) / len(values))
+        if permuted >= observed:
+            exceed += 1
+    return (exceed + 1) / (resamples + 1)
+
+
+def evaluate_ab(
+    delta_r: Sequence[float],
+    *,
+    minimum_n: int = 60,
+    resamples: int = 10_000,
+    seed: Optional[int] = None,
+) -> ABVerdict:
+    """Use paired BCa CI and a deterministic sign-flip p-value; never overclaim small N."""
+    values = tuple(float(value) for value in delta_r)
+    if any(not math.isfinite(value) for value in values):
+        raise ValueError("delta_r должен содержать только конечные числа")
+    n = len(values)
+    if minimum_n < 1 or resamples < 1:
+        raise ValueError("minimum_n и resamples должны быть положительными")
+    if n == 0:
+        return ABVerdict("INSUFFICIENT_EVIDENCE", 0, None, None, None, None)
+    mean = statistics.mean(values)
+    if n == 1:
+        return ABVerdict("INSUFFICIENT_EVIDENCE", 1, mean, mean, mean, 1.0)
+    stable_seed = seed if seed is not None else int(hashlib.sha256(repr(values).encode()).hexdigest()[:8], 16)
+    ci_low, ci_high = _bca_interval(values, resamples=resamples, seed=stable_seed)
+    p_value = _sign_flip_p_value(values, resamples=resamples, seed=stable_seed ^ 0xA5A5A5A5)
+    status = (
+        "TRACK_B_HOLD" if mean > 0 else "TRACK_A_BE"
+    ) if n >= minimum_n and p_value < 0.05 and (ci_low > 0 or ci_high < 0) else "INSUFFICIENT_EVIDENCE"
+    return ABVerdict(status, n, mean, ci_low, ci_high, p_value)

@@ -1,0 +1,284 @@
+"""Stage 3 contract tests on deterministic bars and a temporary real SQLite database."""
+
+import asyncio
+from dataclasses import replace
+
+from v2.core.friction import FrictionCost
+from v2.core.types import Candle, MarketSnapshot, SignalPlan, Zone
+from v2.execution.signal_book import DryRunDemoExecutor, SignalBook, evaluate_ab
+from v2.storage.sqlite_repo import SQLiteRepo
+from v2.strategies.fsm import (
+    FunnelState,
+    REJECT_REASONS_RU,
+    pending_deadline_ms,
+    transition_signal,
+    validate_transition,
+)
+from v2.strategies.post_impulse import analyze_post_impulse, wilson_interval
+from v2.strategies.rules import (
+    StrategyContext,
+    StrategyDecision,
+    evaluate_absorption_bounce,
+    evaluate_pattern_expansion,
+    assess_crowding,
+    evaluate_sfp_reversal,
+    evaluate_trend_breakout,
+    resolve_conflicts,
+)
+
+
+SYMBOL = "BTC/USDT:USDT"
+COST = FrictionCost(0.001, 0.0001, 0.0001, 0.0, 0.0012, False)
+TARGETS = (
+    Zone("t1", SYMBOL, 109.9, 110.1, "resistance", 7.0, ("pdh",), (), 0, 1, 1, True),
+    Zone("t2", SYMBOL, 119.9, 120.1, "resistance", 7.0, ("pwh",), (), 0, 1, 1, True),
+)
+
+
+def _zone(low: float = 99.0, high: float = 100.0, score: float = 7.0) -> Zone:
+    return Zone("z1", SYMBOL, low, high, "support", score, ("swing_4h",), (), 0, 0, 1, True)
+
+
+def _snapshot(*, as_of: int = 900_000, atr: float = 1.0, tick: float = 0.01) -> MarketSnapshot:
+    return MarketSnapshot(SYMBOL, as_of, price=101.0, tick_size=tick, atr_15m=atr, atr_1h=atr)
+
+
+def _ctx(
+    strategy: str,
+    *,
+    candle: Candle | None = None,
+    zone: Zone | None = None,
+    **changes,
+) -> StrategyContext:
+    candle = candle or Candle(0, 101.0, 102.0, 100.5, 101.5, 10.0)
+    ctx = StrategyContext(
+        snapshot=_snapshot(as_of=candle.ts_ms + 900_000),
+        zone=zone or _zone(),
+        candles={"15m": (candle,), "1h": (candle,)},
+        target_zones=TARGETS,
+        friction=COST,
+        rvol=2.2,
+        liq_cascade=True,
+        oi_change_pct=0.01,
+        price_up_oi_down=False,
+        fresh_counter_sfp_4h=False,
+        macro_event_distance_min=30.0,
+        spot_cvd_direction=1,
+        futures_cvd_direction=1,
+        delta_flip_direction=1,
+        l2_absorption_ratio=1.8,
+        sweep_extreme=candle.low,
+        pattern_type="flag",
+        pattern_confirmed_at=100,
+        pattern_compression=0.7,
+        pattern_boundary=100.5,
+        trend_swing_price=99.5,
+    )
+    return replace(ctx, **changes)
+
+
+def test_funnel_transitions_reasons_and_pending_deadlines() -> None:
+    validate_transition(FunnelState.WATCHING, FunnelState.FORMING)
+    validate_transition("PENDING", "MISSED")
+    validate_transition("IN_TRADE", "OUTCOME")
+    for old, new in (("OUTCOME", "PENDING"), ("WATCHING", "IN_TRADE"), ("MISSED", "EXPIRED")):
+        try:
+            validate_transition(old, new)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Запрещённый переход {old}->{new} принят")
+    assert REJECT_REASONS_RU["DATA_DEGRADED"].startswith("Нет свежего фида")
+    assert pending_deadline_ms(0, timeframe_ms=900_000, retest_or_scalp=True) == 3_600_000
+    assert pending_deadline_ms(0, timeframe_ms=900_000, daily_swing=True) == 86_400_000
+
+
+def test_fsm_transition_writes_through_to_sqlite(tmp_path) -> None:
+    async def scenario() -> None:
+        repo = SQLiteRepo(tmp_path / "fsm.db")
+        await repo.initialize()
+        await repo.create_signal(
+            SignalPlan("fsm-1", SYMBOL, "SFP_REVERSAL", "LONG", "WATCHING", 1,
+                       None, None, None, None, None, None, None, None, None)
+        )
+        await transition_signal(repo, "fsm-1", "WATCHING", "FORMING", as_of_ms=2)
+        assert (await repo.get_signal("fsm-1"))["state"] == "FORMING"
+        try:
+            await transition_signal(repo, "fsm-1", "FORMING", "IN_TRADE", as_of_ms=3)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Запрещённый переход записан в SQLite")
+
+    asyncio.run(scenario())
+
+
+def test_four_strategy_rules_accept_only_closed_causal_context() -> None:
+    sfp_bar = Candle(0, 100.6, 100.7, 99.5, 100.3, 12.0)
+    sfp = evaluate_sfp_reversal(_ctx("SFP_REVERSAL", candle=sfp_bar, zone=_zone(100.0, 101.0)))
+    assert sfp.plan is not None and sfp.plan.strategy_id == "SFP_REVERSAL"
+
+    breakout_bar = Candle(0, 100.3, 101.8, 100.2, 101.5, 14.0)
+    breakout = evaluate_trend_breakout(_ctx("TREND_BREAKOUT", candle=breakout_bar))
+    assert breakout.plan is not None and breakout.plan.direction == "LONG"
+
+    absorption_bar = Candle(0, 99.8, 100.1, 98.8, 99.8, 12.0)
+    absorption = evaluate_absorption_bounce(_ctx("ABSORPTION_BOUNCE", candle=absorption_bar))
+    assert absorption.plan is not None and absorption.plan.direction == "LONG"
+
+    pattern_bar = Candle(0, 101.0, 102.0, 100.8, 101.5, 12.0)
+    pattern = evaluate_pattern_expansion(_ctx("PATTERN_EXPANSION", candle=pattern_bar, zone=_zone(99.5, 100.5), pattern_boundary=100.5))
+    assert pattern.plan is not None and pattern.plan.direction == "LONG"
+
+    future_zone = replace(_zone(), confirmed_at=900_001)
+    causal = evaluate_trend_breakout(_ctx("TREND_BREAKOUT", candle=breakout_bar, zone=future_zone))
+    assert causal.reject_reason == "DATA_DEGRADED"
+
+
+def test_strategy_rejection_reasons_are_explicit_in_russian() -> None:
+    breakout_bar = Candle(0, 100.3, 101.8, 100.2, 101.5, 14.0)
+    unwind = evaluate_trend_breakout(_ctx("TREND_BREAKOUT", candle=breakout_bar, price_up_oi_down=True))
+    assert unwind.reject_reason == "OI_UNWIND_ONLY"
+
+    no_spot = evaluate_trend_breakout(
+        _ctx("TREND_BREAKOUT", candle=breakout_bar, spot_cvd_direction=None)
+    )
+    assert no_spot.reject_reason == "NO_SPOT_CONFIRM"
+    assert no_spot.reject_reason_ru == REJECT_REASONS_RU["NO_SPOT_CONFIRM"]
+
+    too_wide = evaluate_trend_breakout(
+        _ctx("TREND_BREAKOUT", candle=breakout_bar, trend_swing_price=80.0)
+    )
+    assert too_wide.reject_reason == "STOP_TOO_WIDE"
+
+    close_targets = (
+        Zone("near1", SYMBOL, 104.2, 104.4, "resistance", 5, ("poc",), (), 0, 1, 1, True),
+        Zone("near2", SYMBOL, 109.9, 110.1, "resistance", 5, ("pdh",), (), 0, 1, 1, True),
+    )
+    narrow = evaluate_trend_breakout(
+        _ctx("TREND_BREAKOUT", candle=breakout_bar, target_zones=close_targets)
+    )
+    assert narrow.reject_reason == "NARROW_CORRIDOR"
+
+    missing = evaluate_trend_breakout(
+        _ctx("TREND_BREAKOUT", candle=breakout_bar, friction=None)
+    )
+    assert missing.reject_reason == "DATA_DEGRADED"
+
+
+def test_conflict_priority_and_dry_run_never_submits_network_order() -> None:
+    bar = Candle(0, 100.6, 100.7, 99.5, 100.3, 12.0)
+    sfp = evaluate_sfp_reversal(_ctx("SFP_REVERSAL", candle=bar, zone=_zone(100, 101)))
+    plan = sfp.plan
+    assert plan is not None
+    competing = tuple(
+        StrategyDecision(name, SYMBOL, "LONG", True, replace(plan, strategy_id=name))
+        for name in ("PATTERN_EXPANSION", "TREND_BREAKOUT", "ABSORPTION_BOUNCE")
+    )
+    winners = resolve_conflicts((competing[0], competing[1], competing[2], sfp))
+    assert len(winners) == 1 and winners[0].strategy_id == "SFP_REVERSAL"
+
+    receipt = asyncio.run(DryRunDemoExecutor().execute(plan))
+    assert receipt.dry_run and receipt.accepted and receipt.client_order_id.startswith("dry-run-")
+
+
+def test_signalbook_paired_tracks_persists_whipsaw_to_sqlite_view(tmp_path) -> None:
+    async def scenario() -> None:
+        repo = SQLiteRepo(tmp_path / "stage3.db")
+        await repo.initialize()
+        plan = SignalPlan(
+            "paired-1", SYMBOL, "SFP_REVERSAL", "LONG", "IN_TRADE", 1, 2,
+            100.0, 95.0, 105.0, 110.0, 0.001, 0.0, "z1", None,
+        )
+        await repo.upsert_zone(_zone(95.0, 96.0))
+        await repo.create_signal(plan, entered_at_ms=1)
+        book = SignalBook(repo)
+        book.open_trade(plan, entry_ms=1, deadline_ms=9_000_000, timeframe_ms=300_000)
+        first = await book.on_closed_candle(
+            "paired-1", Candle(300_000, 100.0, 106.0, 104.0, 105.0, 1.0),
+            as_of_ms=600_000,
+        )
+        assert first is None
+        second = await book.on_closed_candle(
+            "paired-1", Candle(600_000, 105.0, 106.0, 100.0, 101.0, 1.0),
+            as_of_ms=900_000,
+        )
+        assert second is None
+        result = await book.on_closed_candle(
+            "paired-1", Candle(900_000, 101.0, 111.0, 101.0, 110.0, 1.0),
+            as_of_ms=1_200_000,
+        )
+        assert result is not None and result["be_whipsaw_flag"] is True
+        assert result["track_a"].exit_reason == "BE"
+        assert result["track_b"].exit_reason == "TP2"
+        row = await repo.get_ab_outcome("paired-1")
+        assert row is not None and row["be_whipsaw_flag"] == 1
+        assert row["delta_r"] > 0
+
+    asyncio.run(scenario())
+
+
+def test_crowding_is_optional_context_and_never_a_trend_gate() -> None:
+    snapshot = replace(_snapshot(), ls_global=2.0, funding_rate=0.02)
+    assessment = assess_crowding(
+        snapshot,
+        ls_history=tuple(1.0 + i / 100 for i in range(30)),
+        funding_history=tuple(0.001 + i / 10_000 for i in range(30)),
+        top_ratio_diverges=True,
+        price_stalled_at_zone=True,
+    )
+    assert assessment.available and assessment.overheated is True
+    assert assessment.tag == "Перегрев плеча / риск сквиза"
+    assert assessment.countertrend_bonus == 0.5
+    unavailable = assess_crowding(
+        snapshot, ls_history=None, funding_history=None,
+        top_ratio_diverges=None, price_stalled_at_zone=None,
+    )
+    assert unavailable.overheated is None and unavailable.countertrend_bonus is None
+
+
+def test_paired_statistical_verdict_requires_minimum_sample() -> None:
+    verdict = evaluate_ab([0.1, -0.1, 0.2] * 10, resamples=250)
+    assert verdict.n == 30 and verdict.status == "INSUFFICIENT_EVIDENCE"
+
+
+def _impulse_candles() -> tuple[Candle, ...]:
+    closes = [100.0]
+    jumps = {50, 90, 130, 170, 199}
+    for index in range(1, 200):
+        if index in jumps:
+            closes.append(closes[-1] * 1.04)
+        else:
+            closes.append(closes[-1] * (1.0005 if index % 2 else 0.9995))
+    return tuple(
+        Candle(index * 3_600_000, close, close * 1.001, close * 0.999, close, 1.0)
+        for index, close in enumerate(closes)
+    )
+
+
+def test_post_impulse_has_no_lookahead_and_returns_wilson_low_sample() -> None:
+    bars = _impulse_candles()
+    rvol = tuple(1.0 for _ in bars)
+    trend = tuple("UP" for _ in bars)
+    as_of = len(bars) * 3_600_000
+    result = analyze_post_impulse(
+        bars, as_of_ms=as_of, bar_interval_ms=3_600_000,
+        impulse_bars=1, tier=1, rvol=rvol, trend_1d=trend, horizons_hours=(1,),
+    )
+    assert result is not None
+    assert result.direction == "UP" and result.low_sample_warning
+    estimate = result.horizons[0].retrace_50
+    assert estimate.n == result.horizons[0].n
+    assert estimate.ci_low is not None and estimate.ci_high is not None
+    assert estimate.ci_low <= estimate.probability <= estimate.ci_high
+    before_latest_close = analyze_post_impulse(
+        bars, as_of_ms=bars[-1].ts_ms + 3_600_000 - 1,
+        bar_interval_ms=3_600_000, impulse_bars=1, tier=1,
+        rvol=rvol, trend_1d=trend, horizons_hours=(1,),
+    )
+    assert before_latest_close is None
+
+
+def test_wilson_interval_is_none_for_no_observations() -> None:
+    interval = wilson_interval(0, 0)
+    assert interval.probability is None and interval.ci_low is None and interval.ci_high is None

@@ -1,9 +1,10 @@
 """Hybrid liquidation map keeping verified Hyperliquid facts separate from CEX estimates."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Sequence
 
+from v2.core.math_utils import round_to_tick
 from v2.core.types import Candle
 
 
@@ -100,6 +101,12 @@ class LiquidationMapEngine:
         top = self._magnet(bins, "short")
         bottom = self._magnet(bins, "long")
         cascade = self._cascade(bins, reference_price)
+        if tick_size is not None:
+            if not math.isfinite(tick_size) or tick_size <= 0:
+                raise ValueError("tick_size должен быть конечным и положительным")
+            top = replace(top, price=round_to_tick(top.price, tick_size)) if top is not None else None
+            bottom = replace(bottom, price=round_to_tick(bottom.price, tick_size)) if bottom is not None else None
+            cascade = round_to_tick(cascade, tick_size) if cascade is not None else None
         return LiquidationMap(as_of_ms, reference_price, fact, estimate, bins, top, bottom, cascade)
 
     def _fact_layer(

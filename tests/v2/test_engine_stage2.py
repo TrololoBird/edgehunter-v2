@@ -100,6 +100,9 @@ def test_liquidation_map_aggregates_facts_and_estimates_and_preserves_none() -> 
     assert result.cex_est is not None and result.cex_est.available
     assert result.top_magnet is not None and result.bottom_magnet is not None
     assert result.bins and result.cascade_threshold is not None
+    from v2.core.math_utils import round_to_tick
+    for price in (result.top_magnet.price, result.bottom_magnet.price, result.cascade_threshold):
+        assert price == round_to_tick(price, 0.25)
     assert all("cex_est" in bin_.layers or "hyperliquid_fact" in bin_.layers for bin_ in result.bins)
 
     missing = engine.build(as_of_ms=1_000, reference_price=102.0,
