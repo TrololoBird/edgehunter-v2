@@ -6,6 +6,8 @@ polars>=2.0,<3           # batched indicator + scoring pass (2.0: joins keep no 
 numpy>=2.5,<3            # order-flow ring buffers, levels, research
 picows>=2.3,<3           # WebSocket client: frames handled in the data callback
 aiohttp>=3.14,<4         # dashboard server, Telegram, small REST calls (ccxt pins <3.15)
+fastapi>=0.115,<1        # isolated EdgeHunter v2 Web API
+uvicorn[standard]>=0.30,<1  # v2 ASGI server with WebSocket support
 orjson>=3.11,<4          # JSON of every stream message (ccxt pins the exact version)
 uvloop>=0.22,<1          # the event loop on Linux (ccxt pins the exact version)
 certifi                  # CA bundle of the shared client SSL context (venues.ssl_context, executor)

@@ -152,6 +152,22 @@ class CandleRingBuffer:
             ))
         return tuple(out)
 
+    def latest_closed(self, *, as_of_ms: int, interval_ms: int,
+                      require_taker_buy_quote: bool = True) -> Optional[Candle]:
+        if self._count == 0:
+            return None
+        row = self._rows[(self._head - 1) % self.capacity]
+        ts = int(row["ts_ms"])
+        if ts + interval_ms > as_of_ms:
+            return None
+        quote_valid, taker_valid = bool(row["quote_valid"]), bool(row["taker_valid"])
+        if require_taker_buy_quote and (not quote_valid or not taker_valid):
+            return None
+        return Candle(ts, float(row["open"]), float(row["high"]), float(row["low"]),
+                      float(row["close"]), float(row["volume"]),
+                      float(row["quote_volume"]) if quote_valid else None,
+                      float(row["taker_buy_quote"]) if taker_valid else None)
+
 
 class _FlowRing:
     def __init__(self, capacity: int) -> None:
@@ -205,6 +221,16 @@ class _FlowRing:
                 float(row["oi_usd"]) if row["oi_valid"] else None,
             ))
         return tuple(out)
+
+    def latest(self, *, as_of_ms: int) -> Optional[FlowPoint]:
+        if not self.count:
+            return None
+        row = self.rows[(self.head - 1) % self.capacity]
+        if int(row["ts_ms"]) > as_of_ms:
+            return None
+        return FlowPoint(int(row["ts_ms"]), float(row["spot_cvd"]) if row["spot_valid"] else None,
+                         float(row["futures_cvd"]) if row["futures_valid"] else None,
+                         float(row["oi_usd"]) if row["oi_valid"] else None)
 
 
 class SnapshotStore:
@@ -346,6 +372,21 @@ class SnapshotStore:
             as_of_ms=as_of_ms, interval_ms=TIMEFRAME_MS[timeframe],
             require_taker_buy_quote=require_taker_buy_quote, max_items=max_items,
         )
+
+    def latest_candle(self, symbol: str, timeframe: str, *, as_of_ms: int,
+                      require_taker_buy_quote: bool = True) -> Optional[Candle]:
+        if symbol not in self._candles or timeframe not in TIMEFRAME_MS:
+            return None
+        return self._candles[symbol][timeframe].latest_closed(
+            as_of_ms=as_of_ms, interval_ms=TIMEFRAME_MS[timeframe],
+            require_taker_buy_quote=require_taker_buy_quote)
+
+    def latest_flow_point(self, symbol: str, *, as_of_ms: int) -> Optional[FlowPoint]:
+        ring = self._flows.get(symbol)
+        return ring.latest(as_of_ms=as_of_ms) if ring is not None else None
+
+    def latest_market(self, symbol: str) -> Optional[tuple[int, Optional[float], Optional[float], Optional[float], Optional[float]]]:
+        return self._last_market.get(symbol)
     def flow_points(self, symbol: str, *, as_of_ms: int) -> tuple[FlowPoint, ...]:
         return self._flows[symbol].snapshot(as_of_ms=as_of_ms) if symbol in self._flows else ()
 

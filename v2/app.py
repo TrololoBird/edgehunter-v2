@@ -1,0 +1,209 @@
+"""Single-loop EdgeHunter v2 service orchestration (market analytics only)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+os.environ.setdefault("POLARS_MAX_THREADS", "2")
+os.environ.setdefault("_RJEM_MALLOC_CONF", "dirty_decay_ms:500,muzzy_decay_ms:0")
+
+import uvicorn
+
+from v2.data.binance_feed import BinanceFeed
+from v2.data.external_feeds import ExternalFeeds
+from v2.delivery.card_renderer import CardRenderer
+from v2.delivery.tg_bot import TelegramBot
+from v2.engine.liq_map import LiquidationMapEngine
+from v2.execution.signal_book import DryRunDemoExecutor, SignalBook
+from v2.soak import _analyze
+from v2.storage.parquet_recorder import ParquetRecorder
+from v2.storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
+
+
+class EdgeHunterApp:
+    def __init__(self, *, db_path: str | Path = DEFAULT_DB_PATH, parquet_path: str | Path = "data/parquet",
+                 host: str = "127.0.0.1", port: int = 8765, top_n: int = 70) -> None:
+        self.db_path, self.parquet_path = Path(db_path), Path(parquet_path)
+        self.host, self.port, self.top_n = host, port, top_n
+        self.repo = SQLiteRepo(self.db_path)
+        self.recorder = ParquetRecorder(self.parquet_path, batch_size=500, queue_size=10_000)
+        self.external_feeds = ExternalFeeds()
+        self.external_snapshot: Any = None
+        self.feed: Optional[BinanceFeed] = None
+        self.bot: Optional[TelegramBot] = None
+        self.renderer = CardRenderer(workers=2)
+        self._stop = asyncio.Event()
+        self._tasks: list[asyncio.Task[Any]] = []
+        self._last_candle: dict[tuple[str, str], int] = {}
+        self._last_flow: dict[str, int] = {}
+        self._last_analyzed = 0.0
+        self.server: Any = None
+
+    async def run(self) -> None:
+        await self.repo.initialize()
+        await self.recorder.start()
+        self.feed = BinanceFeed(top_n=self.top_n)
+        await self.feed.__aenter__()
+        await self._refresh_external()
+        self.bot = self._make_telegram()
+        from v2.delivery.web_api import create_app
+        web = create_app(db_path=self.db_path, feed=self.feed, external_snapshot=self.external_snapshot,
+                         initialize_db=False)
+        config = uvicorn.Config(web, host=self.host, port=self.port, log_level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
+        self.server = uvicorn.Server(config)
+        self._tasks = [
+            asyncio.create_task(self.server.serve(), name="v2-web"),
+            asyncio.create_task(self.feed.run(), name="v2-binance-streams"),
+            asyncio.create_task(self._data_pipeline(), name="v2-data-pipeline"),
+            asyncio.create_task(self._external_refresh_loop(), name="v2-external-feeds"),
+        ]
+        if self.bot is not None:
+            self._tasks.append(asyncio.create_task(self.bot.run(), name="v2-telegram"))
+        await self._stop.wait()
+        await self.shutdown()
+
+    def request_stop(self) -> None:
+        self._stop.set()
+        if self.server is not None:
+            self.server.should_exit = True
+
+    async def shutdown(self) -> None:
+        self._stop.set()
+        if self.server is not None:
+            self.server.should_exit = True
+        if self.feed is not None:
+            await self.feed.stop()
+        for task in self._tasks:
+            if not task.done() and task.get_name() != "v2-web":
+                task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+        await self.recorder.close()
+        if self.bot is not None:
+            await self.bot.close()
+        if self.feed is not None:
+            await self.feed.__aexit__(None, None, None)
+            self.feed = None
+        await self.renderer.close()
+
+    async def _data_pipeline(self) -> None:
+        assert self.feed is not None
+        executor = DryRunDemoExecutor()
+        signal_book = SignalBook(self.repo)
+        seed_as_of = time.time_ns() // 1_000_000
+        for symbol in self.feed.symbols:
+            for timeframe in ("1m", "5m", "15m", "1h", "4h", "1d", "1w"):
+                rows = self.feed.store.candles(symbol, timeframe, as_of_ms=seed_as_of)
+                for candle in rows:
+                    await self.recorder.record_candle(symbol, timeframe, candle)
+                if rows:
+                    self._last_candle[(symbol, timeframe)] = rows[-1].ts_ms
+            flows = self.feed.store.flow_points(symbol, as_of_ms=seed_as_of)
+            for point in flows:
+                await self.recorder.record_flow(symbol, point)
+            if flows:
+                self._last_flow[symbol] = flows[-1].ts_ms
+        while not self._stop.is_set():
+            now_ms = time.time_ns() // 1_000_000
+            for symbol in self.feed.symbols:
+                for timeframe in ("1m", "5m", "15m", "1h", "4h", "1d", "1w"):
+                    candle = self.feed.store.latest_candle(symbol, timeframe, as_of_ms=now_ms)
+                    if candle is None:
+                        continue
+                    key = (symbol, timeframe)
+                    last = self._last_candle.get(key, -1)
+                    if candle.ts_ms > last:
+                        await self.recorder.record_candle(symbol, timeframe, candle)
+                        self._last_candle[key] = candle.ts_ms
+                latest = self.feed.store.latest_flow_point(symbol, as_of_ms=now_ms)
+                if latest is not None and latest.ts_ms > self._last_flow.get(symbol, -1):
+                    await self.recorder.record_flow(symbol, latest)
+                    self._last_flow[symbol] = latest.ts_ms
+            if time.monotonic() - self._last_analyzed >= 60:
+                self._last_analyzed = time.monotonic()
+                for symbol in self.feed.symbols:
+                    try:
+                        snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
+                        await _analyze(snapshot, self.feed,
+                            getattr(self.external_snapshot, "hyperliquid_positions", None),
+                            signal_book, executor, self.repo, summary_only=True)
+                    except Exception:
+                        # One incomplete symbol cannot terminate the market stream.
+                        continue
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=2.0)
+            except TimeoutError:
+                pass
+
+    async def _refresh_external(self) -> None:
+        try:
+            self.external_snapshot = await self.external_feeds.fetch()
+        except Exception:
+            self.external_snapshot = None
+
+    async def _external_refresh_loop(self) -> None:
+        while not self._stop.is_set():
+            await self._refresh_external()
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=300)
+            except TimeoutError:
+                pass
+
+    def _make_telegram(self) -> Optional[TelegramBot]:
+        token = os.getenv("EDGEHUNTER_V2_TG_TOKEN")
+        chat_id = os.getenv("EDGEHUNTER_V2_TG_CHAT_ID")
+        if not token or not chat_id:
+            return None
+        assert self.feed is not None
+
+        async def coin4h(symbol: str) -> tuple[bytes, str]:
+            snap = await self.feed.on_demand_rest(symbol)
+            card = await self.renderer.render("coin4h", {"symbol": snap.symbol,
+                "price": [bar.close for bar in (snap.candles_4h or ())[-120:]],
+                "zones": [], "cost_pct": None, "next": "Срез построен по закрытым 4h свечам"})
+            return card.png, f"Разбор {snap.symbol} · цена {snap.price if snap.price is not None else '—'}"
+
+        async def liq(symbol: str) -> dict[str, Any]:
+            snap = await self.feed.on_demand_rest(symbol)
+            result = LiquidationMapEngine().build(as_of_ms=snap.as_of_ms, reference_price=snap.price,
+                hyperliquid_positions=getattr(self.external_snapshot, "hyperliquid_positions", None),
+                cex=None, tick_size=snap.tick_size)
+            return {"symbol": symbol, "top_magnet": result.top_magnet.price if result.top_magnet else None,
+                    "bottom_magnet": result.bottom_magnet.price if result.bottom_magnet else None,
+                    "cascade_threshold": result.cascade_threshold}
+
+        return TelegramBot(repository=self.repo, command_handlers={"coin4h": coin4h, "liq": liq})
+
+
+async def _run() -> None:
+    service = EdgeHunterApp(
+        db_path=os.getenv("EDGEHUNTER_V2_DB", str(DEFAULT_DB_PATH)),
+        parquet_path=os.getenv("EDGEHUNTER_PARQUET_DIR", "data/parquet"),
+        host="127.0.0.1", port=int(os.getenv("EDGEHUNTER_V2_PORT", "8765")),
+        top_n=int(os.getenv("EDGEHUNTER_V2_TOP_N", "70")),
+    )
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, service.request_stop)
+    try:
+        await service.run()
+    finally:
+        await service.shutdown()
+
+
+def main() -> None:
+    try:
+        import uvloop
+        uvloop.install()
+    except ImportError:
+        pass
+    asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    main()

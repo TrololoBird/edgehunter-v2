@@ -35,6 +35,8 @@ class CardRenderer:
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="v2-card")
         self.max_bytes = max_bytes
         self._render_count = 0
+        self._figure: Optional[Figure] = None
+        self._canvas: Optional[FigureCanvasAgg] = None
 
     async def render(self, template: str, data: Mapping[str, Any]) -> RenderedCard:
         if template not in TEMPLATES:
@@ -44,6 +46,19 @@ class CardRenderer:
 
     async def close(self) -> None:
         await asyncio.to_thread(self._pool.shutdown, True, cancel_futures=True)
+        with _RENDER_LOCK:
+            if self._figure is not None:
+                self._figure.clear()
+                self._figure.set_canvas(None)
+            if self._canvas is not None:
+                self._canvas.figure = None
+            self._figure = None
+            self._canvas = None
+            gc.collect()
+            try:
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except (OSError, AttributeError):
+                pass
 
     def _render_sync(self, template: str, data: Mapping[str, Any]) -> RenderedCard:
         # Matplotlib global font/cache state is not thread-safe; pool stays bounded at 2.
@@ -51,21 +66,26 @@ class CardRenderer:
             width, height = (1200, 900) if template in {"coin4h", "btc_3levels", "macro_radar"} else (1200, 675)
             # Export dimensions are 2x the 600x337.5 logical card (or 600x450).
             # Drawing directly at final pixels avoids an unnecessary 4x intermediate.
-            fig = Figure(figsize=(width / 100, height / 100), dpi=100,
-                         facecolor=PALETTE["background"])
-            canvas = None
-            raw = io.BytesIO()
+            if self._figure is None:
+                self._figure = Figure(figsize=(width / 100, height / 100), dpi=100,
+                                      facecolor=PALETTE["background"])
+                self._canvas = FigureCanvasAgg(self._figure)
+            fig = self._figure
+            canvas = self._canvas
+            assert canvas is not None
+            fig.set_size_inches(width / 100, height / 100, forward=False)
+            fig.clear()
             output = io.BytesIO()
             image = None
             try:
-                canvas = FigureCanvasAgg(fig)
                 ax = fig.add_axes((0.045, 0.07, 0.91, 0.86))
                 ax.set_facecolor(PALETTE["card"])
                 ax.set_xlim(0, 100); ax.set_ylim(0, 100); ax.axis("off")
                 self._draw(ax, template, data)
-                canvas.print_png(raw)
-                raw.seek(0)
-                image = Image.open(raw).convert("RGB")
+                canvas.draw()
+                pixels = canvas.buffer_rgba()
+                image = Image.frombytes("RGBA", canvas.get_width_height(), pixels).convert("RGB")
+                del pixels
                 # Rendering is already high resolution; moderate zlib compression keeps
                 # the 100-card soak bounded while remaining compact for Telegram.
                 image.save(output, format="PNG", optimize=False, compress_level=4)
@@ -75,13 +95,7 @@ class CardRenderer:
                 fig.clear()
                 if image is not None:
                     image.close()
-                raw.close()
                 output.close()
-                # Break Figure <-> Canvas references immediately instead of waiting
-                # for cyclic GC to reclaim them during long card batches.
-                fig.set_canvas(None)
-                if canvas is not None:
-                    canvas.figure = None
                 self._render_count += 1
                 if self._render_count % 10 == 0:
                     gc.collect()

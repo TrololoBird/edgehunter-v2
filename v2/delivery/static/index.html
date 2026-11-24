@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>EdgeHunter v2.0</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="https://unpkg.com/lightweight-charts@5.2.0/dist/lightweight-charts.standalone.production.js"></script>
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">EDGE<span>HUNTER</span><small>v2.0</small></a>
+    <div class="market-select"><select id="symbol-list" aria-label="Ликвидные пары"></select><input id="symbol-input" value="BTCUSDT" aria-label="Символ Binance Futures"><button id="load-symbol">Открыть</button></div>
+    <div id="macro-line" class="macro-line">Макро: загрузка…</div>
+    <div id="health-dot" class="health-dot" title="Состояние"></div>
+  </header>
+  <nav class="tabs" id="tabs">
+    <button data-tab="analytics" class="active">Аналитика / Сценарий</button><button data-tab="funnel">Воронка</button><button data-tab="anomalies">Аномалии</button><button data-tab="scalp-map">Скальп-карта</button><button data-tab="liquidations">Ликвидации</button><button data-tab="stats">Статистика</button><button data-tab="health">Здоровье</button>
+  </nav>
+  <main>
+    <section id="view-analytics" class="view active">
+      <div class="panel chart-panel">
+        <div class="panel-head"><div><h1 id="coin-title">BTCUSDT</h1><span id="quote-meta" class="muted">Ожидание среза…</span></div>
+          <div class="toolbar"><select id="timeframe"><option>15m</option><option>5m</option><option>1m</option><option>1h</option><option>4h</option><option>1d</option><option>1w</option></select><div class="segmented"><button data-direction="LONG" class="selected long">Long</button><button data-direction="SHORT" class="short">Short</button></div><label class="toggle"><input type="checkbox" id="all-zones"><span>Все зоны</span></label><label class="toggle"><input type="checkbox" id="events-toggle"><span>События</span></label></div></div>
+        <div class="chart-grid"><div><div id="price-chart" class="price-chart"></div><div class="sub-label">OPEN INTEREST</div><div id="oi-chart" class="sub-chart"></div><div class="sub-label">SPOT vs FUTURES CVD</div><div id="cvd-chart" class="sub-chart"></div></div><aside class="liq-side"><h3>Ликвидации</h3><div id="liq-bars"></div><div id="magnet-summary" class="magnet-summary">Магниты: —</div></aside></div>
+      </div>
+      <div class="bottom-grid"><article class="panel"><div class="panel-head"><h2>Канонические зоны</h2><span id="zone-count" class="badge">—</span></div><div id="zones-list" class="zone-list"></div></article><article class="panel scenario"><div class="panel-head"><h2>Выбранный сценарий</h2><span id="scenario-state" class="badge amber">—</span></div><div id="scenario-body" class="scenario-body">Нет подтверждённого сценария</div><h3>Что дальше?</h3><div id="post-impulse" class="muted">Недостаточно выборки или данных</div></article></div>
+    </section>
+    <section id="view-funnel" class="view"><div id="funnel-content" class="stage-grid"></div></section>
+    <section id="view-anomalies" class="view"><div class="panel"><div class="panel-head"><h1>Потоковые аномалии</h1><select id="anomaly-filter"><option value="AT_ZONE">У зоны</option><option value="ALL">Все</option><option value="VACUUM">В пустоте</option></select></div><div id="anomaly-content" class="table-wrap"></div></div></section>
+    <section id="view-scalp-map" class="view"><div class="panel"><h1>Скальп-карта · топ-70</h1><div id="scalp-content" class="table-wrap"></div></div></section>
+    <section id="view-liquidations" class="view"><div class="panel"><div class="panel-head"><h1>Профиль ликвидаций</h1><span id="liq-detail-title" class="muted"></span></div><div id="liq-content"></div></div></section>
+    <section id="view-stats" class="view"><div class="panel"><h1>Парная статистика A/B</h1><div id="stats-content"></div></div></section>
+    <section id="view-health" class="view"><div class="panel"><h1>Состояние процесса</h1><div id="health-content" class="health-grid"></div></div></section>
+  </main>
+  <footer>EdgeHunter v2.0 · Аналитика детерминирована · <span>Lightweight Charts™ by TradingView</span></footer>
+</body>
+</html>

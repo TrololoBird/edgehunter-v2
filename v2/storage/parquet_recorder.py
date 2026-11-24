@@ -13,6 +13,7 @@ from typing import Any, Optional
 import polars as pl
 
 from v2.core.types import Candle
+from v2.snapshot.store import FlowPoint
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +53,12 @@ class ParquetRecorder:
         await self.record(ParquetRecord(symbol, timeframe, candle.ts_ms, candle.open, candle.high,
                                         candle.low, candle.close, candle.volume,
                                         candle.quote_volume, candle.taker_buy_quote))
+
+    async def record_flow(self, symbol: str, point: FlowPoint) -> None:
+        await self.record(ParquetRecord(symbol, "flow", point.ts_ms,
+                                        spot_cvd=point.spot_cvd,
+                                        futures_cvd=point.futures_cvd,
+                                        oi_usd=point.oi_usd))
 
     async def record(self, record: ParquetRecord) -> None:
         if self._worker is None:

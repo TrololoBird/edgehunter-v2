@@ -33,6 +33,7 @@ class FeedStats:
     invalid_candles: int
     oi_history_errors: int
     latest_ws_delay_ms: Optional[int]
+    ws_uptime_s: Optional[float]
 
 
 class _Listener(picows.WSListener):
@@ -42,6 +43,7 @@ class _Listener(picows.WSListener):
 
     def on_ws_connected(self, transport: picows.WSTransport) -> None:
         self.owner._connected += 1
+        self.owner._ws_connected()
 
     def on_ws_frame(self, transport: picows.WSTransport, frame: picows.WSFrame) -> None:
         # picows frame storage is ephemeral; decode/copy synchronously in this callback.
@@ -54,7 +56,7 @@ class _Listener(picows.WSListener):
             self.owner._decode_errors += 1
 
     def on_ws_disconnected(self, transport: picows.WSTransport) -> None:
-        return None
+        self.owner._ws_disconnected()
 
 
 class BinanceFeed:
@@ -90,6 +92,8 @@ class BinanceFeed:
         self._session: Optional[aiohttp.ClientSession] = None
         self._stop = asyncio.Event()
         self._connected = 0
+        self._active_connections = 0
+        self._ws_started_monotonic: Optional[float] = None
         self._messages = 0
         self._decode_errors = 0
         self._invalid_candles = 0
@@ -105,7 +109,23 @@ class BinanceFeed:
     def stats(self) -> FeedStats:
         return FeedStats(len(self.symbols), self._connected, self._messages,
                          self._decode_errors, self._invalid_candles, self._oi_history_errors,
-                         self._latest_ws_delay)
+                         self._latest_ws_delay, self.ws_uptime_s)
+
+    @property
+    def ws_uptime_s(self) -> Optional[float]:
+        if not self._active_connections or self._ws_started_monotonic is None:
+            return None
+        return max(0.0, time.monotonic() - self._ws_started_monotonic)
+
+    def _ws_connected(self) -> None:
+        if self._active_connections == 0:
+            self._ws_started_monotonic = time.monotonic()
+        self._active_connections += 1
+
+    def _ws_disconnected(self) -> None:
+        self._active_connections = max(0, self._active_connections - 1)
+        if self._active_connections == 0:
+            self._ws_started_monotonic = None
 
     async def __aenter__(self) -> "BinanceFeed":
         self._loop_thread_id = threading.get_ident()

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from v2.core.friction import estimate_friction
+from v2.core.types import AnomalyEvent
 from v2.data.binance_feed import BinanceFeed
 from v2.data.external_feeds import ExternalFeeds
 from v2.engine.anomalies import AnomalyDetector, AnomalyFrame
@@ -103,6 +104,18 @@ async def _analyze(snapshot: Any, feed: BinanceFeed, positions: Any,
                                  oi_delta_pct=oi_changes[-1] if oi_changes else None,
                                  oi_history=oi_changes[:-1] if len(oi_changes) > 1 else None)
     anomalies = AnomalyDetector().detect(anomaly_frame, selection.zones)
+    if repo is not None:
+        for anomaly in anomalies:
+            if anomaly.nearest_zone_id is not None:
+                nearest_zone = next((zone for zone in selection.zones
+                                     if zone.zone_id == anomaly.nearest_zone_id), None)
+                if nearest_zone is not None:
+                    await repo.upsert_zone(nearest_zone)
+            await repo.write_anomaly(AnomalyEvent(
+                anomaly.event_id, anomaly.symbol, anomaly.ts_ms, anomaly.kind,
+                anomaly.z_score, anomaly.value_usd, anomaly.nearest_zone_id,
+                anomaly.nearest_zone_label,
+            ))
     books = feed.store.latest_book(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
     bid = books.bids[0][0] if books and books.bids else None
     ask = books.asks[0][0] if books and books.asks else None
@@ -153,9 +166,11 @@ async def _analyze(snapshot: Any, feed: BinanceFeed, positions: Any,
             decisions.append({"strategy": strategy, "zone_id": zone.zone_id,
                               "matched": decision.matched, "reason": decision.reject_reason_ru or decision.reject_reason})
             if decision.plan is not None:
-                await repo.upsert_zone(zone)
-                await repo.create_signal(decision.plan, snapshot_ref=f"as_of_ms:{snapshot.as_of_ms}")
-                if decision.plan.state == "PENDING":
+                existing = await repo.get_signal(decision.plan.signal_id)
+                if existing is None:
+                    await repo.upsert_zone(zone)
+                    await repo.create_signal(decision.plan, snapshot_ref=f"as_of_ms:{snapshot.as_of_ms}")
+                if decision.plan.state == "PENDING" and existing is None:
                     await executor.execute(decision.plan)
                     dryrun_count += 1
     result = {
