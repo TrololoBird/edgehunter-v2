@@ -17,7 +17,7 @@ from v2.data.binance_feed import BinanceFeed
 from v2.data.external_feeds import ExternalFeeds
 from v2.engine.anomalies import AnomalyDetector, AnomalyFrame
 from v2.engine.levels import LevelEngine
-from v2.engine.liq_map import LiquidationMapEngine
+from v2.engine.liq_map import CexEstimateInput, LiquidationMapEngine
 from v2.execution.signal_book import DryRunDemoExecutor, SignalBook
 from v2.storage.sqlite_repo import SQLiteRepo
 from v2.strategies.rules import StrategyContext, evaluate_strategy
@@ -91,19 +91,40 @@ async def _analyze(snapshot: Any, feed: BinanceFeed, positions: Any,
     snapshot = replace(snapshot, zones=selection.zones)
     candles = snapshot.candles_1m or ()
     returns = tuple((b.close - a.close) / a.close for a, b in zip(candles, candles[1:]) if a.close > 0)
+    flows = feed.store.flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
+    oi_points = [(point.ts_ms, point.oi_usd) for point in flows if point.oi_usd is not None]
+    oi_changes = tuple(
+        (current - previous) / previous
+        for (_, previous), (_, current) in zip(oi_points, oi_points[1:])
+        if previous is not None and current is not None and previous > 0
+    )
     anomaly_frame = AnomalyFrame(snapshot, price_change=returns[-1] if returns else None,
-                                 price_history=returns[:-1] if len(returns) > 1 else None)
+                                 price_history=returns[:-1] if len(returns) > 1 else None,
+                                 oi_delta_pct=oi_changes[-1] if oi_changes else None,
+                                 oi_history=oi_changes[:-1] if len(oi_changes) > 1 else None)
     anomalies = AnomalyDetector().detect(anomaly_frame, selection.zones)
     books = feed.store.latest_book(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
     bid = books.bids[0][0] if books and books.bids else None
     ask = books.asks[0][0] if books and books.asks else None
     depth = books.asks if books else None
     friction = estimate_friction(snapshot.price, bid, ask, depth, 1000.0) if snapshot.price else None
+    cex = None
+    if (snapshot.price is not None and len(oi_points) >= 2 and candles):
+        oi_start_ms, previous_oi = oi_points[-2]
+        current_oi = oi_points[-1][1]
+        if previous_oi is not None and current_oi is not None:
+            cex = CexEstimateInput(
+                oi_delta_usd=current_oi - previous_oi,
+                reference_price=snapshot.price,
+                as_of_ms=snapshot.as_of_ms,
+                oi_delta_started_at_ms=oi_start_ms,
+                price_history=tuple(candle for candle in candles if candle.ts_ms >= oi_start_ms),
+                price_bar_ms=60_000,
+            )
     liq = LiquidationMapEngine().build(as_of_ms=snapshot.as_of_ms, reference_price=snapshot.price,
-                                      hyperliquid_positions=positions, cex=None, tick_size=snapshot.tick_size)
+                                      hyperliquid_positions=positions, cex=cex, tick_size=snapshot.tick_size)
     decisions = []
     strategy_results: Counter[str] = Counter()
-    flows = feed.store.flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
     spot_rows = [point.spot_cvd for point in flows if point.spot_cvd is not None]
     futures_rows = [point.futures_cvd for point in flows if point.futures_cvd is not None]
     oi_rows = [point.oi_usd for point in flows if point.oi_usd is not None]

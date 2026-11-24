@@ -19,6 +19,11 @@ class DemoReceipt:
     accepted: bool
     dry_run: bool = True
     note: str = "Сетевой запрос не выполнялся"
+    vst_order_id: Optional[str] = None
+    vst_fill_px: Optional[float] = None
+    vst_slippage_bps: Optional[float] = None
+    vst_pnl_usdt: Optional[float] = None
+    vst_quantity: Optional[float] = None
 
 
 class DemoExecutorProtocol(Protocol):
@@ -92,6 +97,15 @@ class SignalBook:
     def __init__(self, repository: Optional[Any] = None) -> None:
         self.repository = repository
         self._trades: dict[str, _Trade] = {}
+        self._vst_receipts: dict[str, DemoReceipt] = {}
+
+    def attach_vst_receipt(self, signal_id: str, receipt: DemoReceipt) -> None:
+        """Keep actual VST order facts for persistence when the virtual outcome closes."""
+        if receipt.dry_run:
+            return
+        if signal_id not in self._trades:
+            raise KeyError(f"Активная сделка не найдена: {signal_id}")
+        self._vst_receipts[signal_id] = receipt
 
     def open_trade(
         self,
@@ -162,7 +176,16 @@ class SignalBook:
                     track_a=a.as_repository_dict(),
                     track_b=b.as_repository_dict(),
                 )
+                receipt = self._vst_receipts.get(signal_id)
+                if receipt is not None and hasattr(self.repository, "record_vst_execution"):
+                    await self.repository.record_vst_execution(
+                        signal_id, order_id=receipt.vst_order_id,
+                        fill_px=receipt.vst_fill_px,
+                        slippage_bps=receipt.vst_slippage_bps,
+                        pnl_usdt=receipt.vst_pnl_usdt,
+                    )
             del self._trades[signal_id]
+            self._vst_receipts.pop(signal_id, None)
             return result
         return None
 

@@ -1,0 +1,87 @@
+"""Deterministic Stage 5 checks; no outbound Telegram or BingX order requests."""
+
+import asyncio
+import gc
+import os
+
+import pytest
+
+from v2.core.types import SignalPlan
+from v2.delivery.card_renderer import CardRenderer, TEMPLATES
+from v2.delivery.tg_bot import TOPICS, TelegramBot
+from v2.execution.bingx_vst import BingXVSTDemoExecutor
+
+
+def plan() -> SignalPlan:
+    return SignalPlan("signal-1", "BTC/USDT:USDT", "SFP_REVERSAL", "LONG", "PENDING",
+                      1_700_000_000_000, 1_700_000_001_000, 100.0, 98.0, 103.0, 106.0,
+                      0.001, 2.5, "zone-1", None)
+
+
+def test_vst_is_host_pinned_maps_symbols_and_dry_run_is_network_free() -> None:
+    with pytest.raises(ValueError):
+        BingXVSTDemoExecutor(base_url="https://open-api.bingx.com")
+    assert BingXVSTDemoExecutor.map_symbol("BTC/USDT:USDT") == "BTC-USDT"
+    assert BingXVSTDemoExecutor.slippage_bps(100.0, 100.2) == pytest.approx(20.0)
+
+    async def check() -> None:
+        receipt = await BingXVSTDemoExecutor(dry_run=True).execute(plan())
+        assert receipt.accepted and receipt.dry_run
+        assert receipt.vst_order_id is None
+    asyncio.run(check())
+
+
+def test_six_png_templates_and_100_render_rss_stress() -> None:
+    async def check() -> None:
+        renderer = CardRenderer()
+        inputs = {"symbol": "BTCUSDT", "price": [99.0, 100.0, 101.0], "oi": [4.0, 5.0],
+                  "cvd": [1.0, 3.0], "zones": [{"low": 99.5, "high": 100.5, "score": 8.2,
+                                                   "tags": ["VWAP"]}],
+                  "levels": {"entry": 100, "sl": 98, "tp1": 103, "tp2": 106},
+                  "metrics": {"US10Y": None, "DXY": 104.0}}
+        # Let Matplotlib initialize its font/render caches before measuring steady-state growth.
+        await renderer.render(TEMPLATES[0], inputs)
+        gc.collect()
+        baseline = _rss_bytes()
+        sizes = []
+        for index in range(100):
+            card = await renderer.render(TEMPLATES[index % len(TEMPLATES)], inputs)
+            assert card.png.startswith(b"\x89PNG\r\n\x1a\n")
+            assert (card.width, card.height) in {(1200, 675), (1200, 900)}
+            if index < len(TEMPLATES):
+                sizes.append(len(card.png))
+        gc.collect()
+        delta = max(0, _rss_bytes() - baseline)
+        assert max(sizes) < 180_000, f"Максимальный PNG: {max(sizes)} bytes"
+        assert delta < 15 * 1024 * 1024, f"RSS вырос на {delta} bytes за 100 карточек"
+        await renderer.close()
+    asyncio.run(check())
+
+
+def test_telegram_topics_escape_reply_caption_and_request_commands() -> None:
+    async def check() -> None:
+        async def coin(symbol: str) -> str:
+            return f"coin:{symbol}"
+
+        async def liq(symbol: str) -> str:
+            return f"liq:{symbol}"
+
+        bot = TelegramBot(topic_ids={name: i + 10 for i, name in enumerate(TOPICS)},
+                          command_handlers={"coin4h": coin, "liq": liq})
+        assert len([bot.topic_id(i) for i in range(7)]) == 7
+        assert bot.escape("<b>A&B</b>") == "&lt;b&gt;A&amp;B&lt;/b&gt;"
+        assert bot.reply_parameters(42) == {"message_id": 42, "allow_sending_without_reply": True}
+        assert len(bot.trim_caption("я" * 2000)) == 1024
+        assert await bot.handle_command("/coin4h ELSA/USDT:USDT") == "coin:ELSA/USDT:USDT"
+        assert await bot.handle_command("/liq BTCUSDT") == "liq:BTCUSDT"
+        await bot.close()
+    asyncio.run(check())
+
+
+def _rss_bytes() -> int:
+    if os.path.exists("/proc/self/statm"):
+        resident_pages = int(open("/proc/self/statm", encoding="ascii").read().split()[1])
+        return resident_pages * os.sysconf("SC_PAGE_SIZE")
+    import resource
+    value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return int(value * (1024 if os.name == "posix" else 1))

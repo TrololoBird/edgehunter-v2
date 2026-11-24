@@ -31,6 +31,7 @@ class FeedStats:
     ws_messages: int
     decode_errors: int
     invalid_candles: int
+    oi_history_errors: int
     latest_ws_delay_ms: Optional[int]
 
 
@@ -92,6 +93,7 @@ class BinanceFeed:
         self._messages = 0
         self._decode_errors = 0
         self._invalid_candles = 0
+        self._oi_history_errors = 0
         self._latest_ws_delay: Optional[int] = None
         self._futures_cvd: dict[str, float] = {}
         self._spot_cvd: dict[str, float] = {}
@@ -102,7 +104,8 @@ class BinanceFeed:
     @property
     def stats(self) -> FeedStats:
         return FeedStats(len(self.symbols), self._connected, self._messages,
-                         self._decode_errors, self._invalid_candles, self._latest_ws_delay)
+                         self._decode_errors, self._invalid_candles, self._oi_history_errors,
+                         self._latest_ws_delay)
 
     async def __aenter__(self) -> "BinanceFeed":
         self._loop_thread_id = threading.get_ident()
@@ -196,6 +199,41 @@ class BinanceFeed:
                     self._invalid_candles += 1
 
         await asyncio.gather(*(load(symbol, tf) for symbol in self.symbols for tf in TIMEFRAMES))
+
+        await asyncio.gather(*(self._load_open_interest_history(symbol, semaphore=semaphore)
+                               for symbol in self.symbols))
+
+    async def _load_open_interest_history(
+        self, symbol: str, *, semaphore: Optional[asyncio.Semaphore] = None, limit: int = 200,
+    ) -> None:
+        async def fetch() -> Any:
+            try:
+                return await self._get_json(
+                    self.rest_base, "/futures/data/openInterestHist",
+                    {"symbol": symbol, "period": "5m", "limit": min(max(limit, 1), 500)},
+                )
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                self._oi_history_errors += 1
+                return None
+
+        if semaphore is None:
+            rows = await fetch()
+        else:
+            async with semaphore:
+                rows = await fetch()
+        if not isinstance(rows, list):
+            self._oi_history_errors += 1
+            return
+        for row in rows:
+            stamp = row.get("timestamp")
+            value = _float(row.get("sumOpenInterestValue"))
+            if stamp is None or value is None:
+                continue
+            try:
+                self.store.append_flow(symbol, int(stamp), spot_cvd=None,
+                                       futures_cvd=None, oi_usd=value)
+            except (TypeError, ValueError, OverflowError):
+                self._oi_history_errors += 1
 
     def _stream_names(self, symbols: Sequence[str], *, spot: bool) -> list[str]:
         result = []
@@ -373,6 +411,7 @@ class BinanceFeed:
                 _float(filters.get("LOT_SIZE", {}).get("stepSize")),
                 _float(filters.get("MIN_NOTIONAL", {}).get("notional")), None, _now_ms()))
             await asyncio.gather(*(self._load_one(symbol, tf, limit) for tf in TIMEFRAMES))
+            await self._load_open_interest_history(symbol, limit=200)
         return self.store.build_snapshot(symbol, as_of_ms=_now_ms())
 
     async def _load_one(self, symbol: str, timeframe: str, limit: int) -> None:

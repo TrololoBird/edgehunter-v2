@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11
+    tomllib = None  # type: ignore[assignment]
 
 import aiohttp
 
@@ -36,9 +43,12 @@ class HyperliquidFeed:
         timeout_s: float = 8.0,
         min_poll_interval_s: float = 2.0,
     ) -> None:
-        configured = wallets if wallets is not None else tuple(
-            item.strip() for item in os.getenv("EDGEHUNTER_HL_WALLETS", "").split(",") if item.strip()
-        )
+        configured = wallets if wallets is not None else _configured_hl_wallets()
+        try:
+            max_wallets = max(0, int(os.getenv("EDGEHUNTER_HL_MAX_WALLETS", "8")))
+        except ValueError:
+            max_wallets = 8
+        configured = tuple(configured)[:max_wallets]
         self.wallets = tuple(dict.fromkeys(address for address in configured if _valid_address(address)))
         self.endpoint = endpoint
         self.timeout_s = timeout_s
@@ -153,4 +163,40 @@ def _optional_float(value: Any) -> Optional[float]:
 
 
 def _macro_endpoints_from_env() -> dict[str, str]:
-    return {key: value for key in MACRO_KEYS if (value := os.getenv(f"EDGEHUNTER_MACRO_{key.upper()}_URL"))}
+    configured = _config_external_feeds().get("macro_endpoints", {})
+    from_config = {key: str(value) for key, value in configured.items()
+                   if key in MACRO_KEYS and isinstance(value, str) and value.startswith("https://")}
+    result = dict(from_config)
+    result.update({key: value for key in MACRO_KEYS
+                   if (value := os.getenv(f"EDGEHUNTER_MACRO_{key.upper()}_URL"))})
+    return result
+
+
+def _config_external_feeds() -> dict[str, Any]:
+    path = Path(os.getenv("EDGEHUNTER_V2_CONFIG", "config.local.toml"))
+    if tomllib is None or not path.is_file():
+        return {}
+    try:
+        with path.open("rb") as handle:
+            data = tomllib.load(handle)
+        value = data.get("v2", {}).get("external_feeds", {})
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _configured_hl_wallets() -> tuple[str, ...]:
+    env = tuple(item.strip() for item in os.getenv("EDGEHUNTER_HL_WALLETS", "").split(",") if item.strip())
+    if env:
+        return env
+    config = _config_external_feeds().get("hyperliquid_wallets", ())
+    if isinstance(config, list) and config:
+        return tuple(str(item) for item in config)
+    file_name = os.getenv("EDGEHUNTER_HL_WALLETS_FILE")
+    candidate = Path(file_name) if file_name else Path(__file__).resolve().parents[2] / "hl_accounts.json"
+    try:
+        payload = json.loads(candidate.read_text(encoding="utf-8"))
+        wallets = payload.get("accounts", ()) if isinstance(payload, dict) else ()
+        return tuple(str(item) for item in wallets) if isinstance(wallets, list) else ()
+    except (OSError, ValueError, TypeError):
+        return ()

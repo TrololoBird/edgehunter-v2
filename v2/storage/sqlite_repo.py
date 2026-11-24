@@ -96,6 +96,10 @@ CREATE TABLE IF NOT EXISTS trades_outcomes (
     mfe_r REAL,
     mae_r REAL,
     bingx_order_id TEXT,
+    vst_order_id TEXT,
+    vst_fill_px REAL,
+    vst_slippage_bps REAL,
+    vst_pnl_usdt REAL,
     UNIQUE(signal_id, track_type)
 );
 CREATE VIEW IF NOT EXISTS outcomes_ab AS
@@ -106,6 +110,10 @@ SELECT a.signal_id,
        b.exit_ts_ms AS track_b_exit_ts_ms,
        b.exit_reason AS track_b_exit_reason,
        b.pnl_r_net AS track_b_r,
+       b.vst_order_id AS vst_order_id,
+       b.vst_fill_px AS vst_fill_px,
+       b.vst_slippage_bps AS vst_slippage_bps,
+       b.vst_pnl_usdt AS vst_pnl_usdt,
        CASE WHEN a.pnl_r_net IS NOT NULL AND b.pnl_r_net IS NOT NULL
             THEN b.pnl_r_net - a.pnl_r_net ELSE NULL END AS delta_r,
        CASE WHEN a.exit_reason IN ('BE','BREAK_EVEN')
@@ -171,6 +179,13 @@ class SQLiteRepo:
     def _initialize_sync(self) -> None:
         with self._connection() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
+            connection.executescript(_SCHEMA)
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(trades_outcomes)")}
+            for name, sql_type in (("vst_order_id", "TEXT"), ("vst_fill_px", "REAL"),
+                                   ("vst_slippage_bps", "REAL"), ("vst_pnl_usdt", "REAL")):
+                if name not in columns:
+                    connection.execute(f"ALTER TABLE trades_outcomes ADD COLUMN {name} {sql_type}")
+            connection.execute("DROP VIEW IF EXISTS outcomes_ab")
             connection.executescript(_SCHEMA)
 
     async def upsert_asset_meta(
@@ -322,6 +337,18 @@ class SQLiteRepo:
     async def get_signal(self, signal_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self._get_one_sync, "signals", "signal_id", signal_id)
 
+    async def set_signal_telegram_root(self, signal_id: str, topic_id: Optional[int], message_id: Optional[int]) -> None:
+        await self._run_write(self._set_signal_telegram_root_sync, signal_id, topic_id, message_id)
+
+    def _set_signal_telegram_root_sync(self, signal_id: str, topic_id: Optional[int], message_id: Optional[int]) -> None:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "UPDATE signals SET tg_topic_id=?, tg_root_msg_id=? WHERE signal_id=?",
+                (topic_id, message_id, signal_id),
+            )
+            if not cursor.rowcount:
+                raise KeyError(f"Сигнал не найден: {signal_id}")
+
     def _get_one_sync(self, table: str, key: str, value: str) -> Optional[dict[str, Any]]:
         # Table and key are selected only by the repository's fixed public methods.
         with self._connection() as connection:
@@ -402,6 +429,25 @@ class SQLiteRepo:
     async def get_ab_outcome(self, signal_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self._get_one_sync, "outcomes_ab", "signal_id", signal_id)
 
+    async def record_vst_execution(
+        self, signal_id: str, *, order_id: Optional[str], fill_px: Optional[float],
+        slippage_bps: Optional[float], pnl_usdt: Optional[float],
+    ) -> None:
+        """Attach one real VST execution to the hold track; unknown fill/PnL stay NULL."""
+        await self._run_write(self._record_vst_execution_sync, signal_id, order_id, fill_px,
+                              slippage_bps, pnl_usdt)
+
+    def _record_vst_execution_sync(self, signal_id: str, order_id: Optional[str],
+                                   fill_px: Optional[float], slippage_bps: Optional[float],
+                                   pnl_usdt: Optional[float]) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """UPDATE trades_outcomes SET vst_order_id=?, vst_fill_px=?,
+                   vst_slippage_bps=?, vst_pnl_usdt=?
+                   WHERE signal_id=? AND track_type='TRACK_B_HOLD'""",
+                (order_id, fill_px, slippage_bps, pnl_usdt, signal_id),
+            )
+
     async def write_macro_event(
         self,
         *,
@@ -419,6 +465,9 @@ class SQLiteRepo:
             self._write_macro_event_sync,
             event_id, ts_ms, currency, event_name, impact, forecast, previous, actual, tg_msg_id,
         )
+
+    async def get_macro_event(self, event_id: str) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_one_sync, "macro_events", "event_id", event_id)
 
     def _write_macro_event_sync(self, event_id: str, ts_ms: int, currency: str, event_name: str, impact: Optional[str], forecast: Optional[str], previous: Optional[str], actual: Optional[str], tg_msg_id: Optional[int]) -> None:
         with self._connect() as connection:
