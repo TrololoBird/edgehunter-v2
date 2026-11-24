@@ -18,11 +18,12 @@ from v2.data.binance_feed import BinanceFeed
 from v2.data.external_feeds import ExternalFeeds
 from v2.delivery.card_renderer import CardRenderer
 from v2.delivery.tg_bot import TelegramBot
-from v2.engine.liq_map import LiquidationMapEngine
+from v2.engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
 from v2.execution.signal_book import DryRunDemoExecutor, SignalBook
 from v2.soak import _analyze
 from v2.storage.parquet_recorder import ParquetRecorder
 from v2.storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
+from v2.strategies.diagnostics import StrategyRejectDiagnostics
 
 
 class EdgeHunterApp:
@@ -34,9 +35,11 @@ class EdgeHunterApp:
         self.recorder = ParquetRecorder(self.parquet_path, batch_size=500, queue_size=10_000)
         self.external_feeds = ExternalFeeds()
         self.external_snapshot: Any = None
+        self.reject_diagnostics = StrategyRejectDiagnostics()
         self.feed: Optional[BinanceFeed] = None
         self.bot: Optional[TelegramBot] = None
         self.renderer = CardRenderer(workers=2)
+        self.web_app: Any = None
         self._stop = asyncio.Event()
         self._tasks: list[asyncio.Task[Any]] = []
         self._last_candle: dict[tuple[str, str], int] = {}
@@ -53,7 +56,8 @@ class EdgeHunterApp:
         self.bot = self._make_telegram()
         from v2.delivery.web_api import create_app
         web = create_app(db_path=self.db_path, feed=self.feed, external_snapshot=self.external_snapshot,
-                         initialize_db=False)
+                         initialize_db=False, reject_diagnostics=self.reject_diagnostics)
+        self.web_app = web
         config = uvicorn.Config(web, host=self.host, port=self.port, log_level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
         self.server = uvicorn.Server(config)
         self._tasks = [
@@ -129,9 +133,12 @@ class EdgeHunterApp:
                 for symbol in self.feed.symbols:
                     try:
                         snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
-                        await _analyze(snapshot, self.feed,
+                        result = await _analyze(snapshot, self.feed,
                             getattr(self.external_snapshot, "hyperliquid_positions", None),
                             signal_book, executor, self.repo, summary_only=True)
+                        self.reject_diagnostics.record(
+                            snapshot.as_of_ms, result.get("strategy_results_by_strategy", {})
+                        )
                     except Exception:
                         # One incomplete symbol cannot terminate the market stream.
                         continue
@@ -145,6 +152,8 @@ class EdgeHunterApp:
             self.external_snapshot = await self.external_feeds.fetch()
         except Exception:
             self.external_snapshot = None
+        if self.web_app is not None:
+            self.web_app.state.external_snapshot = self.external_snapshot
 
     async def _external_refresh_loop(self) -> None:
         while not self._stop.is_set():
@@ -170,9 +179,14 @@ class EdgeHunterApp:
 
         async def liq(symbol: str) -> dict[str, Any]:
             snap = await self.feed.on_demand_rest(symbol)
+            flows = self.feed.store.flow_points(symbol, as_of_ms=snap.as_of_ms)
+            cex = cex_input_from_oi_history(
+                flows, reference_price=snap.price, as_of_ms=snap.as_of_ms,
+                price_history=snap.candles_1m or (), price_bar_ms=60_000,
+            )
             result = LiquidationMapEngine().build(as_of_ms=snap.as_of_ms, reference_price=snap.price,
                 hyperliquid_positions=getattr(self.external_snapshot, "hyperliquid_positions", None),
-                cex=None, tick_size=snap.tick_size)
+                cex=cex, tick_size=snap.tick_size, atr_1h=snap.atr_1h)
             return {"symbol": symbol, "top_magnet": result.top_magnet.price if result.top_magnet else None,
                     "bottom_magnet": result.bottom_magnet.price if result.bottom_magnet else None,
                     "cascade_threshold": result.cascade_threshold}

@@ -20,7 +20,7 @@ from v2.core.friction import estimate_friction
 from v2.core.types import MarketSnapshot
 from v2.engine.anomalies import AnomalyDetector, AnomalyFrame
 from v2.engine.levels import LevelEngine
-from v2.engine.liq_map import CexEstimateInput, LiquidationMapEngine
+from v2.engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
 from v2.execution.signal_book import evaluate_ab
 from v2.snapshot.store import TIMEFRAME_MS
 from v2.strategies.fsm import REJECT_REASONS_RU
@@ -85,6 +85,7 @@ def create_app(
     feed: Any = None,
     external_snapshot: Any = None,
     snapshot_provider: Optional[Callable[[str], Any]] = None,
+    reject_diagnostics: Any = None,
     initialize_db: bool = True,
 ) -> FastAPI:
     from v2.storage.sqlite_repo import SQLiteRepo
@@ -104,6 +105,7 @@ def create_app(
         app.state.external_snapshot = external_snapshot
         app.state.started_monotonic = started
         app.state.snapshot_provider = snapshot_provider
+        app.state.reject_diagnostics = reject_diagnostics
         app.state.ws_clients = set()
         app.state.scalp_cache = None
         try:
@@ -118,6 +120,7 @@ def create_app(
     app.state.external_snapshot = external_snapshot
     app.state.started_monotonic = started
     app.state.snapshot_provider = snapshot_provider
+    app.state.reject_diagnostics = reject_diagnostics
     app.state.ws_clients = set()
     app.state.scalp_cache = None
     app.mount("/static", StaticFiles(directory=STATIC, check_dir=False), name="static")
@@ -138,6 +141,7 @@ def create_app(
         parquet_root = Path(os.getenv("EDGEHUNTER_PARQUET_DIR", "data/parquet"))
         parquet_files = sum(1 for _ in parquet_root.rglob("*.parquet")) if parquet_root.exists() else 0
         feed_running = app.state.feed is not None
+        external = app.state.external_snapshot
         quality = None if not feed_running else bool(
             stats.get("symbols_loaded", 0) > 0 and stats.get("decode_errors", 0) == 0
         )
@@ -146,9 +150,10 @@ def create_app(
             "ok": wal_status,
             "data_quality_ok": quality,
             "rss_bytes": _rss_bytes(),
-            "uptime_seconds": round(time.monotonic() - app.state.started_monotonic, 3),
+            "uptime_sec": round(time.monotonic() - app.state.started_monotonic, 3),
             "picows_uptime_seconds": stats.get("ws_uptime_s"),
-            "NRestarts": 0,
+            "ws_reconnects": stats.get("ws_reconnects"),
+            "external_feed_errors": getattr(external, "external_feed_errors", None),
             "ws_lag_ms": stats.get("latest_ws_delay_ms"),
             "ws_connections": stats.get("ws_connections"),
             "ws_decode_errors": stats.get("decode_errors"),
@@ -220,16 +225,15 @@ def create_app(
         ask = snapshot.asks[0][0] if snapshot.asks else None
         friction = estimate_friction(snapshot.price, bid, ask, snapshot.asks, 1000.0,
                                      funding_8h=snapshot.funding_rate) if snapshot.price else None
-        cex = None
-        if snapshot.price is not None and len(oi) >= 2:
-            start_ms, old_oi = oi[-2]
-            cex = CexEstimateInput(oi[-1][1] - old_oi, snapshot.price, snapshot.as_of_ms,
-                                   start_ms, tuple(bar for bar in bars if bar.ts_ms >= start_ms), 60_000)
+        cex = cex_input_from_oi_history(
+            flows, reference_price=snapshot.price, as_of_ms=snapshot.as_of_ms,
+            price_history=bars, price_bar_ms=60_000,
+        )
         external = app.state.external_snapshot
         positions = getattr(external, "hyperliquid_positions", None)
         liq = LiquidationMapEngine().build(as_of_ms=snapshot.as_of_ms, reference_price=snapshot.price,
                                             hyperliquid_positions=positions, cex=cex,
-                                            tick_size=snapshot.tick_size)
+                                            tick_size=snapshot.tick_size, atr_1h=snapshot.atr_1h)
         decisions = []
         spot_values = [row.spot_cvd for row in flows if row.spot_cvd is not None]
         futures_values = [row.futures_cvd for row in flows if row.futures_cvd is not None]
@@ -302,20 +306,23 @@ def create_app(
         for row in rows:
             row["reject_reason_ru"] = REJECT_REASONS_RU.get(row.get("reject_reason"), row.get("reject_reason"))
         grouped = {state: [row for row in rows if row["state"] == state] for state in STAGES}
-        return _safe({"items": rows, "stages": grouped})
+        diagnostics = (app.state.reject_diagnostics.snapshot(as_of_ms=_now_ms())
+                       if app.state.reject_diagnostics is not None else None)
+        return _safe({"items": rows, "stages": grouped,
+                      "diagnostics": diagnostics, "reject_summary": diagnostics})
 
     @app.get("/api/anomalies")
     async def anomalies(filter: str = "AT_ZONE", limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
         if filter not in {"AT_ZONE", "VACUUM", "ALL"}:
             raise HTTPException(422, detail="filter должен быть AT_ZONE, VACUUM или ALL")
         rows = await app.state.read_pool.fetch_all(
-            "SELECT event_id,symbol,ts_ms,kind,z_score,value_usd,near_zone_id,near_zone_label FROM anomalies ORDER BY ts_ms DESC LIMIT ?",
+            "SELECT event_id,symbol,ts_ms,kind,z_score,value_usd,near_zone_id,near_zone_label,in_zone,zone_distance_atr FROM anomalies ORDER BY ts_ms DESC LIMIT ?",
             (limit,),
         )
         if filter == "AT_ZONE":
-            rows = [row for row in rows if row["near_zone_id"] is not None]
+            rows = [row for row in rows if row["in_zone"] == 1]
         elif filter == "VACUUM":
-            rows = [row for row in rows if row["near_zone_id"] is None]
+            rows = [row for row in rows if row["in_zone"] == 0]
         return _safe({"filter": filter, "items": rows})
 
     @app.get("/api/scalp-map")
@@ -340,15 +347,13 @@ def create_app(
                             for zone in select.zones), default=None) if snap.price is not None else None
             flows = feed_obj.store.flow_points(symbol, as_of_ms=snap.as_of_ms)
             oi = [point.oi_usd for point in flows if point.oi_usd is not None]
-            cex = None
-            if snap.price is not None and len(oi) >= 2:
-                oi_rows = [point for point in flows if point.oi_usd is not None]
-                start = oi_rows[-2]
-                cex = CexEstimateInput(oi[-1] - oi[-2], snap.price, snap.as_of_ms,
-                    start.ts_ms, tuple(c for c in (snap.candles_1m or ()) if c.ts_ms >= start.ts_ms), 60_000)
+            cex = cex_input_from_oi_history(
+                flows, reference_price=snap.price, as_of_ms=snap.as_of_ms,
+                price_history=snap.candles_1m or (), price_bar_ms=60_000,
+            )
             liq = LiquidationMapEngine().build(as_of_ms=snap.as_of_ms, reference_price=snap.price,
                 hyperliquid_positions=getattr(app.state.external_snapshot, "hyperliquid_positions", None),
-                cex=cex, tick_size=snap.tick_size)
+                cex=cex, tick_size=snap.tick_size, atr_1h=snap.atr_1h)
             volumes = [bar.quote_volume for bar in (snap.candles_15m or ()) if bar.quote_volume is not None]
             rvol = (volumes[-1] / (sum(volumes[-21:-1]) / 20)
                     if len(volumes) >= 21 and sum(volumes[-21:-1]) > 0 else None)
@@ -396,11 +401,14 @@ def create_app(
                 "mfe_r_mean": _mean(row.get("mfe_r") for row in rows),
                 "mae_r_mean": _mean(row.get("mae_r") for row in rows)}
         vst = [row for row in outcomes if row.get("vst_order_id")]
+        diagnostics = (app.state.reject_diagnostics.snapshot(as_of_ms=_now_ms())
+                       if app.state.reject_diagnostics is not None else None)
         return _safe({"strategies": strategy_stats, "equity_curve": equity,
                       "paired_tracks": {"count": len(outcomes), "bca": "95%", "methods": "paired BCa bootstrap + sign-flip permutation",
                                         "be_whipsaw_rate": sum(int(row.get("be_whipsaw_flag") or 0) for row in outcomes) / len(outcomes) if outcomes else None},
                       "bingx_vst": {"orders": len(vst), "fill_prices_known": sum(row.get("vst_fill_px") is not None for row in vst),
-                                    "pnl_known": sum(row.get("vst_pnl_usdt") is not None for row in vst)}})
+                                    "pnl_known": sum(row.get("vst_pnl_usdt") is not None for row in vst)},
+                      "reject_summary": diagnostics})
 
     @app.websocket("/ws/live")
     async def ws_live(websocket: WebSocket) -> None:

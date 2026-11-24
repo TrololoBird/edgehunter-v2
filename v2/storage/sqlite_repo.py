@@ -58,7 +58,9 @@ CREATE TABLE IF NOT EXISTS anomalies (
     z_score REAL,
     value_usd REAL,
     near_zone_id TEXT REFERENCES zones(zone_id),
-    near_zone_label TEXT
+    near_zone_label TEXT,
+    in_zone INTEGER CHECK (in_zone IS NULL OR in_zone IN (0, 1)),
+    zone_distance_atr REAL
 );
 CREATE INDEX IF NOT EXISTS idx_anomalies_symbol_ts ON anomalies(symbol, ts_ms);
 CREATE TABLE IF NOT EXISTS signals (
@@ -180,6 +182,13 @@ class SQLiteRepo:
         with self._connection() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript(_SCHEMA)
+            anomaly_columns = {row["name"] for row in connection.execute("PRAGMA table_info(anomalies)")}
+            if "in_zone" not in anomaly_columns:
+                connection.execute(
+                    "ALTER TABLE anomalies ADD COLUMN in_zone INTEGER CHECK (in_zone IS NULL OR in_zone IN (0, 1))"
+                )
+            if "zone_distance_atr" not in anomaly_columns:
+                connection.execute("ALTER TABLE anomalies ADD COLUMN zone_distance_atr REAL")
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(trades_outcomes)")}
             for name, sql_type in (("vst_order_id", "TEXT"), ("vst_fill_px", "REAL"),
                                    ("vst_slippage_bps", "REAL"), ("vst_pnl_usdt", "REAL")):
@@ -247,13 +256,18 @@ class SQLiteRepo:
     def _write_anomaly_sync(self, event: AnomalyEvent) -> None:
         with self._connection() as connection:
             connection.execute(
-                """INSERT INTO anomalies VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """INSERT INTO anomalies (
+                       event_id,symbol,ts_ms,kind,z_score,value_usd,near_zone_id,near_zone_label,
+                       in_zone,zone_distance_atr
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(event_id) DO UPDATE SET symbol=excluded.symbol, ts_ms=excluded.ts_ms,
                    kind=excluded.kind, z_score=excluded.z_score, value_usd=excluded.value_usd,
-                   near_zone_id=excluded.near_zone_id, near_zone_label=excluded.near_zone_label""",
+                   near_zone_id=excluded.near_zone_id, near_zone_label=excluded.near_zone_label,
+                   in_zone=excluded.in_zone, zone_distance_atr=excluded.zone_distance_atr""",
                 (
                     event.event_id, event.symbol, event.ts_ms, event.kind, event.z_score,
                     event.value_usd, event.near_zone_id, event.near_zone_label,
+                    None if event.in_zone is None else int(event.in_zone), event.zone_distance_atr,
                 ),
             )
 

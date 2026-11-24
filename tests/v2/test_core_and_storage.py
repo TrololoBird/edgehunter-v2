@@ -7,7 +7,7 @@ import pytest
 
 from v2.core.friction import estimate_friction, is_viable_target
 from v2.core.math_utils import modified_zscore, round_to_tick, volatility_regime, wilder_atr
-from v2.core.types import SignalPlan, Zone
+from v2.core.types import AnomalyEvent, SignalPlan, Zone
 from v2.storage.sqlite_repo import SQLiteRepo
 
 
@@ -103,3 +103,31 @@ def test_sqlite_serializes_concurrent_writes(tmp_path) -> None:
             connection.close()
 
     asyncio.run(scenario())
+
+
+def test_sqlite_migrates_legacy_anomalies_without_inventing_zone_state(tmp_path) -> None:
+    path = tmp_path / "legacy_anomalies.db"
+    connection = sqlite3.connect(path)
+    connection.execute("""CREATE TABLE anomalies (
+        event_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, ts_ms INTEGER NOT NULL,
+        kind TEXT NOT NULL, z_score REAL, value_usd REAL,
+        near_zone_id TEXT, near_zone_label TEXT)""")
+    connection.execute("INSERT INTO anomalies VALUES ('legacy','BTCUSDT',100,'price_z',3.0,NULL,NULL,NULL)")
+    connection.commit()
+    connection.close()
+
+    async def scenario() -> None:
+        repo = SQLiteRepo(path)
+        await repo.initialize()
+        await repo.write_anomaly(AnomalyEvent("new", "BTCUSDT", 200, "oi_z", 4.0,
+                                                100.0, None, None, False, None))
+
+    asyncio.run(scenario())
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        rows = {row[0]: row[1:] for row in connection.execute(
+            "SELECT event_id,in_zone,zone_distance_atr FROM anomalies")}
+        assert rows["legacy"] == (None, None)
+        assert rows["new"] == (0, None)
+    finally:
+        connection.close()

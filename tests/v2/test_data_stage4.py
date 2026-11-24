@@ -47,7 +47,19 @@ def test_unconfigured_or_failed_external_feeds_preserve_none() -> None:
             min_poll_interval_s=0,
         )
         assert await feed.fetch_positions() is None
+        assert feed.error_count > 0
     asyncio.run(check())
+
+
+def test_hyperliquid_wallet_batches_rotate_with_a_hundred_wallet_cap() -> None:
+    wallets = tuple(f"0x{index:040x}" for index in range(200))
+    feed = HyperliquidFeed(wallets, wallet_batch_size=100)
+    first = feed._next_wallet_batch()
+    second = feed._next_wallet_batch()
+    third = feed._next_wallet_batch()
+    assert len(first) == len(second) == len(third) == 100
+    assert set(first).isdisjoint(second) and set(second).isdisjoint(third)
+    assert first == third
 
 
 def test_parquet_batch_round_trip(tmp_path) -> None:

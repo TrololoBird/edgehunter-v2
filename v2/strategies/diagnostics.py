@@ -1,0 +1,89 @@
+"""Bounded one-hour counters for deterministic strategy evaluations."""
+
+from __future__ import annotations
+
+from collections import Counter, deque
+from typing import Mapping
+
+from v2.strategies.fsm import REJECT_REASONS_RU
+
+NO_MATCH_RU = "Условия стратегии не сложились"
+MATCHED_RU = "Сценарий прошёл проверки"
+
+
+class StrategyRejectDiagnostics:
+    def __init__(self, *, window_ms: int = 60 * 60_000) -> None:
+        if window_ms <= 0:
+            raise ValueError("window_ms должен быть положительным")
+        self.window_ms = window_ms
+        self._buckets: deque[tuple[int, dict[str, Counter[str]]]] = deque()
+        self.last_run_ms: int | None = None
+
+    def record(self, ts_ms: int, counts: Mapping[str, Mapping[str, int]]) -> None:
+        if self._buckets and ts_ms < self._buckets[-1][0]:
+            return
+        if self._buckets and ts_ms == self._buckets[-1][0]:
+            bucket = self._buckets[-1][1]
+        else:
+            bucket = {}
+            self._buckets.append((ts_ms, bucket))
+        for strategy, reasons in counts.items():
+            counter = bucket.setdefault(strategy, Counter())
+            for reason, count in reasons.items():
+                if count > 0:
+                    counter[reason] += int(count)
+        self.last_run_ms = ts_ms
+        cutoff = ts_ms - self.window_ms
+        while self._buckets and self._buckets[0][0] < cutoff:
+            self._buckets.popleft()
+
+    def snapshot(self, *, as_of_ms: int) -> dict[str, object]:
+        cutoff = as_of_ms - self.window_ms
+        while self._buckets and self._buckets[0][0] < cutoff:
+            self._buckets.popleft()
+        totals: dict[str, Counter[str]] = {}
+        for _, strategies in self._buckets:
+            for strategy, reasons in strategies.items():
+                totals.setdefault(strategy, Counter()).update(reasons)
+
+        by_strategy: dict[str, object] = {}
+        all_rejections: Counter[str] = Counter()
+        total_evaluations = 0
+        total_matched = 0
+        for strategy, reasons in sorted(totals.items()):
+            count = sum(reasons.values())
+            matched = reasons.get("MATCHED", 0)
+            rejected = {code: value for code, value in reasons.items() if code != "MATCHED"}
+            all_rejections.update(rejected)
+            total_evaluations += count
+            total_matched += matched
+            by_strategy[strategy] = {
+                "evaluations": count,
+                "matched": matched,
+                "rejected": sum(rejected.values()),
+                "rejects": {
+                    code: {"count": value, "reason_ru": _reason_ru(code)}
+                    for code, value in sorted(rejected.items(), key=lambda item: (-item[1], item[0]))
+                },
+            }
+        top = sorted(all_rejections.items(), key=lambda item: (-item[1], item[0]))[:3]
+        return {
+            "window_ms": self.window_ms,
+            "last_run_ms": self.last_run_ms,
+            "evaluations": total_evaluations,
+            "matched": total_matched,
+            "rejected": total_evaluations - total_matched,
+            "by_strategy": by_strategy,
+            "top_rejections": [
+                {"code": code, "count": count, "reason_ru": _reason_ru(code)}
+                for code, count in top
+            ],
+        }
+
+
+def _reason_ru(code: str) -> str:
+    if code == "NO_MATCH":
+        return NO_MATCH_RU
+    if code == "MATCHED":
+        return MATCHED_RU
+    return REJECT_REASONS_RU.get(code, code)

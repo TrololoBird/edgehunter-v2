@@ -34,6 +34,7 @@ class FeedStats:
     oi_history_errors: int
     latest_ws_delay_ms: Optional[int]
     ws_uptime_s: Optional[float]
+    ws_reconnects: int = 0
 
 
 class _Listener(picows.WSListener):
@@ -92,6 +93,7 @@ class BinanceFeed:
         self._session: Optional[aiohttp.ClientSession] = None
         self._stop = asyncio.Event()
         self._connected = 0
+        self._ws_reconnects = 0
         self._active_connections = 0
         self._ws_started_monotonic: Optional[float] = None
         self._messages = 0
@@ -109,7 +111,7 @@ class BinanceFeed:
     def stats(self) -> FeedStats:
         return FeedStats(len(self.symbols), self._connected, self._messages,
                          self._decode_errors, self._invalid_candles, self._oi_history_errors,
-                         self._latest_ws_delay, self.ws_uptime_s)
+                         self._latest_ws_delay, self.ws_uptime_s, self._ws_reconnects)
 
     @property
     def ws_uptime_s(self) -> Optional[float]:
@@ -309,12 +311,16 @@ class BinanceFeed:
 
     async def _reconnect_loop(self, url: str) -> None:
         delay = 1.0
+        connected_once = False
         while not self._stop.is_set():
             try:
                 is_spot = url.startswith(self.spot_ws)
                 transport, _ = await picows.ws_connect(
                     lambda: _Listener(self, spot=is_spot), url, enable_auto_ping=True
                 )
+                if connected_once:
+                    self._ws_reconnects += 1
+                connected_once = True
                 planned = asyncio.create_task(asyncio.sleep(23 * 60 * 60))
                 disconnect = asyncio.create_task(transport.wait_disconnected())
                 done, pending = await asyncio.wait((planned, disconnect), return_when=asyncio.FIRST_COMPLETED)

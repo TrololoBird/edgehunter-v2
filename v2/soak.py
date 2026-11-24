@@ -18,7 +18,7 @@ from v2.data.binance_feed import BinanceFeed
 from v2.data.external_feeds import ExternalFeeds
 from v2.engine.anomalies import AnomalyDetector, AnomalyFrame
 from v2.engine.levels import LevelEngine
-from v2.engine.liq_map import CexEstimateInput, LiquidationMapEngine
+from v2.engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
 from v2.execution.signal_book import DryRunDemoExecutor, SignalBook
 from v2.storage.sqlite_repo import SQLiteRepo
 from v2.strategies.rules import StrategyContext, evaluate_strategy
@@ -114,30 +114,23 @@ async def _analyze(snapshot: Any, feed: BinanceFeed, positions: Any,
             await repo.write_anomaly(AnomalyEvent(
                 anomaly.event_id, anomaly.symbol, anomaly.ts_ms, anomaly.kind,
                 anomaly.z_score, anomaly.value_usd, anomaly.nearest_zone_id,
-                anomaly.nearest_zone_label,
+                anomaly.nearest_zone_label, anomaly.in_zone, anomaly.zone_distance_atr,
             ))
     books = feed.store.latest_book(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
     bid = books.bids[0][0] if books and books.bids else None
     ask = books.asks[0][0] if books and books.asks else None
     depth = books.asks if books else None
     friction = estimate_friction(snapshot.price, bid, ask, depth, 1000.0) if snapshot.price else None
-    cex = None
-    if (snapshot.price is not None and len(oi_points) >= 2 and candles):
-        oi_start_ms, previous_oi = oi_points[-2]
-        current_oi = oi_points[-1][1]
-        if previous_oi is not None and current_oi is not None:
-            cex = CexEstimateInput(
-                oi_delta_usd=current_oi - previous_oi,
-                reference_price=snapshot.price,
-                as_of_ms=snapshot.as_of_ms,
-                oi_delta_started_at_ms=oi_start_ms,
-                price_history=tuple(candle for candle in candles if candle.ts_ms >= oi_start_ms),
-                price_bar_ms=60_000,
-            )
+    cex = cex_input_from_oi_history(
+        flows, reference_price=snapshot.price, as_of_ms=snapshot.as_of_ms,
+        price_history=candles, price_bar_ms=60_000,
+    )
     liq = LiquidationMapEngine().build(as_of_ms=snapshot.as_of_ms, reference_price=snapshot.price,
-                                      hyperliquid_positions=positions, cex=cex, tick_size=snapshot.tick_size)
+                                      hyperliquid_positions=positions, cex=cex, tick_size=snapshot.tick_size,
+                                      atr_1h=snapshot.atr_1h)
     decisions = []
     strategy_results: Counter[str] = Counter()
+    strategy_results_by_strategy: dict[str, Counter[str]] = {}
     spot_rows = [point.spot_cvd for point in flows if point.spot_cvd is not None]
     futures_rows = [point.futures_cvd for point in flows if point.futures_cvd is not None]
     oi_rows = [point.oi_usd for point in flows if point.oi_usd is not None]
@@ -162,7 +155,9 @@ async def _analyze(snapshot: Any, feed: BinanceFeed, positions: Any,
             futures_cvd_direction=futures_direction)
         for strategy in ("SFP_REVERSAL", "TREND_BREAKOUT", "ABSORPTION_BOUNCE", "PATTERN_EXPANSION"):
             decision = evaluate_strategy(strategy, context)
-            strategy_results[decision.reject_reason or ("MATCHED" if decision.matched else "NO_MATCH")] += 1
+            result_code = decision.reject_reason or ("MATCHED" if decision.matched else "NO_MATCH")
+            strategy_results[result_code] += 1
+            strategy_results_by_strategy.setdefault(strategy, Counter())[result_code] += 1
             decisions.append({"strategy": strategy, "zone_id": zone.zone_id,
                               "matched": decision.matched, "reason": decision.reject_reason_ru or decision.reject_reason})
             if decision.plan is not None:
@@ -176,6 +171,9 @@ async def _analyze(snapshot: Any, feed: BinanceFeed, positions: Any,
     result = {
         "zone_count": len(selection.zones), "anomaly_count": len(anomalies),
         "strategy_results": dict(strategy_results),
+        "strategy_results_by_strategy": {
+            strategy: dict(counts) for strategy, counts in strategy_results_by_strategy.items()
+        },
     }
     if summary_only:
         return result

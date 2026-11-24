@@ -14,6 +14,7 @@ from v2.data.external_feeds import ExternalSnapshot
 from v2.delivery.web_api import create_app
 from v2.snapshot.store import AssetMetadata, SnapshotStore
 from v2.storage.sqlite_repo import SQLiteRepo
+from v2.strategies.diagnostics import StrategyRejectDiagnostics
 
 
 @dataclass
@@ -61,17 +62,31 @@ def test_web_api_all_routes_websocket_and_on_demand_symbol(tmp_path) -> None:
         await repo.create_signal(plan, snapshot_ref="test")
         now = int(time.time() * 1000)
         await repo.write_anomaly(AnomalyEvent("seed-anomaly", symbol, now, "price_z",
-                                                4.0, None, snapshot.zones[0].zone_id, "swing_4h"))
+                                                4.0, None, snapshot.zones[0].zone_id, "swing_4h",
+                                                True, 0.1))
+        await repo.write_anomaly(AnomalyEvent("vacuum-anomaly", symbol, now + 1, "oi_z",
+                                                3.5, 1000.0, snapshot.zones[0].zone_id, "swing_4h",
+                                                False, 2.5))
 
     # Seed real SQLite rows; the snapshot provider returns closed deterministic domain values.
     asyncio.run(setup())
 
+    diagnostics = StrategyRejectDiagnostics()
+    diagnostics.record(snapshot.as_of_ms, {
+        "SFP_REVERSAL": {"NO_MATCH": 4, "NARROW_CORRIDOR": 2},
+        "TREND_BREAKOUT": {"DATA_DEGRADED": 1},
+    })
     app = create_app(db_path=db, feed=feed, external_snapshot=ExternalSnapshot(snapshot.as_of_ms, None, None, {}),
-                     snapshot_provider=lambda requested: _snapshot(requested))
+                     snapshot_provider=lambda requested: _snapshot(requested),
+                     reject_diagnostics=diagnostics)
     with TestClient(app) as client:
         health = client.get("/api/health")
         assert health.status_code == 200 and health.json()["ok"] is True
         assert health.json()["sqlite_wal"]["mode"] == "wal"
+        assert health.json()["uptime_sec"] >= 0
+        assert health.json()["ws_reconnects"] == 0
+        assert health.json()["external_feed_errors"] == 0
+        assert "NRestarts" not in health.json()
         assert health.json()["rss_bytes"] is None or health.json()["rss_bytes"] > 0
         assert client.get("/").status_code == 200
         assert "EdgeHunter" in client.get("/").text
@@ -89,8 +104,16 @@ def test_web_api_all_routes_websocket_and_on_demand_symbol(tmp_path) -> None:
             assert data["friction"] is not None
         assert client.get("/api/coin", params={"symbol": "BAD"}).status_code == 422
         assert client.get("/api/funnel").json()["stages"]["PENDING"][0]["reject_reason_ru"] is None
-        assert len(client.get("/api/anomalies").json()["items"]) == 1
-        assert client.get("/api/anomalies", params={"filter": "VACUUM"}).json()["items"] == []
+        at_zone = client.get("/api/anomalies", params={"filter": "AT_ZONE"}).json()["items"]
+        vacuum = client.get("/api/anomalies", params={"filter": "VACUUM"}).json()["items"]
+        assert [row["event_id"] for row in at_zone] == ["seed-anomaly"]
+        assert [row["event_id"] for row in vacuum] == ["vacuum-anomaly"]
+        assert vacuum[0]["near_zone_id"] == at_zone[0]["near_zone_id"]
+        assert client.get("/api/anomalies", params={"filter": "ALL"}).json()["items"]
+        funnel = client.get("/api/funnel").json()
+        assert funnel["reject_summary"]["by_strategy"]["SFP_REVERSAL"]["rejects"]["NO_MATCH"]["count"] == 4
+        assert funnel["reject_summary"]["top_rejections"][0]["reason_ru"]
+        assert client.get("/api/stats").json()["reject_summary"]["evaluations"] == 7
         assert client.get("/api/scalp-map").status_code == 200
         assert client.get("/api/liquidations", params={"symbol": "BTCUSDT"}).status_code == 200
         stats = client.get("/api/stats")

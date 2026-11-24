@@ -30,6 +30,7 @@ class ExternalSnapshot:
     hyperliquid_positions: Optional[tuple[HyperliquidPosition, ...]]
     hyperliquid_public_info: Optional[bool]
     macro: Mapping[str, Optional[Any]]
+    external_feed_errors: int = 0
 
 
 class HyperliquidFeed:
@@ -42,21 +43,36 @@ class HyperliquidFeed:
         endpoint: str = HYPERLIQUID_INFO,
         timeout_s: float = 8.0,
         min_poll_interval_s: float = 2.0,
+        wallet_batch_size: Optional[int] = None,
     ) -> None:
         configured = wallets if wallets is not None else _configured_hl_wallets()
         try:
-            max_wallets = max(0, int(os.getenv("EDGEHUNTER_HL_MAX_WALLETS", "8")))
+            max_wallets = (wallet_batch_size if wallet_batch_size is not None
+                           else int(os.getenv("EDGEHUNTER_HL_MAX_WALLETS", "100")))
         except ValueError:
-            max_wallets = 8
-        configured = tuple(configured)[:max_wallets]
+            max_wallets = 100
         self.wallets = tuple(dict.fromkeys(address for address in configured if _valid_address(address)))
+        self.wallet_batch_size = min(100, max(0, max_wallets))
+        self._wallet_cursor = 0
         self.endpoint = endpoint
         self.timeout_s = timeout_s
         self.min_poll_interval_s = min_poll_interval_s
         self._last_poll: dict[str, float] = {}
+        self._position_cache: dict[str, tuple[float, tuple[HyperliquidPosition, ...]]] = {}
+        self.error_count = 0
+
+    def _next_wallet_batch(self) -> tuple[str, ...]:
+        count = min(len(self.wallets), self.wallet_batch_size)
+        if count == 0:
+            return ()
+        batch = tuple(self.wallets[(self._wallet_cursor + offset) % len(self.wallets)]
+                      for offset in range(count))
+        self._wallet_cursor = (self._wallet_cursor + count) % len(self.wallets)
+        return batch
 
     async def fetch_positions(self) -> Optional[tuple[HyperliquidPosition, ...]]:
-        if not self.wallets:
+        batch = self._next_wallet_batch()
+        if not batch:
             return None
         timeout = aiohttp.ClientTimeout(total=self.timeout_s)
         now_ms = time.time_ns() // 1_000_000
@@ -71,18 +87,24 @@ class HyperliquidFeed:
                     async with session.post(self.endpoint, json={"type": "clearinghouseState", "user": wallet}) as response:
                         response.raise_for_status()
                         payload = await response.json()
+                        if not isinstance(payload, dict) or not isinstance(payload.get("assetPositions"), list):
+                            self.error_count += 1
+                            return None
                         self._last_poll[wallet] = time.monotonic()
-                        return payload if isinstance(payload, dict) else None
+                        return payload
                 except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                    self.error_count += 1
                     return None
 
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            payloads = await asyncio.gather(*(get(wallet, session) for wallet in self.wallets))
+            payloads = await asyncio.gather(*(get(wallet, session) for wallet in batch))
         if any(payload is None for payload in payloads):
             # A partial wallet sample is not mislabeled as a complete fact layer.
             return None
         positions: list[HyperliquidPosition] = []
-        for wallet, payload in zip(self.wallets, payloads, strict=True):
+        fetched_at = time.monotonic()
+        for wallet, payload in zip(batch, payloads, strict=True):
+            wallet_positions = []
             for row in payload.get("assetPositions", []):
                 position = row.get("position", {})
                 try:
@@ -94,11 +116,17 @@ class HyperliquidFeed:
                 if not size or notional <= 0 or liq is None:
                     continue
                 side = "long" if size > 0 else "short"
-                positions.append(HyperliquidPosition(
+                wallet_positions.append(HyperliquidPosition(
                     position_id=f"{wallet}:{position.get('coin', '')}", side=side,
                     liquidation_price=liq, notional_usd=notional,
                     source_as_of_ms=now_ms, confirmed_at=now_ms,
                 ))
+            self._position_cache[wallet] = (fetched_at, tuple(wallet_positions))
+        cache_ttl = 20 * 60
+        self._position_cache = {wallet: row for wallet, row in self._position_cache.items()
+                                if fetched_at - row[0] <= cache_ttl}
+        for _, wallet_positions in self._position_cache.values():
+            positions.extend(wallet_positions)
         return tuple(positions)
 
     async def probe_public_info(self) -> Optional[bool]:
@@ -109,8 +137,12 @@ class HyperliquidFeed:
                 async with session.post(self.endpoint, json={"type": "meta"}) as response:
                     response.raise_for_status()
                     payload = await response.json()
-                    return isinstance(payload, dict) and bool(payload.get("universe") is not None)
+                    available = isinstance(payload, dict) and payload.get("universe") is not None
+                    if not available:
+                        self.error_count += 1
+                    return bool(available)
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            self.error_count += 1
             return None
 
 
@@ -120,6 +152,7 @@ class MacroFeed:
     def __init__(self, endpoints: Optional[Mapping[str, str]] = None, *, timeout_s: float = 8.0) -> None:
         self.endpoints = dict(endpoints or _macro_endpoints_from_env())
         self.timeout_s = timeout_s
+        self.error_count = 0
 
     async def fetch(self) -> dict[str, Optional[Any]]:
         result: dict[str, Optional[Any]] = {key: None for key in MACRO_KEYS}
@@ -133,6 +166,7 @@ class MacroFeed:
                         response.raise_for_status()
                         return key, await response.json()
                 except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                    self.error_count += 1
                     return key, None
             rows = await asyncio.gather(*(request(key, url) for key, url in self.endpoints.items() if key in result))
         result.update(rows)
@@ -144,11 +178,16 @@ class ExternalFeeds:
         self.hyperliquid = hyperliquid or HyperliquidFeed()
         self.macro = macro or MacroFeed()
 
+    @property
+    def error_count(self) -> int:
+        return self.hyperliquid.error_count + self.macro.error_count
+
     async def fetch(self) -> ExternalSnapshot:
         hl, public_info, macro = await asyncio.gather(
             self.hyperliquid.fetch_positions(), self.hyperliquid.probe_public_info(), self.macro.fetch()
         )
-        return ExternalSnapshot(time.time_ns() // 1_000_000, hl, public_info, macro)
+        return ExternalSnapshot(time.time_ns() // 1_000_000, hl, public_info, macro,
+                                external_feed_errors=self.error_count)
 
 
 def _valid_address(value: str) -> bool:

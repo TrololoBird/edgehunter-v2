@@ -32,6 +32,41 @@ class CexEstimateInput:
     maintenance_margin_pct: float = 0.005
 
 
+def cex_input_from_oi_history(
+    oi_points: Sequence[object],
+    *,
+    reference_price: Optional[float],
+    as_of_ms: int,
+    price_history: Optional[Sequence[Candle]],
+    price_bar_ms: int = 60_000,
+) -> Optional[CexEstimateInput]:
+    """Build a dollar-denominated, causal OI delta from closed observations."""
+    if reference_price is None or price_history is None or price_bar_ms <= 0:
+        return None
+    rows: list[tuple[int, float]] = []
+    for point in oi_points:
+        ts_ms = getattr(point, "ts_ms", None)
+        oi_usd = getattr(point, "oi_usd", None)
+        if (isinstance(ts_ms, int) and ts_ms <= as_of_ms and isinstance(oi_usd, (int, float))
+                and math.isfinite(oi_usd)):
+            rows.append((ts_ms, float(oi_usd)))
+    rows.sort(key=lambda row: row[0])
+    if len(rows) < 2:
+        return None
+    (start_ms, previous_oi), (end_ms, current_oi) = rows[-2:]
+    if end_ms <= start_ms:
+        return None
+    closed_prices = tuple(
+        candle for candle in price_history
+        if candle.ts_ms <= as_of_ms and candle.ts_ms + price_bar_ms <= as_of_ms
+    )
+    if not closed_prices:
+        return None
+    return CexEstimateInput(
+        current_oi - previous_oi, reference_price, as_of_ms, start_ms, closed_prices, price_bar_ms,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class LiqBin:
     price: float
@@ -56,6 +91,7 @@ class LiquidationLayer:
     available: bool
     excluded_unconfirmed: int = 0
     burned_baskets: int = 0
+    excluded_out_of_range: int = 0
     note: Optional[str] = None
 
 
@@ -88,11 +124,18 @@ class LiquidationMapEngine:
         hyperliquid_positions: Optional[Sequence[HyperliquidPosition]],
         cex: Optional[CexEstimateInput],
         tick_size: Optional[float] = None,
+        atr_1h: Optional[float] = None,
     ) -> LiquidationMap:
         if reference_price is not None and (not math.isfinite(reference_price) or reference_price <= 0):
             raise ValueError("reference_price должен быть конечным и положительным или None")
+        if atr_1h is not None and (not math.isfinite(atr_1h) or atr_1h < 0):
+            raise ValueError("atr_1h должен быть конечным и неотрицательным или None")
+        window_radius = (min(6.0 * atr_1h, 0.15 * reference_price)
+                         if atr_1h is not None and reference_price is not None else None)
         fact = self._fact_layer(as_of_ms, reference_price, hyperliquid_positions)
         estimate = self._cex_layer(cex, as_of_ms)
+        fact = self._clip_layer(fact, reference_price, window_radius)
+        estimate = self._clip_layer(estimate, reference_price, window_radius)
         raw_bins = tuple((fact.bins if fact is not None else ())) + tuple(
             estimate.bins if estimate is not None else ()
         )
@@ -108,6 +151,26 @@ class LiquidationMapEngine:
             bottom = replace(bottom, price=round_to_tick(bottom.price, tick_size)) if bottom is not None else None
             cascade = round_to_tick(cascade, tick_size) if cascade is not None else None
         return LiquidationMap(as_of_ms, reference_price, fact, estimate, bins, top, bottom, cascade)
+
+    @staticmethod
+    def _clip_layer(
+        layer: Optional[LiquidationLayer], reference_price: Optional[float], radius: Optional[float],
+    ) -> Optional[LiquidationLayer]:
+        if layer is None:
+            return None
+        if reference_price is None or radius is None:
+            note = layer.note
+            reason = "Нет цены или ATR_1h для ограничения окна ±6 ATR (не шире 15%)"
+            return replace(layer, bins=(), excluded_out_of_range=layer.excluded_out_of_range + len(layer.bins),
+                           note=f"{note}; {reason}" if note else reason)
+        kept = tuple(row for row in layer.bins if abs(row.price - reference_price) <= radius)
+        excluded = len(layer.bins) - len(kept)
+        note = layer.note
+        if excluded:
+            reason = f"За окном ±{radius:g} цены отброшено корзин: {excluded}"
+            note = f"{note}; {reason}" if note else reason
+        return replace(layer, bins=kept, excluded_out_of_range=layer.excluded_out_of_range + excluded,
+                       note=note)
 
     def _fact_layer(
         self,

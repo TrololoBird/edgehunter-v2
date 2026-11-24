@@ -4,10 +4,12 @@ from v2.core.types import Candle, MarketSnapshot, Zone
 from v2.engine.anomalies import AnomalyDetector, AnomalyFrame
 from v2.engine.levels import LevelCandidate, LevelEngine, TagObservation
 from v2.engine.liq_map import (
+    cex_input_from_oi_history,
     CexEstimateInput,
     HyperliquidPosition,
     LiquidationMapEngine,
 )
+from v2.snapshot.store import FlowPoint
 
 
 def _snapshot(*, price: float = 100.0, as_of_ms: int = 10_000) -> MarketSnapshot:
@@ -94,7 +96,7 @@ def test_liquidation_map_aggregates_facts_and_estimates_and_preserves_none() -> 
     cex = CexEstimateInput(oi_delta_usd=100_000.0, reference_price=102.0, as_of_ms=1_000,
                            oi_delta_started_at_ms=700, price_history=bars)
     result = engine.build(as_of_ms=1_000, reference_price=102.0,
-                          hyperliquid_positions=positions, cex=cex, tick_size=0.01)
+                          hyperliquid_positions=positions, cex=cex, tick_size=0.01, atr_1h=5.0)
     assert result.hyperliquid_fact is not None
     assert result.hyperliquid_fact.excluded_unconfirmed == 1
     assert result.cex_est is not None and result.cex_est.available
@@ -106,7 +108,59 @@ def test_liquidation_map_aggregates_facts_and_estimates_and_preserves_none() -> 
     assert all("cex_est" in bin_.layers or "hyperliquid_fact" in bin_.layers for bin_ in result.bins)
 
     missing = engine.build(as_of_ms=1_000, reference_price=102.0,
-                           hyperliquid_positions=None, cex=None)
+                           hyperliquid_positions=None, cex=None, atr_1h=5.0)
     assert missing.hyperliquid_fact is None and missing.cex_est is None
     assert missing.top_magnet is None and missing.bottom_magnet is None
     assert missing.cascade_threshold is None and missing.bins == ()
+
+
+def test_hyperliquid_outlier_outside_price_atr_window_cannot_become_magnet() -> None:
+    result = LiquidationMapEngine().build(
+        as_of_ms=1_000,
+        reference_price=100.0,
+        atr_1h=10.0,
+        hyperliquid_positions=(
+            HyperliquidPosition("far-short", "short", 1_000.0, 50_000.0, 900, 950),
+        ),
+        cex=None,
+    )
+    assert result.hyperliquid_fact is not None
+    assert result.hyperliquid_fact.bins == ()
+    assert result.hyperliquid_fact.excluded_out_of_range == 1
+    assert result.top_magnet is None and result.bottom_magnet is None
+    assert result.cascade_threshold is None
+
+
+def test_missing_atr_does_not_create_unbounded_liquidation_magnets() -> None:
+    result = LiquidationMapEngine().build(
+        as_of_ms=1_000,
+        reference_price=100.0,
+        atr_1h=None,
+        hyperliquid_positions=(
+            HyperliquidPosition("near-short", "short", 105.0, 50_000.0, 900, 950),
+        ),
+        cex=None,
+    )
+    assert result.hyperliquid_fact is not None and result.hyperliquid_fact.bins == ()
+    assert result.hyperliquid_fact.excluded_out_of_range == 1
+    assert result.top_magnet is None and result.bottom_magnet is None
+
+
+def test_cex_input_uses_dollar_oi_delta_and_only_closed_causal_bars() -> None:
+    bars = (
+        Candle(10_000, 100.0, 101.0, 99.0, 100.0, 1.0),
+        Candle(70_000, 100.0, 102.0, 99.5, 101.0, 1.0),
+        Candle(130_000, 101.0, 103.0, 100.5, 102.0, 1.0),
+    )
+    points = (
+        FlowPoint(60_000, None, None, 1_000.0),
+        FlowPoint(120_000, None, None, 1_075.0),
+        FlowPoint(240_000, None, None, 9_000.0),
+    )
+    source = cex_input_from_oi_history(
+        points, reference_price=102.0, as_of_ms=200_000, price_history=bars,
+    )
+    assert source is not None
+    assert source.oi_delta_usd == 75.0
+    assert source.oi_delta_started_at_ms == 60_000
+    assert [bar.ts_ms for bar in source.price_history or ()] == [10_000, 70_000, 130_000]

@@ -44,6 +44,8 @@ class AnomalyEvent:
     value_usd: Optional[float]
     near_zone_id: Optional[str]
     near_zone_label: Optional[str]
+    in_zone: Optional[bool] = None
+    zone_distance_atr: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)
