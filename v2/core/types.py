@@ -14,8 +14,8 @@ class Candle:
     low: float
     close: float
     volume: float
-    quote_volume: float
-    taker_buy_quote: float
+    quote_volume: Optional[float] = None
+    taker_buy_quote: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)

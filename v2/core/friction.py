@@ -57,6 +57,8 @@ def estimate_friction(
     components are missing, the fallback slippage is split between spread and impact.
     """
     numeric = (price, notional_usd, fee_side_pct, hold_hours, slippage_bps)
+    if any(value is None for value in numeric):
+        raise ValueError("Обязательные параметры издержек не могут быть None")
     if not all(math.isfinite(value) for value in numeric) or price <= 0 or notional_usd < 0:
         raise ValueError("price/notional должны быть допустимыми; комиссии и время — конечными")
     if fee_side_pct < 0 or hold_hours < 0 or slippage_bps < 0:
@@ -95,6 +97,8 @@ def is_viable_target(
 ) -> Tuple[bool, Optional[str]]:
     """Reject invalid risk/reward or gross targets too small for estimated costs."""
     values = (entry, tp1, sl, cost_pct, min_cost_mult)
+    if any(value is None for value in values):
+        return False, "Нет данных цены, стопа, цели или издержек"
     if not all(math.isfinite(value) for value in values) or entry <= 0 or cost_pct < 0 or min_cost_mult <= 0:
         return False, "Некорректные цена входа, издержки или множитель цели"
     if sl == entry or tp1 == entry or (tp1 - entry) * (entry - sl) <= 0:

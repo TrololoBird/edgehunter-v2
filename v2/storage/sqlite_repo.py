@@ -118,11 +118,13 @@ class SQLiteRepo:
 
     def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
         self.db_path = Path(db_path)
+        self._write_lock = asyncio.Lock()
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self.db_path, timeout=10)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 5000")
         connection.execute("PRAGMA synchronous=NORMAL")
         connection.execute("PRAGMA foreign_keys=ON")
         return connection
@@ -138,7 +140,12 @@ class SQLiteRepo:
 
     async def initialize(self) -> None:
         """Create the six-table schema and enable WAL mode."""
-        await asyncio.to_thread(self._initialize_sync)
+        await self._run_write(self._initialize_sync)
+
+    async def _run_write(self, operation: Any, *args: Any) -> Any:
+        """Serialize this repository's writes while keeping SQLite off the event loop."""
+        async with self._write_lock:
+            return await asyncio.to_thread(operation, *args)
 
     def _initialize_sync(self) -> None:
         with self._connection() as connection:
@@ -155,7 +162,7 @@ class SQLiteRepo:
         adv_24h: Optional[float],
         updated_at_ms: int,
     ) -> None:
-        await asyncio.to_thread(
+        await self._run_write(
             self._upsert_asset_meta_sync,
             symbol,
             tick_size,
@@ -176,7 +183,7 @@ class SQLiteRepo:
             )
 
     async def upsert_zone(self, zone: Zone) -> None:
-        await asyncio.to_thread(self._upsert_zone_sync, zone)
+        await self._run_write(self._upsert_zone_sync, zone)
 
     def _upsert_zone_sync(self, zone: Zone) -> None:
         with self._connection() as connection:
@@ -199,7 +206,7 @@ class SQLiteRepo:
         return await asyncio.to_thread(self._get_one_sync, "zones", "zone_id", zone_id)
 
     async def write_anomaly(self, event: AnomalyEvent) -> None:
-        await asyncio.to_thread(self._write_anomaly_sync, event)
+        await self._run_write(self._write_anomaly_sync, event)
 
     def _write_anomaly_sync(self, event: AnomalyEvent) -> None:
         with self._connection() as connection:
@@ -226,7 +233,7 @@ class SQLiteRepo:
     ) -> None:
         if plan.state not in SIGNAL_STATES:
             raise ValueError(f"Неизвестное состояние сигнала: {plan.state}")
-        await asyncio.to_thread(
+        await self._run_write(
             self._create_signal_sync,
             plan,
             entered_at_ms,
@@ -264,7 +271,7 @@ class SQLiteRepo:
     ) -> None:
         if new_state not in SIGNAL_STATES:
             raise ValueError(f"Неизвестное состояние сигнала: {new_state}")
-        await asyncio.to_thread(
+        await self._run_write(
             self._update_signal_state_sync,
             signal_id,
             new_state,
@@ -316,7 +323,7 @@ class SQLiteRepo:
     ) -> int:
         if track_type not in {"TRACK_A_BE", "TRACK_B_HOLD"}:
             raise ValueError("track_type должен быть TRACK_A_BE или TRACK_B_HOLD")
-        return await asyncio.to_thread(
+        return await self._run_write(
             self._record_outcome_sync,
             signal_id, track_type, exit_ts_ms, exit_price, exit_reason,
             pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id,
@@ -347,7 +354,7 @@ class SQLiteRepo:
         actual: Optional[str] = None,
         tg_msg_id: Optional[int] = None,
     ) -> None:
-        await asyncio.to_thread(
+        await self._run_write(
             self._write_macro_event_sync,
             event_id, ts_ms, currency, event_name, impact, forecast, previous, actual, tg_msg_id,
         )

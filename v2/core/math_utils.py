@@ -10,7 +10,7 @@ from v2.core.types import Candle
 
 def round_to_tick(price: float, tick_size: float, mode: str = "nearest") -> float:
     """Round by tick; use floor for LONG plans and ceil for SHORT plans to stay conservative."""
-    if not math.isfinite(price) or not math.isfinite(tick_size) or tick_size <= 0:
+    if price is None or tick_size is None or not math.isfinite(price) or not math.isfinite(tick_size) or tick_size <= 0:
         raise ValueError("price должен быть конечным, tick_size — конечным и положительным")
     rounding = {"nearest": ROUND_HALF_UP, "floor": ROUND_FLOOR, "ceil": ROUND_CEILING}.get(mode)
     if rounding is None:
@@ -22,10 +22,12 @@ def round_to_tick(price: float, tick_size: float, mode: str = "nearest") -> floa
 
 
 def modified_zscore(
-    value: float, history: Sequence[float], min_n: int = 20
+    value: Optional[float], history: Optional[Sequence[float]], min_n: int = 20
 ) -> Optional[float]:
-    """Return a robust z-score, falling back from MAD to IQR and population stdev."""
-    if min_n < 1 or len(history) < min_n or not math.isfinite(value):
+    """Return a robust z-score, falling back from MAD to IQR for degenerate MADs."""
+    if value is None or history is None or min_n < 1 or len(history) < min_n or not math.isfinite(value):
+        return None
+    if any(item is None for item in history):
         return None
     values = [float(item) for item in history]
     if not all(math.isfinite(item) for item in values):
@@ -43,22 +45,21 @@ def modified_zscore(
         if iqr_scale > 0:
             score = delta / iqr_scale
         else:
-            sigma = statistics.pstdev(values)
-            if sigma == 0:
-                return None
-            score = delta / sigma
+            return None
     return score if math.isfinite(score) else None
 
 
-def wilder_atr(candles: Sequence[Candle], period: int = 14) -> Optional[float]:
+def wilder_atr(candles: Optional[Sequence[Candle]], period: int = 14) -> Optional[float]:
     """Calculate Wilder ATR from closed candles in chronological order."""
     if period < 1:
         raise ValueError("period должен быть положительным")
-    if len(candles) < period:
+    if candles is None or len(candles) < period:
         return None
     true_ranges: list[float] = []
     previous_close: Optional[float] = None
     for candle in candles:
+        if candle is None:
+            return None
         if not all(math.isfinite(value) for value in (candle.high, candle.low, candle.close)):
             return None
         if candle.high < candle.low:
