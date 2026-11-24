@@ -1,0 +1,156 @@
+"""Best-effort external sources; unavailable or stale providers remain None."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from dataclasses import dataclass
+from typing import Any, Mapping, Optional, Sequence
+
+import aiohttp
+
+from v2.engine.liq_map import HyperliquidPosition
+
+
+HYPERLIQUID_INFO = "https://api.hyperliquid.xyz/info"
+MACRO_KEYS = ("US10Y", "DXY", "USDJPY", "Gold", "Oil", "Nasdaq", "SPY", "VIX", "ETF_flows", "macro_calendar")
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalSnapshot:
+    as_of_ms: int
+    hyperliquid_positions: Optional[tuple[HyperliquidPosition, ...]]
+    hyperliquid_public_info: Optional[bool]
+    macro: Mapping[str, Optional[Any]]
+
+
+class HyperliquidFeed:
+    """Poll clearinghouse states for explicitly curated wallet addresses."""
+
+    def __init__(
+        self,
+        wallets: Optional[Sequence[str]] = None,
+        *,
+        endpoint: str = HYPERLIQUID_INFO,
+        timeout_s: float = 8.0,
+        min_poll_interval_s: float = 2.0,
+    ) -> None:
+        configured = wallets if wallets is not None else tuple(
+            item.strip() for item in os.getenv("EDGEHUNTER_HL_WALLETS", "").split(",") if item.strip()
+        )
+        self.wallets = tuple(dict.fromkeys(address for address in configured if _valid_address(address)))
+        self.endpoint = endpoint
+        self.timeout_s = timeout_s
+        self.min_poll_interval_s = min_poll_interval_s
+        self._last_poll: dict[str, float] = {}
+
+    async def fetch_positions(self) -> Optional[tuple[HyperliquidPosition, ...]]:
+        if not self.wallets:
+            return None
+        timeout = aiohttp.ClientTimeout(total=self.timeout_s)
+        now_ms = time.time_ns() // 1_000_000
+        semaphore = asyncio.Semaphore(2)
+
+        async def get(wallet: str, session: aiohttp.ClientSession) -> Optional[dict[str, Any]]:
+            remaining = self.min_poll_interval_s - (time.monotonic() - self._last_poll.get(wallet, 0.0))
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+            async with semaphore:
+                try:
+                    async with session.post(self.endpoint, json={"type": "clearinghouseState", "user": wallet}) as response:
+                        response.raise_for_status()
+                        payload = await response.json()
+                        self._last_poll[wallet] = time.monotonic()
+                        return payload if isinstance(payload, dict) else None
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                    return None
+
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            payloads = await asyncio.gather(*(get(wallet, session) for wallet in self.wallets))
+        if any(payload is None for payload in payloads):
+            # A partial wallet sample is not mislabeled as a complete fact layer.
+            return None
+        positions: list[HyperliquidPosition] = []
+        for wallet, payload in zip(self.wallets, payloads, strict=True):
+            for row in payload.get("assetPositions", []):
+                position = row.get("position", {})
+                try:
+                    size = float(position["szi"])
+                    notional = abs(float(position["positionValue"]))
+                    liq = _optional_float(position.get("liquidationPx"))
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not size or notional <= 0 or liq is None:
+                    continue
+                side = "long" if size > 0 else "short"
+                positions.append(HyperliquidPosition(
+                    position_id=f"{wallet}:{position.get('coin', '')}", side=side,
+                    liquidation_price=liq, notional_usd=notional,
+                    source_as_of_ms=now_ms, confirmed_at=now_ms,
+                ))
+        return tuple(positions)
+
+    async def probe_public_info(self) -> Optional[bool]:
+        """Check public Hyperliquid API reachability without inventing wallet facts."""
+        timeout = aiohttp.ClientTimeout(total=self.timeout_s)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(self.endpoint, json={"type": "meta"}) as response:
+                    response.raise_for_status()
+                    payload = await response.json()
+                    return isinstance(payload, dict) and bool(payload.get("universe") is not None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            return None
+
+
+class MacroFeed:
+    """Fetch configured JSON providers; unconfigured series are explicitly None."""
+
+    def __init__(self, endpoints: Optional[Mapping[str, str]] = None, *, timeout_s: float = 8.0) -> None:
+        self.endpoints = dict(endpoints or _macro_endpoints_from_env())
+        self.timeout_s = timeout_s
+
+    async def fetch(self) -> dict[str, Optional[Any]]:
+        result: dict[str, Optional[Any]] = {key: None for key in MACRO_KEYS}
+        if not self.endpoints:
+            return result
+        timeout = aiohttp.ClientTimeout(total=self.timeout_s)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async def request(key: str, url: str) -> tuple[str, Optional[Any]]:
+                try:
+                    async with session.get(url) as response:
+                        response.raise_for_status()
+                        return key, await response.json()
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                    return key, None
+            rows = await asyncio.gather(*(request(key, url) for key, url in self.endpoints.items() if key in result))
+        result.update(rows)
+        return result
+
+
+class ExternalFeeds:
+    def __init__(self, hyperliquid: Optional[HyperliquidFeed] = None, macro: Optional[MacroFeed] = None) -> None:
+        self.hyperliquid = hyperliquid or HyperliquidFeed()
+        self.macro = macro or MacroFeed()
+
+    async def fetch(self) -> ExternalSnapshot:
+        hl, public_info, macro = await asyncio.gather(
+            self.hyperliquid.fetch_positions(), self.hyperliquid.probe_public_info(), self.macro.fetch()
+        )
+        return ExternalSnapshot(time.time_ns() // 1_000_000, hl, public_info, macro)
+
+
+def _valid_address(value: str) -> bool:
+    return value.startswith("0x") and len(value) == 42 and all(c in "0123456789abcdefABCDEF" for c in value[2:])
+
+
+def _optional_float(value: Any) -> Optional[float]:
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _macro_endpoints_from_env() -> dict[str, str]:
+    return {key: value for key in MACRO_KEYS if (value := os.getenv(f"EDGEHUNTER_MACRO_{key.upper()}_URL"))}

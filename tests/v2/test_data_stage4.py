@@ -1,0 +1,67 @@
+"""Stage 4 buffer, causality, unavailable-source, and Parquet checks."""
+
+import asyncio
+
+from v2.core.types import Candle
+from v2.data.external_feeds import HyperliquidFeed, MacroFeed
+from v2.snapshot.store import CandleRingBuffer, SnapshotStore
+from v2.storage.parquet_recorder import ParquetRecord, ParquetRecorder
+
+
+def candle(ts: int, *, quote: float | None = 100.0, taker: float | None = 50.0) -> Candle:
+    return Candle(ts, 10.0, 11.0, 9.0, 10.5, 20.0, quote, taker)
+
+
+def test_ring_is_fixed_and_snapshot_values_survive_wraparound() -> None:
+    ring = CandleRingBuffer(2)
+    ring.append(candle(0))
+    ring.append(candle(60_000))
+    frozen = ring.snapshot(as_of_ms=180_000, interval_ms=60_000)
+    ring.append(candle(120_000))
+    assert len(ring) == 2
+    assert [row.ts_ms for row in frozen] == [0, 60_000]
+    assert frozen[0] == candle(0)
+
+
+def test_snapshot_filters_unclosed_and_incomplete_candles() -> None:
+    store = SnapshotStore(("BTCUSDT",), candle_capacity={"1m": 5})
+    store.append_candle("BTCUSDT", "1m", candle(0))
+    store.append_candle("BTCUSDT", "1m", candle(60_000))
+    store.append_candle("BTCUSDT", "1m", candle(120_000, taker=None))
+    store.append_flow("BTCUSDT", 60_000, spot_cvd=0.0, futures_cvd=12.0, oi_usd=None)
+    store.append_flow("BTCUSDT", 90_000, spot_cvd=None, futures_cvd=None, oi_usd=0.0)
+    snapshot = store.build_snapshot("BTCUSDT", as_of_ms=119_999)
+    assert snapshot.candles_1m == (candle(0),)
+    assert snapshot.price == 10.5
+    assert snapshot.spot_cvd == 0.0
+    assert snapshot.futures_cvd == 12.0
+    assert snapshot.oi_usd == 0.0
+
+
+def test_unconfigured_or_failed_external_feeds_preserve_none() -> None:
+    async def check() -> None:
+        macro = await MacroFeed({}).fetch()
+        assert macro and all(value is None for value in macro.values())
+        feed = HyperliquidFeed(
+            ("0x" + "1" * 40,), endpoint="http://127.0.0.1:1/info", timeout_s=0.2,
+            min_poll_interval_s=0,
+        )
+        assert await feed.fetch_positions() is None
+    asyncio.run(check())
+
+
+def test_parquet_batch_round_trip(tmp_path) -> None:
+    async def check() -> None:
+        recorder = ParquetRecorder(tmp_path, batch_size=2)
+        await recorder.record_candle("BTC/USDT:USDT", "1m", candle(1_760_000_000_000))
+        await recorder.record(ParquetRecord("BTC/USDT:USDT", "flow", 1_760_000_001_000,
+                                             spot_cvd=0.0, futures_cvd=None, oi_usd=10.0))
+        await recorder.close()
+        files = list(tmp_path.rglob("*.parquet"))
+        assert len(files) == 2
+        frame = recorder.read(next(path for path in files if path.parent.name == "flow"))
+        assert frame.height == 1
+        flow_row = frame.filter(frame["timeframe"] == "flow").row(0, named=True)
+        assert flow_row["spot_cvd"] == 0.0
+        assert flow_row["futures_cvd"] is None
+    asyncio.run(check())

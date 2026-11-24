@@ -81,9 +81,16 @@ class MarketSnapshot:
     candles_1h: Optional[tuple[Candle, ...]] = None
     candles_4h: Optional[tuple[Candle, ...]] = None
     candles_1d: Optional[tuple[Candle, ...]] = None
+    candles_1w: Optional[tuple[Candle, ...]] = None
     zones: Optional[tuple[Zone, ...]] = None
     anomalies: Optional[tuple[AnomalyEvent, ...]] = None
     liq_levels: Optional[tuple[tuple[float, float, str], ...]] = None
     funding_rate: Optional[float] = None
     ls_global: Optional[float] = None
     top_ratio: Optional[float] = None
+    spot_cvd: Optional[float] = None
+    futures_cvd: Optional[float] = None
+    oi_usd: Optional[float] = None
+    bids: Optional[tuple[tuple[float, float], ...]] = None
+    asks: Optional[tuple[tuple[float, float], ...]] = None
+    orderbook_ts_ms: Optional[int] = None

@@ -1,0 +1,196 @@
+"""Headless real-feed Stage 4 soak and deterministic analytics pipeline."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import resource
+import time
+from collections import Counter
+from dataclasses import asdict, replace
+from pathlib import Path
+from typing import Any, Optional
+
+from v2.core.friction import estimate_friction
+from v2.data.binance_feed import BinanceFeed
+from v2.data.external_feeds import ExternalFeeds
+from v2.engine.anomalies import AnomalyDetector, AnomalyFrame
+from v2.engine.levels import LevelEngine
+from v2.engine.liq_map import LiquidationMapEngine
+from v2.execution.signal_book import DryRunDemoExecutor, SignalBook
+from v2.storage.sqlite_repo import SQLiteRepo
+from v2.strategies.rules import StrategyContext, evaluate_strategy
+
+
+async def _run(duration_s: float, db_path: Path, report_path: Optional[Path]) -> dict[str, Any]:
+    repo = SQLiteRepo(db_path)
+    await repo.initialize()
+    signal_book = SignalBook(repo)
+    executor = DryRunDemoExecutor()
+    external = await ExternalFeeds().fetch()
+    output: dict[str, Any] = {"started_at_ms": _now_ms(), "hyperliquid_positions":
+                              None if external.hyperliquid_positions is None else len(external.hyperliquid_positions),
+                              "hyperliquid_public_info_reachable": external.hyperliquid_public_info,
+                              "macro_available": [key for key, value in external.macro.items() if value is not None]}
+    async with BinanceFeed(top_n=70) as feed:
+        # Record the actual top-70 symbols before opening all combined stream shards.
+        output["symbols_loaded"] = len(feed.symbols)
+        output["symbol_sample"] = list(feed.symbols[:5])
+        run_task = asyncio.create_task(feed.run(duration_s=duration_s))
+        await run_task
+        output["feed_stats"] = asdict(feed.stats)
+        output["rss_peak_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+        output["analytics"] = {}
+        zone_count = anomaly_count = 0
+        strategy_results: Counter[str] = Counter()
+        for symbol in feed.symbols:
+            snap = feed.store.build_snapshot(symbol, as_of_ms=_now_ms())
+            detail = symbol in {"BTCUSDT", "ELSAUSDT"}
+            result = await _analyze(snap, feed, external.hyperliquid_positions, signal_book,
+                                    executor, repo, summary_only=not detail)
+            zone_count += result["zone_count"]
+            anomaly_count += result["anomaly_count"]
+            strategy_results.update(result["strategy_results"])
+            if detail:
+                output["analytics"][symbol] = result
+        if "ELSAUSDT" not in output["analytics"]:
+            try:
+                snap = await feed.on_demand_rest("ELSAUSDT")
+                output["analytics"]["ELSAUSDT"] = await _analyze(
+                    snap, feed, external.hyperliquid_positions, signal_book, executor, repo
+                )
+            except Exception as exc:
+                output["analytics"]["ELSAUSDT"] = {"unavailable": f"{type(exc).__name__}: {exc}"}
+        output["pipeline_summary"] = {
+            "snapshots_processed": len(feed.symbols), "zones_total": zone_count,
+            "anomalies_total": anomaly_count, "strategy_results": dict(strategy_results),
+        }
+        all_info = await feed._get_json(feed.rest_base, "/fapi/v1/exchangeInfo")
+        outside = next((row["symbol"] for row in all_info.get("symbols", [])
+                        if row.get("status") == "TRADING" and row.get("contractType") == "PERPETUAL"
+                        and row.get("quoteAsset") == "USDT" and row["symbol"] not in feed.symbols), None)
+        if outside:
+            try:
+                on_demand = await feed.on_demand_rest(outside)
+                output["on_demand"] = {"symbol": on_demand.symbol,
+                                       "closed_1m_bars": len(on_demand.candles_1m or ())}
+            except Exception as exc:
+                output["on_demand"] = {"symbol": outside, "error": f"{type(exc).__name__}: {exc}"}
+        output["signal_book_open_trades"] = len(signal_book._trades)
+    output["ended_at_ms"] = _now_ms()
+    if report_path is not None:
+        report_path.write_text(json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8")
+    return output
+
+
+async def _analyze(snapshot: Any, feed: BinanceFeed, positions: Any,
+                   signal_book: SignalBook, executor: DryRunDemoExecutor, repo: SQLiteRepo,
+                   *, summary_only: bool = False) -> dict[str, Any]:
+    selection = LevelEngine().build(snapshot)
+    snapshot = replace(snapshot, zones=selection.zones)
+    candles = snapshot.candles_1m or ()
+    returns = tuple((b.close - a.close) / a.close for a, b in zip(candles, candles[1:]) if a.close > 0)
+    anomaly_frame = AnomalyFrame(snapshot, price_change=returns[-1] if returns else None,
+                                 price_history=returns[:-1] if len(returns) > 1 else None)
+    anomalies = AnomalyDetector().detect(anomaly_frame, selection.zones)
+    books = feed.store.latest_book(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
+    bid = books.bids[0][0] if books and books.bids else None
+    ask = books.asks[0][0] if books and books.asks else None
+    depth = books.asks if books else None
+    friction = estimate_friction(snapshot.price, bid, ask, depth, 1000.0) if snapshot.price else None
+    liq = LiquidationMapEngine().build(as_of_ms=snapshot.as_of_ms, reference_price=snapshot.price,
+                                      hyperliquid_positions=positions, cex=None, tick_size=snapshot.tick_size)
+    decisions = []
+    strategy_results: Counter[str] = Counter()
+    flows = feed.store.flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
+    spot_rows = [point.spot_cvd for point in flows if point.spot_cvd is not None]
+    futures_rows = [point.futures_cvd for point in flows if point.futures_cvd is not None]
+    oi_rows = [point.oi_usd for point in flows if point.oi_usd is not None]
+    spot_direction = _sign(spot_rows[-1] - spot_rows[-2]) if len(spot_rows) >= 2 else None
+    futures_direction = _sign(futures_rows[-1] - futures_rows[-2]) if len(futures_rows) >= 2 else None
+    oi_change_pct = ((oi_rows[-1] - oi_rows[-2]) / oi_rows[-2]
+                     if len(oi_rows) >= 2 and oi_rows[-2] > 0 else None)
+    bars_15m = snapshot.candles_15m or ()
+    volumes = [candle.quote_volume for candle in bars_15m if candle.quote_volume is not None]
+    rvol = (volumes[-1] / (sum(volumes[-21:-1]) / len(volumes[-21:-1]))
+            if len(volumes) >= 21 and sum(volumes[-21:-1]) > 0 else None)
+    price_up_oi_down = None
+    if oi_change_pct is not None and len(bars_15m) >= 2:
+        price_up_oi_down = bars_15m[-1].close > bars_15m[-2].close and oi_change_pct < 0
+    dryrun_count = 0
+    for zone in selection.zones:
+        context = StrategyContext(snapshot, zone, {
+            "5m": snapshot.candles_5m or (), "15m": snapshot.candles_15m or (),
+            "1h": snapshot.candles_1h or (), "4h": snapshot.candles_4h or (),
+        }, selection.zones, friction, rvol=rvol, oi_change_pct=oi_change_pct,
+            price_up_oi_down=price_up_oi_down, spot_cvd_direction=spot_direction,
+            futures_cvd_direction=futures_direction)
+        for strategy in ("SFP_REVERSAL", "TREND_BREAKOUT", "ABSORPTION_BOUNCE", "PATTERN_EXPANSION"):
+            decision = evaluate_strategy(strategy, context)
+            strategy_results[decision.reject_reason or ("MATCHED" if decision.matched else "NO_MATCH")] += 1
+            decisions.append({"strategy": strategy, "zone_id": zone.zone_id,
+                              "matched": decision.matched, "reason": decision.reject_reason_ru or decision.reject_reason})
+            if decision.plan is not None:
+                await repo.upsert_zone(zone)
+                await repo.create_signal(decision.plan, snapshot_ref=f"as_of_ms:{snapshot.as_of_ms}")
+                if decision.plan.state == "PENDING":
+                    await executor.execute(decision.plan)
+                    dryrun_count += 1
+    result = {
+        "zone_count": len(selection.zones), "anomaly_count": len(anomalies),
+        "strategy_results": dict(strategy_results),
+    }
+    if summary_only:
+        return result
+    result.update({
+        "price": snapshot.price,
+        "spot_cvd": snapshot.spot_cvd,
+        "futures_cvd": snapshot.futures_cvd,
+        "oi_usd": snapshot.oi_usd,
+        "orderbook_available": snapshot.bids is not None and snapshot.asks is not None,
+        "orderbook_ts_ms": snapshot.orderbook_ts_ms,
+        "zones": [{"zone_id": zone.zone_id, "low": zone.low, "high": zone.high,
+                   "score": zone.score, "tags": list(zone.tags), "sources": list(zone.sources)}
+                  for zone in selection.zones],
+        "corridor": {"is_narrow": selection.is_narrow_corridor,
+                     "reason": selection.corridor.reason},
+        "anomalies": [{"kind": anomaly.kind, "z_score": anomaly.z_score,
+                        "in_zone": anomaly.in_zone, "nearest_zone_id": anomaly.nearest_zone_id}
+                       for anomaly in anomalies],
+        "liquidation": {"top_magnet": asdict(liq.top_magnet) if liq.top_magnet else None,
+                        "bottom_magnet": asdict(liq.bottom_magnet) if liq.bottom_magnet else None,
+                        "cascade_threshold": liq.cascade_threshold,
+                        "hyperliquid_available": liq.hyperliquid_fact is not None,
+                        "cex_available": liq.cex_est is not None},
+        "strategies": decisions,
+        "dryrun_receipts": dryrun_count,
+    })
+    return result
+
+
+def _now_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def _sign(value: float) -> int:
+    return 1 if value > 0 else -1 if value < 0 else 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--duration", type=float, default=150.0)
+    parser.add_argument("--db", type=Path, default=Path("/tmp/test_v2_soak.db"))
+    parser.add_argument("--report", type=Path)
+    args = parser.parse_args()
+    try:
+        import uvloop
+        uvloop.install()
+    except ImportError:
+        pass
+    result = asyncio.run(_run(args.duration, args.db, args.report))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

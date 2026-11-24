@@ -266,6 +266,7 @@ class LevelEngine:
         result: list[LevelCandidate] = []
         width = _TIMEFRAME_MS[timeframe]
         left, right = self.swing_left, self.swing_right
+        atr_placeholder = self._atr_placeholder(candles, width)
         for index in range(left, len(candles) - right):
             pivot = candles[index]
             confirmed_at = candles[index + right].ts_ms + width
@@ -274,7 +275,7 @@ class LevelEngine:
             window = candles[index - left:index + right + 1]
             highs = [c.high for c in window]
             lows = [c.low for c in window]
-            touch_tolerance = max((self._atr_placeholder(candles, width) or 0.0) * 0.05, pivot.high * 1e-8)
+            touch_tolerance = max((atr_placeholder or 0.0) * 0.05, pivot.high * 1e-8)
             if pivot.high == max(highs) and highs.count(pivot.high) == 1:
                 touches = self._touches_after(candles, index + right + 1, pivot.high, touch_tolerance)
                 result.append(LevelCandidate(
@@ -294,6 +295,7 @@ class LevelEngine:
     ) -> list[LevelCandidate]:
         result: list[LevelCandidate] = []
         left, right = self.swing_left, self.swing_right
+        atr_placeholder = self._atr_placeholder(weekly, _TIMEFRAME_MS["1w"])
         for index in range(left, len(weekly) - right):
             pivot = weekly[index]
             confirmed_at = weekly[index + right].ts_ms + _TIMEFRAME_MS["1w"]
@@ -306,8 +308,7 @@ class LevelEngine:
             lows = [c.low for c in window]
             high_ts = self._hourly_extreme_timestamp(hourly, start_ms, end_ms, pivot.high, "high")
             low_ts = self._hourly_extreme_timestamp(hourly, start_ms, end_ms, pivot.low, "low")
-            tolerance = max((self._atr_placeholder(weekly, _TIMEFRAME_MS["1w"]) or 0.0) * 0.05,
-                            pivot.high * 1e-8)
+            tolerance = max((atr_placeholder or 0.0) * 0.05, pivot.high * 1e-8)
             if pivot.high == max(highs) and highs.count(pivot.high) == 1 and high_ts is not None:
                 result.append(LevelCandidate(
                     f"1w-high-{high_ts}", symbol, pivot.high, pivot.high, "swing_1w", high_ts,

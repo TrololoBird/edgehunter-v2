@@ -1,0 +1,440 @@
+"""Preallocated per-symbol rings and immutable causal MarketSnapshot assembly."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Optional, Sequence
+
+import numpy as np
+
+from v2.core.math_utils import wilder_atr
+from v2.core.types import Candle, MarketSnapshot
+
+
+TIMEFRAME_MS = {
+    "1m": 60_000,
+    "5m": 300_000,
+    "15m": 900_000,
+    "1h": 3_600_000,
+    "4h": 14_400_000,
+    "1d": 86_400_000,
+    "1w": 604_800_000,
+}
+DEFAULT_CANDLE_CAPACITY = {
+    "1m": 1440, "5m": 864, "15m": 672, "1h": 720,
+    "4h": 540, "1d": 365, "1w": 104,
+}
+
+_CANDLE_DTYPE = np.dtype([
+    ("ts_ms", "<i8"),
+    ("open", "<f8"), ("high", "<f8"), ("low", "<f8"), ("close", "<f8"),
+    ("volume", "<f8"), ("quote_volume", "<f8"), ("taker_buy_quote", "<f8"),
+    ("quote_valid", "?"), ("taker_valid", "?"),
+])
+_FLOW_DTYPE = np.dtype([
+    ("ts_ms", "<i8"),
+    ("spot_cvd", "<f8"), ("futures_cvd", "<f8"), ("oi_usd", "<f8"),
+    ("spot_valid", "?"), ("futures_valid", "?"), ("oi_valid", "?"),
+])
+_LIQ_DTYPE = np.dtype([
+    ("ts_ms", "<i8"), ("price", "<f8"), ("notional_usd", "<f8"),
+    ("side", "i1"), ("layer", "u1"),
+])
+
+
+@dataclass(frozen=True, slots=True)
+class AssetMetadata:
+    symbol: str
+    tick_size: Optional[float]
+    step_size: Optional[float]
+    min_notional: Optional[float]
+    adv_24h: Optional[float]
+    updated_at_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class FlowPoint:
+    ts_ms: int
+    spot_cvd: Optional[float]
+    futures_cvd: Optional[float]
+    oi_usd: Optional[float]
+
+
+@dataclass(frozen=True, slots=True)
+class BookPoint:
+    ts_ms: int
+    bids: tuple[tuple[float, float], ...]
+    asks: tuple[tuple[float, float], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class LiquidationPoint:
+    ts_ms: int
+    price: float
+    notional_usd: float
+    side: str
+    layer: str
+
+
+class CandleRingBuffer:
+    """Fixed-capacity NumPy ring; snapshots return new immutable Candle values."""
+
+    def __init__(self, capacity: int) -> None:
+        if capacity < 1:
+            raise ValueError("capacity должен быть положительным")
+        self.capacity = capacity
+        self._rows = np.empty(capacity, dtype=_CANDLE_DTYPE)
+        self._head = 0
+        self._count = 0
+
+    def __len__(self) -> int:
+        return self._count
+
+    def append(self, candle: Candle) -> bool:
+        values = (candle.open, candle.high, candle.low, candle.close, candle.volume)
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("Свеча содержит нечисловые OHLCV")
+        if candle.high < max(candle.open, candle.close, candle.low) or candle.low > min(candle.open, candle.close):
+            raise ValueError("Некорректный диапазон свечи")
+        if candle.ts_ms < 0:
+            raise ValueError("ts_ms не может быть отрицательным")
+        latest_idx = (self._head - 1) % self.capacity
+        if self._count and candle.ts_ms < int(self._rows[latest_idx]["ts_ms"]):
+            return False
+        if self._count and candle.ts_ms == int(self._rows[latest_idx]["ts_ms"]):
+            index = latest_idx
+        else:
+            index = self._head
+            self._head = (self._head + 1) % self.capacity
+            self._count = min(self._count + 1, self.capacity)
+        quote_valid = candle.quote_volume is not None and math.isfinite(candle.quote_volume)
+        taker_valid = candle.taker_buy_quote is not None and math.isfinite(candle.taker_buy_quote)
+        self._rows[index] = (
+            candle.ts_ms, candle.open, candle.high, candle.low, candle.close, candle.volume,
+            candle.quote_volume if quote_valid else np.nan,
+            candle.taker_buy_quote if taker_valid else np.nan,
+            quote_valid, taker_valid,
+        )
+        return True
+
+    def snapshot(
+        self,
+        *,
+        as_of_ms: int,
+        interval_ms: int,
+        require_taker_buy_quote: bool = True,
+        max_items: Optional[int] = None,
+    ) -> tuple[Candle, ...]:
+        if interval_ms <= 0:
+            raise ValueError("interval_ms должен быть положительным")
+        if max_items is not None and max_items < 0:
+            raise ValueError("max_items не может быть отрицательным")
+        start = (self._head - self._count) % self.capacity
+        indices = (start + np.arange(self._count)) % self.capacity
+        rows = self._rows[indices]
+        if max_items is not None:
+            rows = rows[-max_items:]
+        out = []
+        for row in rows:
+            ts = int(row["ts_ms"])
+            if ts + interval_ms > as_of_ms:
+                continue
+            quote_valid = bool(row["quote_valid"])
+            taker_valid = bool(row["taker_valid"])
+            if require_taker_buy_quote and (not quote_valid or not taker_valid):
+                continue
+            out.append(Candle(
+                ts, float(row["open"]), float(row["high"]), float(row["low"]),
+                float(row["close"]), float(row["volume"]),
+                float(row["quote_volume"]) if quote_valid else None,
+                float(row["taker_buy_quote"]) if taker_valid else None,
+            ))
+        return tuple(out)
+
+
+class _FlowRing:
+    def __init__(self, capacity: int) -> None:
+        if capacity < 1:
+            raise ValueError("capacity должен быть положительным")
+        self.capacity = capacity
+        self.rows = np.empty(capacity, dtype=_FLOW_DTYPE)
+        self.head = 0
+        self.count = 0
+
+    def append(
+        self, ts_ms: int, spot_cvd: Optional[float], futures_cvd: Optional[float],
+        oi_usd: Optional[float],
+    ) -> None:
+        vals = (spot_cvd, futures_cvd, oi_usd)
+        valid = tuple(value is not None and math.isfinite(value) for value in vals)
+        if self.count:
+            last = (self.head - 1) % self.capacity
+            if ts_ms <= int(self.rows[last]["ts_ms"]):
+                if ts_ms == int(self.rows[last]["ts_ms"]):
+                    index = last
+                else:
+                    return
+            else:
+                index = self.head
+                self.head = (self.head + 1) % self.capacity
+                self.count = min(self.count + 1, self.capacity)
+        else:
+            index = self.head
+            self.head = (self.head + 1) % self.capacity
+            self.count = 1
+        self.rows[index] = (
+            ts_ms,
+            float(spot_cvd) if valid[0] else np.nan,
+            float(futures_cvd) if valid[1] else np.nan,
+            float(oi_usd) if valid[2] else np.nan,
+            *valid,
+        )
+
+    def snapshot(self, *, as_of_ms: int) -> tuple[FlowPoint, ...]:
+        start = (self.head - self.count) % self.capacity
+        indices = (start + np.arange(self.count)) % self.capacity
+        out = []
+        for row in self.rows[indices]:
+            if int(row["ts_ms"]) > as_of_ms:
+                continue
+            out.append(FlowPoint(
+                int(row["ts_ms"]),
+                float(row["spot_cvd"]) if row["spot_valid"] else None,
+                float(row["futures_cvd"]) if row["futures_valid"] else None,
+                float(row["oi_usd"]) if row["oi_valid"] else None,
+            ))
+        return tuple(out)
+
+
+class SnapshotStore:
+    """Owns all mutable rings on the asyncio thread and creates closed-bar snapshots."""
+
+    def __init__(
+        self,
+        symbols: Sequence[str] = (),
+        *,
+        candle_capacity: Optional[dict[str, int]] = None,
+        flow_capacity: int = 3600,
+        book_capacity: int = 60,
+        liquidation_capacity: int = 400,
+    ) -> None:
+        capacities = dict(DEFAULT_CANDLE_CAPACITY)
+        if candle_capacity:
+            unknown = set(candle_capacity) - set(TIMEFRAME_MS)
+            if unknown:
+                raise ValueError(f"Неизвестные таймфреймы: {sorted(unknown)}")
+            capacities.update(candle_capacity)
+        self._capacities = capacities
+        self._flow_capacity = flow_capacity
+        self._book_capacity = book_capacity
+        self._liq_capacity = liquidation_capacity
+        if min(flow_capacity, book_capacity, liquidation_capacity) < 1:
+            raise ValueError("Вместимость потоковых колец должна быть положительной")
+        self._candles: dict[str, dict[str, CandleRingBuffer]] = {}
+        self._flows: dict[str, _FlowRing] = {}
+        self._books: dict[str, list[Optional[BookPoint]]] = {}
+        self._book_heads: dict[str, int] = {}
+        self._liquidations: dict[str, np.ndarray] = {}
+        self._liq_heads: dict[str, int] = {}
+        self._liq_counts: dict[str, int] = {}
+        self._metadata: dict[str, AssetMetadata] = {}
+        self._last_market: dict[str, tuple[int, Optional[float], Optional[float], Optional[float], Optional[float]]] = {}
+        for symbol in symbols:
+            self.ensure_symbol(symbol)
+
+    def ensure_symbol(self, symbol: str) -> None:
+        if not symbol:
+            raise ValueError("symbol не может быть пустым")
+        if symbol in self._candles:
+            return
+        self._candles[symbol] = {
+            timeframe: CandleRingBuffer(self._capacities[timeframe]) for timeframe in TIMEFRAME_MS
+        }
+        self._flows[symbol] = _FlowRing(self._flow_capacity)
+        self._books[symbol] = [None] * self._book_capacity
+        self._book_heads[symbol] = 0
+        self._liquidations[symbol] = np.empty(self._liq_capacity, dtype=_LIQ_DTYPE)
+        self._liq_heads[symbol] = 0
+        self._liq_counts[symbol] = 0
+
+    @property
+    def symbols(self) -> tuple[str, ...]:
+        return tuple(self._candles)
+
+    def set_metadata(self, metadata: AssetMetadata) -> None:
+        self.ensure_symbol(metadata.symbol)
+        self._metadata[metadata.symbol] = metadata
+
+    def append_candle(self, symbol: str, timeframe: str, candle: Candle) -> bool:
+        if timeframe not in TIMEFRAME_MS:
+            raise ValueError(f"Неизвестный таймфрейм: {timeframe}")
+        self.ensure_symbol(symbol)
+        return self._candles[symbol][timeframe].append(candle)
+
+    def append_flow(
+        self,
+        symbol: str,
+        ts_ms: int,
+        *,
+        spot_cvd: Optional[float],
+        futures_cvd: Optional[float],
+        oi_usd: Optional[float],
+    ) -> None:
+        self.ensure_symbol(symbol)
+        self._flows[symbol].append(ts_ms, spot_cvd, futures_cvd, oi_usd)
+
+    def append_book(
+        self, symbol: str, ts_ms: int,
+        bids: Sequence[Sequence[float]], asks: Sequence[Sequence[float]],
+    ) -> None:
+        if ts_ms < 0:
+            raise ValueError("ts_ms не может быть отрицательным")
+        self.ensure_symbol(symbol)
+        bid_rows = _clean_book_side(bids, reverse=True)
+        ask_rows = _clean_book_side(asks, reverse=False)
+        if not bid_rows or not ask_rows:
+            raise ValueError("Стакан должен содержать обе стороны")
+        point = BookPoint(ts_ms, bid_rows, ask_rows)
+        head = self._book_heads[symbol]
+        self._books[symbol][head] = point
+        self._book_heads[symbol] = (head + 1) % self._book_capacity
+
+    def append_liquidation(
+        self, symbol: str, *, ts_ms: int, price: float, notional_usd: float,
+        side: str, layer: str = "cex_est",
+    ) -> None:
+        if ts_ms < 0 or not all(math.isfinite(value) and value > 0 for value in (price, notional_usd)):
+            raise ValueError("Цена и номинал ликвидации должны быть конечными и положительными")
+        if side not in {"long", "short"} or layer not in {"cex_est", "hyperliquid_fact"}:
+            raise ValueError("Неизвестная сторона или слой ликвидации")
+        self.ensure_symbol(symbol)
+        head = self._liq_heads[symbol]
+        self._liquidations[symbol][head] = (
+            ts_ms, price, notional_usd, 1 if side == "long" else -1,
+            1 if layer == "hyperliquid_fact" else 0,
+        )
+        self._liq_heads[symbol] = (head + 1) % self._liq_capacity
+        self._liq_counts[symbol] = min(self._liq_counts[symbol] + 1, self._liq_capacity)
+
+    def set_market_values(
+        self,
+        symbol: str,
+        *,
+        ts_ms: int,
+        price: Optional[float],
+        funding_rate: Optional[float],
+        ls_global: Optional[float],
+        top_ratio: Optional[float],
+    ) -> None:
+        self.ensure_symbol(symbol)
+        if ts_ms < 0:
+            raise ValueError("ts_ms не может быть отрицательным")
+        values = (price, funding_rate, ls_global, top_ratio)
+        for value in values:
+            if value is not None and not math.isfinite(value):
+                raise ValueError("Рыночные значения должны быть конечными или None")
+        self._last_market[symbol] = (ts_ms, *values)
+
+    def candles(
+        self, symbol: str, timeframe: str, *, as_of_ms: int, max_items: Optional[int] = None,
+        require_taker_buy_quote: bool = True,
+    ) -> tuple[Candle, ...]:
+        if symbol not in self._candles:
+            return ()
+        return self._candles[symbol][timeframe].snapshot(
+            as_of_ms=as_of_ms, interval_ms=TIMEFRAME_MS[timeframe],
+            require_taker_buy_quote=require_taker_buy_quote, max_items=max_items,
+        )
+    def flow_points(self, symbol: str, *, as_of_ms: int) -> tuple[FlowPoint, ...]:
+        return self._flows[symbol].snapshot(as_of_ms=as_of_ms) if symbol in self._flows else ()
+
+    def latest_book(self, symbol: str, *, as_of_ms: int, max_age_ms: int = 2_000) -> Optional[BookPoint]:
+        if symbol not in self._books:
+            return None
+        points = (point for point in self._books[symbol] if point is not None and point.ts_ms <= as_of_ms)
+        latest = max(points, key=lambda point: point.ts_ms, default=None)
+        return latest if latest is not None and as_of_ms - latest.ts_ms <= max_age_ms else None
+
+    def liquidation_points(self, symbol: str, *, as_of_ms: int) -> tuple[LiquidationPoint, ...]:
+        if symbol not in self._liquidations:
+            return ()
+        count, head = self._liq_counts[symbol], self._liq_heads[symbol]
+        start = (head - count) % self._liq_capacity
+        indices = (start + np.arange(count)) % self._liq_capacity
+        result = []
+        for row in self._liquidations[symbol][indices]:
+            if int(row["ts_ms"]) > as_of_ms:
+                continue
+            result.append(LiquidationPoint(
+                int(row["ts_ms"]), float(row["price"]), float(row["notional_usd"]),
+                "long" if row["side"] == 1 else "short",
+                "hyperliquid_fact" if row["layer"] == 1 else "cex_est",
+            ))
+        return tuple(result)
+
+    def build_snapshot(self, symbol: str, *, as_of_ms: int) -> MarketSnapshot:
+        buffers = self._candles.get(symbol)
+        if buffers is None:
+            return MarketSnapshot(symbol, as_of_ms)
+        bars = {
+            timeframe: buffers[timeframe].snapshot(as_of_ms=as_of_ms, interval_ms=interval)
+            for timeframe, interval in TIMEFRAME_MS.items()
+        }
+        metadata = self._metadata.get(symbol)
+        market = self._last_market.get(symbol)
+        fresh = market if market is not None and market[0] <= as_of_ms and as_of_ms - market[0] <= 60_000 else None
+        price = fresh[1] if fresh is not None and fresh[1] is not None else (
+            bars["1m"][-1].close if bars["1m"] else None
+        )
+        meta = metadata
+        liq = tuple((row.price, row.notional_usd, row.side) for row in self.liquidation_points(symbol, as_of_ms=as_of_ms))
+        flows = self.flow_points(symbol, as_of_ms=as_of_ms)
+        spot_cvd = next((point.spot_cvd for point in reversed(flows) if point.spot_cvd is not None), None)
+        futures_cvd = next((point.futures_cvd for point in reversed(flows) if point.futures_cvd is not None), None)
+        oi_usd = next((point.oi_usd for point in reversed(flows) if point.oi_usd is not None), None)
+        book = self.latest_book(symbol, as_of_ms=as_of_ms)
+        return MarketSnapshot(
+            symbol=symbol,
+            as_of_ms=as_of_ms,
+            price=price,
+            tick_size=meta.tick_size if meta else None,
+            adv_24h=meta.adv_24h if meta else None,
+            atr_15m=wilder_atr(bars["15m"]) if bars["15m"] else None,
+            atr_1h=wilder_atr(bars["1h"]) if bars["1h"] else None,
+            atr_4h=wilder_atr(bars["4h"]) if bars["4h"] else None,
+            candles_1m=bars["1m"] or None,
+            candles_5m=bars["5m"] or None,
+            candles_15m=bars["15m"] or None,
+            candles_1h=bars["1h"] or None,
+            candles_4h=bars["4h"] or None,
+            candles_1d=bars["1d"] or None,
+            candles_1w=bars["1w"] or None,
+            zones=None,
+            anomalies=None,
+            liq_levels=liq or None,
+            funding_rate=fresh[2] if fresh is not None else None,
+            ls_global=fresh[3] if fresh is not None else None,
+            top_ratio=fresh[4] if fresh is not None else None,
+            spot_cvd=spot_cvd,
+            futures_cvd=futures_cvd,
+            oi_usd=oi_usd,
+            bids=book.bids if book is not None else None,
+            asks=book.asks if book is not None else None,
+            orderbook_ts_ms=book.ts_ms if book is not None else None,
+        )
+
+
+def _clean_book_side(rows: Sequence[Sequence[float]], *, reverse: bool) -> tuple[tuple[float, float], ...]:
+    clean: list[tuple[float, float]] = []
+    for row in rows:
+        if len(row) < 2:
+            continue
+        try:
+            price, quantity = float(row[0]), float(row[1])
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(price) and math.isfinite(quantity) and price > 0 and quantity > 0:
+            clean.append((price, quantity))
+    clean.sort(key=lambda item: item[0], reverse=reverse)
+    return tuple(clean)
