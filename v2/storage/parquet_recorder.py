@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import time
@@ -44,6 +45,7 @@ class ParquetRecorder:
         self.queue: asyncio.Queue[Optional[ParquetRecord]] = asyncio.Queue(queue_size)
         self._worker: Optional[asyncio.Task[None]] = None
         self._write_lock = asyncio.Lock()
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-parquet")
 
     async def start(self) -> None:
         if self._worker is None:
@@ -89,11 +91,17 @@ class ParquetRecorder:
 
     async def close(self) -> None:
         if self._worker is None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
             return
-        await self.queue.join()
-        await self.queue.put(None)
-        await self._worker
-        self._worker = None
+        try:
+            await self.queue.join()
+            await self.queue.put(None)
+            await asyncio.wait_for(self._worker, timeout=2.0)
+        finally:
+            if self._worker is not None and not self._worker.done():
+                self._worker.cancel()
+            self._worker = None
+            self._pool.shutdown(wait=False, cancel_futures=True)
 
     async def _run(self) -> None:
         while True:
@@ -122,7 +130,8 @@ class ParquetRecorder:
 
     async def _write(self, batch: list[ParquetRecord]) -> None:
         async with self._write_lock:
-            await asyncio.to_thread(self._write_sync, batch)
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(self._pool, self._write_sync, batch)
 
     def _write_sync(self, batch: list[ParquetRecord]) -> None:
         groups: dict[Path, list[dict[str, Any]]] = {}
@@ -130,15 +139,35 @@ class ParquetRecorder:
             month = time.strftime("%Y-%m", time.gmtime(record.ts_ms / 1000))
             symbol = re.sub(r"[^A-Za-z0-9_.-]", "_", record.symbol)
             timeframe = re.sub(r"[^A-Za-z0-9_.-]", "_", record.timeframe)
-            path = self.root / symbol / timeframe / f"{month}.parquet"
+            folder = self.root / symbol / timeframe
+            path = folder / f"{month}.parquet"
             groups.setdefault(path, []).append(asdict(record))
-        for path, rows in groups.items():
-            path.parent.mkdir(parents=True, exist_ok=True)
+        for legacy_path, rows in groups.items():
+            folder = legacy_path.parent
+            folder.mkdir(parents=True, exist_ok=True)
             incoming = pl.DataFrame(rows)
-            if path.exists():
-                old = pl.read_parquet(path)
-                incoming = pl.concat((old, incoming), how="diagonal_relaxed")
             incoming = incoming.unique(subset=["symbol", "timeframe", "ts_ms"], keep="last").sort("ts_ms")
+            # Preserve legacy monthly data and append immutable timestamped segments.
+            # Read only the timestamp column from the legacy partition to avoid
+            # rewriting the full history on every service restart.
+            max_ts = -1
+            if legacy_path.exists():
+                old_ts = pl.read_parquet(legacy_path, columns=["ts_ms"])
+                if old_ts.height:
+                    max_ts = int(old_ts.select(pl.col("ts_ms").max()).item())
+            segment_paths = list(folder.glob(f"{legacy_path.stem}-*.parquet"))
+            for segment in segment_paths:
+                match = re.search(r"-(\d+)-(\d+)\.parquet$", segment.name)
+                if match:
+                    max_ts = max(max_ts, int(match.group(2)))
+            incoming = incoming.filter(pl.col("ts_ms") > max_ts)
+            if incoming.is_empty():
+                continue
+            first_ts = int(incoming["ts_ms"].min())
+            last_ts = int(incoming["ts_ms"].max())
+            path = folder / f"{legacy_path.stem}-{first_ts}-{last_ts}.parquet"
+            if path.exists():
+                continue
             temp = path.with_name(f".{path.stem}.{os.getpid()}.{time.time_ns()}.tmp.parquet")
             incoming.write_parquet(temp, compression="zstd")
             temp.replace(path)

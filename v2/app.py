@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import signal
 import time
@@ -25,6 +26,8 @@ from v2.storage.parquet_recorder import ParquetRecorder
 from v2.storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
 from v2.strategies.diagnostics import StrategyRejectDiagnostics
 
+logger = logging.getLogger(__name__)
+
 
 class EdgeHunterApp:
     def __init__(self, *, db_path: str | Path = DEFAULT_DB_PATH, parquet_path: str | Path = "data/parquet",
@@ -46,23 +49,31 @@ class EdgeHunterApp:
         self._last_flow: dict[str, int] = {}
         self._last_analyzed = 0.0
         self.server: Any = None
+        self._shutdown_complete = False
+        self._runtime_errors: dict[str, int] = {}
+
+    def _record_error(self, source: str, exc: Exception) -> None:
+        self._runtime_errors[source] = self._runtime_errors.get(source, 0) + 1
+        logger.exception("v2 runtime error in %s", source, exc_info=exc)
 
     async def run(self) -> None:
         await self.repo.initialize()
         await self.recorder.start()
         self.feed = BinanceFeed(top_n=self.top_n)
         await self.feed.__aenter__()
-        await self._refresh_external()
         self.bot = self._make_telegram()
         from v2.delivery.web_api import create_app
         web = create_app(db_path=self.db_path, feed=self.feed, external_snapshot=self.external_snapshot,
-                         initialize_db=False, reject_diagnostics=self.reject_diagnostics)
+                         initialize_db=False, reject_diagnostics=self.reject_diagnostics,
+                         runtime_errors=self._runtime_errors)
         self.web_app = web
         config = uvicorn.Config(web, host=self.host, port=self.port, log_level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
         self.server = uvicorn.Server(config)
         self._tasks = [
             asyncio.create_task(self.server.serve(), name="v2-web"),
             asyncio.create_task(self.feed.run(), name="v2-binance-streams"),
+            asyncio.create_task(self._prime_history(), name="v2-history-prime"),
+            asyncio.create_task(self._seed_parquet(), name="v2-parquet-seed"),
             asyncio.create_task(self._data_pipeline(), name="v2-data-pipeline"),
             asyncio.create_task(self._external_refresh_loop(), name="v2-external-feeds"),
         ]
@@ -77,28 +88,47 @@ class EdgeHunterApp:
             self.server.should_exit = True
 
     async def shutdown(self) -> None:
+        if self._shutdown_complete:
+            return
+        self._shutdown_complete = True
         self._stop.set()
         if self.server is not None:
             self.server.should_exit = True
         if self.feed is not None:
             await self.feed.stop()
-        for task in self._tasks:
-            if not task.done() and task.get_name() != "v2-web":
-                task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
-        self._tasks.clear()
-        await self.recorder.close()
         if self.bot is not None:
             await self.bot.close()
+        pending = [task for task in self._tasks if not task.done()]
+        if pending:
+            _, pending_set = await asyncio.wait(pending, timeout=4.0)
+            for task in pending_set:
+                task.cancel()
+            if pending_set:
+                await asyncio.wait(pending_set, timeout=0.5)
+        for task in self._tasks:
+            if task.done() and not task.cancelled():
+                try:
+                    error = task.exception()
+                except asyncio.CancelledError:
+                    error = None
+                if error is not None:
+                    self._record_error(f"task:{task.get_name()}", error)
+        self._tasks.clear()
         if self.feed is not None:
             await self.feed.__aexit__(None, None, None)
             self.feed = None
+        try:
+            await asyncio.wait_for(self.recorder.close(), timeout=2.5)
+        except TimeoutError:
+            self._record_error("parquet_close_timeout", TimeoutError("Parquet flush and close exceeded 2.5 seconds"))
+        try:
+            await asyncio.wait_for(self.repo.close(), timeout=0.5)
+        except TimeoutError:
+            self._record_error("sqlite_close_timeout", TimeoutError("SQLite close exceeded 0.5 seconds"))
         await self.renderer.close()
 
-    async def _data_pipeline(self) -> None:
+    async def _seed_parquet(self) -> None:
         assert self.feed is not None
-        executor = DryRunDemoExecutor()
-        signal_book = SignalBook(self.repo)
         seed_as_of = time.time_ns() // 1_000_000
         for symbol in self.feed.symbols:
             for timeframe in ("1m", "5m", "15m", "1h", "4h", "1d", "1w"):
@@ -110,6 +140,20 @@ class EdgeHunterApp:
             if flows:
                 await self.recorder.record_flow_points(symbol, flows)
                 self._last_flow[symbol] = flows[-1].ts_ms
+
+    async def _prime_history(self) -> None:
+        assert self.feed is not None
+        try:
+            await self.feed.prime_history()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._record_error("history_prime", exc)
+
+    async def _data_pipeline(self) -> None:
+        assert self.feed is not None
+        executor = DryRunDemoExecutor()
+        signal_book = SignalBook(self.repo)
         while not self._stop.is_set():
             now_ms = time.time_ns() // 1_000_000
             for symbol in self.feed.symbols:
@@ -137,8 +181,8 @@ class EdgeHunterApp:
                         self.reject_diagnostics.record(
                             snapshot.as_of_ms, result.get("strategy_results_by_strategy", {})
                         )
-                    except Exception:
-                        # One incomplete symbol cannot terminate the market stream.
+                    except Exception as exc:
+                        self._record_error("strategy_evaluation", exc)
                         continue
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=2.0)
@@ -148,7 +192,8 @@ class EdgeHunterApp:
     async def _refresh_external(self) -> None:
         try:
             self.external_snapshot = await self.external_feeds.fetch()
-        except Exception:
+        except Exception as exc:
+            self._record_error("external_feed_refresh", exc)
             self.external_snapshot = None
         if self.web_app is not None:
             self.web_app.state.external_snapshot = self.external_snapshot

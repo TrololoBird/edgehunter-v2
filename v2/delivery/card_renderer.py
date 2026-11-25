@@ -45,20 +45,7 @@ class CardRenderer:
         return await loop.run_in_executor(self._pool, self._render_sync, template, dict(data))
 
     async def close(self) -> None:
-        await asyncio.to_thread(self._pool.shutdown, True, cancel_futures=True)
-        with _RENDER_LOCK:
-            if self._figure is not None:
-                self._figure.clear()
-                self._figure.set_canvas(None)
-            if self._canvas is not None:
-                self._canvas.figure = None
-            self._figure = None
-            self._canvas = None
-            gc.collect()
-            try:
-                ctypes.CDLL("libc.so.6").malloc_trim(0)
-            except (OSError, AttributeError):
-                pass
+        self._pool.shutdown(wait=False, cancel_futures=True)
 
     def _render_sync(self, template: str, data: Mapping[str, Any]) -> RenderedCard:
         # Matplotlib global font/cache state is not thread-safe; pool stays bounded at 2.
@@ -97,7 +84,7 @@ class CardRenderer:
                     image.close()
                 output.close()
                 self._render_count += 1
-                if self._render_count % 10 == 0:
+                if self._render_count % 5 == 0:
                     gc.collect()
                     try:
                         ctypes.CDLL("libc.so.6").malloc_trim(0)

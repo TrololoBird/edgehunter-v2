@@ -86,6 +86,7 @@ def create_app(
     external_snapshot: Any = None,
     snapshot_provider: Optional[Callable[[str], Any]] = None,
     reject_diagnostics: Any = None,
+    runtime_errors: Optional[dict[str, int]] = None,
     initialize_db: bool = True,
 ) -> FastAPI:
     from v2.storage.sqlite_repo import SQLiteRepo
@@ -106,6 +107,7 @@ def create_app(
         app.state.started_monotonic = started
         app.state.snapshot_provider = snapshot_provider
         app.state.reject_diagnostics = reject_diagnostics
+        app.state.runtime_errors = runtime_errors if runtime_errors is not None else {}
         app.state.ws_clients = set()
         app.state.scalp_cache = None
         try:
@@ -121,6 +123,7 @@ def create_app(
     app.state.started_monotonic = started
     app.state.snapshot_provider = snapshot_provider
     app.state.reject_diagnostics = reject_diagnostics
+    app.state.runtime_errors = runtime_errors if runtime_errors is not None else {}
     app.state.ws_clients = set()
     app.state.scalp_cache = None
     app.mount("/static", StaticFiles(directory=STATIC, check_dir=False), name="static")
@@ -157,6 +160,9 @@ def create_app(
             "ws_lag_ms": stats.get("latest_ws_delay_ms"),
             "ws_connections": stats.get("ws_connections"),
             "ws_decode_errors": stats.get("decode_errors"),
+            "ws_stream_errors": stats.get("ws_stream_errors", 0),
+            "rest_poll_errors": stats.get("rest_poll_errors", 0),
+            "runtime_errors": dict(app.state.runtime_errors),
             "symbols_loaded": stats.get("symbols_loaded"),
             "sqlite_wal": {"mode": journal, "ok": wal_status,
                            "wal_bytes": _size(pool_obj.path.with_name(pool_obj.path.name + "-wal"))},

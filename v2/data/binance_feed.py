@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import threading
 import time
@@ -22,6 +23,7 @@ SPOT_REST = "https://api.binance.com"
 FUTURES_WS = "wss://fstream.binance.com/stream"
 SPOT_WS = "wss://stream.binance.com:9443/stream"
 TIMEFRAMES = tuple(TIMEFRAME_MS)
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +37,8 @@ class FeedStats:
     latest_ws_delay_ms: Optional[int]
     ws_uptime_s: Optional[float]
     ws_reconnects: int = 0
+    ws_stream_errors: int = 0
+    rest_poll_errors: int = 0
 
 
 class _Listener(picows.WSListener):
@@ -94,6 +98,8 @@ class BinanceFeed:
         self._stop = asyncio.Event()
         self._connected = 0
         self._ws_reconnects = 0
+        self._ws_stream_errors = 0
+        self._rest_poll_errors = 0
         self._active_connections = 0
         self._ws_started_monotonic: Optional[float] = None
         self._messages = 0
@@ -111,7 +117,8 @@ class BinanceFeed:
     def stats(self) -> FeedStats:
         return FeedStats(len(self.symbols), self._connected, self._messages,
                          self._decode_errors, self._invalid_candles, self._oi_history_errors,
-                         self._latest_ws_delay, self.ws_uptime_s, self._ws_reconnects)
+                         self._latest_ws_delay, self.ws_uptime_s, self._ws_reconnects,
+                         self._ws_stream_errors, self._rest_poll_errors)
 
     @property
     def ws_uptime_s(self) -> Optional[float]:
@@ -134,7 +141,6 @@ class BinanceFeed:
         self._session = aiohttp.ClientSession(timeout=self.timeout)
         try:
             await self.discover_symbols()
-            await self.prime_history()
             return self
         except BaseException:
             await self._session.close()
@@ -334,7 +340,9 @@ class BinanceFeed:
                 delay = 1.0
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                self._ws_stream_errors += 1
+                logger.exception("Binance WebSocket stream failed", exc_info=exc)
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 30.0)
 
@@ -365,6 +373,11 @@ class BinanceFeed:
                                    {"symbol": symbol, "period": "5m", "limit": 1}),
                     return_exceptions=True,
                 )
+            failures = [result for result in results if isinstance(result, BaseException)]
+            if failures:
+                self._rest_poll_errors += len(failures)
+                logger.warning("Derivative REST poll failed for %s (%d request errors)",
+                               symbol, len(failures))
             oi = _float(results[0].get("openInterest")) if isinstance(results[0], dict) else None
             premium = results[1] if isinstance(results[1], dict) else {}
             price = _float(premium.get("markPrice")) or self.store.build_snapshot(symbol, as_of_ms=_now_ms()).price
@@ -376,7 +389,11 @@ class BinanceFeed:
                                          ls_global=ls, top_ratio=ratio)
             self.store.append_flow(symbol, _now_ms(), spot_cvd=None, futures_cvd=None, oi_usd=oi_usd)
         while not self._stop.is_set():
-            await asyncio.gather(*(poll(symbol) for symbol in self.symbols), return_exceptions=True)
+            results = await asyncio.gather(*(poll(symbol) for symbol in self.symbols), return_exceptions=True)
+            failures = [result for result in results if isinstance(result, BaseException)]
+            if failures:
+                self._rest_poll_errors += len(failures)
+                logger.warning("Derivative polling cycle had %d symbol errors", len(failures))
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=300)
             except TimeoutError:

@@ -173,6 +173,14 @@ class SQLiteRepo:
         """Create the six-table schema and enable WAL mode."""
         await self._run_write(self._initialize_sync)
 
+    async def close(self) -> None:
+        """Checkpoint the WAL after request and writer tasks have stopped."""
+        await asyncio.to_thread(self._checkpoint_sync)
+
+    def _checkpoint_sync(self) -> None:
+        with self._connection() as connection:
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+
     async def _run_write(self, operation: Any, *args: Any) -> Any:
         """Serialize this repository's writes while keeping SQLite off the event loop."""
         async with self._write_lock:
