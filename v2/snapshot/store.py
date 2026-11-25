@@ -51,6 +51,7 @@ class AssetMetadata:
     min_notional: Optional[float]
     adv_24h: Optional[float]
     updated_at_ms: int
+    has_spot_market: Optional[bool] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -463,6 +464,7 @@ class SnapshotStore:
             bids=book.bids if book is not None else None,
             asks=book.asks if book is not None else None,
             orderbook_ts_ms=book.ts_ms if book is not None else None,
+            has_spot_market=meta.has_spot_market if meta else None,
         )
 
 

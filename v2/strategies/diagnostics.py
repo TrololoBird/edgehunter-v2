@@ -16,22 +16,34 @@ class StrategyRejectDiagnostics:
         if window_ms <= 0:
             raise ValueError("window_ms должен быть положительным")
         self.window_ms = window_ms
-        self._buckets: deque[tuple[int, dict[str, Counter[str]]]] = deque()
+        self._buckets: deque[tuple[int, dict[str, Counter[str]], dict[str, Counter[str]]]] = deque()
         self.last_run_ms: int | None = None
 
-    def record(self, ts_ms: int, counts: Mapping[str, Mapping[str, int]]) -> None:
+    def record(
+        self,
+        ts_ms: int,
+        counts: Mapping[str, Mapping[str, int]],
+        degraded_fields: Mapping[str, Mapping[str, int]] | None = None,
+    ) -> None:
         if self._buckets and ts_ms < self._buckets[-1][0]:
             return
         if self._buckets and ts_ms == self._buckets[-1][0]:
             bucket = self._buckets[-1][1]
+            field_bucket = self._buckets[-1][2]
         else:
             bucket = {}
-            self._buckets.append((ts_ms, bucket))
+            field_bucket = {}
+            self._buckets.append((ts_ms, bucket, field_bucket))
         for strategy, reasons in counts.items():
             counter = bucket.setdefault(strategy, Counter())
             for reason, count in reasons.items():
                 if count > 0:
                     counter[reason] += int(count)
+        for strategy, fields in (degraded_fields or {}).items():
+            counter = field_bucket.setdefault(strategy, Counter())
+            for name, count in fields.items():
+                if count > 0:
+                    counter[name] += int(count)
         self.last_run_ms = ts_ms
         cutoff = ts_ms - self.window_ms
         while self._buckets and self._buckets[0][0] < cutoff:
@@ -42,9 +54,12 @@ class StrategyRejectDiagnostics:
         while self._buckets and self._buckets[0][0] < cutoff:
             self._buckets.popleft()
         totals: dict[str, Counter[str]] = {}
-        for _, strategies in self._buckets:
+        degraded_by_strategy: dict[str, Counter[str]] = {}
+        for _, strategies, fields_by_strategy in self._buckets:
             for strategy, reasons in strategies.items():
                 totals.setdefault(strategy, Counter()).update(reasons)
+            for strategy, fields in fields_by_strategy.items():
+                degraded_by_strategy.setdefault(strategy, Counter()).update(fields)
 
         by_strategy: dict[str, object] = {}
         all_rejections: Counter[str] = Counter()
@@ -67,6 +82,9 @@ class StrategyRejectDiagnostics:
                 },
             }
         top = sorted(all_rejections.items(), key=lambda item: (-item[1], item[0]))[:3]
+        degraded_by_field: Counter[str] = Counter()
+        for fields in degraded_by_strategy.values():
+            degraded_by_field.update(fields)
         return {
             "window_ms": self.window_ms,
             "last_run_ms": self.last_run_ms,
@@ -74,6 +92,15 @@ class StrategyRejectDiagnostics:
             "matched": total_matched,
             "rejected": total_evaluations - total_matched,
             "by_strategy": by_strategy,
+            "degraded_fields": {
+                "total": sum(degraded_by_field.values()),
+                "by_field": dict(sorted(degraded_by_field.items(),
+                                         key=lambda item: (-item[1], item[0]))),
+                "by_strategy": {
+                    strategy: dict(sorted(fields.items(), key=lambda item: (-item[1], item[0])))
+                    for strategy, fields in sorted(degraded_by_strategy.items())
+                },
+            },
             "top_rejections": [
                 {"code": code, "count": count, "reason_ru": _reason_ru(code)}
                 for code, count in top

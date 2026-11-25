@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html
 import io
+import logging
 import os
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -15,6 +16,7 @@ import aiohttp
 TOPICS = ("Коллы дня", "Скальп", "BTC: план и уровни", "Паттерны", "Альты",
           "Новости и макро / Календарь", "Демо / Сервис")
 COMMAND_TOPICS = {"coin4h": 2, "liq": 2}
+logger = logging.getLogger(__name__)
 
 
 class TelegramBot:
@@ -35,6 +37,8 @@ class TelegramBot:
         self._session: Optional[aiohttp.ClientSession] = None
         self._update_offset = 0
         self._stopping = asyncio.Event()
+        self.poll_errors = 0
+        self.last_success_ms: Optional[int] = None
 
     @staticmethod
     def escape(text: str) -> str:
@@ -181,6 +185,7 @@ class TelegramBot:
             payload = await response.json()
         if not payload.get("ok"):
             raise RuntimeError(f"Telegram getUpdates error {payload.get('error_code')}")
+        self.last_success_ms = time.time_ns() // 1_000_000
         updates = payload.get("result", [])
         for update in updates:
             self._update_offset = max(self._update_offset, int(update.get("update_id", 0)) + 1)
@@ -205,7 +210,14 @@ class TelegramBot:
         """Run a lightweight command poller until close() is requested."""
         self._stopping.clear()
         while not self._stopping.is_set():
-            await self.poll_once()
+            try:
+                await self.poll_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.poll_errors += 1
+                logger.warning("Telegram polling failed (%s)", type(exc).__name__)
+                await asyncio.sleep(5.0)
 
     async def close(self) -> None:
         self._stopping.set()

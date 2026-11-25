@@ -96,3 +96,4 @@ class MarketSnapshot:
     bids: Optional[tuple[tuple[float, float], ...]] = None
     asks: Optional[tuple[tuple[float, float], ...]] = None
     orderbook_ts_ms: Optional[int] = None
+    has_spot_market: Optional[bool] = None

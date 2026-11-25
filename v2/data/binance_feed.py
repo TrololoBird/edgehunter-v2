@@ -39,6 +39,8 @@ class FeedStats:
     ws_reconnects: int = 0
     ws_stream_errors: int = 0
     rest_poll_errors: int = 0
+    spot_symbols_loaded: int = 0
+    spot_symbols_missing: int = 0
 
 
 class _Listener(picows.WSListener):
@@ -118,7 +120,8 @@ class BinanceFeed:
         return FeedStats(len(self.symbols), self._connected, self._messages,
                          self._decode_errors, self._invalid_candles, self._oi_history_errors,
                          self._latest_ws_delay, self.ws_uptime_s, self._ws_reconnects,
-                         self._ws_stream_errors, self._rest_poll_errors)
+                         self._ws_stream_errors, self._rest_poll_errors,
+                         len(self.spot_symbols), max(0, len(self.symbols) - len(self.spot_symbols)))
 
     @property
     def ws_uptime_s(self) -> Optional[float]:
@@ -197,7 +200,7 @@ class BinanceFeed:
                 adv = _float(ticker.get("quoteVolume")) if ticker else None
                 self.store.set_metadata(AssetMetadata(
                     row["symbol"], _float(price), _float(lot.get("stepSize")),
-                    _float(minimum), adv, _now_ms(),
+                    _float(minimum), adv, _now_ms(), row["symbol"] in spot_available,
                 ))
         if len(self.symbols) != self.top_n and not self.on_demand:
             raise RuntimeError(f"Ожидалось {self.top_n} USDT-M пар, Binance вернул {len(self.symbols)}")

@@ -165,6 +165,12 @@ def test_strategy_rejection_reasons_are_explicit_in_russian() -> None:
     )
     assert missing.reject_reason == "DATA_DEGRADED"
 
+    missing_counter = evaluate_trend_breakout(
+        _ctx("TREND_BREAKOUT", candle=breakout_bar, fresh_counter_sfp_4h=None)
+    )
+    assert missing_counter.reject_reason == "DATA_DEGRADED"
+    assert missing_counter.missing_fields == ("fresh_counter_sfp_4h",)
+
 
 def test_conflict_priority_and_dry_run_never_submits_network_order() -> None:
     bar = Candle(0, 100.6, 100.7, 99.5, 100.3, 12.0)

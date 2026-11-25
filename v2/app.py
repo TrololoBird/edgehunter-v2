@@ -16,11 +16,13 @@ os.environ.setdefault("_RJEM_MALLOC_CONF", "dirty_decay_ms:500,muzzy_decay_ms:0"
 import uvicorn
 
 from v2.data.binance_feed import BinanceFeed
-from v2.data.external_feeds import ExternalFeeds
+from v2.data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
+from v2.config import TOPICS, load_runtime_config
 from v2.delivery.card_renderer import CardRenderer
 from v2.delivery.tg_bot import TelegramBot
 from v2.engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
-from v2.execution.signal_book import DryRunDemoExecutor, SignalBook
+from v2.execution.bingx_vst import BingXVSTDemoExecutor, VST_BASE_URL
+from v2.execution.signal_book import SignalBook
 from v2.soak import _analyze
 from v2.storage.parquet_recorder import ParquetRecorder
 from v2.storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
@@ -34,13 +36,23 @@ class EdgeHunterApp:
                  host: str = "127.0.0.1", port: int = 8765, top_n: int = 70) -> None:
         self.db_path, self.parquet_path = Path(db_path), Path(parquet_path)
         self.host, self.port, self.top_n = host, port, top_n
+        self.settings = load_runtime_config()
         self.repo = SQLiteRepo(self.db_path)
         self.recorder = ParquetRecorder(self.parquet_path, batch_size=500, queue_size=10_000)
-        self.external_feeds = ExternalFeeds()
+        self.external_feeds = ExternalFeeds(macro=MacroFeed(self.settings.macro_endpoints or None))
         self.external_snapshot: Any = None
         self.reject_diagnostics = StrategyRejectDiagnostics()
         self.feed: Optional[BinanceFeed] = None
         self.bot: Optional[TelegramBot] = None
+        self.demo_executor = BingXVSTDemoExecutor(
+            base_url=VST_BASE_URL,
+            api_key=self.settings.bingx_api_key,
+            secret=self.settings.bingx_api_secret,
+            dry_run=self.settings.bingx_dry_run,
+            repository=self.repo,
+        )
+        self._bingx_authenticated = False
+        self.integrations: dict[str, Any] = {}
         self.renderer = CardRenderer(workers=2)
         self.web_app: Any = None
         self._stop = asyncio.Event()
@@ -54,18 +66,20 @@ class EdgeHunterApp:
 
     def _record_error(self, source: str, exc: Exception) -> None:
         self._runtime_errors[source] = self._runtime_errors.get(source, 0) + 1
-        logger.exception("v2 runtime error in %s", source, exc_info=exc)
+        logger.error("v2 runtime error in %s (%s)", source, type(exc).__name__)
 
     async def run(self) -> None:
         await self.repo.initialize()
         await self.recorder.start()
+        await self._prepare_bingx()
         self.feed = BinanceFeed(top_n=self.top_n)
         await self.feed.__aenter__()
         self.bot = self._make_telegram()
         from v2.delivery.web_api import create_app
+        self._refresh_integration_status()
         web = create_app(db_path=self.db_path, feed=self.feed, external_snapshot=self.external_snapshot,
                          initialize_db=False, reject_diagnostics=self.reject_diagnostics,
-                         runtime_errors=self._runtime_errors)
+                         runtime_errors=self._runtime_errors, integrations=self.integrations)
         self.web_app = web
         config = uvicorn.Config(web, host=self.host, port=self.port, log_level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
         self.server = uvicorn.Server(config)
@@ -152,7 +166,7 @@ class EdgeHunterApp:
 
     async def _data_pipeline(self) -> None:
         assert self.feed is not None
-        executor = DryRunDemoExecutor()
+        executor = self.demo_executor
         signal_book = SignalBook(self.repo)
         while not self._stop.is_set():
             now_ms = time.time_ns() // 1_000_000
@@ -175,8 +189,7 @@ class EdgeHunterApp:
                 for symbol in self.feed.symbols:
                     try:
                         snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
-                        result = await _analyze(snapshot, self.feed,
-                            getattr(self.external_snapshot, "hyperliquid_positions", None),
+                        result = await _analyze(snapshot, self.feed, self.external_snapshot,
                             signal_book, executor, self.repo, summary_only=True)
                         strategy_counts = result.get("strategy_results_by_strategy", {})
                         if not strategy_counts:
@@ -186,7 +199,8 @@ class EdgeHunterApp:
                                                  "ABSORPTION_BOUNCE", "PATTERN_EXPANSION")
                             }
                         self.reject_diagnostics.record(
-                            snapshot.as_of_ms, strategy_counts
+                            snapshot.as_of_ms, strategy_counts,
+                            result.get("degraded_fields_by_strategy", {}),
                         )
                     except Exception as exc:
                         self._record_error("strategy_evaluation", exc)
@@ -205,6 +219,49 @@ class EdgeHunterApp:
             self.external_snapshot = None
         if self.web_app is not None:
             self.web_app.state.external_snapshot = self.external_snapshot
+        self._refresh_integration_status()
+
+    async def _prepare_bingx(self) -> None:
+        if self.demo_executor.dry_run:
+            self._refresh_integration_status()
+            return
+        try:
+            self._bingx_authenticated = await self.demo_executor.verify_account()
+            if not self._bingx_authenticated:
+                self.demo_executor.dry_run = True
+                self._record_error("bingx_vst_auth", RuntimeError("VST balance verification unavailable"))
+        except Exception as exc:
+            self.demo_executor.dry_run = True
+            self._record_error("bingx_vst_auth", exc)
+        self._refresh_integration_status()
+
+    def _refresh_integration_status(self) -> None:
+        macro = getattr(self.external_snapshot, "macro", {}) or {}
+        available_macro = [key for key, value in macro.items() if value is not None]
+        self.integrations.update({
+            "telegram": {
+                "enabled": self.bot is not None,
+                "token_present": bool(self.settings.telegram_token),
+                "chat_id_present": bool(self.settings.telegram_chat_id),
+                "topics_configured": len(self.settings.telegram_topic_ids),
+                "topics_missing": [topic for topic in TOPICS if topic not in self.settings.telegram_topic_ids],
+                "poll_errors": self.bot.poll_errors if self.bot is not None else 0,
+                "last_success_ms": self.bot.last_success_ms if self.bot is not None else None,
+            },
+            "bingx_vst": {
+                "enabled": not self.demo_executor.dry_run,
+                "dry_run": self.demo_executor.dry_run,
+                "endpoint": VST_BASE_URL,
+                "credentials_present": bool(self.settings.bingx_api_key and self.settings.bingx_api_secret),
+                "authenticated": self._bingx_authenticated,
+            },
+            "macro": {
+                "configured_sources": list(DEFAULT_MACRO_ENDPOINTS),
+                "available_metrics": available_macro,
+                "unavailable_metrics": [key for key in DEFAULT_MACRO_ENDPOINTS if key not in available_macro],
+                "feed_errors": self.external_feeds.macro.error_count,
+            },
+        })
 
     async def _external_refresh_loop(self) -> None:
         while not self._stop.is_set():
@@ -215,8 +272,8 @@ class EdgeHunterApp:
                 pass
 
     def _make_telegram(self) -> Optional[TelegramBot]:
-        token = os.getenv("EDGEHUNTER_V2_TG_TOKEN")
-        chat_id = os.getenv("EDGEHUNTER_V2_TG_CHAT_ID")
+        token = self.settings.telegram_token
+        chat_id = self.settings.telegram_chat_id
         if not token or not chat_id:
             return None
         assert self.feed is not None
@@ -242,7 +299,9 @@ class EdgeHunterApp:
                     "bottom_magnet": result.bottom_magnet.price if result.bottom_magnet else None,
                     "cascade_threshold": result.cascade_threshold}
 
-        return TelegramBot(repository=self.repo, command_handlers={"coin4h": coin4h, "liq": liq})
+        return TelegramBot(token=token, chat_id=chat_id,
+                           topic_ids=self.settings.telegram_topic_ids,
+                           repository=self.repo, command_handlers={"coin4h": coin4h, "liq": liq})
 
 
 async def _run() -> None:

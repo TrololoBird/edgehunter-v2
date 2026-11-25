@@ -1,0 +1,31 @@
+[Unit]
+Description=EdgeHunter v2 analytics service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=edgehunter
+Group=edgehunter
+WorkingDirectory=/opt/edgehunter-v2-live
+# Optional shared VPS credential file; no secrets are stored in this unit or repository.
+EnvironmentFile=-/etc/edgehunter.env
+Environment=EDGEHUNTER_V2_CONFIG=/opt/edgehunter/config.local.toml
+Environment=PYTHONUNBUFFERED=1
+Environment=POLARS_MAX_THREADS=2
+Environment=_RJEM_MALLOC_CONF=dirty_decay_ms:500,muzzy_decay_ms:0
+Environment=EDGEHUNTER_V2_DB=/opt/edgehunter-v2-live/data/edgehunter_v2_clean.db
+Environment=EDGEHUNTER_PARQUET_DIR=/opt/edgehunter-v2-live/data/parquet
+Environment=EDGEHUNTER_V2_PORT=8765
+ExecStart=/opt/edgehunter-v2-live/.venv/bin/python -m v2.app
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+KillSignal=SIGTERM
+MemoryMax=3G
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

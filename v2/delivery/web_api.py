@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 
 from v2.core.friction import estimate_friction
 from v2.core.types import MarketSnapshot
+from v2.data.external_feeds import MACRO_SOURCES
 from v2.engine.anomalies import AnomalyDetector, AnomalyFrame
 from v2.engine.levels import LevelEngine
 from v2.engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
@@ -25,6 +26,7 @@ from v2.execution.signal_book import evaluate_ab
 from v2.snapshot.store import TIMEFRAME_MS
 from v2.strategies.fsm import REJECT_REASONS_RU
 from v2.strategies.post_impulse import analyze_post_impulse
+from v2.strategies.patterns import detect_pattern_expansion
 from v2.strategies.rules import StrategyContext, evaluate_strategy
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,6 +89,7 @@ def create_app(
     snapshot_provider: Optional[Callable[[str], Any]] = None,
     reject_diagnostics: Any = None,
     runtime_errors: Optional[dict[str, int]] = None,
+    integrations: Optional[dict[str, Any]] = None,
     initialize_db: bool = True,
 ) -> FastAPI:
     from v2.storage.sqlite_repo import SQLiteRepo
@@ -108,6 +111,7 @@ def create_app(
         app.state.snapshot_provider = snapshot_provider
         app.state.reject_diagnostics = reject_diagnostics
         app.state.runtime_errors = runtime_errors if runtime_errors is not None else {}
+        app.state.integrations = integrations if integrations is not None else {}
         app.state.ws_clients = set()
         app.state.scalp_cache = None
         try:
@@ -124,6 +128,7 @@ def create_app(
     app.state.snapshot_provider = snapshot_provider
     app.state.reject_diagnostics = reject_diagnostics
     app.state.runtime_errors = runtime_errors if runtime_errors is not None else {}
+    app.state.integrations = integrations if integrations is not None else {}
     app.state.ws_clients = set()
     app.state.scalp_cache = None
     app.mount("/static", StaticFiles(directory=STATIC, check_dir=False), name="static")
@@ -164,6 +169,9 @@ def create_app(
             "rest_poll_errors": stats.get("rest_poll_errors", 0),
             "runtime_errors": dict(app.state.runtime_errors),
             "symbols_loaded": stats.get("symbols_loaded"),
+            "spot_symbols_loaded": stats.get("spot_symbols_loaded"),
+            "spot_symbols_missing": stats.get("spot_symbols_missing"),
+            "integrations": dict(app.state.integrations),
             "sqlite_wal": {"mode": journal, "ok": wal_status,
                            "wal_bytes": _size(pool_obj.path.with_name(pool_obj.path.name + "-wal"))},
             "parquet": {"available": parquet_root.exists(), "files": parquet_files},
@@ -187,7 +195,7 @@ def create_app(
             events.sort(key=lambda row: row["ts_ms"])
         upcoming = events[0] if events else None
         in_window = bool(upcoming and upcoming["ts_ms"] - 30 * 60_000 <= now_ms <= upcoming["ts_ms"] + 15 * 60_000)
-        return _safe({"metrics": data, "calendar": upcoming, "macro_window": in_window,
+        return _safe({"metrics": data, "sources": MACRO_SOURCES, "calendar": upcoming, "macro_window": in_window,
                       "as_of_ms": getattr(snap, "as_of_ms", None)})
 
     async def make_coin(symbol: str, timeframe: str, direction: str) -> dict[str, Any]:
@@ -249,6 +257,8 @@ def create_app(
                        if bar.quote_volume is not None]
         rvol = (volume_rows[-1] / (sum(volume_rows[-21:-1]) / 20)
                 if len(volume_rows) >= 21 and sum(volume_rows[-21:-1]) > 0 else None)
+        pattern = detect_pattern_expansion(snapshot)
+        macro_distance = _macro_event_distance(external, snapshot.as_of_ms)
         four_hour_bars = snapshot.candles_4h or ()
         fresh_counter_sfp = None
         if four_hour_bars:
@@ -267,14 +277,23 @@ def create_app(
                                   if changes and snapshot.candles_15m and len(snapshot.candles_15m) >= 2 else None),
                 rvol=rvol, spot_cvd_direction=spot_direction,
                 futures_cvd_direction=futures_direction,
-                fresh_counter_sfp_4h=fresh_counter_sfp)
+                fresh_counter_sfp_4h=fresh_counter_sfp,
+                has_spot_market=snapshot.has_spot_market,
+                macro_event_distance_min=macro_distance,
+                pattern_type=pattern.pattern_type,
+                pattern_confirmed_at=pattern.confirmed_at_ms,
+                pattern_compression=pattern.compression,
+                pattern_boundary=pattern.boundary,
+                pattern_stop=pattern.stop,
+                pattern_detection_complete=pattern.complete)
             for strategy in STRATEGIES:
                 decision = evaluate_strategy(strategy, ctx)
                 if decision.direction in (None, direction):
                     decisions.append({"strategy_id": strategy, "direction": decision.direction,
                                       "matched": decision.matched, "plan": asdict(decision.plan) if decision.plan else None,
                                       "reject_reason": decision.reject_reason,
-                                      "reject_reason_ru": decision.reject_reason_ru})
+                                      "reject_reason_ru": decision.reject_reason_ru,
+                                      "missing_fields": list(decision.missing_fields)})
         scenario = next((row for row in decisions if row["plan"] is not None), None)
         if scenario is None:
             scenario = next((row for row in decisions if row["matched"] and row["reject_reason_ru"]), None)
@@ -283,6 +302,7 @@ def create_app(
         return _safe({
             "symbol": symbol, "timeframe": timeframe, "as_of_ms": snapshot.as_of_ms,
             "price": snapshot.price, "tick_size": snapshot.tick_size,
+            "has_spot_market": snapshot.has_spot_market,
             "candles": [asdict(candle) for candle in series],
             "zones": [asdict(zone) for zone in zones], "zone_diagnostics": asdict(selection),
             "scenario": scenario, "scenario_direction": direction, "friction": asdict(friction) if friction else None,
@@ -366,6 +386,7 @@ def create_app(
             items.append({"symbol": symbol, "price": snap.price, "zone_distance_atr":
                           distance / snap.atr_15m if distance is not None and snap.atr_15m else None,
                           "rvol": rvol, "spot_cvd": snap.spot_cvd, "futures_cvd": snap.futures_cvd,
+                          "has_spot_market": snap.has_spot_market,
                           "oi_delta": oi[-1] - oi[-2] if len(oi) >= 2 else None,
                           "stage": stages.get(symbol),
                           "top_magnet": liq.top_magnet.price if liq.top_magnet else None})
@@ -464,6 +485,21 @@ def _normalize_symbol(symbol: str) -> str:
     if not value.endswith("USDT") or len(value) <= 4 or not value.isalnum():
         raise HTTPException(422, detail="Ожидается Binance Futures USDT-пара")
     return value
+
+
+def _macro_event_distance(external: Any, as_of_ms: int) -> Optional[float]:
+    if external is None or getattr(external, "as_of_ms", None) is None:
+        return None
+    if external.as_of_ms > as_of_ms:
+        return None
+    macro = getattr(external, "macro", {}) or {}
+    events = macro.get("macro_calendar") if isinstance(macro, Mapping) else None
+    if not isinstance(events, list):
+        return None
+    distances = [abs(int(event["ts_ms"]) - as_of_ms) / 60_000
+                 for event in events if isinstance(event, dict)
+                 and isinstance(event.get("ts_ms"), (int, float)) and event["ts_ms"] > 0]
+    return min(distances) if distances else None
 
 
 def _feed_stats(feed: Any) -> dict[str, Any]:

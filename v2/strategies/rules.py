@@ -47,6 +47,8 @@ class StrategyContext:
     pattern_boundary: Optional[float] = None
     pattern_stop: Optional[float] = None
     use_sfp_limit_entry: bool = False
+    pattern_detection_complete: Optional[bool] = None
+    has_spot_market: Optional[bool] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +60,7 @@ class StrategyDecision:
     plan: Optional[SignalPlan] = None
     reject_reason: Optional[str] = None
     reject_reason_ru: Optional[str] = None
+    missing_fields: tuple[str, ...] = ()
 
 
 def _decision(
@@ -68,39 +71,50 @@ def _decision(
     matched: bool,
     reason: Optional[str] = None,
     plan: Optional[SignalPlan] = None,
+    missing_fields: Sequence[str] = (),
 ) -> StrategyDecision:
     return StrategyDecision(
         strategy, ctx.snapshot.symbol, direction, matched, plan, reason,
         REJECT_REASONS_RU.get(reason, reason) if reason else None,
+        tuple(missing_fields),
     )
 
 
-def _valid_context(ctx: StrategyContext, timeframe: str) -> tuple[Optional[Candle], Optional[str]]:
+def _valid_context(ctx: StrategyContext, timeframe: str) -> tuple[Optional[Candle], Optional[str], tuple[str, ...]]:
     snap, zone = ctx.snapshot, ctx.zone
-    if (not zone.is_active or zone.symbol != snap.symbol or zone.confirmed_at is None
-            or zone.extreme_ts is None or zone.extreme_ts > zone.confirmed_at):
-        return None, "DATA_DEGRADED"
+    if not zone.is_active:
+        return None, "DATA_DEGRADED", ("zone.is_active",)
+    if zone.symbol != snap.symbol:
+        return None, "DATA_DEGRADED", ("zone.symbol",)
+    if zone.confirmed_at is None:
+        return None, "DATA_DEGRADED", ("zone.confirmed_at",)
+    if zone.extreme_ts is None:
+        return None, "DATA_DEGRADED", ("zone.extreme_ts",)
+    if zone.extreme_ts > zone.confirmed_at:
+        return None, "DATA_DEGRADED", ("zone.extreme_ts", "zone.confirmed_at")
     if zone.confirmed_at > snap.as_of_ms:
-        return None, "DATA_DEGRADED"
+        return None, "DATA_DEGRADED", ("zone.confirmed_at",)
     tick = snap.tick_size
+    if tick is None or not math.isfinite(tick) or tick <= 0:
+        return None, "DATA_DEGRADED", ("tick_size",)
     if timeframe not in _TIMEFRAME_MS:
-        return None, "DATA_DEGRADED"
+        return None, "DATA_DEGRADED", ("timeframe",)
     atr = snap.atr_15m if timeframe in {"5m", "15m"} else snap.atr_1h
-    if (tick is None or not math.isfinite(tick) or tick <= 0
-            or atr is None or not math.isfinite(atr) or atr <= 0):
-        return None, "DATA_DEGRADED"
+    atr_field = "atr_15m" if timeframe in {"5m", "15m"} else "atr_1h"
+    if atr is None or not math.isfinite(atr) or atr <= 0:
+        return None, "DATA_DEGRADED", (atr_field,)
     bars = ctx.candles.get(timeframe)
     if not bars:
-        return None, "DATA_DEGRADED"
+        return None, "DATA_DEGRADED", (f"candles_{timeframe}",)
     interval = _TIMEFRAME_MS[timeframe]
     closed = [bar for bar in bars if bar.ts_ms + interval <= snap.as_of_ms]
     if not closed:
-        return None, "DATA_DEGRADED"
+        return None, "DATA_DEGRADED", (f"candles_{timeframe}_closed",)
     candle = max(closed, key=lambda item: item.ts_ms)
     if (not all(math.isfinite(v) for v in (candle.open, candle.high, candle.low, candle.close))
             or candle.low > min(candle.open, candle.close) or candle.high < max(candle.open, candle.close)):
-        return None, "DATA_DEGRADED"
-    return candle, None
+        return None, "DATA_DEGRADED", (f"candles_{timeframe}_ohlc",)
+    return candle, None, ()
 
 
 def _directional_targets(ctx: StrategyContext, direction: str, entry: float) -> tuple[Optional[float], Optional[float]]:
@@ -133,16 +147,24 @@ def _build_plan(
     entry_override: Optional[float] = None,
 ) -> StrategyDecision:
     snap = ctx.snapshot
-    if ctx.friction is None or ctx.target_zones is None or snap.tick_size is None:
-        return _decision(strategy, ctx, direction, matched=True, reason="DATA_DEGRADED")
+    unavailable = tuple(name for name, value in (
+        ("friction", ctx.friction), ("target_zones", ctx.target_zones),
+        ("tick_size", snap.tick_size),
+    ) if value is None)
+    if unavailable:
+        return _decision(strategy, ctx, direction, matched=True, reason="DATA_DEGRADED",
+                          missing_fields=unavailable)
     entry = round_to_tick(entry_override if entry_override is not None else candle.close, snap.tick_size, "nearest")
     tp1_raw, tp2_raw = _directional_targets(ctx, direction, entry)
     if tp1_raw is None or tp2_raw is None:
-        return _decision(strategy, ctx, direction, matched=True, reason="DATA_DEGRADED")
+        return _decision(strategy, ctx, direction, matched=True, reason="DATA_DEGRADED",
+                          missing_fields=("target_zones.two_directional_targets",))
     mode = "floor" if direction == "LONG" else "ceil"
     atr = snap.atr_15m if strategy in {"SFP_REVERSAL", "ABSORPTION_BOUNCE"} else snap.atr_1h if ctx.timeframe in {"1h", "4h"} else snap.atr_15m
     if atr is None or atr <= 0:
-        return _decision(strategy, ctx, direction, matched=True, reason="DATA_DEGRADED")
+        atr_field = "atr_15m" if strategy in {"SFP_REVERSAL", "ABSORPTION_BOUNCE"} or ctx.timeframe not in {"1h", "4h"} else "atr_1h"
+        return _decision(strategy, ctx, direction, matched=True, reason="DATA_DEGRADED",
+                          missing_fields=(atr_field,))
     spread_abs = ctx.friction.spread_pct * entry
     minimum_stop = max(0.45 * atr, 3.0 * spread_abs)
     if abs(entry - stop) < minimum_stop:
@@ -188,9 +210,10 @@ def _build_plan(
 
 
 def evaluate_sfp_reversal(ctx: StrategyContext) -> StrategyDecision:
-    candle, error = _valid_context(ctx, "15m")
+    candle, error, missing_fields = _valid_context(ctx, "15m")
     if error:
-        return _decision("SFP_REVERSAL", ctx, None, matched=False, reason=error)
+        return _decision("SFP_REVERSAL", ctx, None, matched=False, reason=error,
+                         missing_fields=missing_fields)
     assert candle is not None
     atr = ctx.snapshot.atr_15m
     assert atr is not None
@@ -213,14 +236,21 @@ def evaluate_sfp_reversal(ctx: StrategyContext) -> StrategyDecision:
     )
     if not valid_flow:
         missing_flow = ctx.liq_cascade is None and ctx.oi_change_pct is None and ctx.rvol is None
-        return _decision("SFP_REVERSAL", ctx, direction, matched=missing_flow, reason="DATA_DEGRADED" if missing_flow else None)
+        absent = tuple(name for name, value in (("liq_cascade", ctx.liq_cascade),
+                                                 ("oi_change_pct", ctx.oi_change_pct),
+                                                 ("rvol", ctx.rvol)) if value is None)
+        return _decision("SFP_REVERSAL", ctx, direction, matched=missing_flow,
+                         reason="DATA_DEGRADED" if missing_flow else None,
+                         missing_fields=absent if missing_flow else ())
     if not 0.15 * atr <= wick <= 1.8 * atr or amplitude <= 0 or wick / amplitude < 0.40:
         return _decision("SFP_REVERSAL", ctx, direction, matched=False)
     if ctx.sweep_extreme is None:
-        return _decision("SFP_REVERSAL", ctx, direction, matched=True, reason="DATA_DEGRADED")
+        return _decision("SFP_REVERSAL", ctx, direction, matched=True, reason="DATA_DEGRADED",
+                         missing_fields=("sweep_extreme",))
     spread_abs = (ctx.friction.spread_pct * candle.close) if ctx.friction else None
     if spread_abs is None:
-        return _decision("SFP_REVERSAL", ctx, direction, matched=True, reason="DATA_DEGRADED")
+        return _decision("SFP_REVERSAL", ctx, direction, matched=True, reason="DATA_DEGRADED",
+                         missing_fields=("friction.spread_pct",))
     buffer = max(0.25 * atr, 3 * spread_abs)
     stop = ctx.sweep_extreme - buffer if direction == "LONG" else ctx.sweep_extreme + buffer
     if abs(candle.close - stop) > 2.2 * atr:
@@ -232,9 +262,10 @@ def evaluate_sfp_reversal(ctx: StrategyContext) -> StrategyDecision:
 
 
 def evaluate_trend_breakout(ctx: StrategyContext) -> StrategyDecision:
-    candle, error = _valid_context(ctx, ctx.timeframe)
+    candle, error, missing_fields = _valid_context(ctx, ctx.timeframe)
     if error:
-        return _decision("TREND_BREAKOUT", ctx, None, matched=False, reason=error)
+        return _decision("TREND_BREAKOUT", ctx, None, matched=False, reason=error,
+                         missing_fields=missing_fields)
     assert candle is not None
     atr = ctx.snapshot.atr_15m
     assert atr is not None
@@ -242,20 +273,25 @@ def evaluate_trend_breakout(ctx: StrategyContext) -> StrategyDecision:
     if direction is None or ctx.zone.score < 4.5:
         return _decision("TREND_BREAKOUT", ctx, direction, matched=False)
     if ctx.fresh_counter_sfp_4h is None:
-        return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="DATA_DEGRADED")
+        return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="DATA_DEGRADED",
+                         missing_fields=("fresh_counter_sfp_4h",))
     if ctx.fresh_counter_sfp_4h:
         return _decision("TREND_BREAKOUT", ctx, direction, matched=False)
     whole_body_outside = (candle.open > ctx.zone.high and candle.close > ctx.zone.high) if direction == "LONG" else (candle.open < ctx.zone.low and candle.close < ctx.zone.low)
     if not whole_body_outside:
         return _decision("TREND_BREAKOUT", ctx, direction, matched=False)
     if ctx.price_up_oi_down is None:
-        return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="DATA_DEGRADED")
+        return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="DATA_DEGRADED",
+                         missing_fields=("price_up_oi_down",))
     if ctx.price_up_oi_down:
         return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="OI_UNWIND_ONLY")
     if ctx.spot_cvd_direction != (1 if direction == "LONG" else -1) or ctx.futures_cvd_direction != (1 if direction == "LONG" else -1):
         return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="NO_SPOT_CONFIRM")
     if ctx.oi_change_pct is None or ctx.rvol is None:
-        return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="DATA_DEGRADED")
+        absent = tuple(name for name, value in (("oi_change_pct", ctx.oi_change_pct),
+                                                 ("rvol", ctx.rvol)) if value is None)
+        return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="DATA_DEGRADED",
+                         missing_fields=absent)
     if ctx.rvol < 1.8 or ctx.oi_change_pct <= 0:
         return _decision("TREND_BREAKOUT", ctx, direction, matched=False)
     if abs(candle.close - (ctx.zone.high if direction == "LONG" else ctx.zone.low)) < 0.15 * atr:
@@ -278,9 +314,10 @@ def evaluate_trend_breakout(ctx: StrategyContext) -> StrategyDecision:
 
 
 def evaluate_absorption_bounce(ctx: StrategyContext) -> StrategyDecision:
-    candle, error = _valid_context(ctx, "15m")
+    candle, error, missing_fields = _valid_context(ctx, "15m")
     if error:
-        return _decision("ABSORPTION_BOUNCE", ctx, None, matched=False, reason=error)
+        return _decision("ABSORPTION_BOUNCE", ctx, None, matched=False, reason=error,
+                         missing_fields=missing_fields)
     assert candle is not None
     atr = ctx.snapshot.atr_15m
     assert atr is not None
@@ -295,7 +332,8 @@ def evaluate_absorption_bounce(ctx: StrategyContext) -> StrategyDecision:
     if direction is None or ctx.zone.score < 4.5 or ctx.zone.touches > 2:
         return _decision("ABSORPTION_BOUNCE", ctx, direction, matched=False)
     if ctx.macro_event_distance_min is None:
-        return _decision("ABSORPTION_BOUNCE", ctx, direction, matched=True, reason="DATA_DEGRADED")
+        return _decision("ABSORPTION_BOUNCE", ctx, direction, matched=True, reason="DATA_DEGRADED",
+                         missing_fields=("macro_event_distance_min",))
     if abs(ctx.macro_event_distance_min) <= 15:
         return _decision("ABSORPTION_BOUNCE", ctx, direction, matched=False)
     signed = 1 if direction == "LONG" else -1
@@ -303,7 +341,11 @@ def evaluate_absorption_bounce(ctx: StrategyContext) -> StrategyDecision:
     point2 = ctx.delta_flip_direction == signed
     point3 = ctx.l2_absorption_ratio is not None and ctx.l2_absorption_ratio >= 1.5
     if ctx.spot_cvd_direction is None:
-        return _decision("ABSORPTION_BOUNCE", ctx, direction, matched=True, reason="DATA_DEGRADED")
+        missing = "spot_market" if ctx.has_spot_market is False else (
+            "spot_market_metadata" if ctx.has_spot_market is None else "spot_cvd_direction"
+        )
+        return _decision("ABSORPTION_BOUNCE", ctx, direction, matched=True, reason="DATA_DEGRADED",
+                         missing_fields=(missing,))
     point4 = ctx.spot_cvd_direction == signed
     if not point1:
         return _decision("ABSORPTION_BOUNCE", ctx, direction, matched=False)
@@ -318,22 +360,31 @@ def evaluate_absorption_bounce(ctx: StrategyContext) -> StrategyDecision:
 
 
 def evaluate_pattern_expansion(ctx: StrategyContext) -> StrategyDecision:
-    candle, error = _valid_context(ctx, ctx.timeframe)
+    candle, error, missing_fields = _valid_context(ctx, ctx.timeframe)
     if error:
-        return _decision("PATTERN_EXPANSION", ctx, None, matched=False, reason=error)
+        return _decision("PATTERN_EXPANSION", ctx, None, matched=False, reason=error,
+                         missing_fields=missing_fields)
     assert candle is not None
     if ctx.zone.score < 4.0:
         return _decision("PATTERN_EXPANSION", ctx, None, matched=False)
-    if (
-        ctx.pattern_type not in {"flag", "wedge", "triangle", "123"}
-        or ctx.pattern_confirmed_at is None
-        or ctx.pattern_confirmed_at > ctx.snapshot.as_of_ms
-        or ctx.pattern_compression is None
-        or ctx.pattern_boundary is None
-        or ctx.rvol is None
-        or ctx.futures_cvd_direction is None
-    ):
-        return _decision("PATTERN_EXPANSION", ctx, None, matched=False, reason="DATA_DEGRADED")
+    if ctx.pattern_detection_complete is False:
+        return _decision("PATTERN_EXPANSION", ctx, None, matched=False, reason="DATA_DEGRADED",
+                         missing_fields=("pattern_detector_inputs",))
+    if ctx.pattern_detection_complete is True and ctx.pattern_type is None:
+        return _decision("PATTERN_EXPANSION", ctx, None, matched=False)
+    absent = tuple(name for name, value in (
+        ("pattern_type", ctx.pattern_type if ctx.pattern_type in {"flag", "wedge", "triangle", "123"} else None),
+        ("pattern_confirmed_at", ctx.pattern_confirmed_at),
+        ("pattern_compression", ctx.pattern_compression),
+        ("pattern_boundary", ctx.pattern_boundary),
+        ("rvol", ctx.rvol),
+        ("futures_cvd_direction", ctx.futures_cvd_direction),
+    ) if value is None)
+    if ctx.pattern_confirmed_at is not None and ctx.pattern_confirmed_at > ctx.snapshot.as_of_ms:
+        absent += ("pattern_confirmed_at",)
+    if absent:
+        return _decision("PATTERN_EXPANSION", ctx, None, matched=False, reason="DATA_DEGRADED",
+                         missing_fields=absent)
     if ctx.pattern_type in {"wedge", "triangle"} and ctx.pattern_compression > 0.75:
         return _decision("PATTERN_EXPANSION", ctx, None, matched=False)
     boundary = ctx.pattern_boundary
@@ -347,7 +398,8 @@ def evaluate_pattern_expansion(ctx: StrategyContext) -> StrategyDecision:
         return _decision("PATTERN_EXPANSION", ctx, direction, matched=True, reason="NO_SPOT_CONFIRM")
     atr = ctx.snapshot.atr_15m
     if atr is None:
-        return _decision("PATTERN_EXPANSION", ctx, direction, matched=True, reason="DATA_DEGRADED")
+        return _decision("PATTERN_EXPANSION", ctx, direction, matched=True, reason="DATA_DEGRADED",
+                         missing_fields=("atr_15m",))
     stop = ctx.pattern_stop if ctx.pattern_stop is not None else (ctx.zone.low - 0.25 * atr if direction == "LONG" else ctx.zone.high + 0.25 * atr)
     return _build_plan("PATTERN_EXPANSION", ctx, direction, candle, stop)
 

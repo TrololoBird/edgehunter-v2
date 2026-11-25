@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
+import math
 import os
 import time
 from dataclasses import dataclass
+from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
@@ -22,6 +27,30 @@ from v2.engine.liq_map import HyperliquidPosition
 
 HYPERLIQUID_INFO = "https://api.hyperliquid.xyz/info"
 MACRO_KEYS = ("US10Y", "DXY", "USDJPY", "Gold", "Oil", "Nasdaq", "SPY", "VIX", "ETF_flows", "macro_calendar")
+DEFAULT_MACRO_ENDPOINTS = {
+    "US10Y": "https://query1.finance.yahoo.com/v8/finance/chart/%5ETNX?range=5d&interval=1d",
+    "DXY": "https://query1.finance.yahoo.com/v8/finance/chart/DX-Y.NYB?range=5d&interval=1d",
+    "USDJPY": "https://query1.finance.yahoo.com/v8/finance/chart/JPY=X?range=5d&interval=1d",
+    "Gold": "https://query1.finance.yahoo.com/v8/finance/chart/GC=F?range=5d&interval=1d",
+    "Oil": "https://query1.finance.yahoo.com/v8/finance/chart/CL=F?range=5d&interval=1d",
+    "Nasdaq": "https://query1.finance.yahoo.com/v8/finance/chart/%5EIXIC?range=5d&interval=1d",
+    "SPY": "https://query1.finance.yahoo.com/v8/finance/chart/SPY?range=5d&interval=1d",
+    "VIX": "https://query1.finance.yahoo.com/v8/finance/chart/%5EVIX?range=5d&interval=1d",
+    "ETF_flows": "https://farside.co.uk/bitcoin-etf-flow-all-data/",
+    "macro_calendar": "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+}
+MACRO_SOURCES = {
+    "US10Y": "Yahoo Finance chart ^TNX (yield scaled from index points)",
+    "DXY": "Yahoo Finance chart DX-Y.NYB",
+    "USDJPY": "Yahoo Finance chart JPY=X",
+    "Gold": "Yahoo Finance chart GC=F",
+    "Oil": "Yahoo Finance chart CL=F",
+    "Nasdaq": "Yahoo Finance chart ^IXIC",
+    "SPY": "Yahoo Finance chart SPY",
+    "VIX": "Yahoo Finance chart ^VIX",
+    "ETF_flows": "Farside Investors Bitcoin ETF daily net flows",
+    "macro_calendar": "Forex Factory weekly calendar JSON",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,10 +176,15 @@ class HyperliquidFeed:
 
 
 class MacroFeed:
-    """Fetch configured JSON providers; unconfigured series are explicitly None."""
+    """Fetch public market/calendar series; failed providers remain None."""
 
     def __init__(self, endpoints: Optional[Mapping[str, str]] = None, *, timeout_s: float = 8.0) -> None:
-        self.endpoints = dict(endpoints or _macro_endpoints_from_env())
+        if endpoints is None:
+            self.endpoints = {**DEFAULT_MACRO_ENDPOINTS, **_macro_endpoints_from_env()}
+        elif endpoints:
+            self.endpoints = {**DEFAULT_MACRO_ENDPOINTS, **endpoints}
+        else:
+            self.endpoints = dict(endpoints)
         self.timeout_s = timeout_s
         self.error_count = 0
 
@@ -159,16 +193,21 @@ class MacroFeed:
         if not self.endpoints:
             return result
         timeout = aiohttp.ClientTimeout(total=self.timeout_s)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "Mozilla/5.0 EdgeHunterV2/2.0"}) as session:
             async def request(key: str, url: str) -> tuple[str, Optional[Any]]:
                 try:
                     async with session.get(url) as response:
                         response.raise_for_status()
-                        return key, await response.json()
-                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                        body = await response.read()
+                    value = _parse_macro_payload(key, url, body)
+                    if value is None:
+                        self.error_count += 1
+                    return key, value
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError, csv.Error):
                     self.error_count += 1
                     return key, None
-            rows = await asyncio.gather(*(request(key, url) for key, url in self.endpoints.items() if key in result))
+            rows = await asyncio.gather(*(request(key, url) for key, url in self.endpoints.items()
+                                          if key in result))
         result.update(rows)
         return result
 
@@ -196,7 +235,8 @@ def _valid_address(value: str) -> bool:
 
 def _optional_float(value: Any) -> Optional[float]:
     try:
-        return float(value) if value is not None else None
+        result = float(value) if value is not None else None
+        return result if result is not None and math.isfinite(result) else None
     except (TypeError, ValueError):
         return None
 
@@ -209,6 +249,131 @@ def _macro_endpoints_from_env() -> dict[str, str]:
     result.update({key: value for key in MACRO_KEYS
                    if (value := os.getenv(f"EDGEHUNTER_MACRO_{key.upper()}_URL"))})
     return result
+
+
+def _parse_macro_payload(key: str, url: str, body: bytes) -> Optional[Any]:
+    if key == "ETF_flows":
+        return _parse_farside_flows(body.decode("utf-8", errors="replace"))
+    if key == "macro_calendar":
+        return _parse_calendar(json.loads(body))
+    if "query1.finance.yahoo.com/v8/finance/chart/" in url:
+        return _parse_yahoo_price(key, json.loads(body))
+    if "fred.stlouisfed.org/graph/fredgraph.csv" in url or url.lower().endswith(".csv"):
+        return _parse_last_csv_value(body.decode("utf-8-sig", errors="replace"))
+    try:
+        return json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
+def _parse_yahoo_price(key: str, payload: Any) -> Optional[float]:
+    try:
+        result = payload["chart"]["result"][0]
+        meta = result["meta"]
+        value = meta.get("regularMarketPrice")
+        if value is None:
+            closes = result.get("indicators", {}).get("quote", [{}])[0].get("close", [])
+            value = next((item for item in reversed(closes) if item is not None), None)
+        parsed = _optional_float(value)
+        if parsed is not None and key == "US10Y":
+            parsed /= 10.0
+        return parsed
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def _parse_last_csv_value(text: str) -> Optional[float]:
+    rows = list(csv.reader(io.StringIO(text)))
+    for row in reversed(rows[1:]):
+        if len(row) >= 2:
+            value = row[1].strip()
+            if value and value != ".":
+                return _optional_float(value)
+    return None
+
+
+def _parse_calendar(payload: Any) -> Optional[list[dict[str, Any]]]:
+    if not isinstance(payload, list):
+        return None
+    events: list[dict[str, Any]] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        raw_date = item.get("date")
+        if not isinstance(raw_date, str):
+            continue
+        try:
+            stamp = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if stamp.tzinfo is None:
+            continue
+        events.append({
+            "ts_ms": int(stamp.timestamp() * 1000),
+            "currency": item.get("country") or item.get("currency"),
+            "event_name": item.get("title") or item.get("event"),
+            "impact": item.get("impact"),
+            "forecast": item.get("forecast"),
+            "previous": item.get("previous"),
+            "actual": item.get("actual"),
+        })
+    return events
+
+
+class _TableRows(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.rows: list[list[str]] = []
+        self._row: Optional[list[str]] = None
+        self._cell: Optional[list[str]] = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        if tag == "tr":
+            self._row = []
+        elif tag in {"td", "th"} and self._row is not None:
+            self._cell = []
+
+    def handle_data(self, data: str) -> None:
+        if self._cell is not None:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"td", "th"} and self._row is not None and self._cell is not None:
+            self._row.append(" ".join("".join(self._cell).split()))
+            self._cell = None
+        elif tag == "tr" and self._row is not None:
+            if self._row:
+                self.rows.append(self._row)
+            self._row = None
+
+
+def _flow_number(value: str) -> Optional[float]:
+    text = value.strip().replace(",", "").replace("$", "").replace("£", "")
+    if not text or text in {"-", "–", "—", "N/A"}:
+        return None
+    negative = text.startswith("(") and text.endswith(")")
+    if negative:
+        text = text[1:-1]
+    number = _optional_float(text)
+    return -number if negative and number is not None else number
+
+
+def _parse_farside_flows(html: str) -> Optional[dict[str, Any]]:
+    parser = _TableRows()
+    parser.feed(html)
+    for index, header in enumerate(parser.rows):
+        normalized = [cell.casefold() for cell in header]
+        date_index = next((i for i, cell in enumerate(normalized) if "date" in cell), None)
+        total_index = next((i for i, cell in enumerate(normalized) if "total" in cell), None)
+        if date_index is None or total_index is None:
+            continue
+        for row in reversed(parser.rows[index + 1:]):
+            if len(row) <= max(date_index, total_index):
+                continue
+            value = _flow_number(row[total_index])
+            if value is not None:
+                return {"date": row[date_index], "net_flow_usd_m": value}
+    return None
 
 
 def _config_external_feeds() -> dict[str, Any]:

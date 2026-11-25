@@ -108,6 +108,13 @@ class BingXVSTDemoExecutor:
             amount = str(int(20_000 - balance + 0.999999))
             await self._request("POST", "/openApi/swap/v2/trade/getVst", {"amount": amount, "adjustType": 0})
 
+    async def verify_account(self) -> bool:
+        """Perform a signed read-only VST balance check; never places or funds an order."""
+        if self.dry_run:
+            return False
+        payload = await self._request("GET", "/openApi/swap/v3/user/balance")
+        return _balance(payload) is not None
+
     async def execute(self, plan: SignalPlan) -> DemoReceipt:
         if plan.state != "PENDING" or plan.entry is None:
             raise ValueError("VST executor принимает только PENDING с entry")

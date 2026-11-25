@@ -10,7 +10,7 @@ import time
 from collections import Counter
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from v2.core.friction import estimate_friction
 from v2.core.types import AnomalyEvent
@@ -22,6 +22,7 @@ from v2.engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
 from v2.execution.signal_book import DryRunDemoExecutor, SignalBook
 from v2.storage.sqlite_repo import SQLiteRepo
 from v2.strategies.rules import StrategyContext, evaluate_strategy
+from v2.strategies.patterns import detect_pattern_expansion
 
 
 async def _run(duration_s: float, db_path: Path, report_path: Optional[Path]) -> dict[str, Any]:
@@ -48,7 +49,7 @@ async def _run(duration_s: float, db_path: Path, report_path: Optional[Path]) ->
         for symbol in feed.symbols:
             snap = feed.store.build_snapshot(symbol, as_of_ms=_now_ms())
             detail = symbol in {"BTCUSDT", "ELSAUSDT"}
-            result = await _analyze(snap, feed, external.hyperliquid_positions, signal_book,
+            result = await _analyze(snap, feed, external, signal_book,
                                     executor, repo, summary_only=not detail)
             zone_count += result["zone_count"]
             anomaly_count += result["anomaly_count"]
@@ -59,7 +60,7 @@ async def _run(duration_s: float, db_path: Path, report_path: Optional[Path]) ->
             try:
                 snap = await feed.on_demand_rest("ELSAUSDT")
                 output["analytics"]["ELSAUSDT"] = await _analyze(
-                    snap, feed, external.hyperliquid_positions, signal_book, executor, repo
+                    snap, feed, external, signal_book, executor, repo
                 )
             except Exception as exc:
                 output["analytics"]["ELSAUSDT"] = {"unavailable": f"{type(exc).__name__}: {exc}"}
@@ -85,9 +86,10 @@ async def _run(duration_s: float, db_path: Path, report_path: Optional[Path]) ->
     return output
 
 
-async def _analyze(snapshot: Any, feed: BinanceFeed, positions: Any,
+async def _analyze(snapshot: Any, feed: BinanceFeed, external: Any,
                    signal_book: SignalBook, executor: DryRunDemoExecutor, repo: SQLiteRepo,
                    *, summary_only: bool = False) -> dict[str, Any]:
+    positions = getattr(external, "hyperliquid_positions", external)
     selection = LevelEngine().build(snapshot)
     snapshot = replace(snapshot, zones=selection.zones)
     candles = snapshot.candles_1m or ()
@@ -131,6 +133,7 @@ async def _analyze(snapshot: Any, feed: BinanceFeed, positions: Any,
     decisions = []
     strategy_results: Counter[str] = Counter()
     strategy_results_by_strategy: dict[str, Counter[str]] = {}
+    degraded_fields_by_strategy: dict[str, Counter[str]] = {}
     spot_rows = [point.spot_cvd for point in flows if point.spot_cvd is not None]
     futures_rows = [point.futures_cvd for point in flows if point.futures_cvd is not None]
     oi_rows = [point.oi_usd for point in flows if point.oi_usd is not None]
@@ -145,6 +148,19 @@ async def _analyze(snapshot: Any, feed: BinanceFeed, positions: Any,
     price_up_oi_down = None
     if oi_change_pct is not None and len(bars_15m) >= 2:
         price_up_oi_down = bars_15m[-1].close > bars_15m[-2].close and oi_change_pct < 0
+    bars_4h = tuple(bar for bar in (snapshot.candles_4h or ())
+                    if bar.ts_ms + 14_400_000 <= snapshot.as_of_ms)
+    fresh_counter_sfp_4h = None
+    if bars_4h:
+        fresh_counter_sfp_4h = any(
+            (bar.low < zone.low and bar.close > zone.low)
+            or (bar.high > zone.high and bar.close < zone.high)
+            for bar in bars_4h[-3:] for zone in selection.zones if zone.score >= 5
+        )
+    pattern = detect_pattern_expansion(snapshot)
+    macro = getattr(external, "macro", {}) or {}
+    macro_as_of_ms = getattr(external, "as_of_ms", None)
+    macro_distance = _next_macro_event_distance_min(macro, macro_as_of_ms, snapshot.as_of_ms)
     dryrun_count = 0
     for zone in selection.zones:
         context = StrategyContext(snapshot, zone, {
@@ -152,14 +168,27 @@ async def _analyze(snapshot: Any, feed: BinanceFeed, positions: Any,
             "1h": snapshot.candles_1h or (), "4h": snapshot.candles_4h or (),
         }, selection.zones, friction, rvol=rvol, oi_change_pct=oi_change_pct,
             price_up_oi_down=price_up_oi_down, spot_cvd_direction=spot_direction,
-            futures_cvd_direction=futures_direction)
+            futures_cvd_direction=futures_direction,
+            fresh_counter_sfp_4h=fresh_counter_sfp_4h,
+            macro_event_distance_min=macro_distance,
+            pattern_type=pattern.pattern_type,
+            pattern_confirmed_at=pattern.confirmed_at_ms,
+            pattern_compression=pattern.compression,
+            pattern_boundary=pattern.boundary,
+            pattern_stop=pattern.stop,
+            pattern_detection_complete=pattern.complete,
+            has_spot_market=snapshot.has_spot_market)
         for strategy in ("SFP_REVERSAL", "TREND_BREAKOUT", "ABSORPTION_BOUNCE", "PATTERN_EXPANSION"):
             decision = evaluate_strategy(strategy, context)
             result_code = decision.reject_reason or ("MATCHED" if decision.matched else "NO_MATCH")
             strategy_results[result_code] += 1
             strategy_results_by_strategy.setdefault(strategy, Counter())[result_code] += 1
+            if decision.reject_reason == "DATA_DEGRADED":
+                fields = decision.missing_fields or ("unspecified",)
+                degraded_fields_by_strategy.setdefault(strategy, Counter()).update(fields)
             decisions.append({"strategy": strategy, "zone_id": zone.zone_id,
-                              "matched": decision.matched, "reason": decision.reject_reason_ru or decision.reject_reason})
+                              "matched": decision.matched, "reason": decision.reject_reason_ru or decision.reject_reason,
+                              "missing_fields": list(decision.missing_fields)})
             if decision.plan is not None:
                 existing = await repo.get_signal(decision.plan.signal_id)
                 if existing is None:
@@ -173,6 +202,9 @@ async def _analyze(snapshot: Any, feed: BinanceFeed, positions: Any,
         "strategy_results": dict(strategy_results),
         "strategy_results_by_strategy": {
             strategy: dict(counts) for strategy, counts in strategy_results_by_strategy.items()
+        },
+        "degraded_fields_by_strategy": {
+            strategy: dict(counts) for strategy, counts in degraded_fields_by_strategy.items()
         },
     }
     if summary_only:
@@ -201,6 +233,20 @@ async def _analyze(snapshot: Any, feed: BinanceFeed, positions: Any,
         "dryrun_receipts": dryrun_count,
     })
     return result
+
+
+def _next_macro_event_distance_min(
+    macro: Mapping[str, Any], external_as_of_ms: Optional[int], as_of_ms: int,
+) -> Optional[float]:
+    if external_as_of_ms is None or external_as_of_ms > as_of_ms:
+        return None
+    events = macro.get("macro_calendar")
+    if not isinstance(events, list):
+        return None
+    distances = [abs(int(event["ts_ms"]) - as_of_ms) / 60_000
+                 for event in events if isinstance(event, dict)
+                 and isinstance(event.get("ts_ms"), (int, float)) and event["ts_ms"] > 0]
+    return min(distances) if distances else None
 
 
 def _now_ms() -> int:
