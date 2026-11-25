@@ -14,8 +14,8 @@ from typing import Any, Optional, Sequence
 import aiohttp
 import picows
 
-from v2.core.types import Candle, MarketSnapshot
-from v2.snapshot.store import AssetMetadata, SnapshotStore, TIMEFRAME_MS
+from core.types import Candle, MarketSnapshot
+from snapshot.store import AssetMetadata, SnapshotStore, TIMEFRAME_MS
 
 
 FUTURES_REST = "https://fapi.binance.com"
@@ -233,6 +233,37 @@ class BinanceFeed:
 
         await asyncio.gather(*(self._load_open_interest_history(symbol, semaphore=semaphore)
                                for symbol in self.symbols))
+        seed_as_of = _now_ms()
+        for symbol in self.symbols:
+            self._seed_futures_cvd_from_closed_1m(symbol, as_of_ms=seed_as_of)
+
+    def _seed_futures_cvd_from_closed_1m(self, symbol: str, *, as_of_ms: int) -> int:
+        """Seed causal Futures CVD history from closed REST candles before WS deltas."""
+        bars = self.store.candles(symbol, "1m", as_of_ms=as_of_ms, max_items=500,
+                                  require_taker_buy_quote=True)
+        if not bars:
+            return 0
+        live_delta = self._futures_cvd.get(symbol, 0.0)
+        cumulative = 0.0
+        written = 0
+        for candle in bars:
+            if candle.quote_volume is None or candle.taker_buy_quote is None:
+                continue
+            delta = 2.0 * candle.taker_buy_quote - candle.quote_volume
+            if not math.isfinite(delta):
+                continue
+            cumulative += delta
+            close_ts_ms = candle.ts_ms + TIMEFRAME_MS["1m"]
+            if close_ts_ms <= as_of_ms:
+                self.store.append_flow(symbol, close_ts_ms, spot_cvd=None,
+                                       futures_cvd=cumulative, oi_usd=None)
+                written += 1
+        if written:
+            self._futures_cvd[symbol] = cumulative + live_delta
+            if live_delta != 0.0:
+                self.store.append_flow(symbol, as_of_ms, spot_cvd=None,
+                                       futures_cvd=self._futures_cvd[symbol], oi_usd=None)
+        return written
 
     async def _load_open_interest_history(
         self, symbol: str, *, semaphore: Optional[asyncio.Semaphore] = None, limit: int = 200,
@@ -458,6 +489,7 @@ class BinanceFeed:
                 _float(filters.get("MIN_NOTIONAL", {}).get("notional")), None, _now_ms()))
             await asyncio.gather(*(self._load_one(symbol, tf, limit) for tf in TIMEFRAMES))
             await self._load_open_interest_history(symbol, limit=200)
+            self._seed_futures_cvd_from_closed_1m(symbol, as_of_ms=_now_ms())
         return self.store.build_snapshot(symbol, as_of_ms=_now_ms())
 
     async def _load_one(self, symbol: str, timeframe: str, limit: int) -> None:

@@ -1,15 +1,15 @@
 """Deterministic engine checks using explicit observations and closed candle data."""
 
-from v2.core.types import Candle, MarketSnapshot, Zone
-from v2.engine.anomalies import AnomalyDetector, AnomalyFrame
-from v2.engine.levels import LevelCandidate, LevelEngine, TagObservation
-from v2.engine.liq_map import (
+from core.types import Candle, MarketSnapshot, Zone
+from engine.anomalies import AnomalyDetector, AnomalyFrame
+from engine.levels import LevelCandidate, LevelEngine, TagObservation
+from engine.liq_map import (
     cex_input_from_oi_history,
     CexEstimateInput,
     HyperliquidPosition,
     LiquidationMapEngine,
 )
-from v2.snapshot.store import FlowPoint
+from snapshot.store import FlowPoint
 
 
 def _snapshot(*, price: float = 100.0, as_of_ms: int = 10_000) -> MarketSnapshot:
@@ -102,7 +102,7 @@ def test_liquidation_map_aggregates_facts_and_estimates_and_preserves_none() -> 
     assert result.cex_est is not None and result.cex_est.available
     assert result.top_magnet is not None and result.bottom_magnet is not None
     assert result.bins and result.cascade_threshold is not None
-    from v2.core.math_utils import round_to_tick
+    from core.math_utils import round_to_tick
     for price in (result.top_magnet.price, result.bottom_magnet.price, result.cascade_threshold):
         assert price == round_to_tick(price, 0.25)
     assert all("cex_est" in bin_.layers or "hyperliquid_fact" in bin_.layers for bin_ in result.bins)
@@ -129,6 +129,20 @@ def test_hyperliquid_outlier_outside_price_atr_window_cannot_become_magnet() -> 
     assert result.hyperliquid_fact.excluded_out_of_range == 1
     assert result.top_magnet is None and result.bottom_magnet is None
     assert result.cascade_threshold is None
+
+
+def test_hyperliquid_fact_only_uses_the_requested_coin() -> None:
+    result = LiquidationMapEngine().build(
+        as_of_ms=1_000, reference_price=100.0, atr_1h=10.0, symbol="BTC/USDT:USDT",
+        hyperliquid_positions=(
+            HyperliquidPosition("btc", "long", 95.0, 1_000.0, 900, 950, coin="BTC"),
+            HyperliquidPosition("eth", "short", 105.0, 9_000.0, 900, 950, coin="ETH"),
+        ),
+        cex=None,
+    )
+    assert result.hyperliquid_fact is not None
+    assert len(result.hyperliquid_fact.bins) == 1
+    assert result.hyperliquid_fact.bins[0].price == 95.0
 
 
 def test_missing_atr_does_not_create_unbounded_liquidation_magnets() -> None:

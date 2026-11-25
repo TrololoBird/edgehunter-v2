@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter, deque
 from typing import Mapping
 
-from v2.strategies.fsm import REJECT_REASONS_RU
+from strategies.fsm import REJECT_REASONS_RU
 
 NO_MATCH_RU = "Условия стратегии не сложились"
 MATCHED_RU = "Сценарий прошёл проверки"

@@ -1,1 +1,1 @@
-"""Small dependency-free shared functions used by live and research code."""
+"""Core domain types, calculations, and friction estimates."""

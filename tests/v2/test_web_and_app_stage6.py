@@ -8,13 +8,13 @@ from dataclasses import dataclass
 
 from fastapi.testclient import TestClient
 
-from v2.core.types import AnomalyEvent, Candle, MarketSnapshot, SignalPlan, Zone
-from v2.data.binance_feed import FeedStats
-from v2.data.external_feeds import ExternalSnapshot
-from v2.delivery.web_api import create_app
-from v2.snapshot.store import AssetMetadata, SnapshotStore
-from v2.storage.sqlite_repo import SQLiteRepo
-from v2.strategies.diagnostics import StrategyRejectDiagnostics
+from core.types import AnomalyEvent, Candle, MarketSnapshot, SignalPlan, Zone
+from data.binance_feed import FeedStats
+from data.external_feeds import ExternalSnapshot
+from delivery.web_api import create_app
+from snapshot.store import AssetMetadata, SnapshotStore
+from storage.sqlite_repo import SQLiteRepo
+from strategies.diagnostics import StrategyRejectDiagnostics
 
 
 @dataclass

@@ -7,7 +7,7 @@ import statistics
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
-from v2.core.types import Candle
+from core.types import Candle
 
 
 @dataclass(frozen=True, slots=True)

@@ -5,7 +5,7 @@ import statistics
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from typing import Optional, Sequence
 
-from v2.core.types import Candle
+from core.types import Candle
 
 
 def round_to_tick(price: float, tick_size: float, mode: str = "nearest") -> float:

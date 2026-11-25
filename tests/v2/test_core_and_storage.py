@@ -5,10 +5,10 @@ import sqlite3
 
 import pytest
 
-from v2.core.friction import estimate_friction, is_viable_target
-from v2.core.math_utils import modified_zscore, round_to_tick, volatility_regime, wilder_atr
-from v2.core.types import AnomalyEvent, SignalPlan, Zone
-from v2.storage.sqlite_repo import SQLiteRepo
+from core.friction import estimate_friction, is_viable_target
+from core.math_utils import modified_zscore, round_to_tick, volatility_regime, wilder_atr
+from core.types import AnomalyEvent, SignalPlan, Zone
+from storage.sqlite_repo import SQLiteRepo
 
 
 def test_none_inputs_remain_missing() -> None:
@@ -92,13 +92,19 @@ def test_sqlite_serializes_concurrent_writes(tmp_path) -> None:
         await asyncio.gather(*(
             repo.upsert_asset_meta(
                 f"S{index}", tick_size=None, step_size=None, min_notional=None,
-                adv_24h=float(index), updated_at_ms=index,
+                adv_24h=float(index), updated_at_ms=index, has_spot_market=index % 2 == 0,
             )
             for index in range(32)
         ))
         connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
             assert connection.execute("SELECT COUNT(*) FROM assets_meta").fetchone()[0] == 32
+            assert connection.execute(
+                "SELECT has_spot_market FROM assets_meta WHERE symbol='S0'"
+            ).fetchone()[0] == 1
+            assert connection.execute(
+                "SELECT has_spot_market FROM assets_meta WHERE symbol='S1'"
+            ).fetchone()[0] == 0
         finally:
             connection.close()
 
@@ -129,5 +135,71 @@ def test_sqlite_migrates_legacy_anomalies_without_inventing_zone_state(tmp_path)
             "SELECT event_id,in_zone,zone_distance_atr FROM anomalies")}
         assert rows["legacy"] == (None, None)
         assert rows["new"] == (0, None)
+    finally:
+        connection.close()
+
+
+def test_active_zones_replace_stale_rows_and_preserve_spot_none(tmp_path) -> None:
+    async def scenario() -> None:
+        path = tmp_path / "zone-metadata.db"
+        repo = SQLiteRepo(path)
+        await repo.initialize()
+        first = _zone()
+        second = Zone("z2", first.symbol, 103.0, 104.0, "resistance", 6.0,
+                      ("swing_4h",), (), 0, 150, 250, True)
+        await repo.replace_active_zones(first.symbol, (first, second))
+        await repo.replace_active_zones(first.symbol, (second,))
+        await repo.upsert_asset_meta(
+            "NO-SPOT/USDT:USDT", tick_size=None, step_size=None, min_notional=None,
+            adv_24h=None, updated_at_ms=500, has_spot_market=False,
+        )
+        await repo.upsert_asset_meta(
+            "UNKNOWN/USDT:USDT", tick_size=None, step_size=None, min_notional=None,
+            adv_24h=None, updated_at_ms=500,
+        )
+
+    asyncio.run(scenario())
+    connection = sqlite3.connect(f"file:{tmp_path / 'zone-metadata.db'}?mode=ro", uri=True)
+    try:
+        active = connection.execute(
+            "SELECT zone_id FROM zones WHERE symbol=? AND is_active=1", (_zone().symbol,)
+        ).fetchall()
+        all_zones = connection.execute("SELECT zone_id,is_active FROM zones ORDER BY zone_id").fetchall()
+        metadata = dict(connection.execute(
+            "SELECT symbol,has_spot_market FROM assets_meta"
+        ).fetchall())
+        assert active == [("z2",)]
+        assert all_zones == [("z1", 0), ("z2", 1)]
+        assert metadata["NO-SPOT/USDT:USDT"] == 0
+        assert metadata["UNKNOWN/USDT:USDT"] is None
+    finally:
+        connection.close()
+
+
+def test_assets_meta_migrates_and_persists_spot_listing_state(tmp_path) -> None:
+    path = tmp_path / "legacy_assets.db"
+    connection = sqlite3.connect(path)
+    connection.execute("""CREATE TABLE assets_meta (
+        symbol TEXT PRIMARY KEY,tick_size REAL,step_size REAL,min_notional REAL,
+        adv_24h REAL,updated_at_ms INTEGER NOT NULL)""")
+    connection.commit()
+    connection.close()
+
+    async def scenario() -> None:
+        repo = SQLiteRepo(path)
+        await repo.initialize()
+        await repo.upsert_asset_meta(
+            "NO-SPOTUSDT", tick_size=0.01, step_size=0.1, min_notional=5.0,
+            adv_24h=100.0, updated_at_ms=1_000, has_spot_market=False,
+        )
+
+    asyncio.run(scenario())
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(assets_meta)")}
+        value = connection.execute(
+            "SELECT has_spot_market FROM assets_meta WHERE symbol='NO-SPOTUSDT'"
+        ).fetchone()[0]
+        assert "has_spot_market" in columns and value == 0
     finally:
         connection.close()

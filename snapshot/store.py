@@ -8,8 +8,8 @@ from typing import Optional, Sequence
 
 import numpy as np
 
-from v2.core.math_utils import wilder_atr
-from v2.core.types import Candle, MarketSnapshot
+from core.math_utils import wilder_atr
+from core.types import Candle, MarketSnapshot
 
 
 TIMEFRAME_MS = {
@@ -183,15 +183,37 @@ class _FlowRing:
         self, ts_ms: int, spot_cvd: Optional[float], futures_cvd: Optional[float],
         oi_usd: Optional[float],
     ) -> None:
-        vals = (spot_cvd, futures_cvd, oi_usd)
-        valid = tuple(value is not None and math.isfinite(value) for value in vals)
+        vals = [spot_cvd, futures_cvd, oi_usd]
+        valid = [value is not None and math.isfinite(value) for value in vals]
+        fields = (("spot_cvd", "spot_valid"), ("futures_cvd", "futures_valid"),
+                  ("oi_usd", "oi_valid"))
         if self.count:
-            last = (self.head - 1) % self.capacity
-            if ts_ms <= int(self.rows[last]["ts_ms"]):
-                if ts_ms == int(self.rows[last]["ts_ms"]):
-                    index = last
-                else:
-                    return
+            start = (self.head - self.count) % self.capacity
+            ordered = self.rows[(start + np.arange(self.count)) % self.capacity]
+            timestamps = ordered["ts_ms"]
+            position = int(np.searchsorted(timestamps, ts_ms))
+            if position < self.count and int(timestamps[position]) == ts_ms:
+                index = (start + position) % self.capacity
+                previous = self.rows[index]
+                for offset, (value_field, valid_field) in enumerate(fields):
+                    if not valid[offset] and previous[valid_field]:
+                        vals[offset] = float(previous[value_field])
+                        valid[offset] = True
+            elif ts_ms < int(timestamps[-1]):
+                row = np.array([(
+                    ts_ms,
+                    float(vals[0]) if valid[0] else np.nan,
+                    float(vals[1]) if valid[1] else np.nan,
+                    float(vals[2]) if valid[2] else np.nan,
+                    *valid,
+                )], dtype=self.rows.dtype)
+                merged = np.concatenate((ordered[:position], row, ordered[position:]))
+                if len(merged) > self.capacity:
+                    merged = merged[-self.capacity:]
+                self.rows[:len(merged)] = merged
+                self.count = len(merged)
+                self.head = self.count % self.capacity
+                return
             else:
                 index = self.head
                 self.head = (self.head + 1) % self.capacity
@@ -202,9 +224,9 @@ class _FlowRing:
             self.count = 1
         self.rows[index] = (
             ts_ms,
-            float(spot_cvd) if valid[0] else np.nan,
-            float(futures_cvd) if valid[1] else np.nan,
-            float(oi_usd) if valid[2] else np.nan,
+            float(vals[0]) if valid[0] else np.nan,
+            float(vals[1]) if valid[1] else np.nan,
+            float(vals[2]) if valid[2] else np.nan,
             *valid,
         )
 
@@ -292,6 +314,9 @@ class SnapshotStore:
     def set_metadata(self, metadata: AssetMetadata) -> None:
         self.ensure_symbol(metadata.symbol)
         self._metadata[metadata.symbol] = metadata
+
+    def asset_metadata(self, symbol: str) -> Optional[AssetMetadata]:
+        return self._metadata.get(symbol)
 
     def append_candle(self, symbol: str, timeframe: str, candle: Candle) -> bool:
         if timeframe not in TIMEFRAME_MS:

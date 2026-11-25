@@ -12,8 +12,8 @@ from urllib.parse import urlencode, urlparse
 
 import aiohttp
 
-from v2.core.types import SignalPlan
-from v2.execution.signal_book import DemoReceipt
+from core.types import SignalPlan
+from execution.signal_book import DemoReceipt
 
 VST_BASE_URL = "https://open-api-vst.bingx.com"
 

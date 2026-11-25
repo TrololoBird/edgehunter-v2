@@ -9,6 +9,7 @@ import json
 import math
 import os
 import time
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from html.parser import HTMLParser
@@ -22,7 +23,7 @@ except ImportError:  # Python < 3.11
 
 import aiohttp
 
-from v2.engine.liq_map import HyperliquidPosition
+from engine.liq_map import HyperliquidPosition
 
 
 HYPERLIQUID_INFO = "https://api.hyperliquid.xyz/info"
@@ -89,6 +90,14 @@ class HyperliquidFeed:
         self._last_poll: dict[str, float] = {}
         self._position_cache: dict[str, tuple[float, tuple[HyperliquidPosition, ...]]] = {}
         self.error_count = 0
+        self.errors_by_reason: Counter[str] = Counter()
+        self.last_batch_successful_wallets = 0
+        self.last_batch_failed_wallets = 0
+        self.last_batch_positions = 0
+
+    def _record_error(self, reason: str) -> None:
+        self.error_count += 1
+        self.errors_by_reason[reason] += 1
 
     def _next_wallet_batch(self) -> tuple[str, ...]:
         count = min(len(self.wallets), self.wallet_batch_size)
@@ -105,7 +114,9 @@ class HyperliquidFeed:
             return None
         timeout = aiohttp.ClientTimeout(total=self.timeout_s)
         now_ms = time.time_ns() // 1_000_000
-        semaphore = asyncio.Semaphore(2)
+        # Ten concurrent requests keep a 100-wallet rotation bounded while
+        # remaining well below Hyperliquid's per-IP weight budget.
+        semaphore = asyncio.Semaphore(10)
 
         async def get(wallet: str, session: aiohttp.ClientSession) -> Optional[dict[str, Any]]:
             remaining = self.min_poll_interval_s - (time.monotonic() - self._last_poll.get(wallet, 0.0))
@@ -114,25 +125,38 @@ class HyperliquidFeed:
             async with semaphore:
                 try:
                     async with session.post(self.endpoint, json={"type": "clearinghouseState", "user": wallet}) as response:
-                        response.raise_for_status()
+                        if response.status != 200:
+                            self._record_error(f"http_{response.status}")
+                            await response.read()
+                            return None
                         payload = await response.json()
                         if not isinstance(payload, dict) or not isinstance(payload.get("assetPositions"), list):
-                            self.error_count += 1
+                            self._record_error("invalid_payload")
                             return None
                         self._last_poll[wallet] = time.monotonic()
                         return payload
-                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-                    self.error_count += 1
+                except asyncio.TimeoutError:
+                    self._record_error("timeout")
+                    return None
+                except aiohttp.ClientResponseError as exc:
+                    self._record_error(f"http_{exc.status}")
+                    return None
+                except aiohttp.ClientError:
+                    self._record_error("client_error")
+                    return None
+                except (ValueError, TypeError):
+                    self._record_error("invalid_payload")
                     return None
 
         async with aiohttp.ClientSession(timeout=timeout) as session:
             payloads = await asyncio.gather(*(get(wallet, session) for wallet in batch))
-        if any(payload is None for payload in payloads):
-            # A partial wallet sample is not mislabeled as a complete fact layer.
-            return None
+        successful = [(wallet, payload) for wallet, payload in zip(batch, payloads, strict=True)
+                      if payload is not None]
+        self.last_batch_successful_wallets = len(successful)
+        self.last_batch_failed_wallets = len(batch) - len(successful)
         positions: list[HyperliquidPosition] = []
         fetched_at = time.monotonic()
-        for wallet, payload in zip(batch, payloads, strict=True):
+        for wallet, payload in successful:
             wallet_positions = []
             for row in payload.get("assetPositions", []):
                 position = row.get("position", {})
@@ -149,6 +173,7 @@ class HyperliquidFeed:
                     position_id=f"{wallet}:{position.get('coin', '')}", side=side,
                     liquidation_price=liq, notional_usd=notional,
                     source_as_of_ms=now_ms, confirmed_at=now_ms,
+                    coin=str(position.get("coin", "")).upper() or None,
                 ))
             self._position_cache[wallet] = (fetched_at, tuple(wallet_positions))
         cache_ttl = 20 * 60
@@ -156,6 +181,9 @@ class HyperliquidFeed:
                                 if fetched_at - row[0] <= cache_ttl}
         for _, wallet_positions in self._position_cache.values():
             positions.extend(wallet_positions)
+        self.last_batch_positions = len(positions)
+        if not successful and not self._position_cache:
+            return None
         return tuple(positions)
 
     async def probe_public_info(self) -> Optional[bool]:
@@ -168,10 +196,19 @@ class HyperliquidFeed:
                     payload = await response.json()
                     available = isinstance(payload, dict) and payload.get("universe") is not None
                     if not available:
-                        self.error_count += 1
+                        self._record_error("public_info_invalid_payload")
                     return bool(available)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-            self.error_count += 1
+        except asyncio.TimeoutError:
+            self._record_error("public_info_timeout")
+            return None
+        except aiohttp.ClientResponseError as exc:
+            self._record_error(f"public_info_http_{exc.status}")
+            return None
+        except aiohttp.ClientError:
+            self._record_error("public_info_client_error")
+            return None
+        except (ValueError, TypeError):
+            self._record_error("public_info_invalid_payload")
             return None
 
 
@@ -187,6 +224,13 @@ class MacroFeed:
             self.endpoints = dict(endpoints)
         self.timeout_s = timeout_s
         self.error_count = 0
+        self.errors_by_source: Counter[str] = Counter()
+        self.last_error_by_source: dict[str, str] = {}
+
+    def _record_error(self, key: str, reason: str) -> None:
+        self.error_count += 1
+        self.errors_by_source[key] += 1
+        self.last_error_by_source[key] = reason
 
     async def fetch(self) -> dict[str, Optional[Any]]:
         result: dict[str, Optional[Any]] = {key: None for key in MACRO_KEYS}
@@ -197,14 +241,26 @@ class MacroFeed:
             async def request(key: str, url: str) -> tuple[str, Optional[Any]]:
                 try:
                     async with session.get(url) as response:
-                        response.raise_for_status()
+                        if response.status != 200:
+                            self._record_error(key, f"http_{response.status}")
+                            await response.read()
+                            return key, None
                         body = await response.read()
                     value = _parse_macro_payload(key, url, body)
                     if value is None:
-                        self.error_count += 1
+                        self._record_error(key, "unrecognized_or_empty_payload")
                     return key, value
-                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError, csv.Error):
-                    self.error_count += 1
+                except asyncio.TimeoutError:
+                    self._record_error(key, "timeout")
+                    return key, None
+                except aiohttp.ClientResponseError as exc:
+                    self._record_error(key, f"http_{exc.status}")
+                    return key, None
+                except aiohttp.ClientError:
+                    self._record_error(key, "client_error")
+                    return key, None
+                except (ValueError, TypeError, csv.Error, UnicodeError):
+                    self._record_error(key, "parse_error")
                     return key, None
             rows = await asyncio.gather(*(request(key, url) for key, url in self.endpoints.items()
                                           if key in result))
@@ -410,7 +466,7 @@ def _configured_hl_wallets() -> tuple[str, ...]:
     if isinstance(config, list) and config:
         return tuple(str(item) for item in config)
     file_name = os.getenv("EDGEHUNTER_HL_WALLETS_FILE")
-    candidate = Path(file_name) if file_name else Path(__file__).resolve().parents[2] / "hl_accounts.json"
+    candidate = Path(file_name) if file_name else Path(__file__).resolve().parents[1] / "hl_accounts.json"
     try:
         payload = json.loads(candidate.read_text(encoding="utf-8"))
         wallets = payload.get("accounts", ()) if isinstance(payload, dict) else ()

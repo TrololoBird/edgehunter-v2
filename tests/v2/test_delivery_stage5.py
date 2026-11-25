@@ -6,10 +6,10 @@ import os
 
 import pytest
 
-from v2.core.types import SignalPlan
-from v2.delivery.card_renderer import CardRenderer, TEMPLATES
-from v2.delivery.tg_bot import TOPICS, TelegramBot
-from v2.execution.bingx_vst import BingXVSTDemoExecutor
+from core.types import SignalPlan
+from delivery.card_renderer import CardRenderer, TEMPLATES
+from delivery.tg_bot import TOPICS, TelegramBot
+from execution.bingx_vst import BingXVSTDemoExecutor
 
 
 def plan() -> SignalPlan:
@@ -31,30 +31,62 @@ def test_vst_is_host_pinned_maps_symbols_and_dry_run_is_network_free() -> None:
     asyncio.run(check())
 
 
-def test_six_png_templates_and_100_render_rss_stress() -> None:
+def _render_inputs() -> dict[str, object]:
+    return {"symbol": "BTCUSDT", "price": [99.0, 100.0, 101.0], "oi": [4.0, 5.0],
+            "cvd": [1.0, 3.0], "zones": [{"low": 99.5, "high": 100.5, "score": 8.2,
+                                             "tags": ["VWAP"]}],
+            "levels": {"entry": 100, "sl": 98, "tp1": 103, "tp2": 106},
+            "metrics": {"US10Y": None, "DXY": 104.0}}
+
+
+def test_six_png_templates_and_10_render_rss_smoke() -> None:
     async def check() -> None:
         renderer = CardRenderer()
-        inputs = {"symbol": "BTCUSDT", "price": [99.0, 100.0, 101.0], "oi": [4.0, 5.0],
-                  "cvd": [1.0, 3.0], "zones": [{"low": 99.5, "high": 100.5, "score": 8.2,
-                                                   "tags": ["VWAP"]}],
-                  "levels": {"entry": 100, "sl": 98, "tp1": 103, "tp2": 106},
-                  "metrics": {"US10Y": None, "DXY": 104.0}}
-        # Let Matplotlib initialize its font/render caches before measuring steady-state growth.
-        await renderer.render(TEMPLATES[0], inputs)
-        gc.collect()
-        baseline = _rss_bytes()
-        sizes = []
-        for index in range(100):
-            card = await renderer.render(TEMPLATES[index % len(TEMPLATES)], inputs)
-            assert card.png.startswith(b"\x89PNG\r\n\x1a\n")
-            assert (card.width, card.height) in {(1200, 675), (1200, 900)}
-            if index < len(TEMPLATES):
-                sizes.append(len(card.png))
-        gc.collect()
-        delta = max(0, _rss_bytes() - baseline)
-        assert max(sizes) < 180_000, f"Максимальный PNG: {max(sizes)} bytes"
-        assert delta < 15 * 1024 * 1024, f"RSS вырос на {delta} bytes за 100 карточек"
-        await renderer.close()
+        inputs = _render_inputs()
+        try:
+            # Warm up Matplotlib, then check all six templates and 10 steady-state renders.
+            await renderer.render(TEMPLATES[0], inputs)
+            gc.collect()
+            baseline = _rss_bytes()
+            sizes = []
+            for index in range(10):
+                card = await renderer.render(TEMPLATES[index % len(TEMPLATES)], inputs)
+                assert card.png.startswith(b"\x89PNG\r\n\x1a\n")
+                assert (card.width, card.height) in {(1200, 675), (1200, 900)}
+                if index < len(TEMPLATES):
+                    sizes.append(len(card.png))
+            gc.collect()
+            delta = max(0, _rss_bytes() - baseline)
+            assert max(sizes) < 180_000, f"Максимальный PNG: {max(sizes)} bytes"
+            # Matplotlib/font caches add a bounded one-time footprint across templates.
+            assert delta < 16 * 1024 * 1024, f"RSS вырос на {delta} bytes за 10 карточек"
+        finally:
+            await renderer.close()
+    asyncio.run(check())
+
+
+@pytest.mark.slow
+def test_100_render_rss_stress() -> None:
+    async def check() -> None:
+        renderer = CardRenderer()
+        try:
+            inputs = _render_inputs()
+            await renderer.render(TEMPLATES[0], inputs)
+            gc.collect()
+            baseline = _rss_bytes()
+            sizes = []
+            for index in range(100):
+                card = await renderer.render(TEMPLATES[index % len(TEMPLATES)], inputs)
+                assert card.png.startswith(b"\x89PNG\r\n\x1a\n")
+                assert (card.width, card.height) in {(1200, 675), (1200, 900)}
+                if index < len(TEMPLATES):
+                    sizes.append(len(card.png))
+            gc.collect()
+            delta = max(0, _rss_bytes() - baseline)
+            assert max(sizes) < 180_000, f"Максимальный PNG: {max(sizes)} bytes"
+            assert delta < 15 * 1024 * 1024, f"RSS вырос на {delta} bytes за 100 карточек"
+        finally:
+            await renderer.close()
     asyncio.run(check())
 
 
@@ -76,6 +108,13 @@ def test_telegram_topics_escape_reply_caption_and_request_commands() -> None:
         assert await bot.handle_command("/liq BTCUSDT") == "liq:BTCUSDT"
         await bot.close()
     asyncio.run(check())
+
+
+def test_missing_telegram_topic_falls_back_to_main_chat() -> None:
+    configured = {TOPICS[0]: 100, TOPICS[1]: 101}
+    bot = TelegramBot(topic_ids=configured, token="test-token", chat_id="test-chat")
+    assert bot.topic_id(TOPICS[0]) == 100
+    assert bot.topic_id("Паттерны") is None
 
 
 def _rss_bytes() -> int:

@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from v2.core.types import AnomalyEvent, SignalPlan, Zone
+from core.types import AnomalyEvent, SignalPlan, Zone
 
 
 DEFAULT_DB_PATH = Path("data/edgehunter_v2_clean.db")
@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS assets_meta (
     step_size REAL,
     min_notional REAL,
     adv_24h REAL,
-    updated_at_ms INTEGER NOT NULL
+    updated_at_ms INTEGER NOT NULL,
+    has_spot_market INTEGER CHECK (has_spot_market IS NULL OR has_spot_market IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS zones (
     zone_id TEXT PRIMARY KEY,
@@ -190,6 +191,12 @@ class SQLiteRepo:
         with self._connection() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript(_SCHEMA)
+            asset_columns = {row["name"] for row in connection.execute("PRAGMA table_info(assets_meta)")}
+            if "has_spot_market" not in asset_columns:
+                connection.execute(
+                    "ALTER TABLE assets_meta ADD COLUMN has_spot_market "
+                    "INTEGER CHECK (has_spot_market IS NULL OR has_spot_market IN (0, 1))"
+                )
             anomaly_columns = {row["name"] for row in connection.execute("PRAGMA table_info(anomalies)")}
             if "in_zone" not in anomaly_columns:
                 connection.execute(
@@ -214,6 +221,7 @@ class SQLiteRepo:
         min_notional: Optional[float],
         adv_24h: Optional[float],
         updated_at_ms: int,
+        has_spot_market: Optional[bool] = None,
     ) -> None:
         await self._run_write(
             self._upsert_asset_meta_sync,
@@ -223,16 +231,24 @@ class SQLiteRepo:
             min_notional,
             adv_24h,
             updated_at_ms,
+            has_spot_market,
         )
 
-    def _upsert_asset_meta_sync(self, symbol: str, tick: Optional[float], step: Optional[float], minimum: Optional[float], adv: Optional[float], updated: int) -> None:
+    def _upsert_asset_meta_sync(
+        self, symbol: str, tick: Optional[float], step: Optional[float], minimum: Optional[float],
+        adv: Optional[float], updated: int, has_spot_market: Optional[bool],
+    ) -> None:
         with self._connection() as connection:
             connection.execute(
-                """INSERT INTO assets_meta VALUES (?, ?, ?, ?, ?, ?)
+                """INSERT INTO assets_meta (
+                       symbol,tick_size,step_size,min_notional,adv_24h,updated_at_ms,has_spot_market
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(symbol) DO UPDATE SET tick_size=excluded.tick_size,
                    step_size=excluded.step_size, min_notional=excluded.min_notional,
-                   adv_24h=excluded.adv_24h, updated_at_ms=excluded.updated_at_ms""",
-                (symbol, tick, step, minimum, adv, updated),
+                   adv_24h=excluded.adv_24h, updated_at_ms=excluded.updated_at_ms,
+                   has_spot_market=excluded.has_spot_market""",
+                (symbol, tick, step, minimum, adv, updated,
+                 int(has_spot_market) if has_spot_market is not None else None),
             )
 
     async def upsert_zone(self, zone: Zone) -> None:
@@ -240,20 +256,44 @@ class SQLiteRepo:
 
     def _upsert_zone_sync(self, zone: Zone) -> None:
         with self._connection() as connection:
-            connection.execute(
-                """INSERT INTO zones VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(zone_id) DO UPDATE SET symbol=excluded.symbol,
-                   low_price=excluded.low_price, high_price=excluded.high_price,
-                   side=excluded.side, score=excluded.score, sources_json=excluded.sources_json,
-                   tags_json=excluded.tags_json, touches=excluded.touches,
-                   extreme_ts=excluded.extreme_ts, confirmed_at=excluded.confirmed_at,
-                   is_active=excluded.is_active""",
-                (
-                    zone.zone_id, zone.symbol, zone.low, zone.high, zone.side, zone.score,
-                    json.dumps(zone.sources), json.dumps(zone.tags), zone.touches,
-                    zone.extreme_ts, zone.confirmed_at, int(zone.is_active),
-                ),
-            )
+            self._upsert_zone_row(connection, zone)
+
+    @staticmethod
+    def _upsert_zone_row(connection: sqlite3.Connection, zone: Zone) -> None:
+        connection.execute(
+            """INSERT INTO zones VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(zone_id) DO UPDATE SET symbol=excluded.symbol,
+               low_price=excluded.low_price, high_price=excluded.high_price,
+               side=excluded.side, score=excluded.score, sources_json=excluded.sources_json,
+               tags_json=excluded.tags_json, touches=excluded.touches,
+               extreme_ts=excluded.extreme_ts, confirmed_at=excluded.confirmed_at,
+               is_active=excluded.is_active""",
+            (
+                zone.zone_id, zone.symbol, zone.low, zone.high, zone.side, zone.score,
+                json.dumps(zone.sources), json.dumps(zone.tags), zone.touches,
+                zone.extreme_ts, zone.confirmed_at, int(zone.is_active),
+            ),
+        )
+
+    async def replace_active_zones(self, symbol: str, zones: tuple[Zone, ...]) -> None:
+        if any(zone.symbol != symbol for zone in zones):
+            raise ValueError("Все зоны должны относиться к указанному symbol")
+        await self._run_write(self._replace_active_zones_sync, symbol, zones)
+
+    def _replace_active_zones_sync(self, symbol: str, zones: tuple[Zone, ...]) -> None:
+        with self._connection() as connection:
+            zone_ids = tuple(zone.zone_id for zone in zones if zone.is_active)
+            if zone_ids:
+                placeholders = ",".join("?" for _ in zone_ids)
+                connection.execute(
+                    f"UPDATE zones SET is_active=0 WHERE symbol=? AND is_active=1 "
+                    f"AND zone_id NOT IN ({placeholders})",
+                    (symbol, *zone_ids),
+                )
+            else:
+                connection.execute("UPDATE zones SET is_active=0 WHERE symbol=? AND is_active=1", (symbol,))
+            for zone in zones:
+                self._upsert_zone_row(connection, zone)
 
     async def get_zone(self, zone_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self._get_one_sync, "zones", "zone_id", zone_id)

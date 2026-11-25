@@ -4,8 +4,8 @@ import math
 from dataclasses import dataclass, replace
 from typing import Optional, Sequence
 
-from v2.core.math_utils import round_to_tick
-from v2.core.types import Candle
+from core.math_utils import round_to_tick
+from core.types import Candle
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,6 +16,7 @@ class HyperliquidPosition:
     notional_usd: Optional[float]
     source_as_of_ms: int
     confirmed_at: Optional[int]
+    coin: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +126,7 @@ class LiquidationMapEngine:
         cex: Optional[CexEstimateInput],
         tick_size: Optional[float] = None,
         atr_1h: Optional[float] = None,
+        symbol: Optional[str] = None,
     ) -> LiquidationMap:
         if reference_price is not None and (not math.isfinite(reference_price) or reference_price <= 0):
             raise ValueError("reference_price должен быть конечным и положительным или None")
@@ -132,7 +134,7 @@ class LiquidationMapEngine:
             raise ValueError("atr_1h должен быть конечным и неотрицательным или None")
         window_radius = (min(6.0 * atr_1h, 0.15 * reference_price)
                          if atr_1h is not None and reference_price is not None else None)
-        fact = self._fact_layer(as_of_ms, reference_price, hyperliquid_positions)
+        fact = self._fact_layer(as_of_ms, reference_price, hyperliquid_positions, symbol)
         estimate = self._cex_layer(cex, as_of_ms)
         fact = self._clip_layer(fact, reference_price, window_radius)
         estimate = self._clip_layer(estimate, reference_price, window_radius)
@@ -151,6 +153,7 @@ class LiquidationMapEngine:
             bottom = replace(bottom, price=round_to_tick(bottom.price, tick_size)) if bottom is not None else None
             cascade = round_to_tick(cascade, tick_size) if cascade is not None else None
         return LiquidationMap(as_of_ms, reference_price, fact, estimate, bins, top, bottom, cascade)
+
 
     @staticmethod
     def _clip_layer(
@@ -177,13 +180,17 @@ class LiquidationMapEngine:
         as_of_ms: int,
         reference_price: Optional[float],
         positions: Optional[Sequence[HyperliquidPosition]],
+        symbol: Optional[str],
     ) -> Optional[LiquidationLayer]:
         if positions is None:
             return None
+        target_coin = _hyperliquid_coin(symbol) if symbol is not None else None
         bins = []
         excluded = 0
         burned = 0
         for position in positions:
+            if target_coin is not None and (position.coin or "").upper() != target_coin:
+                continue
             if (
                 position.confirmed_at is None
                 or position.confirmed_at > as_of_ms
@@ -307,3 +314,10 @@ class LiquidationMapEngine:
             if accumulated >= total * self.cascade_fraction:
                 return row.price
         return None
+
+
+def _hyperliquid_coin(symbol: Optional[str]) -> Optional[str]:
+    if not symbol:
+        return None
+    base = symbol.upper().split(":", 1)[0].split("/", 1)[0]
+    return base[:-4] if base.endswith("USDT") else base

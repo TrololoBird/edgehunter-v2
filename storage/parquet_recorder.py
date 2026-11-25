@@ -13,8 +13,8 @@ from typing import Any, Optional, Sequence
 
 import polars as pl
 
-from v2.core.types import Candle
-from v2.snapshot.store import FlowPoint
+from core.types import Candle
+from snapshot.store import FlowPoint
 
 
 @dataclass(frozen=True, slots=True)

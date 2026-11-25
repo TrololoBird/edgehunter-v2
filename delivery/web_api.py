@@ -16,18 +16,18 @@ from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnec
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from v2.core.friction import estimate_friction
-from v2.core.types import MarketSnapshot
-from v2.data.external_feeds import MACRO_SOURCES
-from v2.engine.anomalies import AnomalyDetector, AnomalyFrame
-from v2.engine.levels import LevelEngine
-from v2.engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
-from v2.execution.signal_book import evaluate_ab
-from v2.snapshot.store import TIMEFRAME_MS
-from v2.strategies.fsm import REJECT_REASONS_RU
-from v2.strategies.post_impulse import analyze_post_impulse
-from v2.strategies.patterns import detect_pattern_expansion
-from v2.strategies.rules import StrategyContext, evaluate_strategy
+from core.friction import estimate_friction
+from core.types import MarketSnapshot
+from data.external_feeds import MACRO_SOURCES
+from engine.anomalies import AnomalyDetector, AnomalyFrame
+from engine.levels import LevelEngine
+from engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
+from execution.signal_book import evaluate_ab
+from snapshot.store import TIMEFRAME_MS
+from strategies.fsm import REJECT_REASONS_RU
+from strategies.post_impulse import analyze_post_impulse
+from strategies.patterns import detect_pattern_expansion
+from strategies.rules import StrategyContext, evaluate_strategy
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = Path(__file__).resolve().parent / "static"
@@ -92,7 +92,7 @@ def create_app(
     integrations: Optional[dict[str, Any]] = None,
     initialize_db: bool = True,
 ) -> FastAPI:
-    from v2.storage.sqlite_repo import SQLiteRepo
+    from storage.sqlite_repo import SQLiteRepo
 
     repository = SQLiteRepo(db_path)
     pool = ReadOnlySQLitePool(db_path, size=2)
@@ -247,7 +247,8 @@ def create_app(
         positions = getattr(external, "hyperliquid_positions", None)
         liq = LiquidationMapEngine().build(as_of_ms=snapshot.as_of_ms, reference_price=snapshot.price,
                                             hyperliquid_positions=positions, cex=cex,
-                                            tick_size=snapshot.tick_size, atr_1h=snapshot.atr_1h)
+                                            tick_size=snapshot.tick_size, atr_1h=snapshot.atr_1h,
+                                            symbol=snapshot.symbol)
         decisions = []
         spot_values = [row.spot_cvd for row in flows if row.spot_cvd is not None]
         futures_values = [row.futures_cvd for row in flows if row.futures_cvd is not None]
@@ -379,7 +380,7 @@ def create_app(
             )
             liq = LiquidationMapEngine().build(as_of_ms=snap.as_of_ms, reference_price=snap.price,
                 hyperliquid_positions=getattr(app.state.external_snapshot, "hyperliquid_positions", None),
-                cex=cex, tick_size=snap.tick_size, atr_1h=snap.atr_1h)
+                cex=cex, tick_size=snap.tick_size, atr_1h=snap.atr_1h, symbol=snap.symbol)
             volumes = [bar.quote_volume for bar in (snap.candles_15m or ()) if bar.quote_volume is not None]
             rvol = (volumes[-1] / (sum(volumes[-21:-1]) / 20)
                     if len(volumes) >= 21 and sum(volumes[-21:-1]) > 0 else None)

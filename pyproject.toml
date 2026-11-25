@@ -1,6 +1,7 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-config --strict-markers"
+markers = ["slow: longer stress or soak test"]
 
 [tool.ruff]
 line-length = 120

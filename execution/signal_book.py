@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Optional, Protocol, Sequence
 from statistics import NormalDist
 
-from v2.core.types import Candle, SignalPlan
+from core.types import Candle, SignalPlan
 
 
 @dataclass(frozen=True, slots=True)

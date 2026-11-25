@@ -6,10 +6,10 @@ import math
 from dataclasses import dataclass
 from typing import Mapping, Optional, Sequence
 
-from v2.core.friction import FrictionCost, is_viable_target
-from v2.core.math_utils import round_to_tick
-from v2.core.types import Candle, MarketSnapshot, SignalPlan, Zone
-from v2.strategies.fsm import REJECT_REASONS_RU
+from core.friction import FrictionCost, is_viable_target
+from core.math_utils import round_to_tick
+from core.types import Candle, MarketSnapshot, SignalPlan, Zone
+from strategies.fsm import REJECT_REASONS_RU
 
 
 STRATEGY_PRIORITY = {

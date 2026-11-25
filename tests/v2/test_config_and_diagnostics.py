@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from v2.config import load_runtime_config
-from v2.data.external_feeds import _parse_farside_flows, _parse_yahoo_price
-from v2.strategies.diagnostics import StrategyRejectDiagnostics
+from config import load_runtime_config
+from data.external_feeds import _parse_farside_flows, _parse_yahoo_price
+from strategies.diagnostics import StrategyRejectDiagnostics
 
 
 def test_runtime_config_reads_integrations_without_loading_legacy_ml_flags(tmp_path) -> None:

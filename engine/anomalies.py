@@ -4,8 +4,8 @@ import math
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
-from v2.core.math_utils import modified_zscore
-from v2.core.types import MarketSnapshot, Zone
+from core.math_utils import modified_zscore
+from core.types import MarketSnapshot, Zone
 
 
 @dataclass(frozen=True, slots=True)

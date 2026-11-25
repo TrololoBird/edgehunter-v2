@@ -3,19 +3,19 @@
 import asyncio
 from dataclasses import replace
 
-from v2.core.friction import FrictionCost
-from v2.core.types import Candle, MarketSnapshot, SignalPlan, Zone
-from v2.execution.signal_book import DryRunDemoExecutor, SignalBook, evaluate_ab
-from v2.storage.sqlite_repo import SQLiteRepo
-from v2.strategies.fsm import (
+from core.friction import FrictionCost
+from core.types import Candle, MarketSnapshot, SignalPlan, Zone
+from execution.signal_book import DryRunDemoExecutor, SignalBook, evaluate_ab
+from storage.sqlite_repo import SQLiteRepo
+from strategies.fsm import (
     FunnelState,
     REJECT_REASONS_RU,
     pending_deadline_ms,
     transition_signal,
     validate_transition,
 )
-from v2.strategies.post_impulse import analyze_post_impulse, wilson_interval
-from v2.strategies.rules import (
+from strategies.post_impulse import analyze_post_impulse, wilson_interval
+from strategies.rules import (
     StrategyContext,
     StrategyDecision,
     evaluate_absorption_bounce,

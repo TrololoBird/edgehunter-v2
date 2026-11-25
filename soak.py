@@ -12,17 +12,17 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from v2.core.friction import estimate_friction
-from v2.core.types import AnomalyEvent
-from v2.data.binance_feed import BinanceFeed
-from v2.data.external_feeds import ExternalFeeds
-from v2.engine.anomalies import AnomalyDetector, AnomalyFrame
-from v2.engine.levels import LevelEngine
-from v2.engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
-from v2.execution.signal_book import DryRunDemoExecutor, SignalBook
-from v2.storage.sqlite_repo import SQLiteRepo
-from v2.strategies.rules import StrategyContext, evaluate_strategy
-from v2.strategies.patterns import detect_pattern_expansion
+from core.friction import estimate_friction
+from core.types import AnomalyEvent
+from data.binance_feed import BinanceFeed
+from data.external_feeds import ExternalFeeds
+from engine.anomalies import AnomalyDetector, AnomalyFrame
+from engine.levels import LevelEngine
+from engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
+from execution.signal_book import DryRunDemoExecutor, SignalBook
+from storage.sqlite_repo import SQLiteRepo
+from strategies.rules import StrategyContext, evaluate_strategy
+from strategies.patterns import detect_pattern_expansion
 
 
 async def _run(duration_s: float, db_path: Path, report_path: Optional[Path]) -> dict[str, Any]:
@@ -92,6 +92,8 @@ async def _analyze(snapshot: Any, feed: BinanceFeed, external: Any,
     positions = getattr(external, "hyperliquid_positions", external)
     selection = LevelEngine().build(snapshot)
     snapshot = replace(snapshot, zones=selection.zones)
+    if repo is not None:
+        await repo.replace_active_zones(snapshot.symbol, selection.zones)
     candles = snapshot.candles_1m or ()
     returns = tuple((b.close - a.close) / a.close for a, b in zip(candles, candles[1:]) if a.close > 0)
     flows = feed.store.flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
@@ -129,7 +131,7 @@ async def _analyze(snapshot: Any, feed: BinanceFeed, external: Any,
     )
     liq = LiquidationMapEngine().build(as_of_ms=snapshot.as_of_ms, reference_price=snapshot.price,
                                       hyperliquid_positions=positions, cex=cex, tick_size=snapshot.tick_size,
-                                      atr_1h=snapshot.atr_1h)
+                                      atr_1h=snapshot.atr_1h, symbol=snapshot.symbol)
     decisions = []
     strategy_results: Counter[str] = Counter()
     strategy_results_by_strategy: dict[str, Counter[str]] = {}

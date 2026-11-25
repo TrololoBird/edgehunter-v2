@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from v2.core.types import MarketSnapshot
-from v2.snapshot.store import TIMEFRAME_MS
+from core.types import MarketSnapshot
+from snapshot.store import TIMEFRAME_MS
 
 
 @dataclass(frozen=True, slots=True)

@@ -2,10 +2,11 @@
 
 import asyncio
 
-from v2.core.types import Candle
-from v2.data.external_feeds import HyperliquidFeed, MacroFeed
-from v2.snapshot.store import CandleRingBuffer, SnapshotStore
-from v2.storage.parquet_recorder import ParquetRecord, ParquetRecorder
+from core.types import Candle
+from data.binance_feed import BinanceFeed
+from data.external_feeds import HyperliquidFeed, MacroFeed
+from snapshot.store import CandleRingBuffer, SnapshotStore
+from storage.parquet_recorder import ParquetRecord, ParquetRecorder
 
 
 def candle(ts: int, *, quote: float | None = 100.0, taker: float | None = 50.0) -> Candle:
@@ -49,6 +50,33 @@ def test_unconfigured_or_failed_external_feeds_preserve_none() -> None:
         assert await feed.fetch_positions() is None
         assert feed.error_count > 0
     asyncio.run(check())
+
+
+def test_flow_updates_merge_missing_fields_and_allow_causal_backfill() -> None:
+    store = SnapshotStore()
+    store.append_flow("BTCUSDT", 200, spot_cvd=None, futures_cvd=20.0, oi_usd=None)
+    store.append_flow("BTCUSDT", 100, spot_cvd=None, futures_cvd=10.0, oi_usd=None)
+    store.append_flow("BTCUSDT", 150, spot_cvd=None, futures_cvd=None, oi_usd=5.0)
+    store.append_flow("BTCUSDT", 150, spot_cvd=None, futures_cvd=0.0, oi_usd=None)
+    rows = store.flow_points("BTCUSDT", as_of_ms=200)
+    assert [(row.ts_ms, row.futures_cvd, row.oi_usd) for row in rows] == [
+        (100, 10.0, None), (150, 0.0, 5.0), (200, 20.0, None),
+    ]
+
+
+def test_futures_cvd_primes_from_only_closed_complete_rest_bars() -> None:
+    feed = BinanceFeed(top_n=1, on_demand=True)
+    feed.store.append_candle("BTCUSDT", "1m", candle(0, quote=100.0, taker=60.0))
+    feed.store.append_candle("BTCUSDT", "1m", candle(60_000, quote=120.0, taker=40.0))
+    feed.store.append_candle("BTCUSDT", "1m", candle(120_000, quote=200.0, taker=190.0))
+    feed.store.append_candle("BTCUSDT", "1m", candle(180_000, quote=None, taker=20.0))
+    written = feed._seed_futures_cvd_from_closed_1m("BTCUSDT", as_of_ms=170_000)
+    rows = feed.store.flow_points("BTCUSDT", as_of_ms=170_000)
+    assert written == 2
+    assert [(row.ts_ms, row.futures_cvd) for row in rows] == [
+        (60_000, 20.0), (120_000, -20.0),
+    ]
+    assert feed._futures_cvd["BTCUSDT"] == -20.0
 
 
 def test_hyperliquid_wallet_batches_rotate_with_a_hundred_wallet_cap() -> None:

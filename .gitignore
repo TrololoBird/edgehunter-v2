@@ -19,6 +19,9 @@ config.local.toml
 models/macro_cache.json
 models/sectors.json
 data/
+!data/
+data/*
+!data/*.py
 raw-events/
 demo_trades.db
 worker.log*

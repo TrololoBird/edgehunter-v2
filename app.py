@@ -15,18 +15,18 @@ os.environ.setdefault("_RJEM_MALLOC_CONF", "dirty_decay_ms:500,muzzy_decay_ms:0"
 
 import uvicorn
 
-from v2.data.binance_feed import BinanceFeed
-from v2.data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
-from v2.config import TOPICS, load_runtime_config
-from v2.delivery.card_renderer import CardRenderer
-from v2.delivery.tg_bot import TelegramBot
-from v2.engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
-from v2.execution.bingx_vst import BingXVSTDemoExecutor, VST_BASE_URL
-from v2.execution.signal_book import SignalBook
-from v2.soak import _analyze
-from v2.storage.parquet_recorder import ParquetRecorder
-from v2.storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
-from v2.strategies.diagnostics import StrategyRejectDiagnostics
+from data.binance_feed import BinanceFeed
+from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
+from config import TOPICS, load_runtime_config
+from delivery.card_renderer import CardRenderer
+from delivery.tg_bot import TelegramBot
+from engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
+from execution.bingx_vst import BingXVSTDemoExecutor, VST_BASE_URL
+from execution.signal_book import SignalBook
+from soak import _analyze
+from storage.parquet_recorder import ParquetRecorder
+from storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
+from strategies.diagnostics import StrategyRejectDiagnostics
 
 logger = logging.getLogger(__name__)
 
@@ -74,8 +74,9 @@ class EdgeHunterApp:
         await self._prepare_bingx()
         self.feed = BinanceFeed(top_n=self.top_n)
         await self.feed.__aenter__()
+        await self._persist_asset_metadata()
         self.bot = self._make_telegram()
-        from v2.delivery.web_api import create_app
+        from delivery.web_api import create_app
         self._refresh_integration_status()
         web = create_app(db_path=self.db_path, feed=self.feed, external_snapshot=self.external_snapshot,
                          initialize_db=False, reject_diagnostics=self.reject_diagnostics,
@@ -221,6 +222,19 @@ class EdgeHunterApp:
             self.web_app.state.external_snapshot = self.external_snapshot
         self._refresh_integration_status()
 
+    async def _persist_asset_metadata(self) -> None:
+        assert self.feed is not None
+        for symbol in self.feed.symbols:
+            metadata = self.feed.store.asset_metadata(symbol)
+            if metadata is None:
+                continue
+            await self.repo.upsert_asset_meta(
+                symbol, tick_size=metadata.tick_size, step_size=metadata.step_size,
+                min_notional=metadata.min_notional, adv_24h=metadata.adv_24h,
+                updated_at_ms=metadata.updated_at_ms,
+                has_spot_market=metadata.has_spot_market,
+            )
+
     async def _prepare_bingx(self) -> None:
         if self.demo_executor.dry_run:
             self._refresh_integration_status()
@@ -238,13 +252,18 @@ class EdgeHunterApp:
     def _refresh_integration_status(self) -> None:
         macro = getattr(self.external_snapshot, "macro", {}) or {}
         available_macro = [key for key, value in macro.items() if value is not None]
+        topics_missing = [topic for topic in TOPICS if topic not in self.settings.telegram_topic_ids]
+        hl = self.external_feeds.hyperliquid
         self.integrations.update({
             "telegram": {
                 "enabled": self.bot is not None,
                 "token_present": bool(self.settings.telegram_token),
                 "chat_id_present": bool(self.settings.telegram_chat_id),
                 "topics_configured": len(self.settings.telegram_topic_ids),
-                "topics_missing": [topic for topic in TOPICS if topic not in self.settings.telegram_topic_ids],
+                "topics_missing": topics_missing,
+                "topics_fallback": {topic: "main_chat_without_thread_id" for topic in topics_missing},
+                "warning": ("Топики без message_thread_id отправляются в основной чат" if topics_missing
+                            else None),
                 "poll_errors": self.bot.poll_errors if self.bot is not None else 0,
                 "last_success_ms": self.bot.last_success_ms if self.bot is not None else None,
             },
@@ -260,6 +279,17 @@ class EdgeHunterApp:
                 "available_metrics": available_macro,
                 "unavailable_metrics": [key for key in DEFAULT_MACRO_ENDPOINTS if key not in available_macro],
                 "feed_errors": self.external_feeds.macro.error_count,
+                "errors_by_source": dict(self.external_feeds.macro.errors_by_source),
+                "last_error_by_source": dict(self.external_feeds.macro.last_error_by_source),
+            },
+            "hyperliquid": {
+                "configured_wallets": len(hl.wallets),
+                "batch_size": hl.wallet_batch_size,
+                "last_batch_successful_wallets": hl.last_batch_successful_wallets,
+                "last_batch_failed_wallets": hl.last_batch_failed_wallets,
+                "positions_in_snapshot": hl.last_batch_positions,
+                "public_info_available": getattr(self.external_snapshot, "hyperliquid_public_info", None),
+                "errors_by_reason": dict(hl.errors_by_reason),
             },
         })
 
@@ -294,7 +324,7 @@ class EdgeHunterApp:
             )
             result = LiquidationMapEngine().build(as_of_ms=snap.as_of_ms, reference_price=snap.price,
                 hyperliquid_positions=getattr(self.external_snapshot, "hyperliquid_positions", None),
-                cex=cex, tick_size=snap.tick_size, atr_1h=snap.atr_1h)
+                cex=cex, tick_size=snap.tick_size, atr_1h=snap.atr_1h, symbol=snap.symbol)
             return {"symbol": symbol, "top_magnet": result.top_magnet.price if result.top_magnet else None,
                     "bottom_magnet": result.bottom_magnet.price if result.bottom_magnet else None,
                     "cascade_threshold": result.cascade_threshold}

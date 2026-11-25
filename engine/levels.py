@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional, Sequence
 
-from v2.core.types import Candle, MarketSnapshot, Zone
+from core.types import Candle, MarketSnapshot, Zone
 
 
 _TIMEFRAME_MS = {"1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000, "1w": 604_800_000}
