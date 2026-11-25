@@ -178,12 +178,20 @@ class EdgeHunterApp:
                         result = await _analyze(snapshot, self.feed,
                             getattr(self.external_snapshot, "hyperliquid_positions", None),
                             signal_book, executor, self.repo, summary_only=True)
+                        strategy_counts = result.get("strategy_results_by_strategy", {})
+                        if not strategy_counts:
+                            strategy_counts = {
+                                strategy: {"NO_ZONES": 1}
+                                for strategy in ("SFP_REVERSAL", "TREND_BREAKOUT",
+                                                 "ABSORPTION_BOUNCE", "PATTERN_EXPANSION")
+                            }
                         self.reject_diagnostics.record(
-                            snapshot.as_of_ms, result.get("strategy_results_by_strategy", {})
+                            snapshot.as_of_ms, strategy_counts
                         )
                     except Exception as exc:
                         self._record_error("strategy_evaluation", exc)
                         continue
+                    await asyncio.sleep(0.01)
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=2.0)
             except TimeoutError:

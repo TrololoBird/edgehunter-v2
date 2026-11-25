@@ -82,6 +82,8 @@ class StrategyRejectDiagnostics:
 
 
 def _reason_ru(code: str) -> str:
+    if code == "NO_ZONES":
+        return "Нет ключевых зон для оценки"
     if code == "NO_MATCH":
         return NO_MATCH_RU
     if code == "MATCHED":
