@@ -103,14 +103,12 @@ class EdgeHunterApp:
         for symbol in self.feed.symbols:
             for timeframe in ("1m", "5m", "15m", "1h", "4h", "1d", "1w"):
                 rows = self.feed.store.candles(symbol, timeframe, as_of_ms=seed_as_of)
-                for candle in rows:
-                    await self.recorder.record_candle(symbol, timeframe, candle)
                 if rows:
+                    await self.recorder.record_candles(symbol, timeframe, rows)
                     self._last_candle[(symbol, timeframe)] = rows[-1].ts_ms
             flows = self.feed.store.flow_points(symbol, as_of_ms=seed_as_of)
-            for point in flows:
-                await self.recorder.record_flow(symbol, point)
             if flows:
+                await self.recorder.record_flow_points(symbol, flows)
                 self._last_flow[symbol] = flows[-1].ts_ms
         while not self._stop.is_set():
             now_ms = time.time_ns() // 1_000_000

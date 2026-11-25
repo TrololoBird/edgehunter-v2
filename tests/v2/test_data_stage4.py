@@ -77,3 +77,19 @@ def test_parquet_batch_round_trip(tmp_path) -> None:
         assert flow_row["spot_cvd"] == 0.0
         assert flow_row["futures_cvd"] is None
     asyncio.run(check())
+
+
+def test_parquet_bulk_write_groups_seed_records_once(tmp_path) -> None:
+    async def check() -> None:
+        recorder = ParquetRecorder(tmp_path, batch_size=2)
+        records = [
+            ParquetRecord("BTC/USDT:USDT", "1m", 1_760_000_000_000 + i * 60_000,
+                          open=10.0, high=11.0, low=9.0, close=10.5)
+            for i in range(5)
+        ]
+        await recorder.record_batch(records)
+        files = list(tmp_path.rglob("*.parquet"))
+        assert len(files) == 1
+        assert recorder.read(files[0]).height == 5
+        await recorder.close()
+    asyncio.run(check())

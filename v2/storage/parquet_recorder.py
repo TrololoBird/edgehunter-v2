@@ -8,7 +8,7 @@ import re
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import polars as pl
 
@@ -59,6 +59,25 @@ class ParquetRecorder:
                                         spot_cvd=point.spot_cvd,
                                         futures_cvd=point.futures_cvd,
                                         oi_usd=point.oi_usd))
+
+    async def record_candles(self, symbol: str, timeframe: str, candles: Sequence[Candle]) -> None:
+        records = [
+            ParquetRecord(symbol, timeframe, candle.ts_ms, candle.open, candle.high, candle.low,
+                          candle.close, candle.volume, candle.quote_volume, candle.taker_buy_quote)
+            for candle in candles
+        ]
+        await self.record_batch(records)
+
+    async def record_flow_points(self, symbol: str, points: Sequence[FlowPoint]) -> None:
+        await self.record_batch([
+            ParquetRecord(symbol, "flow", point.ts_ms, spot_cvd=point.spot_cvd,
+                          futures_cvd=point.futures_cvd, oi_usd=point.oi_usd)
+            for point in points
+        ])
+
+    async def record_batch(self, records: Sequence[ParquetRecord]) -> None:
+        if records:
+            await self._write(list(records))
 
     async def record(self, record: ParquetRecord) -> None:
         if self._worker is None:
