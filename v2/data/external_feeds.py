@@ -40,7 +40,7 @@ DEFAULT_MACRO_ENDPOINTS = {
     "macro_calendar": "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
 }
 MACRO_SOURCES = {
-    "US10Y": "Yahoo Finance chart ^TNX (yield scaled from index points)",
+    "US10Y": "Yahoo Finance chart ^TNX (percent yield)",
     "DXY": "Yahoo Finance chart DX-Y.NYB",
     "USDJPY": "Yahoo Finance chart JPY=X",
     "Gold": "Yahoo Finance chart GC=F",
@@ -274,10 +274,7 @@ def _parse_yahoo_price(key: str, payload: Any) -> Optional[float]:
         if value is None:
             closes = result.get("indicators", {}).get("quote", [{}])[0].get("close", [])
             value = next((item for item in reversed(closes) if item is not None), None)
-        parsed = _optional_float(value)
-        if parsed is not None and key == "US10Y":
-            parsed /= 10.0
-        return parsed
+        return _optional_float(value)
     except (KeyError, IndexError, TypeError):
         return None
 
@@ -367,12 +364,28 @@ def _parse_farside_flows(html: str) -> Optional[dict[str, Any]]:
         total_index = next((i for i, cell in enumerate(normalized) if "total" in cell), None)
         if date_index is None or total_index is None:
             continue
-        for row in reversed(parser.rows[index + 1:]):
+        dated_rows: list[tuple[datetime, str, float]] = []
+        for row in parser.rows[index + 1:]:
             if len(row) <= max(date_index, total_index):
                 continue
+            row_date = _parse_farside_date(row[date_index])
             value = _flow_number(row[total_index])
-            if value is not None:
-                return {"date": row[date_index], "net_flow_usd_m": value}
+            if row_date is not None and value is not None:
+                dated_rows.append((row_date, row[date_index], value))
+        if dated_rows:
+            _, date_label, value = max(dated_rows, key=lambda item: item[0])
+            return {"date": date_label, "net_flow_usd_m": value}
+    return None
+
+
+def _parse_farside_date(value: str) -> Optional[datetime]:
+    text = value.strip()
+    for fmt in ("%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y",
+                "%d/%m/%Y", "%m/%d/%Y", "%Y-%m-%d", "%d-%b-%Y", "%d-%b-%y"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
     return None
 
 

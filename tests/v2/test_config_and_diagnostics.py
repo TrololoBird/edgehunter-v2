@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from v2.config import load_runtime_config
+from v2.data.external_feeds import _parse_farside_flows, _parse_yahoo_price
 from v2.strategies.diagnostics import StrategyRejectDiagnostics
 
 
@@ -42,3 +43,18 @@ def test_reject_summary_counts_degraded_fields_by_field_and_strategy() -> None:
         "pattern_boundary": 1, "pattern_type": 1, "fresh_counter_sfp_4h": 2,
     }
     assert degraded["by_strategy"]["TREND_BREAKOUT"] == {"fresh_counter_sfp_4h": 2}
+
+
+def test_macro_parsers_keep_percent_yield_and_latest_dated_etf_flow() -> None:
+    payload = {"chart": {"result": [{"meta": {"regularMarketPrice": 4.848}}]}}
+    assert _parse_yahoo_price("US10Y", payload) == 4.848
+
+    html = """
+    <table>
+      <tr><th>Date</th><th>Net Flow</th><th>Total</th></tr>
+      <tr><td>24 Nov 2026</td><td>50</td><td>120</td></tr>
+      <tr><td>25 Nov 2026</td><td>-12.5</td><td>-12.5</td></tr>
+      <tr><td>Total</td><td>37.5</td><td>52110</td></tr>
+    </table>
+    """
+    assert _parse_farside_flows(html) == {"date": "25 Nov 2026", "net_flow_usd_m": -12.5}
