@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional, Sequence
 
+import numpy as np
+
 from core.types import Candle, MarketSnapshot, Zone
 
 
@@ -516,25 +518,23 @@ class LevelEngine:
     def _fvgs(self, symbol: str, timeframe: str, candles: Sequence[Candle], as_of_ms: int) -> list[LevelCandidate]:
         width = _TIMEFRAME_MS[timeframe]
         result = []
+        highs = np.fromiter((c.high for c in candles), dtype=float, count=len(candles))
+        lows = np.fromiter((c.low for c in candles), dtype=float, count=len(candles))
+        closed = np.fromiter((c.ts_ms + width <= as_of_ms for c in candles),
+                             dtype=bool, count=len(candles))
         for index in range(2, len(candles)):
             first, third = candles[index - 2], candles[index]
             confirmed_at = third.ts_ms + width
-            if confirmed_at > as_of_ms:
+            if not closed[index]:
                 continue
             if first.high < third.low:
                 low, high, side = first.high, third.low, "support"
-                filled = any(
-                    c.ts_ms + width <= as_of_ms and c.low <= high and c.high >= low
-                    for c in candles[index + 1:]
-                )
             elif first.low > third.high:
                 low, high, side = third.high, first.low, "resistance"
-                filled = any(
-                    c.ts_ms + width <= as_of_ms and c.low <= high and c.high >= low
-                    for c in candles[index + 1:]
-                )
             else:
                 continue
+            tail = slice(index + 1, None)
+            filled = np.any(closed[tail] & (lows[tail] <= high) & (highs[tail] >= low))
             if not filled:
                 result.append(LevelCandidate(
                     f"fvg-{timeframe}-{third.ts_ms}", symbol, low, high, f"fvg_{timeframe}",

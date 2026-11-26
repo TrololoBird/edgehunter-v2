@@ -327,6 +327,7 @@ class MarketFeed:
                 rates = {}
                 self._rest_errors += 1
                 logger.warning("CCXT %s funding failed: %s", venue, str(exc)[:180])
+            rates_observed_at = now_ms()
             intervals = {}
             bulk_oi = None
             try:
@@ -340,11 +341,18 @@ class MarketFeed:
                 logger.warning("CCXT %s derivatives metadata failed: %s", venue, str(exc)[:180])
             for instrument in instruments:
                 try:
-                    if bulk_oi is None:
+                    rate = rates.get(instrument.symbol, {})
+                    if venue == "bybit":
+                        # fetchFundingRates uses the current V5 tickers, while
+                        # fetchOpenInterest is backed by historical OI buckets.
+                        raw = rate.get("info") or {}
+                        row = {"openInterestValue": raw.get("openInterestValue"),
+                               "openInterestAmount": raw.get("openInterest"),
+                               "timestamp": rate.get("timestamp") or rates_observed_at}
+                    elif bulk_oi is None:
                         row = await self.transport.rest(venue, "fetch_open_interest", instrument.symbol)
                     else:
                         row = bulk_oi.get(instrument.symbol, {})
-                    rate = rates.get(instrument.symbol, {})
                     oi = number(row.get("openInterestValue"))
                     if oi is None:
                         amount = number(row.get("openInterestAmount"))

@@ -28,6 +28,7 @@ from execution.signal_book import evaluate_ab
 from snapshot.store import TIMEFRAME_MS
 from strategies.fsm import REJECT_REASONS_RU
 from strategies.post_impulse import analyze_post_impulse
+from strategies.market_context import flow_confirmation
 from strategies.patterns import detect_pattern_expansion
 from strategies.rules import StrategyContext, evaluate_strategy
 
@@ -274,7 +275,7 @@ def create_app(
             raise HTTPException(503, detail="Рыночный feed пока не запущен")
         if not isinstance(snapshot, MarketSnapshot):
             raise HTTPException(503, detail="Нет валидного MarketSnapshot")
-        selection = LevelEngine().build(snapshot)
+        selection = await asyncio.to_thread(LevelEngine().build, snapshot)
         zones = selection.zones
         snapshot = replace(snapshot, zones=zones)
         flows = ()
@@ -303,35 +304,16 @@ def create_app(
                                             tick_size=snapshot.tick_size, atr_1h=snapshot.atr_1h,
                                             symbol=snapshot.symbol)
         decisions = []
-        spot_values = [row.spot_cvd for row in flows if row.spot_cvd is not None]
-        futures_values = [row.futures_cvd for row in flows if row.futures_cvd is not None]
-        spot_direction = _sign(spot_values[-1] - spot_values[-2]) if len(spot_values) >= 2 else None
-        futures_direction = _sign(futures_values[-1] - futures_values[-2]) if len(futures_values) >= 2 else None
-        volume_rows = [bar.quote_volume for bar in (snapshot.candles_15m or ())
-                       if bar.quote_volume is not None]
-        rvol = (volume_rows[-1] / (sum(volume_rows[-21:-1]) / 20)
-                if len(volume_rows) >= 21 and sum(volume_rows[-21:-1]) > 0 else None)
+        flow = flow_confirmation(snapshot, flows)
         pattern = detect_pattern_expansion(snapshot)
         macro_distance = _macro_event_distance(external, snapshot.as_of_ms)
-        four_hour_bars = snapshot.candles_4h or ()
-        fresh_counter_sfp = None
-        if four_hour_bars:
-            fresh_counter_sfp = any(
-                (bar.low < zone.low and bar.close > zone.low)
-                or (bar.high > zone.high and bar.close < zone.high)
-                for bar in four_hour_bars[-3:] for zone in zones if zone.score >= 5
-            )
         for zone in zones:
             ctx = StrategyContext(snapshot, zone, {tf: getattr(snapshot, key) or ()
                 for tf, key in (("5m", "candles_5m"), ("15m", "candles_15m"),
                                 ("1h", "candles_1h"), ("4h", "candles_4h"))}, zones, friction,
-                oi_change_pct=changes[-1] if changes else None,
-                price_up_oi_down=(snapshot.candles_15m[-1].close > snapshot.candles_15m[-2].close
-                                  and changes[-1] < 0
-                                  if changes and snapshot.candles_15m and len(snapshot.candles_15m) >= 2 else None),
-                rvol=rvol, spot_cvd_direction=spot_direction,
-                futures_cvd_direction=futures_direction,
-                fresh_counter_sfp_4h=fresh_counter_sfp,
+                oi_change_pct=flow.oi_change_pct, price_up_oi_down=flow.price_up_oi_down,
+                rvol=flow.rvol, spot_cvd_direction=flow.spot_cvd_direction,
+                futures_cvd_direction=flow.futures_cvd_direction, delta_flip_direction=flow.delta_flip_direction,
                 has_spot_market=snapshot.has_spot_market,
                 macro_event_distance_min=macro_distance,
                 pattern_type=pattern.pattern_type,
@@ -589,8 +571,6 @@ def _now_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
-def _sign(value: float) -> int:
-    return 1 if value > 0 else -1 if value < 0 else 0
 
 
 def _post_impulse(snapshot: MarketSnapshot) -> Any:

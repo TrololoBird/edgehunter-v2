@@ -69,14 +69,6 @@ class BinancePublicFeed:
     def __init__(self, transport) -> None:
         self.transport = transport
 
-    async def _get_json(self, path, params=None):
-        method, weight = {
-            "/fapi/v1/ticker/24hr": ("fapiPublicGetTicker24hr", 40),
-            "/fapi/v1/ticker/bookTicker": ("fapiPublicGetTickerBookTicker", 5),
-            "/futures/data/openInterestHist": ("fapiDataGetOpenInterestHist", 1),
-        }[path]
-        return await self.transport.rest("binanceusdm", method, params or {}, weight=weight)
-
     async def active_perpetuals(self) -> dict[str, BinancePerpetual]:
         client = self.transport.clients["binanceusdm"]
         payload = {"symbols": [client.market(row.symbol)["info"]
@@ -110,7 +102,7 @@ class BinancePublicFeed:
         return result
 
     async def tickers_24h(self) -> dict[str, BinanceTicker24h]:
-        payload = await self._get_json("/fapi/v1/ticker/24hr")
+        payload = await self.transport.rest("binanceusdm", "fapiPublicGetTicker24hr", weight=40)
         if not isinstance(payload, list):
             raise PublicFeedError("Binance ticker/24hr: ожидался список")
         result: dict[str, BinanceTicker24h] = {}
@@ -128,7 +120,7 @@ class BinancePublicFeed:
         return result
 
     async def book_tickers(self) -> dict[str, BinanceBookTicker]:
-        payload = await self._get_json("/fapi/v1/ticker/bookTicker")
+        payload = await self.transport.rest("binanceusdm", "fapiPublicGetTickerBookTicker", weight=5)
         if not isinstance(payload, list):
             raise PublicFeedError("Binance bookTicker: ожидался список")
         result: dict[str, BinanceBookTicker] = {}
@@ -166,8 +158,8 @@ class BinancePublicFeed:
         """
         if not 1 <= limit <= 500:
             raise ValueError("limit должен быть от 1 до 500")
-        payload = await self._get_json(
-            "/futures/data/openInterestHist",
+        payload = await self.transport.rest(
+            "binanceusdm", "fapiDataGetOpenInterestHist",
             {"symbol": symbol, "period": "4h", "limit": limit},
         )
         if not isinstance(payload, list):

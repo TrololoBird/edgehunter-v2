@@ -288,3 +288,62 @@ def test_post_impulse_has_no_lookahead_and_returns_wilson_low_sample() -> None:
 def test_wilson_interval_is_none_for_no_observations() -> None:
     interval = wilson_interval(0, 0)
     assert interval.probability is None and interval.ci_low is None and interval.ci_high is None
+
+
+def test_four_validated_plans_persist_through_live_writer(tmp_path):
+    from soak import persist_new_plan
+
+    sfp_bar = Candle(0, 100.6, 100.7, 99.5, 100.3, 12.0)
+    breakout = Candle(0, 99.9, 101.8, 99.7, 101.5, 14.0)
+    abs_bar = Candle(0, 99.8, 100.1, 98.8, 99.8, 12.0)
+    pattern = Candle(0, 101.0, 102.0, 100.8, 101.5, 12.0)
+    cases = (
+        (evaluate_sfp_reversal, _ctx("SFP_REVERSAL", candle=sfp_bar,
+                                     zone=_zone(100, 101), sweep_extreme=None)),
+        (evaluate_trend_breakout, _ctx("TREND_BREAKOUT", candle=breakout)),
+        (evaluate_absorption_bounce, _ctx("ABSORPTION_BOUNCE", candle=abs_bar,
+                                          l2_absorption_ratio=None)),
+        (evaluate_pattern_expansion, _ctx("PATTERN_EXPANSION", candle=pattern, pattern_stop=100.5)),
+    )
+
+    async def check():
+        repo = SQLiteRepo(tmp_path / "live-writer.db")
+        await repo.initialize()
+        for fn, ctx in cases:
+            decision = fn(ctx)
+            assert decision.plan is not None, decision
+            assert await persist_new_plan(repo, ctx.zone, decision.plan, ctx.snapshot.as_of_ms)
+            assert not await persist_new_plan(repo, ctx.zone, decision.plan, ctx.snapshot.as_of_ms)
+            row = await repo.get_signal(decision.plan.signal_id)
+            assert row["strategy_id"] == decision.strategy_id
+            assert row["state"] == "PENDING"
+        await repo.close()
+
+    asyncio.run(check())
+
+
+def test_flow_confirmation_uses_trigger_window_and_counter_sweep_is_directional():
+    from strategies.market_context import flow_confirmation
+    from snapshot.store import FlowPoint
+
+    start = 4 * 14_400_000
+    end = start + 900_000
+    bars = (Candle(start - 900_000, 99, 100, 98, 99, 10), Candle(start, 99, 103, 98, 102, 10))
+    snap = replace(_snapshot(as_of=end), candles_15m=bars)
+    features = flow_confirmation(snap, (
+        FlowPoint(start, 10, 10, 1000),
+        FlowPoint(start + 450_000, 11, 8, 1002),
+        FlowPoint(end, 12, 13, 1010),
+        FlowPoint(end + 1000, -80, -99, 2000),
+    ))
+    assert features.delta_flip_direction == features.spot_cvd_direction == features.futures_cvd_direction == 1
+    assert features.oi_change_pct == 0.01
+    zone = _zone()
+    trigger = Candle(start, 99.9, 101.8, 99.7, 101.5, 14.0)
+    support_sweep = Candle(start - 14_400_000, 99.1, 99.9, 98.9, 99.3, 10)
+    resistance_sweep = Candle(start - 14_400_000, 99.1, 100.2, 99.0, 99.3, 10)
+    ctx = _ctx("TREND_BREAKOUT", candle=trigger, zone=zone, fresh_counter_sfp_4h=None,
+               candles={"15m": (trigger,), "4h": (support_sweep,)})
+    assert evaluate_trend_breakout(ctx).plan is not None
+    ctx = replace(ctx, candles={"15m": (trigger,), "4h": (resistance_sweep,)})
+    assert evaluate_trend_breakout(ctx).plan is None

@@ -22,6 +22,7 @@ from engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
 from execution.signal_book import DryRunDemoExecutor, SignalBook
 from storage.sqlite_repo import SQLiteRepo
 from strategies.rules import StrategyContext, evaluate_strategy
+from strategies.market_context import flow_confirmation
 from strategies.patterns import detect_pattern_expansion
 
 
@@ -94,7 +95,7 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any,
                    signal_book: SignalBook, executor: DryRunDemoExecutor, repo: SQLiteRepo,
                    *, summary_only: bool = False) -> dict[str, Any]:
     positions = getattr(external, "hyperliquid_positions", external)
-    selection = LevelEngine().build(snapshot)
+    selection = await asyncio.to_thread(LevelEngine().build, snapshot)
     snapshot = replace(snapshot, zones=selection.zones)
     if repo is not None:
         await repo.replace_active_zones(snapshot.symbol, selection.zones)
@@ -140,29 +141,7 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any,
     strategy_results: Counter[str] = Counter()
     strategy_results_by_strategy: dict[str, Counter[str]] = {}
     degraded_fields_by_strategy: dict[str, Counter[str]] = {}
-    spot_rows = [point.spot_cvd for point in flows if point.spot_cvd is not None]
-    futures_rows = [point.futures_cvd for point in flows if point.futures_cvd is not None]
-    oi_rows = [point.oi_usd for point in flows if point.oi_usd is not None]
-    spot_direction = _sign(spot_rows[-1] - spot_rows[-2]) if len(spot_rows) >= 2 else None
-    futures_direction = _sign(futures_rows[-1] - futures_rows[-2]) if len(futures_rows) >= 2 else None
-    oi_change_pct = ((oi_rows[-1] - oi_rows[-2]) / oi_rows[-2]
-                     if len(oi_rows) >= 2 and oi_rows[-2] > 0 else None)
-    bars_15m = snapshot.candles_15m or ()
-    volumes = [candle.quote_volume for candle in bars_15m if candle.quote_volume is not None]
-    rvol = (volumes[-1] / (sum(volumes[-21:-1]) / len(volumes[-21:-1]))
-            if len(volumes) >= 21 and sum(volumes[-21:-1]) > 0 else None)
-    price_up_oi_down = None
-    if oi_change_pct is not None and len(bars_15m) >= 2:
-        price_up_oi_down = bars_15m[-1].close > bars_15m[-2].close and oi_change_pct < 0
-    bars_4h = tuple(bar for bar in (snapshot.candles_4h or ())
-                    if bar.ts_ms + 14_400_000 <= snapshot.as_of_ms)
-    fresh_counter_sfp_4h = None
-    if bars_4h:
-        fresh_counter_sfp_4h = any(
-            (bar.low < zone.low and bar.close > zone.low)
-            or (bar.high > zone.high and bar.close < zone.high)
-            for bar in bars_4h[-3:] for zone in selection.zones if zone.score >= 5
-        )
+    flow = flow_confirmation(snapshot, flows)
     pattern = detect_pattern_expansion(snapshot)
     macro = getattr(external, "macro", {}) or {}
     macro_as_of_ms = getattr(external, "as_of_ms", None)
@@ -172,10 +151,9 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any,
         context = StrategyContext(snapshot, zone, {
             "5m": snapshot.candles_5m or (), "15m": snapshot.candles_15m or (),
             "1h": snapshot.candles_1h or (), "4h": snapshot.candles_4h or (),
-        }, selection.zones, friction, rvol=rvol, oi_change_pct=oi_change_pct,
-            price_up_oi_down=price_up_oi_down, spot_cvd_direction=spot_direction,
-            futures_cvd_direction=futures_direction,
-            fresh_counter_sfp_4h=fresh_counter_sfp_4h,
+        }, selection.zones, friction, rvol=flow.rvol, oi_change_pct=flow.oi_change_pct,
+            price_up_oi_down=flow.price_up_oi_down, spot_cvd_direction=flow.spot_cvd_direction,
+            futures_cvd_direction=flow.futures_cvd_direction, delta_flip_direction=flow.delta_flip_direction,
             macro_event_distance_min=macro_distance,
             pattern_type=pattern.pattern_type,
             pattern_confirmed_at=pattern.confirmed_at_ms,
@@ -195,14 +173,11 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any,
             decisions.append({"strategy": strategy, "zone_id": zone.zone_id,
                               "matched": decision.matched, "reason": decision.reject_reason_ru or decision.reject_reason,
                               "missing_fields": list(decision.missing_fields)})
-            if decision.plan is not None:
-                existing = await repo.get_signal(decision.plan.signal_id)
-                if existing is None:
-                    await repo.upsert_zone(zone)
-                    await repo.create_signal(decision.plan, snapshot_ref=f"as_of_ms:{snapshot.as_of_ms}")
-                if decision.plan.state == "PENDING" and existing is None:
-                    await executor.execute(decision.plan)
-                    dryrun_count += 1
+            if decision.plan is not None and repo is not None:
+                if await persist_new_plan(repo, zone, decision.plan, snapshot.as_of_ms):
+                    if decision.plan.state == "PENDING" and executor is not None:
+                        await executor.execute(decision.plan)
+                        dryrun_count += 1
     result = {
         "zone_count": len(selection.zones), "anomaly_count": len(anomalies),
         "strategy_results": dict(strategy_results),
@@ -241,6 +216,14 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any,
     return result
 
 
+async def persist_new_plan(repo, zone, plan, as_of_ms: int) -> bool:
+    if await repo.get_signal(plan.signal_id) is not None:
+        return False
+    await repo.upsert_zone(zone)
+    await repo.create_signal(plan, snapshot_ref=f"as_of_ms:{as_of_ms}")
+    return True
+
+
 def _next_macro_event_distance_min(
     macro: Mapping[str, Any], external_as_of_ms: Optional[int], as_of_ms: int,
 ) -> Optional[float]:
@@ -259,8 +242,6 @@ def _now_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
-def _sign(value: float) -> int:
-    return 1 if value > 0 else -1 if value < 0 else 0
 
 
 def main() -> None:

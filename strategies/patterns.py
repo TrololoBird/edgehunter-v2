@@ -20,6 +20,9 @@ class PatternFeatures:
     stop: Optional[float] = None
 
 
+MAX_TRIANGLE_COMPRESSION = 0.75
+
+
 def detect_pattern_expansion(snapshot: MarketSnapshot) -> PatternFeatures:
     """Detect only a closed 15m triangle/flag breakout; no match is a normal reject."""
     interval = TIMEFRAME_MS["15m"]
@@ -44,7 +47,7 @@ def detect_pattern_expansion(snapshot: MarketSnapshot) -> PatternFeatures:
     upper_last = max(bar.high for bar in last)
     lower_first = min(bar.low for bar in first)
     lower_last = min(bar.low for bar in last)
-    triangle = (compression <= 0.80 and upper_last < upper_first and lower_last > lower_first)
+    triangle = (compression <= MAX_TRIANGLE_COMPRESSION and upper_last < upper_first and lower_last > lower_first)
 
     if triangle:
         if trigger.close > upper_last:

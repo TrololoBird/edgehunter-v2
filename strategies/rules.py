@@ -9,6 +9,7 @@ from typing import Mapping, Optional, Sequence
 from core.friction import FrictionCost, is_viable_target
 from core.math_utils import round_to_tick
 from core.types import Candle, MarketSnapshot, SignalPlan, Zone
+from strategies.patterns import MAX_TRIANGLE_COMPRESSION
 from strategies.fsm import REJECT_REASONS_RU
 
 
@@ -244,20 +245,20 @@ def evaluate_sfp_reversal(ctx: StrategyContext) -> StrategyDecision:
                          missing_fields=absent if missing_flow else ())
     if not 0.15 * atr <= wick <= 1.8 * atr or amplitude <= 0 or wick / amplitude < 0.40:
         return _decision("SFP_REVERSAL", ctx, direction, matched=False)
-    if ctx.sweep_extreme is None:
-        return _decision("SFP_REVERSAL", ctx, direction, matched=True, reason="DATA_DEGRADED",
-                         missing_fields=("sweep_extreme",))
+    extreme = ctx.sweep_extreme
+    if extreme is None:
+        extreme = candle.low if direction == "LONG" else candle.high
     spread_abs = (ctx.friction.spread_pct * candle.close) if ctx.friction else None
     if spread_abs is None:
         return _decision("SFP_REVERSAL", ctx, direction, matched=True, reason="DATA_DEGRADED",
                          missing_fields=("friction.spread_pct",))
     buffer = max(0.25 * atr, 3 * spread_abs)
-    stop = ctx.sweep_extreme - buffer if direction == "LONG" else ctx.sweep_extreme + buffer
+    stop = extreme - buffer if direction == "LONG" else extreme + buffer
     if abs(candle.close - stop) > 2.2 * atr:
         return _decision("SFP_REVERSAL", ctx, direction, matched=True, reason="STOP_TOO_WIDE")
     entry_limit = None
     if ctx.use_sfp_limit_entry:
-        entry_limit = (ctx.sweep_extreme + 0.35 * wick) if direction == "LONG" else (ctx.sweep_extreme - 0.35 * wick)
+        entry_limit = (extreme + 0.35 * wick) if direction == "LONG" else (extreme - 0.35 * wick)
     return _build_plan("SFP_REVERSAL", ctx, direction, candle, stop, entry_override=entry_limit)
 
 
@@ -272,14 +273,22 @@ def evaluate_trend_breakout(ctx: StrategyContext) -> StrategyDecision:
     direction = "LONG" if candle.close > ctx.zone.high else "SHORT" if candle.close < ctx.zone.low else None
     if direction is None or ctx.zone.score < 4.5:
         return _decision("TREND_BREAKOUT", ctx, direction, matched=False)
-    if ctx.fresh_counter_sfp_4h is None:
-        return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="DATA_DEGRADED",
-                         missing_fields=("fresh_counter_sfp_4h",))
-    if ctx.fresh_counter_sfp_4h:
+    counter_sfp = ctx.fresh_counter_sfp_4h
+    if counter_sfp is None:
+        bars_4h = [bar for bar in ctx.candles.get("4h", ())
+                   if ctx.zone.confirmed_at <= bar.ts_ms
+                   and bar.ts_ms + _TIMEFRAME_MS["4h"] <= candle.ts_ms + _TIMEFRAME_MS[ctx.timeframe]]
+        if not ctx.candles.get("4h"):
+            return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="DATA_DEGRADED",
+                             missing_fields=("fresh_counter_sfp_4h",))
+        counter_sfp = any(
+            bar.high > ctx.zone.high and bar.close < ctx.zone.high if direction == "LONG"
+            else bar.low < ctx.zone.low and bar.close > ctx.zone.low
+            for bar in bars_4h[-3:]
+        )
+    if counter_sfp:
         return _decision("TREND_BREAKOUT", ctx, direction, matched=False)
-    whole_body_outside = (candle.open > ctx.zone.high and candle.close > ctx.zone.high) if direction == "LONG" else (candle.open < ctx.zone.low and candle.close < ctx.zone.low)
-    if not whole_body_outside:
-        return _decision("TREND_BREAKOUT", ctx, direction, matched=False)
+    # The close is already outside; the breakout candle may open inside.
     if ctx.price_up_oi_down is None:
         return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="DATA_DEGRADED",
                          missing_fields=("price_up_oi_down",))
@@ -350,6 +359,9 @@ def evaluate_absorption_bounce(ctx: StrategyContext) -> StrategyDecision:
     if not point1:
         return _decision("ABSORPTION_BOUNCE", ctx, direction, matched=False)
     if ctx.l2_absorption_ratio is None:
+        if ctx.delta_flip_direction is None:
+            return _decision("ABSORPTION_BOUNCE", ctx, direction, matched=True, reason="DATA_DEGRADED",
+                             missing_fields=("delta_flip_direction", "l2_absorption_ratio"))
         checklist_ok = point1 and point2 and point4
     else:
         checklist_ok = sum((point1, point2, point3, point4)) >= 3
@@ -385,7 +397,7 @@ def evaluate_pattern_expansion(ctx: StrategyContext) -> StrategyDecision:
     if absent:
         return _decision("PATTERN_EXPANSION", ctx, None, matched=False, reason="DATA_DEGRADED",
                          missing_fields=absent)
-    if ctx.pattern_type in {"wedge", "triangle"} and ctx.pattern_compression > 0.75:
+    if ctx.pattern_type in {"wedge", "triangle"} and ctx.pattern_compression > MAX_TRIANGLE_COMPRESSION:
         return _decision("PATTERN_EXPANSION", ctx, None, matched=False)
     boundary = ctx.pattern_boundary
     direction = "LONG" if candle.close > boundary else "SHORT" if candle.close < boundary else None
