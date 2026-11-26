@@ -353,11 +353,18 @@ class GridDcaScreener:
             return await self._run_cycle_locked()
 
     async def _scheduled_cycle(self) -> None:
+        started = time.perf_counter()
         try:
             await self.run_cycle()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            logger.exception(
+                "Grid/DCA cycle failed after %.1fs; HTTP errors=%d 429=%d: %s",
+                time.perf_counter() - started,
+                self._cycle_http_errors, self._cycle_http_429,
+                exc,
+            )
             self._log_error("cycle", exc)
             raise
 
@@ -366,6 +373,8 @@ class GridDcaScreener:
         self._cycle_http_errors = 0
         self._cycle_http_429 = 0
         as_of_ms = time.time_ns() // 1_000_000
+        cycle_started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(as_of_ms / 1000))
+        logger.info("Grid/DCA cycle started at=%s", cycle_started_at)
         binance_contracts, tickers, books, bingx_contracts, funding_rates = await asyncio.gather(
             self._binance.active_perpetuals(), self._binance.tickers_24h(),
             self._binance.book_tickers(), self._bingx.contract_specs(),
@@ -417,7 +426,7 @@ class GridDcaScreener:
             on_error=self._log_error,
         ))
         rows_by_asset, failed_symbols = await self._collect_candles(
-            selected_assets, binance_by_asset, eligible, as_of_ms,
+            selected_assets, binance_by_asset, as_of_ms,
         )
         try:
             oi_histories = await oi_task
@@ -486,12 +495,19 @@ class GridDcaScreener:
         for result in results:
             status_counts[result.classification] = status_counts.get(result.classification, 0) + 1
         self.last_cycle_stats = {
-            "as_of_ms": as_of_ms, "universe_pairs": len(pairs),
+            "as_of_ms": as_of_ms, "started_at": cycle_started_at,
+            "universe_pairs": len(pairs),
             "prefilter_passed": len(eligible), "scanned_symbols": len(selected_assets),
             "classification_counts": status_counts, "http_errors": self._cycle_http_errors,
             "http_429": self._cycle_http_429,
             "duration_sec": time.perf_counter() - cycle_started,
         }
+        logger.info(
+            "Grid/DCA cycle completed started_at=%s duration_sec=%.1f pairs=%d prefilter=%d "
+            "scanned=%d statuses=%s errors=%d http_429=%d",
+            cycle_started_at, self.last_cycle_stats["duration_sec"], len(pairs), len(eligible),
+            len(selected_assets), status_counts, self._cycle_http_errors, self._cycle_http_429,
+        )
         # Drop per-cycle buffers as soon as SQLite and watchlist processing finish.
         del frame, features, feature_rows, candle_rows, rows_by_asset, database_rows
         return results
@@ -500,7 +516,6 @@ class GridDcaScreener:
         self,
         selected_assets: Sequence[str],
         pairs: dict[str, PerpetualSymbolPair],
-        eligible: dict[str, MarketCandidate],
         as_of_ms: int,
     ) -> tuple[dict[str, list[dict[str, object]]], set[str]]:
         rows_by_asset: dict[str, list[dict[str, object]]] = {}
@@ -509,17 +524,25 @@ class GridDcaScreener:
         external: list[tuple[str, str]] = []
         for asset in selected_assets:
             pair = pairs[asset]
-            if pair.binance_symbol in connected_symbols:
+            need_external = pair.binance_symbol not in connected_symbols
+            if not need_external:
                 candles = self.feed.store.candles(
                     pair.binance_symbol, "4h", as_of_ms=as_of_ms,
                     # Reserve one ring slot for the currently forming bar;
                     # snapshot() filters it after applying max_items.
                     max_items=61, require_taker_buy_quote=False,
                 )
-                rows_by_asset[asset] = [
-                    _candle_row(pair.binance_symbol, candle) for candle in candles[-60:]
-                ]
-            elif asset in eligible:
+                if len(candles) >= 60:
+                    rows_by_asset[asset] = [
+                        _candle_row(pair.binance_symbol, candle) for candle in candles[-60:]
+                    ]
+                    continue
+                logger.info(
+                    "Grid/DCA %s has %d closed 4h candles in feed; fetching 60 from Binance REST",
+                    pair.binance_symbol, len(candles),
+                )
+                need_external = True
+            if need_external:
                 external.append((asset, pair.binance_symbol))
 
         semaphore = asyncio.Semaphore(max(1, self.config.http_concurrency))
@@ -538,11 +561,18 @@ class GridDcaScreener:
                 rows_by_asset[asset] = []
                 continue
             _, candles = response
-            rows_by_asset[asset] = [
+            closed_rows = [
                 {"symbol": symbol, "ts_ms": int(bar[0]), "open": float(bar[1]),
                  "high": float(bar[2]), "low": float(bar[3]), "close": float(bar[4])}
                 for bar in candles
+                if int(bar[0]) + 4 * 60 * 60 * 1000 <= as_of_ms
             ]
+            rows_by_asset[asset] = closed_rows[-60:]
+            if len(rows_by_asset[asset]) < 60:
+                logger.warning(
+                    "Grid/DCA %s returned only %d closed 4h candles from Binance REST",
+                    symbol, len(rows_by_asset[asset]),
+                )
         return rows_by_asset, failed
 
     def _log_error(self, source: str, exc: BaseException) -> None:

@@ -116,7 +116,7 @@ class EdgeHunterApp:
                 on_error=self._record_error,
             )
             self._tasks.append(asyncio.create_task(
-                self._grid_dca_after_history(prime_task), name="v2-grid-dca-screener",
+                self._grid_dca_after_history(), name="v2-grid-dca-screener",
             ))
         await self._stop.wait()
         await self.shutdown()
@@ -168,12 +168,14 @@ class EdgeHunterApp:
             self._record_error("sqlite_close_timeout", TimeoutError("SQLite close exceeded 0.5 seconds"))
         await self.renderer.close()
 
-    async def _grid_dca_after_history(self, prime_task: asyncio.Task[Any]) -> None:
+    async def _grid_dca_after_history(self) -> None:
         if self.grid_dca_screener is None:
             return
-        await prime_task
-        if not self._stop.is_set():
-            await self.grid_dca_screener.run()
+        await asyncio.sleep(12)
+        if self._stop.is_set():
+            return
+        logger.info("Grid/DCA screener starting first cycle after 12-second startup delay")
+        await self.grid_dca_screener.run()
 
     async def _seed_parquet(self) -> None:
         assert self.feed is not None
@@ -250,7 +252,6 @@ class EdgeHunterApp:
             self.external_snapshot = await self.external_feeds.fetch()
         except Exception as exc:
             self._record_error("external_feed_refresh", exc)
-            self.external_snapshot = None
         if self.web_app is not None:
             self.web_app.state.external_snapshot = self.external_snapshot
         self._refresh_integration_status()

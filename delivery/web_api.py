@@ -195,12 +195,13 @@ def create_app(
         now_ms = int(time.time() * 1000)
         events = await app.state.read_pool.fetch_all(
             "SELECT event_id,ts_ms,currency,event_name,impact,forecast,previous,actual FROM macro_events WHERE ts_ms >= ? ORDER BY ts_ms LIMIT 50",
-            (now_ms - 15 * 60_000,),
+            (now_ms,),
         )
         macro_payload = data.get("macro_calendar")
         if isinstance(macro_payload, list):
             events.extend(row for row in macro_payload if isinstance(row, dict)
-                          and isinstance(row.get("ts_ms"), (int, float)))
+                          and isinstance(row.get("ts_ms"), (int, float))
+                          and row["ts_ms"] >= now_ms)
             events.sort(key=lambda row: row["ts_ms"])
         upcoming = events[0] if events else None
         in_window = bool(upcoming and upcoming["ts_ms"] - 30 * 60_000 <= now_ms <= upcoming["ts_ms"] + 15 * 60_000)

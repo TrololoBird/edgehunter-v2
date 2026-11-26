@@ -123,29 +123,49 @@
   }
 
   async function loadFunnel() {
-    const data = await api('funnel');
-    $('funnel-content').replaceChildren(...Object.entries(data.stages || {}).map(([stage, rows]) => {
-      const section = document.createElement('article'); section.className = 'stage';
-      section.innerHTML = `<h2>${esc(stage)} <span class="badge">${rows.length}</span></h2>${rows.length ? rows.slice(0, 20).map(x => `<div class="signal-card"><strong>${esc(x.symbol)} · ${esc(x.strategy_id)}</strong><span class="price-range">${fmt(x.entry_price)} / SL ${fmt(x.sl_price)} / TP ${fmt(x.tp1_price)}</span><span class="muted">${esc(x.reject_reason_ru || x.direction || '')}</span></div>`).join('') : '<div class="empty">Нет сигналов</div>'}`;
-      return section;
-    }));
+    try {
+      const data = await api('funnel');
+      $('funnel-content').replaceChildren(...Object.entries(data.stages || {}).map(([stage, rows]) => {
+        const section = document.createElement('article'); section.className = 'stage';
+        section.innerHTML = `<h2>${esc(stage)} <span class="badge">${rows.length}</span></h2>${rows.length ? rows.slice(0, 20).map(x => `<div class="signal-card"><strong>${esc(x.symbol)} · ${esc(x.strategy_id)}</strong><span class="price-range">${fmt(x.entry_price)} / SL ${fmt(x.sl_price)} / TP ${fmt(x.tp1_price)}</span><span class="muted">${esc(x.reject_reason_ru || x.direction || '')}</span></div>`).join('') : '<div class="empty">Нет сигналов</div>'}`;
+        return section;
+      }));
+    } catch (error) {
+      $('funnel-content').innerHTML = `<div class="empty red">Не удалось загрузить воронку: ${esc(error.message)}</div>`;
+    }
   }
 
   async function loadAnomalies() {
-    const data = await fetchJson(`/api/anomalies?filter=${$('anomaly-filter').value}`);
-    $('anomaly-content').innerHTML = table([['Время','ts_ms'],['Символ','symbol'],['Событие','kind'],['Z','z_score'],['Уровень','near_zone_label'],['Зона','near_zone_id']], (data.items||[]).map(x => ({...x,ts_ms:new Date(x.ts_ms).toLocaleString('ru-RU')})));
+    try {
+      const data = await fetchJson(`/api/anomalies?filter=${$('anomaly-filter').value}`);
+      $('anomaly-content').innerHTML = table([['Время','ts_ms'],['Символ','symbol'],['Событие','kind'],['Z','z_score'],['Уровень','near_zone_label'],['Зона','near_zone_id']], (data.items||[]).map(x => ({...x,ts_ms:new Date(x.ts_ms).toLocaleString('ru-RU')})));
+    } catch (error) {
+      $('anomaly-content').innerHTML = `<div class="empty red">Не удалось загрузить аномалии: ${esc(error.message)}</div>`;
+    }
   }
   async function loadScalp() {
     const data = await api('scalp-map');
-    $('scalp-content').innerHTML = table([['Пара','symbol'],['Цена','price'],['Дистанция ATR','zone_distance_atr'],['Spot CVD','spot_cvd'],['Futures CVD','futures_cvd'],['ΔOI','oi_delta'],['Стадия','stage']], data.items||[]);
+    const rows = (data.items||[]).map(item => ({
+      ...item,
+      price: fmt(item.price, 4),
+      zone_distance_atr: fmt(item.zone_distance_atr, 2),
+      spot_cvd: fmt(item.spot_cvd, 0),
+      futures_cvd: fmt(item.futures_cvd, 0),
+      oi_delta: fmt(item.oi_delta, 0),
+    }));
+    $('scalp-content').innerHTML = table([['Пара','symbol'],['Цена','price'],['Дистанция ATR','zone_distance_atr'],['Spot CVD','spot_cvd'],['Futures CVD','futures_cvd'],['ΔOI','oi_delta'],['Стадия','stage']], rows);
     const list = $('symbol-list'); const old = state.symbol;
     list.replaceChildren(...(data.items||[]).map(item => { const option = document.createElement('option'); option.value = item.symbol; option.textContent = item.symbol; option.selected = item.symbol === old; return option; }));
   }
   async function loadLiq() {
-    const data = await fetchJson(`/api/liquidations?symbol=${encodeURIComponent(state.symbol)}`);
-    $('liq-detail-title').textContent = data.symbol;
-    $('liq-content').innerHTML = `<div class="stats-grid"><div class="metric-card"><small>Верхний магнит ↑</small><strong>${fmt(data.top_magnet?.price)}</strong></div><div class="metric-card"><small>Нижний магнит ↓</small><strong>${fmt(data.bottom_magnet?.price)}</strong></div><div class="metric-card"><small>Cascade Trigger</small><strong>${fmt(data.cascade_threshold)}</strong></div><div class="metric-card"><small>Корзины</small><strong>${(data.bins||[]).length}</strong></div></div>`;
-    drawLiquidation(data);
+    try {
+      const data = await fetchJson(`/api/liquidations?symbol=${encodeURIComponent(state.symbol)}`);
+      $('liq-detail-title').textContent = data.symbol;
+      $('liq-content').innerHTML = `<div class="stats-grid"><div class="metric-card"><small>Верхний магнит ↑</small><strong>${fmt(data.top_magnet?.price)}</strong></div><div class="metric-card"><small>Нижний магнит ↓</small><strong>${fmt(data.bottom_magnet?.price)}</strong></div><div class="metric-card"><small>Cascade Trigger</small><strong>${fmt(data.cascade_threshold)}</strong></div><div class="metric-card"><small>Корзины</small><strong>${(data.bins||[]).length}</strong></div></div>`;
+      drawLiquidation(data);
+    } catch (error) {
+      $('liq-content').innerHTML = `<div class="empty red">Не удалось загрузить профиль ликвидаций: ${esc(error.message)}</div>`;
+    }
   }
   async function loadStats() {
     const data = await api('stats');
