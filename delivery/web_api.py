@@ -8,6 +8,7 @@ import os
 import sqlite3
 import time
 from contextlib import asynccontextmanager
+from contextlib import suppress
 from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
@@ -47,7 +48,7 @@ class ReadOnlySQLitePool:
         self._connections: list[sqlite3.Connection] = []
 
     async def open(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(self.path.parent.mkdir, parents=True, exist_ok=True)
         for _ in range(self.size):
             connection = await asyncio.to_thread(self._open_sync)
             self._connections.append(connection)
@@ -98,6 +99,20 @@ def create_app(
     repository = SQLiteRepo(db_path)
     pool = ReadOnlySQLitePool(db_path, size=2)
     started = time.monotonic()
+    parquet_root = Path(os.getenv("EDGEHUNTER_PARQUET_DIR", "data/parquet"))
+    wal_path = pool.path.with_name(pool.path.name + "-wal")
+
+    async def refresh_health_cache() -> None:
+        while True:
+            app.state.health_resources = await asyncio.to_thread(
+                lambda: {"rss_bytes": _rss_bytes(), "wal_bytes": _size(wal_path)}
+            )
+            await asyncio.sleep(10)
+
+    async def refresh_parquet_cache() -> None:
+        while True:
+            app.state.health_parquet = await asyncio.to_thread(_parquet_stats, parquet_root)
+            await asyncio.sleep(300)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -117,8 +132,21 @@ def create_app(
         app.state.ws_clients = set()
         app.state.scalp_cache = None
         try:
+            app.state.health_journal = await pool.pragma("PRAGMA journal_mode")
+        except sqlite3.Error:
+            app.state.health_journal = None
+        tasks = [
+            asyncio.create_task(refresh_health_cache(), name="health-resources"),
+            asyncio.create_task(refresh_parquet_cache(), name="health-parquet"),
+        ]
+        try:
             yield
         finally:
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
+                with suppress(asyncio.CancelledError):
+                    await task
             await pool.close()
 
     app = FastAPI(title="EdgeHunter v2", version="2.0", lifespan=lifespan)
@@ -134,6 +162,9 @@ def create_app(
     app.state.screener_write_token = screener_write_token
     app.state.ws_clients = set()
     app.state.scalp_cache = None
+    app.state.health_journal = None
+    app.state.health_resources = {"rss_bytes": None, "wal_bytes": None}
+    app.state.health_parquet = {"available": None, "files": None}
     app.mount("/static", StaticFiles(directory=STATIC, check_dir=False), name="static")
     from delivery.screener_api import router as screener_router
     app.include_router(screener_router)
@@ -149,14 +180,9 @@ def create_app(
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         stats = _feed_stats(app.state.feed)
-        pool_obj: ReadOnlySQLitePool = app.state.read_pool
-        try:
-            journal = await pool_obj.pragma("PRAGMA journal_mode")
-            wal_status = str(journal).lower() == "wal"
-        except sqlite3.Error:
-            journal, wal_status = None, False
-        parquet_root = Path(os.getenv("EDGEHUNTER_PARQUET_DIR", "data/parquet"))
-        parquet_files = sum(1 for _ in parquet_root.rglob("*.parquet")) if parquet_root.exists() else 0
+        journal = app.state.health_journal
+        wal_status = str(journal).lower() == "wal"
+        resources = app.state.health_resources
         feed_running = app.state.feed is not None
         external = app.state.external_snapshot
         quality = None if not feed_running else bool(
@@ -166,7 +192,7 @@ def create_app(
             "status": "ok" if wal_status else "degraded",
             "ok": wal_status,
             "data_quality_ok": quality,
-            "rss_bytes": _rss_bytes(),
+            "rss_bytes": resources["rss_bytes"],
             "uptime_sec": round(time.monotonic() - app.state.started_monotonic, 3),
             "picows_uptime_seconds": stats.get("ws_uptime_s"),
             "ws_reconnects": stats.get("ws_reconnects"),
@@ -182,8 +208,8 @@ def create_app(
             "spot_symbols_missing": stats.get("spot_symbols_missing"),
             "integrations": dict(app.state.integrations),
             "sqlite_wal": {"mode": journal, "ok": wal_status,
-                           "wal_bytes": _size(pool_obj.path.with_name(pool_obj.path.name + "-wal"))},
-            "parquet": {"available": parquet_root.exists(), "files": parquet_files},
+                           "wal_bytes": resources["wal_bytes"]},
+            "parquet": app.state.health_parquet,
         })
 
     @app.get("/api/macro")
@@ -525,6 +551,23 @@ def _rss_bytes() -> Optional[int]:
         return int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
     except (OSError, ValueError, IndexError):
         return None
+
+
+def _parquet_stats(root: Path) -> dict[str, bool | int | None]:
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    try:
+        count = sum(
+            name.endswith(".parquet")
+            for _, _, names in os.walk(root, onerror=raise_walk_error)
+            for name in names
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        return {"available": False, "files": 0}
+    except OSError:
+        return {"available": None, "files": None}
+    return {"available": True, "files": count}
 
 
 def _size(path: Path) -> int:
