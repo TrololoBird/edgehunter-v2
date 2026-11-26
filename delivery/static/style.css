@@ -10,3 +10,11 @@
 .liq-layer.fact.short{background:var(--green)}.liq-layer.cex.short{background:rgba(16,185,129,.22);border-color:var(--green)}
 .dir-badge{display:inline-block;border:1px solid var(--border);border-radius:20px;padding:2px 7px;font-size:10px;white-space:nowrap}
 .dir-badge.long{color:var(--green);border-color:rgba(16,185,129,.4)}.dir-badge.short{color:var(--red);border-color:rgba(239,68,68,.4)}.dir-badge.neutral{color:var(--amber);border-color:rgba(245,158,11,.4)}
+.telemetry-bar{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;font-size:11px;color:var(--muted)}
+.tele-pill{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:3px 7px;white-space:nowrap}
+.tele-pill b{color:var(--text);font-weight:600}
+.sym-link{background:transparent;border:0;padding:0;color:var(--blue);font-weight:650;cursor:pointer;text-align:left}
+.sym-link:hover{text-decoration:underline;border-color:transparent}
+.reject-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.reject-chip{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:11px;color:var(--muted)}
+.reject-chip b{color:var(--text)}
