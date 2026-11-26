@@ -149,6 +149,21 @@ def test_oi_change_uses_causal_4h_samples_and_reports_stale_or_missing() -> None
 def test_all_classification_values(overrides: dict[str, object], expected: str) -> None:
     result = classify_metrics(_metrics(**overrides))
     assert result.classification == expected
+    if expected == "SKIP":
+        assert result.grid_preset is None and result.dca_preset is None
+    elif expected == "GRID_READY":
+        assert result.grid_preset is not None and result.dca_preset is None
+    elif expected == "DCA_READY":
+        assert result.grid_preset is None and result.dca_preset is not None
+    elif expected == "BOTH_READY":
+        assert result.grid_preset is not None and result.dca_preset is not None
+
+
+def test_direction_classification_rules() -> None:
+    assert classify_metrics(_metrics(adx=18.0, er=0.15, range_pos_pct=50.0, close=105.0, ema50=100.0)).direction == "NEUTRAL"
+    assert classify_metrics(_metrics(adx=24.0, er=0.25, range_pos_pct=50.0, close=105.0, ema50=100.0)).direction == "LONG"
+    assert classify_metrics(_metrics(adx=24.0, er=0.25, range_pos_pct=50.0, close=95.0, ema50=100.0)).direction == "SHORT"
+    assert classify_metrics(_metrics(adx=24.0, er=0.25, range_pos_pct=80.0, close=105.0, ema50=100.0)).direction == "NEUTRAL"
 
 
 def test_config_env_and_toml_defaults_and_interval_validation(tmp_path: Path) -> None:
@@ -375,6 +390,7 @@ def test_screener_api_modes_presets_and_read_only_watchlist(tmp_path: Path) -> N
         all_rows = client.get("/api/screener/grid-dca?mode=all").json()["items"]
         assert [row["symbol"] for row in all_rows] == ["BTC", "ETH", "SOL", "DOGE", "MISSING"]
         assert all_rows[0]["hours_in_regime"] == 3.5
+        assert all_rows[0]["direction"] == "NEUTRAL"
         assert all_rows[0]["grid_preset"]["grid_lower"] == "95.2"
         assert all_rows[0]["dca_preset"]["max_additions"] == 6
         assert all_rows[-1]["data_status"] == "INSUFFICIENT"

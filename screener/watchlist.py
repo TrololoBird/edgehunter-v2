@@ -146,5 +146,5 @@ async def run_periodic(
             logger.exception("Ошибка цикла grid_dca_screener")
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             continue

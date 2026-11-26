@@ -372,7 +372,6 @@ class MarketFeed:
                     self.received[venue, "oi"] += oi is not None
                     self.received[venue, "funding"] += point.funding_rate is not None
                     if venue == BINANCE:
-                        self.store.append_flow(name, stamp, spot_cvd=None, futures_cvd=None, oi_usd=oi)
                         try:
                             g, t = await asyncio.gather(*(
                                 self.transport.rest(BINANCE, method, {
@@ -393,6 +392,11 @@ class MarketFeed:
                 except Exception as exc:
                     self._rest_errors += 1
                     logger.warning("CCXT %s OI %s failed: %s", venue, instrument.native_id, str(exc)[:180])
+            for symbol in self.symbols:
+                deriv = self.store.derivatives(symbol)
+                agg_oi = deriv.get("oi_usd") if deriv else None
+                if agg_oi is not None:
+                    self.store.append_flow(symbol, now_ms(), spot_cvd=None, futures_cvd=None, oi_usd=agg_oi)
             await asyncio.sleep(60)
 
     def _publish_derivatives(self, symbol, asset):

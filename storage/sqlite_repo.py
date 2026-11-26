@@ -148,6 +148,7 @@ CREATE TABLE IF NOT EXISTS screener_grid_dca_latest (
     as_of_ms INTEGER NOT NULL,
     classification TEXT NOT NULL CHECK (classification IN
         ('GRID_READY','DCA_READY','BOTH_READY','SKIP','DATA_INSUFFICIENT')),
+    direction TEXT,
     warning_flags_json TEXT NOT NULL,
     reject_reasons_json TEXT NOT NULL,
     metrics_json TEXT NOT NULL,
@@ -163,6 +164,7 @@ CREATE TABLE IF NOT EXISTS screener_grid_dca_history (
     as_of_ms INTEGER NOT NULL,
     classification TEXT NOT NULL CHECK (classification IN
         ('GRID_READY','DCA_READY','BOTH_READY','SKIP','DATA_INSUFFICIENT')),
+    direction TEXT,
     warning_flags_json TEXT NOT NULL,
     reject_reasons_json TEXT NOT NULL,
     metrics_json TEXT NOT NULL,
@@ -275,6 +277,7 @@ class SQLiteRepo:
         """Additive migrations for installations with an earlier screener schema."""
         required_columns = {
             "screener_grid_dca_latest": {
+                "direction": "TEXT",
                 "warning_flags_json": "TEXT NOT NULL DEFAULT '[]'",
                 "reject_reasons_json": "TEXT NOT NULL DEFAULT '[]'",
                 "metrics_json": "TEXT NOT NULL DEFAULT '{}'",
@@ -282,6 +285,7 @@ class SQLiteRepo:
                 "hours_in_regime": "REAL", "updated_at_ms": "INTEGER NOT NULL DEFAULT 0",
             },
             "screener_grid_dca_history": {
+                "direction": "TEXT",
                 "warning_flags_json": "TEXT NOT NULL DEFAULT '[]'",
                 "reject_reasons_json": "TEXT NOT NULL DEFAULT '[]'",
                 "metrics_json": "TEXT NOT NULL DEFAULT '{}'",
@@ -638,10 +642,11 @@ class SQLiteRepo:
         if not rows:
             return
         sql = """INSERT INTO screener_grid_dca_latest (
-            symbol,as_of_ms,classification,warning_flags_json,reject_reasons_json,
+            symbol,as_of_ms,classification,direction,warning_flags_json,reject_reasons_json,
             metrics_json,grid_preset_json,dca_preset_json,hours_in_regime,updated_at_ms
-        ) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(symbol) DO UPDATE SET
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(symbol) DO UPDATE SET
             as_of_ms=excluded.as_of_ms,classification=excluded.classification,
+            direction=excluded.direction,
             warning_flags_json=excluded.warning_flags_json,
             reject_reasons_json=excluded.reject_reasons_json,metrics_json=excluded.metrics_json,
             grid_preset_json=excluded.grid_preset_json,dca_preset_json=excluded.dca_preset_json,
@@ -658,11 +663,12 @@ class SQLiteRepo:
         if not rows:
             return
         sql = """INSERT INTO screener_grid_dca_history (
-            symbol,as_of_ms,classification,warning_flags_json,reject_reasons_json,
+            symbol,as_of_ms,classification,direction,warning_flags_json,reject_reasons_json,
             metrics_json,grid_preset_json,dca_preset_json
-        ) VALUES (?,?,?,?,?,?,?,?)"""
+        ) VALUES (?,?,?,?,?,?,?,?,?)"""
         values = [(
             row["symbol"], int(row["as_of_ms"]), row["classification"],
+            row.get("direction"),
             _json_value(row.get("warning_flags", row.get("warning_flags_json", [])), "[]"),
             _json_value(row.get("reject_reasons", row.get("reject_reasons_json", [])), "[]"),
             _json_value(row.get("metrics", row.get("metrics_json", {})), "{}"),
@@ -690,25 +696,26 @@ class SQLiteRepo:
                 values = self._latest_values(row)
                 history_values = (
                     row["symbol"], int(row["as_of_ms"]), row["classification"],
-                    values[3], values[4], values[5], values[6], values[7],
+                    values[3], values[4], values[5], values[6], values[7], values[8],
                 )
                 connection.execute(
                     """INSERT INTO screener_grid_dca_history (
-                        symbol,as_of_ms,classification,warning_flags_json,reject_reasons_json,
+                        symbol,as_of_ms,classification,direction,warning_flags_json,reject_reasons_json,
                         metrics_json,grid_preset_json,dca_preset_json
-                    ) VALUES (?,?,?,?,?,?,?,?)""", history_values,
+                    ) VALUES (?,?,?,?,?,?,?,?,?)""", history_values,
                 )
                 hours = self._hours_in_regime_sync(
                     connection, str(row["symbol"]), str(row["classification"]),
                     now_ms, history_limit,
                 )
-                latest_values = (*values[:8], hours, values[9])
+                latest_values = (*values[:9], hours, values[10])
                 connection.execute(
                     """INSERT INTO screener_grid_dca_latest (
-                        symbol,as_of_ms,classification,warning_flags_json,reject_reasons_json,
+                        symbol,as_of_ms,classification,direction,warning_flags_json,reject_reasons_json,
                         metrics_json,grid_preset_json,dca_preset_json,hours_in_regime,updated_at_ms
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(symbol) DO UPDATE SET
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(symbol) DO UPDATE SET
                         as_of_ms=excluded.as_of_ms,classification=excluded.classification,
+                        direction=excluded.direction,
                         warning_flags_json=excluded.warning_flags_json,
                         reject_reasons_json=excluded.reject_reasons_json,metrics_json=excluded.metrics_json,
                         grid_preset_json=excluded.grid_preset_json,dca_preset_json=excluded.dca_preset_json,
@@ -720,6 +727,7 @@ class SQLiteRepo:
     def _latest_values(row: dict[str, Any]) -> tuple[Any, ...]:
         return (
             row["symbol"], int(row["as_of_ms"]), row["classification"],
+            row.get("direction"),
             _json_value(row.get("warning_flags", row.get("warning_flags_json", [])), "[]"),
             _json_value(row.get("reject_reasons", row.get("reject_reasons_json", [])), "[]"),
             _json_value(row.get("metrics", row.get("metrics_json", {})), "{}"),

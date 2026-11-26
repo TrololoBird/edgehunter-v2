@@ -23,7 +23,7 @@ async def grid_dca(
     mode: Literal["all", "grid", "dca"] = Query("all"),
 ) -> dict[str, Any]:
     rows = await request.app.state.read_pool.fetch_all(
-        """SELECT symbol,as_of_ms,classification,warning_flags_json,reject_reasons_json,
+        """SELECT symbol,as_of_ms,classification,direction,warning_flags_json,reject_reasons_json,
                   metrics_json,grid_preset_json,dca_preset_json,hours_in_regime
            FROM screener_grid_dca_latest"""
     )
@@ -102,6 +102,7 @@ def _screener_item(row: dict[str, Any]) -> dict[str, Any]:
     )
     result = {
         "symbol": row["symbol"], "classification": row["classification"],
+        "direction": row.get("direction") or "NEUTRAL",
         "hours_in_regime": row["hours_in_regime"], "warning_flags": _json_list(row.get("warning_flags_json")),
         "reject_reasons": reject_reasons, "data_status": data_status,
         "as_of_ms": row["as_of_ms"],

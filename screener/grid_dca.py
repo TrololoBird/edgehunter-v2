@@ -79,6 +79,7 @@ class ScreenerMetrics:
     bingx_min_notional_usdt: Optional[Decimal] = None
     bingx_max_leverage: Optional[Decimal] = None
     stale_fields: tuple[str, ...] = ()
+    ema50: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +91,21 @@ class ScreenerResult:
     reject_reasons: tuple[str, ...]
     grid_preset: Optional[GridPreset]
     dca_preset: Optional[DcaPreset]
+    direction: str = "NEUTRAL"
+
+
+def classify_direction(metrics: ScreenerMetrics) -> str:
+    """Deterministic 4h regime direction: NEUTRAL, LONG, or SHORT."""
+    adx, er, range_pos = metrics.adx, metrics.er, metrics.range_pos_pct
+    if (adx is not None and er is not None and range_pos is not None
+            and adx < 20.0 and er < 0.20 and 25.0 <= range_pos <= 75.0):
+        return "NEUTRAL"
+    if metrics.close is not None and metrics.ema50 is not None and range_pos is not None:
+        if metrics.close > metrics.ema50 and range_pos < 75.0:
+            return "LONG"
+        if metrics.close < metrics.ema50 and range_pos > 25.0:
+            return "SHORT"
+    return "NEUTRAL"
 
 
 def prefilter_candidates(
@@ -244,6 +260,7 @@ def classify_metrics(
     else:
         classification = "SKIP"
 
+    direction = classify_direction(metrics)
     grid_preset = build_grid_preset(
         close=metrics.close, atr=metrics.atr, natr=natr,
         range_low=metrics.range_low, range_high=metrics.range_high,
@@ -251,26 +268,27 @@ def classify_metrics(
         min_notional_usdt=metrics.bingx_min_notional_usdt,
         bingx_max_leverage=metrics.bingx_max_leverage,
         max_leverage_cap=config.max_leverage_cap,
-    )
+    ) if classification in {"BOTH_READY", "GRID_READY"} else None
     dca_preset = build_dca_preset(
         natr=natr, min_notional_usdt=metrics.bingx_min_notional_usdt,
         bingx_max_leverage=metrics.bingx_max_leverage,
         dca_base_order_usdt=config.dca_base_order_usdt,
         max_leverage_cap=config.max_leverage_cap,
-    )
-    if grid_preset is None or dca_preset is None:
-        absent = tuple(name for name, value in (
-            ("GRID_PRESET", grid_preset), ("DCA_PRESET", dca_preset)
-        ) if value is None)
+    ) if classification in {"BOTH_READY", "DCA_READY"} else None
+    absent = tuple(name for name, required, value in (
+        ("GRID_PRESET", classification in {"BOTH_READY", "GRID_READY"}, grid_preset),
+        ("DCA_PRESET", classification in {"BOTH_READY", "DCA_READY"}, dca_preset),
+    ) if required and value is None)
+    if absent:
         return ScreenerResult(metrics.asset_key, metrics.as_of_ms, "DATA_INSUFFICIENT",
                               tuple(warnings), tuple(f"PRESET_UNAVAILABLE:{name}" for name in absent),
-                              None, None)
+                              None, None, direction)
 
     reasons: tuple[str, ...] = ()
     if classification == "SKIP":
         reasons = tuple(_rejected_conditions(metrics))
     return ScreenerResult(metrics.asset_key, metrics.as_of_ms, classification, tuple(warnings),
-                          reasons, grid_preset, dca_preset)
+                          reasons, grid_preset, dca_preset, direction)
 
 
 def _rejected_conditions(metrics: ScreenerMetrics) -> list[str]:
@@ -466,6 +484,7 @@ class GridDcaScreener:
                 bingx_min_notional_usdt=spec.min_notional_usdt if spec else None,
                 bingx_max_leverage=spec.max_leverage if spec else None,
                 stale_fields=("KLINES_REST_FAILED",) if pair.binance_symbol in failed_symbols else (),
+                ema50=feature.get("ema50"),
             )
             result = classify_metrics(snapshot_metrics, self.config)
             metrics.append(snapshot_metrics)
@@ -591,6 +610,7 @@ def _screener_db_row(metrics: ScreenerMetrics, result: ScreenerResult) -> dict[s
     return {
         "symbol": metrics.asset_key, "as_of_ms": metrics.as_of_ms,
         "classification": result.classification,
+        "direction": result.direction,
         "warning_flags": result.warning_flags, "reject_reasons": result.reject_reasons,
         "metrics": asdict(metrics), "grid_preset": result.grid_preset,
         "dca_preset": result.dca_preset, "updated_at_ms": metrics.as_of_ms,

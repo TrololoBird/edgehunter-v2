@@ -8,13 +8,46 @@
   const fetchJson = async (url) => { const r = await fetch(url); if (!r.ok) throw new Error(`${r.status} ${r.statusText}`); return r.json(); };
   const api = (name) => fetchJson(`/api/${name}`);
 
-  function makeChart(node, height) {
+  const fmtPrice = (value) => {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return '—';
+    const n = Number(value), a = Math.abs(n);
+    const digits = a >= 1000 ? 1 : a >= 10 ? 2 : a >= 1 ? 3 : 4;
+    return n.toLocaleString('ru-RU', { maximumFractionDigits: digits });
+  };
+  const fmtUsd = (value) => {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return '—';
+    const n = Number(value), a = Math.abs(n);
+    if (a >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
+    if (a >= 1e6) return `$${(n / 1e6).toFixed(2)}M`;
+    if (a >= 1e3) return `$${(n / 1e3).toFixed(0)}K`;
+    return `$${n.toFixed(0)}`;
+  };
+  const dedupSeries = (rows, field) => {
+    const byTime = new Map();
+    for (const x of rows) {
+      const v = x[field];
+      if (v === null || v === undefined || !Number.isFinite(Number(v))) continue;
+      byTime.set(Math.floor(x.ts_ms / 1000), Number(v));
+    }
+    return Array.from(byTime.entries()).sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time, value }));
+  };
+  const formatZoneLabel = (zone) => {
+    const side = zone.side === 'support' ? 'SUP' : zone.side === 'resistance' ? 'RES' : 'ZONE';
+    const sources = zone.sources || [];
+    const tf = sources.map(s => s.match(/_(1w|1d|4h|1h|15m|5m)$/)?.[1]).find(Boolean)
+      || (sources.some(s => s.includes('session_ny')) ? 'NY' : sources.some(s => s.includes('session_london')) ? 'LDN' : '');
+    const fvg = sources.some(s => s.toLowerCase().includes('fvg')) ? 'FVG' : '';
+    return [side, tf, fvg].filter(Boolean).join(' ');
+  };
+
+  function makeChart(node, height, showTime = true) {
     if (!window.LightweightCharts) return null;
     const chart = LightweightCharts.createChart(node, {
       height, autoSize: true, attributionLogo: true,
       layout: { background: { type: 'solid', color: C.card }, textColor: C.muted, fontFamily: 'Inter,system-ui,sans-serif' },
       grid: { vertLines: { color: C.border }, horzLines: { color: C.border } },
-      rightPriceScale: { borderColor: C.border }, timeScale: { borderColor: C.border, timeVisible: true, secondsVisible: false },
+      rightPriceScale: { borderColor: C.border, minimumWidth: 74 },
+      timeScale: { borderColor: C.border, visible: showTime, timeVisible: true, secondsVisible: false, fixLeftEdge: true, fixRightEdge: true },
       crosshair: { vertLine: { color: C.muted }, horzLine: { color: C.muted } },
     });
     return chart;
@@ -22,9 +55,9 @@
 
   function initializeCharts() {
     if (state.charts || !window.LightweightCharts) return;
-    const price = makeChart($('price-chart'), 370);
-    const oi = makeChart($('oi-chart'), 100);
-    const cvd = makeChart($('cvd-chart'), 100);
+    const price = makeChart($('price-chart'), 370, true);
+    const oi = makeChart($('oi-chart'), 100, false);
+    const cvd = makeChart($('cvd-chart'), 100, true);
     if (!price || !oi || !cvd) return;
     const main = price.addSeries(LightweightCharts.CandlestickSeries, {
       upColor: C.green, downColor: C.red, borderVisible: false, wickUpColor: C.green, wickDownColor: C.red,
@@ -32,9 +65,8 @@
     const oiLine = oi.addSeries(LightweightCharts.LineSeries, { color: C.blue, lineWidth: 2, priceLineVisible: false });
     const spot = cvd.addSeries(LightweightCharts.LineSeries, { color: C.green, lineWidth: 2, priceLineVisible: false });
     const futures = cvd.addSeries(LightweightCharts.LineSeries, { color: C.blue, lineWidth: 2, priceLineVisible: false });
-    price.timeScale().subscribeVisibleLogicalRangeChange(range => { if (range) { oi.timeScale().setVisibleLogicalRange(range); cvd.timeScale().setVisibleLogicalRange(range); } });
     state.charts = { price, oi, cvd, main, oiLine, spot, futures, zoneLines: [] };
-    new ResizeObserver(() => { price.timeScale().fitContent(); }).observe($('price-chart'));
+    new ResizeObserver(() => { price.timeScale().fitContent(); oi.timeScale().fitContent(); cvd.timeScale().fitContent(); }).observe($('price-chart'));
   }
 
   async function loadCoin() {
@@ -56,19 +88,27 @@
     initializeCharts();
     const ch = state.charts;
     if (ch) {
+      ch.main.setData([]); ch.oiLine.setData([]); ch.spot.setData([]); ch.futures.setData([]);
+      ch.price.priceScale('right').applyOptions({ autoScale: true });
+      ch.oi.priceScale('right').applyOptions({ autoScale: true });
+      ch.cvd.priceScale('right').applyOptions({ autoScale: true });
       const bars = (data.candles || []).map(b => ({ time: Math.floor(b.ts_ms / 1000), open: b.open, high: b.high, low: b.low, close: b.close }));
       ch.main.setData(bars);
       const flows = data.flows || [];
-      ch.oiLine.setData(flows.filter(x => x.oi_usd !== null).map(x => ({ time: Math.floor(x.ts_ms / 1000), value: x.oi_usd })));
-      ch.spot.setData(flows.filter(x => x.spot_cvd !== null).map(x => ({ time: Math.floor(x.ts_ms / 1000), value: x.spot_cvd })));
-      ch.futures.setData(flows.filter(x => x.futures_cvd !== null).map(x => ({ time: Math.floor(x.ts_ms / 1000), value: x.futures_cvd })));
+      ch.oiLine.setData(dedupSeries(flows, 'oi_usd'));
+      ch.spot.setData(dedupSeries(flows, 'spot_cvd'));
+      ch.futures.setData(dedupSeries(flows, 'futures_cvd'));
       ch.zoneLines.forEach(line => { try { ch.main.removePriceLine(line); } catch (_) {} });
       ch.zoneLines = [];
       const zoneRows = data.zones || [];
-      const activeZones = state.allZones ? zoneRows : zoneRows.slice(0, 1);
+      const targetSide = state.direction === 'LONG' ? 'support' : 'resistance';
+      const sortedZones = [...zoneRows].sort((a, b) => (a.side === targetSide ? 0 : 1) - (b.side === targetSide ? 0 : 1));
+      const activeZones = state.allZones ? sortedZones : sortedZones.filter(z => z.side === targetSide).slice(0, 1);
       activeZones.forEach((zone, i) => {
         const price = (zone.low + zone.high) / 2;
-        if (Number.isFinite(price)) ch.zoneLines.push(ch.main.createPriceLine({ price, color: i === 0 ? C.blue : C.muted, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: `Зона ${i + 1}` }));
+        const isTarget = zone.side === targetSide;
+        const color = isTarget ? (state.direction === 'LONG' ? C.green : C.red) : C.muted;
+        if (Number.isFinite(price)) ch.zoneLines.push(ch.main.createPriceLine({ price, color: i === 0 || isTarget ? color : C.muted, lineWidth: isTarget ? 2 : 1, lineStyle: 2, axisLabelVisible: true, title: formatZoneLabel(zone) }));
       });
       const plan = data.scenario?.plan;
       if (plan) [[plan.entry, C.blue, 'Entry'], [plan.sl, C.red, 'SL'], [plan.tp1, C.green, 'TP1'], [plan.tp2, C.green, 'TP2']].forEach(([price, color, title]) => {
@@ -77,9 +117,11 @@
       ch.price.timeScale().fitContent(); ch.oi.timeScale().fitContent(); ch.cvd.timeScale().fitContent();
     }
     $('zone-count').textContent = `${(data.zones || []).length} зон`;
+    const targetSide = state.direction === 'LONG' ? 'support' : 'resistance';
     $('zones-list').replaceChildren(...(data.zones || []).map(zone => {
       const row = document.createElement('div'); row.className = 'zone-row';
-      row.innerHTML = `<div><span class="price-range">${fmt(zone.low)} – ${fmt(zone.high)}</span><span class="tag">${esc((zone.sources || []).join(', '))}</span><span class="tag">${esc((zone.tags || []).join(' · '))}</span></div><span class="zone-score">${fmt(zone.score, 2)}</span><span class="muted">×${esc(zone.touches)}</span>`;
+      const sideBadge = zone.side === targetSide ? (state.direction === 'LONG' ? 'green' : 'red') : 'muted';
+      row.innerHTML = `<div><span class="tag ${sideBadge}">${esc(formatZoneLabel(zone))}</span> <span class="price-range">${fmtPrice(zone.low)} – ${fmtPrice(zone.high)}</span><span class="tag">${esc((zone.sources || []).join(', '))}</span><span class="tag">${esc((zone.tags || []).join(' · '))}</span></div><span class="zone-score">${fmt(zone.score, 2)}</span><span class="muted">×${esc(zone.touches)}</span>`;
       return row;
     }));
     drawScenario(data.scenario, data.checklist, data.scenario_direction);
@@ -109,12 +151,13 @@
     $('liq-bars').replaceChildren(...bins.slice(0, 12).map(bin => {
       const row = document.createElement('div'); row.className = 'liq-row';
       const key = Number(bin.price).toPrecision(8);
+      const side = bin.side === 'short' ? 'short' : 'long';
       const factWidth = 100 * (factByPrice.get(key) || 0) / max;
       const cexWidth = 100 * (cexByPrice.get(key) || 0) / max;
-      row.innerHTML = `<span class="price-range">${fmt(bin.price)}</span><div class="liq-track"><i class="liq-layer fact" style="width:${factWidth}%"></i><i class="liq-layer cex" style="width:${cexWidth}%"></i></div>`;
+      row.innerHTML = `<span class="price-range ${side === 'long' ? 'red' : 'green'}">${fmtPrice(bin.price)}</span><div class="liq-track"><i class="liq-layer fact ${side}" style="width:${factWidth}%"></i><i class="liq-layer cex ${side}" style="width:${cexWidth}%"></i></div><span class="liq-usd">${fmtUsd(bin.notional_usd)}</span>`;
       return row;
     }));
-    $('magnet-summary').textContent = `↑ ${fmt(liq?.top_magnet?.price)} · ↓ ${fmt(liq?.bottom_magnet?.price)} · Cascade ${fmt(liq?.cascade_threshold)}`;
+    $('magnet-summary').textContent = `↑ ${fmtPrice(liq?.top_magnet?.price)} (${fmtUsd(liq?.top_magnet?.notional_usd)}) · ↓ ${fmtPrice(liq?.bottom_magnet?.price)} (${fmtUsd(liq?.bottom_magnet?.notional_usd)}) · Cascade ${fmtUsd(liq?.cascade_threshold)}`;
   }
 
   function table(headers, rows) {
@@ -194,11 +237,15 @@
     const rows=data.items||[];
     $('screener-meta').textContent=`${data.count||0} пар · обновлено ${rows.length?new Date(rows[0].as_of_ms).toLocaleString('ru-RU'):'—'}`;
     if(!rows.length){$('screener-content').innerHTML='<div class="empty">Нет срезов. Скринер выключен или цикл ещё не записывал результаты.</div>';return;}
-    $('screener-content').innerHTML=`<table class="screener-table"><thead><tr><th>Symbol</th><th>Status</th><th>Hours</th><th>NATR</th><th>ER</th><th>ADX</th><th>OI 24h%</th><th>Funding</th><th>Range Pos%</th><th>Warnings / Data</th><th>Presets</th></tr></thead><tbody>${rows.map(x=>{
+    $('screener-content').innerHTML=`<table class="screener-table"><thead><tr><th>Symbol</th><th>Status</th><th>Direction</th><th>Hours</th><th>NATR</th><th>ER</th><th>ADX</th><th>OI 24h%</th><th>Funding</th><th>Range Pos%</th><th>Warnings / Data</th><th>Presets</th></tr></thead><tbody>${rows.map(x=>{
       const statusClass=({BOTH_READY:'ready',GRID_READY:'ready',DCA_READY:'ready',SKIP:'skip',DATA_INSUFFICIENT:'insufficient'})[x.classification]||'skip';
+      const dir=x.direction||'NEUTRAL';
+      const dirClass=({LONG:'long',SHORT:'short',NEUTRAL:'neutral'})[dir]||'neutral';
       const flags=[...(x.warning_flags||[]),...(x.data_status&&x.data_status!=='OK'?[x.data_status]:[])];
-      const preset=`<details><summary>Показать</summary><div class="preset-lines"><div><b>Grid</b> ${esc(renderGridPreset(x.grid_preset))}</div><div><b>DCA</b> ${esc(renderDcaPreset(x.dca_preset))}</div></div></details>`;
-      return `<tr><td>${esc(x.symbol)}</td><td><span class="screener-status ${statusClass}">${esc(x.classification)}</span></td><td>${fmt(x.hours_in_regime,1)}</td><td>${fmt(x.natr,2)}</td><td>${fmt(x.er,3)}</td><td>${fmt(x.adx,1)}</td><td>${fmt(x.oi_change_24h_pct,2)}</td><td>${fmt(x.funding_rate,5)}</td><td>${fmt(x.range_pos_pct,1)}</td><td>${flags.length?flags.map(flag=>`<span class="warning-tag">${esc(flag)}</span>`).join(' '):'—'}${x.reject_reasons?.length?`<small class="reject-line">${esc(x.reject_reasons.join(', '))}</small>`:''}</td><td>${preset}</td></tr>`;
+      const hasPresets=x.classification!=='SKIP'&&(x.grid_preset||x.dca_preset);
+      const preset=hasPresets?`<details><summary>Показать</summary><div class="preset-lines">${x.grid_preset?`<div><b>Grid</b> ${esc(renderGridPreset(x.grid_preset))}</div>`:''}${x.dca_preset?`<div><b>DCA</b> ${esc(renderDcaPreset(x.dca_preset))}</div>`:''}</div></details>`:'—';
+      const fundingPct=x.funding_rate!==null&&x.funding_rate!==undefined&&Number.isFinite(Number(x.funding_rate))?`${fmt(Number(x.funding_rate)*100,3)}%`:'—';
+      return `<tr><td>${esc(x.symbol)}</td><td><span class="screener-status ${statusClass}">${esc(x.classification)}</span></td><td><span class="dir-badge ${dirClass}">${esc(dir)}</span></td><td>${fmt(x.hours_in_regime,1)}</td><td>${fmt(x.natr,2)}</td><td>${fmt(x.er,3)}</td><td>${fmt(x.adx,1)}</td><td>${fmt(x.oi_change_24h_pct,2)}</td><td>${fundingPct}</td><td>${fmt(x.range_pos_pct,1)}</td><td>${flags.length?flags.map(flag=>`<span class="warning-tag">${esc(flag)}</span>`).join(' '):'—'}${x.reject_reasons?.length?`<small class="reject-line">${esc(x.reject_reasons.join(', '))}</small>`:''}</td><td>${preset}</td></tr>`;
     }).join('')}</tbody></table>`;
   }
   async function loadGridDcaView() { await loadGridDca(); }
