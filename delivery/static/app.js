@@ -204,6 +204,7 @@
           symbol: x.symbol,
           type: `${x.signal_type} (${x.direction})`,
           price: fmtPrice(x.price_last),
+          plan: x.sl_price ? `${fmtPrice(x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP ${fmtPrice(x.tp1_price)} (${fmt(x.rr_net, 2)}R)` : '—',
           pump: `${fmt(x.pump_pct_from_base, 1)}%`,
           rvol: fmt(x.rvol_15m, 2),
           oi15: x.oi_chg_15m !== null && x.oi_chg_15m !== undefined ? `${fmt(x.oi_chg_15m, 2)}%` : '—',
@@ -212,7 +213,7 @@
           outcome: outcomeStr,
         };
       });
-      $('pump-dump-content').innerHTML = table([['Время','ts'],['Символ','symbol'],['Сигнал','type'],['Цена','price'],['Памп%','pump'],['RVOL','rvol'],['ΔOI 15m','oi15'],['F 8h','f8h'],['Score','score'],['Исход MFE/MAE','outcome']], rows);
+      $('pump-dump-content').innerHTML = table([['Время','ts'],['Символ','symbol'],['Сигнал','type'],['Цена','price'],['План','plan'],['Памп%','pump'],['RVOL','rvol'],['ΔOI 15m','oi15'],['F 8h','f8h'],['Score','score'],['Исход MFE/MAE','outcome']], rows);
     } catch (error) {
       $('pump-dump-content').innerHTML = `<div class="empty red">Не удалось загрузить детектор: ${esc(error.message)}</div>`;
     }

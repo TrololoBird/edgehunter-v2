@@ -371,6 +371,10 @@ class MarketFeed:
                     self._publish_derivatives(name, instrument.asset)
                     self.received[venue, "oi"] += oi is not None
                     self.received[venue, "funding"] += point.funding_rate is not None
+                    if venue != BINANCE:
+                        deriv = self.store.derivatives(name, as_of_ms=now_ms())
+                        if deriv and deriv.get("oi_usd") is not None:
+                            self.store.append_flow(name, now_ms(), spot_cvd=None, futures_cvd=None, oi_usd=deriv["oi_usd"])
                     if venue == BINANCE:
                         try:
                             g, t = await asyncio.gather(*(

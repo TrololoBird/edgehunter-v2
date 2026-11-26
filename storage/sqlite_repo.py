@@ -233,7 +233,12 @@ CREATE TABLE IF NOT EXISTS pump_dump_signals (
     obi_20 REAL,
     lvi_bid REAL,
     rules_json TEXT NOT NULL,
-    invalidated_by_signal_id TEXT
+    invalidated_by_signal_id TEXT,
+    entry_price REAL,
+    sl_price REAL,
+    tp1_price REAL,
+    tp2_price REAL,
+    rr_net REAL
 );
 CREATE INDEX IF NOT EXISTS idx_pump_dump_signals_ts ON pump_dump_signals(ts_ms);
 CREATE TABLE IF NOT EXISTS pump_dump_outcomes (
@@ -351,6 +356,10 @@ class SQLiteRepo:
                 "grid_upper": "REAL", "dca_entry": "REAL", "active": "INTEGER NOT NULL DEFAULT 1",
                 "created_at_ms": "INTEGER NOT NULL DEFAULT 0", "updated_at_ms": "INTEGER NOT NULL DEFAULT 0",
                 "last_alert_code": "TEXT", "last_alert_at_ms": "INTEGER",
+            },
+            "pump_dump_signals": {
+                "entry_price": "REAL", "sl_price": "REAL",
+                "tp1_price": "REAL", "tp2_price": "REAL", "rr_net": "REAL",
             },
         }
         for table, columns in required_columns.items():
@@ -990,8 +999,8 @@ class SQLiteRepo:
                     oi_chg_15m,oi_chg_1h,oi_chg_4h,funding_8h_norm,funding_interval_h,
                     funding_window_tag,perp_norm_delta_15m,spot_norm_delta_15m,liq_short_5m_usd,
                     liq_long_5m_usd,top_pos_ls_ratio,global_acc_ls_ratio,spread_bps,obi_20,lvi_bid,
-                    rules_json,invalidated_by_signal_id
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    rules_json,invalidated_by_signal_id,entry_price,sl_price,tp1_price,tp2_price,rr_net
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     signal.signal_id, int(signal.ts_ms), signal.symbol, signal.signal_type,
                     signal.direction, signal.prev_state, signal.phase, signal.config_hash,
@@ -1006,7 +1015,8 @@ class SQLiteRepo:
                     float(signal.liq_short_5m_usd), float(signal.liq_long_5m_usd),
                     signal.top_pos_ls_ratio, signal.global_acc_ls_ratio, signal.spread_bps,
                     signal.obi_20, signal.lvi_bid, _json_value(list(signal.rules_matched), "[]"),
-                    signal.invalidated_by_signal_id,
+                    signal.invalidated_by_signal_id, signal.entry_price, signal.sl_price,
+                    signal.tp1_price, signal.tp2_price, signal.rr_net,
                 ),
             )
 

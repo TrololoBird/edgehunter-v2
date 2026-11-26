@@ -142,6 +142,11 @@ class PumpDumpSignal:
     lvi_bid: Optional[float]
     rules_matched: tuple[str, ...]
     invalidated_by_signal_id: Optional[str] = None
+    entry_price: float = 0.0
+    sl_price: float = 0.0
+    tp1_price: float = 0.0
+    tp2_price: float = 0.0
+    rr_net: float = 0.0
 
 
 @dataclass(slots=True)
@@ -642,6 +647,9 @@ class PumpDumpEngine:
         st.cooldowns[signal_type] = feat.as_of_ms
         vwap_dist = ((feat.price_last - st.imp_vwap) / st.imp_vwap * 100.0) if st.imp_vwap else None
         poc_dist = ((feat.price_last - st.imp_poc) / st.imp_poc * 100.0) if st.imp_poc else None
+        entry_px, sl_px, tp1_px, tp2_px, rr_net = _trade_geometry(
+            direction=direction, entry=feat.price_last, st=st, feat=feat,
+        )
         return PumpDumpSignal(
             signal_id=f"{feat.symbol}:{signal_type}:{feat.as_of_ms}",
             ts_ms=feat.as_of_ms,
@@ -683,7 +691,44 @@ class PumpDumpEngine:
             lvi_bid=feat.lvi_bid,
             rules_matched=rules,
             invalidated_by_signal_id=invalidated_by,
+            entry_price=entry_px,
+            sl_price=sl_px,
+            tp1_price=tp1_px,
+            tp2_price=tp2_px,
+            rr_net=rr_net,
         )
+
+
+def _trade_geometry(
+    *,
+    direction: str,
+    entry: float,
+    st: SymbolPumpDumpState,
+    feat: PumpDumpFeatures,
+) -> tuple[float, float, float, float, float]:
+    if entry <= 0:
+        return 0.0, 0.0, 0.0, 0.0, 0.0
+    min_risk = entry * 0.01
+    max_risk = entry * 0.08
+    if direction == "LONG":
+        struct_sl = st.last_protected_hl or st.range_low or feat.range_low
+        raw_sl = (struct_sl * 0.995) if struct_sl and struct_sl < entry else entry * 0.97
+        risk = max(min_risk, min(max_risk, entry - raw_sl))
+        sl = entry - risk
+        tp1 = entry + 1.5 * risk
+        tp2 = entry + 3.0 * risk
+    else:
+        struct_sl = st.impulse_high or feat.last_closed_15m.high
+        raw_sl = (struct_sl * 1.005) if struct_sl and struct_sl > entry else entry * 1.03
+        risk = max(min_risk, min(max_risk, raw_sl - entry))
+        sl = entry + risk
+        tp1 = st.imp_vwap if st.imp_vwap and st.imp_vwap < entry - 1.2 * risk else entry - 1.5 * risk
+        tp2 = st.imp_poc if st.imp_poc and st.imp_poc < tp1 - 0.5 * risk else entry - 3.0 * risk
+    est_cost = ((feat.spread_bps or 5.0) / 10_000.0) + 0.001
+    risk_pct = abs(entry - sl) / entry + est_cost
+    reward_pct = abs(tp1 - entry) / entry - est_cost
+    rr_net = reward_pct / risk_pct if risk_pct > 0 else 0.0
+    return entry, sl, tp1, tp2, rr_net
 
 
 def evaluate_outcome_horizon(

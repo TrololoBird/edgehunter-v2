@@ -259,8 +259,8 @@ class EdgeHunterApp:
                                 oi15 = f"{pd_sig.oi_chg_15m:+.2f}%" if pd_sig.oi_chg_15m is not None else "—"
                                 msg = (
                                     f"<b>{pd_sig.symbol} · {pd_sig.signal_type}</b> ({pd_sig.direction})\n"
-                                    f"Цена: {pd_sig.price_last:.6g} · Памп: {pd_sig.pump_pct_from_base:+.1f}%\n"
-                                    f"RVOL: {pd_sig.rvol_15m:.2f} · ΔOI 15m: {oi15} · F8h: {f8}\n"
+                                    f"Entry: {pd_sig.entry_price:.6g} · SL: {pd_sig.sl_price:.6g} · TP1: {pd_sig.tp1_price:.6g} · TP2: {pd_sig.tp2_price:.6g} (R:R {pd_sig.rr_net:.2f})\n"
+                                    f"Памп: {pd_sig.pump_pct_from_base:+.1f}% · RVOL: {pd_sig.rvol_15m:.2f} · ΔOI 15m: {oi15} · F8h: {f8}\n"
                                     f"Score: {pd_sig.soft_score} · Win: {pd_sig.funding_window_tag}"
                                 )
                                 await self.bot.send(msg, topic="Паттерны")

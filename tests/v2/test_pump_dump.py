@@ -72,6 +72,8 @@ def test_compression_ignition_climax_dump_and_short_reload() -> None:
     )
     assert sig_ign is not None and sig_ign.signal_type == "PUMP_IGNITION"
     assert sig_ign.direction == "LONG"
+    assert sig_ign.entry_price == 104.0 and sig_ign.sl_price < sig_ign.entry_price < sig_ign.tp1_price < sig_ign.tp2_price
+    assert sig_ign.rr_net > 1.0
 
     # Advance into EXPANSION and pump >= 20%
     st = engine.get_state("TESTUSDT")

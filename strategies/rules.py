@@ -131,7 +131,7 @@ def _directional_targets(ctx: StrategyContext, direction: str, entry: float) -> 
         if (not math.isfinite(zone.low) or not math.isfinite(zone.high)
                 or zone.low <= 0 or zone.low > zone.high):
             continue
-        price = (zone.low + zone.high) / 2
+        price = zone.low if direction == "LONG" else zone.high
         if (direction == "LONG" and price > entry) or (direction == "SHORT" and price < entry):
             candidates.append(price)
     candidates.sort(reverse=direction == "SHORT")
@@ -254,11 +254,12 @@ def evaluate_sfp_reversal(ctx: StrategyContext) -> StrategyDecision:
                          missing_fields=("friction.spread_pct",))
     buffer = max(0.25 * atr, 3 * spread_abs)
     stop = extreme - buffer if direction == "LONG" else extreme + buffer
-    if abs(candle.close - stop) > 2.2 * atr:
-        return _decision("SFP_REVERSAL", ctx, direction, matched=True, reason="STOP_TOO_WIDE")
     entry_limit = None
     if ctx.use_sfp_limit_entry:
         entry_limit = (extreme + 0.35 * wick) if direction == "LONG" else (extreme - 0.35 * wick)
+    entry_ref = entry_limit if entry_limit is not None else candle.close
+    if abs(entry_ref - stop) > 2.2 * atr:
+        return _decision("SFP_REVERSAL", ctx, direction, matched=True, reason="STOP_TOO_WIDE")
     return _build_plan("SFP_REVERSAL", ctx, direction, candle, stop, entry_override=entry_limit)
 
 
@@ -318,17 +319,18 @@ def evaluate_trend_breakout(ctx: StrategyContext) -> StrategyDecision:
     entry_limit = None
     if candle.high - candle.low > 2.5 * atr:
         entry_limit = ctx.zone.high if direction == "LONG" else ctx.zone.low
+    entry_ref = entry_limit if entry_limit is not None else candle.close
     raw_stop = (
         (ctx.trend_swing_price if ctx.trend_swing_price is not None else ctx.zone.low) - 0.3 * atr
         if direction == "LONG"
         else (ctx.trend_swing_price if ctx.trend_swing_price is not None else ctx.zone.high) + 0.3 * atr
     )
     min_risk, max_risk = 0.8 * atr, 2.5 * atr
-    distance = abs(candle.close - raw_stop)
+    distance = abs(entry_ref - raw_stop)
     if distance > max_risk:
         return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="STOP_TOO_WIDE")
     if distance < min_risk:
-        raw_stop = candle.close - min_risk if direction == "LONG" else candle.close + min_risk
+        raw_stop = entry_ref - min_risk if direction == "LONG" else entry_ref + min_risk
     return _build_plan("TREND_BREAKOUT", ctx, direction, candle, raw_stop, entry_override=entry_limit)
 
 
