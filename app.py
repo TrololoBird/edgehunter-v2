@@ -16,7 +16,7 @@ os.environ.setdefault("_RJEM_MALLOC_CONF", "dirty_decay_ms:500,muzzy_decay_ms:0"
 
 import uvicorn
 
-from data.binance_feed import BinanceFeed
+from data.market_feed import MarketFeed
 from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
 from config import TOPICS, load_runtime_config
 from delivery.card_renderer import CardRenderer
@@ -44,7 +44,7 @@ class EdgeHunterApp:
         self.external_feeds = ExternalFeeds(macro=MacroFeed(self.settings.macro_endpoints or None))
         self.external_snapshot: Any = None
         self.reject_diagnostics = StrategyRejectDiagnostics()
-        self.feed: Optional[BinanceFeed] = None
+        self.feed: Optional[MarketFeed] = None
         self.bot: Optional[TelegramBot] = None
         self.demo_executor = BingXVSTDemoExecutor(
             base_url=VST_BASE_URL,
@@ -74,10 +74,11 @@ class EdgeHunterApp:
     async def run(self) -> None:
         await self.repo.initialize()
         await self.recorder.start()
-        await self.external_feeds.__aenter__()
         await self._prepare_bingx()
-        self.feed = BinanceFeed(top_n=self.top_n)
+        self.feed = MarketFeed(top_n=self.top_n)
         await self.feed.__aenter__()
+        self.external_feeds.hyperliquid.transport = self.feed.transport
+        await self.external_feeds.__aenter__()
         await self._persist_asset_metadata()
         self.bot = self._make_telegram()
         from delivery.web_api import create_app

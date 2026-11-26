@@ -188,6 +188,7 @@ class MultiExchangeTransport:
         self.instruments: dict[str, dict[str, InstrumentId]] = {}
         self.by_asset: dict[AssetId, list[InstrumentId]] = defaultdict(list)
         self.oi_samples: dict[InstrumentId, deque[DerivativePoint]] = {}
+        self._spot = None
         self._liquidations_seen: dict[tuple, float] = {}
         for venue in VENUES:
             mixin = {"bingx": (_BingXSwapOnly,), "binanceusdm": (_BinanceClosedCandles,)}.get(venue, ())
@@ -226,8 +227,21 @@ class MultiExchangeTransport:
     async def __aexit__(self, *_: object) -> None:
         await self.close()
 
+    async def binance_spot(self):
+        if self._spot is None:
+            adapter = type("BudgetedBinanceSpot", (_BudgetedClient, pro.binance), {})
+            self._spot = adapter({
+                "enableRateLimit": True, "timeout": 12000, "newUpdates": True,
+                "options": {"defaultType": "spot", "fetchMarkets": {"types": ["spot"]}, "tradesLimit": 256},
+            }, VenueBudget(1800))
+            await self._spot.load_markets()
+        return self._spot
+
     async def close(self) -> None:
-        await asyncio.gather(*(client.close() for client in self.clients.values()))
+        clients = list(self.clients.values())
+        if self._spot is not None:
+            clients.append(self._spot)
+        await asyncio.gather(*(client.close() for client in clients))
 
     async def rest(self, venue: str, method: str, *args: Any,
                    interactive: bool = False, weight: int = 1, **kwargs: Any) -> Any:
@@ -258,7 +272,7 @@ class MultiExchangeTransport:
         return [{"timestamp": p.ts_ms, "openInterestValue": p.oi_usd} for p in samples[-limit:]]
 
     def record_derivative(self, instrument: InstrumentId, point: DerivativePoint) -> None:
-        samples = self.oi_samples.setdefault(instrument, deque(maxlen=1024))
+        samples = self.oi_samples.setdefault(instrument, deque(maxlen=4096))
         if not samples or point.ts_ms > samples[-1].ts_ms:
             samples.append(point)
 

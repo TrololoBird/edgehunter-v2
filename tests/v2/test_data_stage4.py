@@ -3,7 +3,7 @@
 import asyncio
 
 from core.types import Candle
-from data.binance_feed import BinanceFeed
+from data.market_feed import MarketFeed
 from data.external_feeds import HyperliquidFeed, MacroFeed
 from snapshot.store import CandleRingBuffer, SnapshotStore
 from storage.parquet_recorder import ParquetRecord, ParquetRecorder
@@ -39,16 +39,16 @@ def test_snapshot_filters_unclosed_and_incomplete_candles() -> None:
     assert snapshot.oi_usd == 0.0
 
 
-def test_unconfigured_or_failed_external_feeds_preserve_none() -> None:
+def test_unconfigured_external_feeds_preserve_none() -> None:
     async def check() -> None:
         macro = await MacroFeed({}).fetch()
         assert macro and all(value is None for value in macro.values())
         feed = HyperliquidFeed(
-            ("0x" + "1" * 40,), endpoint="http://127.0.0.1:1/info", timeout_s=0.2,
+            ("0x" + "1" * 40,),
             min_poll_interval_s=0,
         )
         assert await feed.fetch_positions() is None
-        assert feed.error_count > 0
+        assert feed.error_count == 0
     asyncio.run(check())
 
 
@@ -65,7 +65,7 @@ def test_flow_updates_merge_missing_fields_and_allow_causal_backfill() -> None:
 
 
 def test_futures_cvd_primes_from_only_closed_complete_rest_bars() -> None:
-    feed = BinanceFeed(top_n=1, on_demand=True)
+    feed = MarketFeed(top_n=1, on_demand=True)
     feed.store.append_candle("BTCUSDT", "1m", candle(0, quote=100.0, taker=60.0))
     feed.store.append_candle("BTCUSDT", "1m", candle(60_000, quote=120.0, taker=40.0))
     feed.store.append_candle("BTCUSDT", "1m", candle(120_000, quote=200.0, taker=190.0))

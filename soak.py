@@ -14,7 +14,7 @@ from typing import Any, Mapping, Optional
 
 from core.friction import estimate_friction
 from core.types import AnomalyEvent
-from data.binance_feed import BinanceFeed
+from data.market_feed import MarketFeed
 from data.external_feeds import ExternalFeeds
 from engine.anomalies import AnomalyDetector, AnomalyFrame
 from engine.levels import LevelEngine
@@ -30,63 +30,67 @@ async def _run(duration_s: float, db_path: Path, report_path: Optional[Path]) ->
     await repo.initialize()
     signal_book = SignalBook(repo)
     executor = DryRunDemoExecutor()
-    external = await ExternalFeeds().fetch()
+    async with MarketFeed(top_n=70) as feed:
+        return await _run_feed(feed, repo, signal_book, executor, duration_s, report_path)
+
+
+async def _run_feed(feed, repo, signal_book, executor, duration_s, report_path):
+    async with ExternalFeeds() as external_feeds:
+        external_feeds.hyperliquid.transport = feed.transport
+        external = await external_feeds.fetch()
     output: dict[str, Any] = {"started_at_ms": _now_ms(), "hyperliquid_positions":
                               None if external.hyperliquid_positions is None else len(external.hyperliquid_positions),
                               "hyperliquid_public_info_reachable": external.hyperliquid_public_info,
                               "macro_available": [key for key, value in external.macro.items() if value is not None]}
-    async with BinanceFeed(top_n=70) as feed:
-        # Record the actual top-70 symbols before opening all combined stream shards.
-        output["symbols_loaded"] = len(feed.symbols)
-        output["symbol_sample"] = list(feed.symbols[:5])
-        run_task = asyncio.create_task(feed.run(duration_s=duration_s))
-        await run_task
-        output["feed_stats"] = asdict(feed.stats)
-        output["rss_peak_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
-        output["analytics"] = {}
-        zone_count = anomaly_count = 0
-        strategy_results: Counter[str] = Counter()
-        for symbol in feed.symbols:
-            snap = feed.store.build_snapshot(symbol, as_of_ms=_now_ms())
-            detail = symbol in {"BTCUSDT", "ELSAUSDT"}
-            result = await _analyze(snap, feed, external, signal_book,
-                                    executor, repo, summary_only=not detail)
-            zone_count += result["zone_count"]
-            anomaly_count += result["anomaly_count"]
-            strategy_results.update(result["strategy_results"])
-            if detail:
-                output["analytics"][symbol] = result
-        if "ELSAUSDT" not in output["analytics"]:
-            try:
-                snap = await feed.on_demand_rest("ELSAUSDT")
-                output["analytics"]["ELSAUSDT"] = await _analyze(
-                    snap, feed, external, signal_book, executor, repo
-                )
-            except Exception as exc:
-                output["analytics"]["ELSAUSDT"] = {"unavailable": f"{type(exc).__name__}: {exc}"}
-        output["pipeline_summary"] = {
-            "snapshots_processed": len(feed.symbols), "zones_total": zone_count,
-            "anomalies_total": anomaly_count, "strategy_results": dict(strategy_results),
-        }
-        all_info = await feed._get_json(feed.rest_base, "/fapi/v1/exchangeInfo")
-        outside = next((row["symbol"] for row in all_info.get("symbols", [])
-                        if row.get("status") == "TRADING" and row.get("contractType") == "PERPETUAL"
-                        and row.get("quoteAsset") == "USDT" and row["symbol"] not in feed.symbols), None)
-        if outside:
-            try:
-                on_demand = await feed.on_demand_rest(outside)
-                output["on_demand"] = {"symbol": on_demand.symbol,
-                                       "closed_1m_bars": len(on_demand.candles_1m or ())}
-            except Exception as exc:
-                output["on_demand"] = {"symbol": outside, "error": f"{type(exc).__name__}: {exc}"}
-        output["signal_book_open_trades"] = len(signal_book._trades)
+    # Record the actual top-70 symbols before opening all combined stream shards.
+    output["symbols_loaded"] = len(feed.symbols)
+    output["symbol_sample"] = list(feed.symbols[:5])
+    run_task = asyncio.create_task(feed.run(duration_s=duration_s))
+    await run_task
+    output["feed_stats"] = asdict(feed.stats)
+    output["rss_peak_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    output["analytics"] = {}
+    zone_count = anomaly_count = 0
+    strategy_results: Counter[str] = Counter()
+    for symbol in feed.symbols:
+        snap = feed.store.build_snapshot(symbol, as_of_ms=_now_ms())
+        detail = symbol in {"BTCUSDT", "ELSAUSDT"}
+        result = await _analyze(snap, feed, external, signal_book,
+                                executor, repo, summary_only=not detail)
+        zone_count += result["zone_count"]
+        anomaly_count += result["anomaly_count"]
+        strategy_results.update(result["strategy_results"])
+        if detail:
+            output["analytics"][symbol] = result
+    if "ELSAUSDT" not in output["analytics"]:
+        try:
+            snap = await feed.on_demand_rest("ELSAUSDT")
+            output["analytics"]["ELSAUSDT"] = await _analyze(
+                snap, feed, external, signal_book, executor, repo
+            )
+        except Exception as exc:
+            output["analytics"]["ELSAUSDT"] = {"unavailable": f"{type(exc).__name__}: {exc}"}
+    output["pipeline_summary"] = {
+        "snapshots_processed": len(feed.symbols), "zones_total": zone_count,
+        "anomalies_total": anomaly_count, "strategy_results": dict(strategy_results),
+    }
+    outside = next((symbol for symbol in feed.transport.instruments["binanceusdm"]
+                    if symbol not in feed.symbols), None)
+    if outside:
+        try:
+            on_demand = await feed.on_demand_rest(outside)
+            output["on_demand"] = {"symbol": on_demand.symbol,
+                                   "closed_1m_bars": len(on_demand.candles_1m or ())}
+        except Exception as exc:
+            output["on_demand"] = {"symbol": outside, "error": f"{type(exc).__name__}: {exc}"}
+    output["signal_book_open_trades"] = len(signal_book._trades)
     output["ended_at_ms"] = _now_ms()
     if report_path is not None:
         report_path.write_text(json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8")
     return output
 
 
-async def _analyze(snapshot: Any, feed: BinanceFeed, external: Any,
+async def _analyze(snapshot: Any, feed: MarketFeed, external: Any,
                    signal_book: SignalBook, executor: DryRunDemoExecutor, repo: SQLiteRepo,
                    *, summary_only: bool = False) -> dict[str, Any]:
     positions = getattr(external, "hyperliquid_positions", external)

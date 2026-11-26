@@ -10,7 +10,7 @@ Group=edgehunter
 WorkingDirectory=/opt/edgehunter-v2-live
 # Optional shared VPS credential file; no secrets are stored in this unit or repository.
 EnvironmentFile=-/etc/edgehunter.env
-Environment=EDGEHUNTER_V2_CONFIG=/opt/edgehunter/config.local.toml
+Environment=EDGEHUNTER_V2_CONFIG=/opt/edgehunter-v2-live/config.local.toml
 Environment=PYTHONUNBUFFERED=1
 Environment=POLARS_MAX_THREADS=2
 Environment=_RJEM_MALLOC_CONF=dirty_decay_ms:500,muzzy_decay_ms:0

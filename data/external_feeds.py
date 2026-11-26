@@ -27,7 +27,6 @@ import aiohttp
 from engine.liq_map import HyperliquidPosition
 
 
-HYPERLIQUID_INFO = "https://api.hyperliquid.xyz/info"
 MACRO_KEYS = ("US10Y", "DXY", "USDJPY", "Gold", "Oil", "Nasdaq", "SPY", "VIX", "ETF_flows", "macro_calendar")
 DEFAULT_MACRO_ENDPOINTS = {
     "US10Y": "https://query1.finance.yahoo.com/v8/finance/chart/%5ETNX?range=5d&interval=1d",
@@ -81,15 +80,13 @@ class _SessionOwner:
             self._session = None
 
 
-class HyperliquidFeed(_SessionOwner):
+class HyperliquidFeed:
     """Poll clearinghouse states for explicitly curated wallet addresses."""
 
     def __init__(
         self,
         wallets: Optional[Sequence[str]] = None,
         *,
-        endpoint: str = HYPERLIQUID_INFO,
-        timeout_s: float = 8.0,
         min_poll_interval_s: float = 2.0,
         wallet_batch_size: Optional[int] = None,
     ) -> None:
@@ -102,8 +99,7 @@ class HyperliquidFeed(_SessionOwner):
         self.wallets = tuple(dict.fromkeys(address for address in configured if _valid_address(address)))
         self.wallet_batch_size = min(100, max(0, max_wallets))
         self._wallet_cursor = 0
-        self.endpoint = endpoint
-        self.timeout_s = timeout_s
+        self.transport = None
         self.min_poll_interval_s = min_poll_interval_s
         self._last_poll: dict[str, float] = {}
         self._position_cache: dict[str, tuple[float, tuple[HyperliquidPosition, ...]]] = {}
@@ -130,44 +126,28 @@ class HyperliquidFeed(_SessionOwner):
         batch = self._next_wallet_batch()
         if not batch:
             return None
-        timeout = aiohttp.ClientTimeout(total=self.timeout_s)
+        if self.transport is None:
+            return None
         now_ms = time.time_ns() // 1_000_000
-        # Ten concurrent requests keep a 100-wallet rotation bounded while
-        # remaining well below Hyperliquid's per-IP weight budget.
         semaphore = asyncio.Semaphore(10)
 
-        async def get(wallet: str, session: aiohttp.ClientSession) -> Optional[dict[str, Any]]:
+        async def get(wallet: str) -> Optional[dict[str, Any]]:
             remaining = self.min_poll_interval_s - (time.monotonic() - self._last_poll.get(wallet, 0.0))
             if remaining > 0:
                 await asyncio.sleep(remaining)
             async with semaphore:
                 try:
-                    async with session.post(self.endpoint, json={"type": "clearinghouseState", "user": wallet}) as response:
-                        if response.status != 200:
-                            self._record_error(f"http_{response.status}")
-                            await response.read()
-                            return None
-                        payload = await response.json()
-                        if not isinstance(payload, dict) or not isinstance(payload.get("assetPositions"), list):
-                            self._record_error("invalid_payload")
-                            return None
-                        self._last_poll[wallet] = time.monotonic()
-                        return payload
-                except asyncio.TimeoutError:
-                    self._record_error("timeout")
+                    positions = await self.transport.positions(wallet)
+                    payload = {"assetPositions": [
+                        {"position": p["info"].get("position", p["info"])} for p in positions
+                    ]}
+                except Exception as exc:
+                    self._record_error(type(exc).__name__)
                     return None
-                except aiohttp.ClientResponseError as exc:
-                    self._record_error(f"http_{exc.status}")
-                    return None
-                except aiohttp.ClientError:
-                    self._record_error("client_error")
-                    return None
-                except (ValueError, TypeError):
-                    self._record_error("invalid_payload")
-                    return None
+                self._last_poll[wallet] = time.monotonic()
+                return payload
 
-        async with self.session(timeout=timeout) as session:
-            payloads = await asyncio.gather(*(get(wallet, session) for wallet in batch))
+        payloads = await asyncio.gather(*(get(wallet) for wallet in batch))
         successful = [(wallet, payload) for wallet, payload in zip(batch, payloads, strict=True)
                       if payload is not None]
         self.last_batch_successful_wallets = len(successful)
@@ -206,28 +186,9 @@ class HyperliquidFeed(_SessionOwner):
 
     async def probe_public_info(self) -> Optional[bool]:
         """Check public Hyperliquid API reachability without inventing wallet facts."""
-        timeout = aiohttp.ClientTimeout(total=self.timeout_s)
-        try:
-            async with self.session(timeout=timeout) as session:
-                async with session.post(self.endpoint, json={"type": "meta"}) as response:
-                    response.raise_for_status()
-                    payload = await response.json()
-                    available = isinstance(payload, dict) and payload.get("universe") is not None
-                    if not available:
-                        self._record_error("public_info_invalid_payload")
-                    return bool(available)
-        except asyncio.TimeoutError:
-            self._record_error("public_info_timeout")
+        if self.transport is None:
             return None
-        except aiohttp.ClientResponseError as exc:
-            self._record_error(f"public_info_http_{exc.status}")
-            return None
-        except aiohttp.ClientError:
-            self._record_error("public_info_client_error")
-            return None
-        except (ValueError, TypeError):
-            self._record_error("public_info_invalid_payload")
-            return None
+        return bool(self.transport.instruments.get("hyperliquid"))
 
 
 class MacroFeed(_SessionOwner):
@@ -294,15 +255,13 @@ class ExternalFeeds:
         self._public_info: Optional[bool] = None
 
     async def __aenter__(self) -> "ExternalFeeds":
-        self.hyperliquid._session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=self.hyperliquid.timeout_s))
         self.macro._session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=self.macro.timeout_s),
             headers={"User-Agent": "Mozilla/5.0 EdgeHunterV2/2.0"})
         return self
 
     async def __aexit__(self, *_: object) -> None:
-        await asyncio.gather(self.hyperliquid.close(), self.macro.close())
+        await self.macro.close()
 
     @property
     def error_count(self) -> int:

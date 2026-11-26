@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from fastapi.testclient import TestClient
 
 from core.types import AnomalyEvent, Candle, MarketSnapshot, SignalPlan, Zone
-from data.binance_feed import FeedStats
+from data.market_feed import FeedStats
 from data.external_feeds import ExternalSnapshot
 from delivery.web_api import create_app
 from snapshot.store import AssetMetadata, SnapshotStore

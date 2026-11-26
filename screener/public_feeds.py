@@ -2,24 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
-import logging
 import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
-import aiohttp
-
 from screener.symbols import canonical_asset_key
-
-logger = logging.getLogger(__name__)
-
-BINANCE_FUTURES_REST = "https://fapi.binance.com"
-BINGX_PUBLIC_REST = "https://open-api.bingx.com"
-CONTRACT_CACHE_TTL_S = 6 * 60 * 60
-
 
 class PublicFeedError(RuntimeError):
     """A public market-data request failed or returned an invalid payload."""
@@ -77,98 +65,22 @@ class BingXFundingRate:
     interval_hours: Optional[Decimal]
 
 
-class _AsyncRateGate:
-    """Simple serialized request pacing; semaphore separately bounds in-flight IO."""
+class BinancePublicFeed:
+    def __init__(self, transport) -> None:
+        self.transport = transport
 
-    def __init__(self, min_interval_s: float) -> None:
-        self._min_interval_s = max(0.0, min_interval_s)
-        self._lock = asyncio.Lock()
-        self._last_request = 0.0
-
-    async def wait(self) -> None:
-        async with self._lock:
-            delay = self._min_interval_s - (time.monotonic() - self._last_request)
-            if delay > 0:
-                await asyncio.sleep(delay)
-            self._last_request = time.monotonic()
-
-
-class _PublicRestClient:
-    def __init__(
-        self,
-        *,
-        base_url: str,
-        timeout_s: float,
-        concurrency: int,
-        min_interval_s: float,
-        session: Optional[aiohttp.ClientSession],
-        user_agent: str,
-    ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.timeout = aiohttp.ClientTimeout(total=timeout_s)
-        self._semaphore = asyncio.Semaphore(max(1, concurrency))
-        self._rate_gate = _AsyncRateGate(min_interval_s)
-        self._session = session
-        self._owns_session = session is None
-        self._user_agent = user_agent
-
-    async def __aenter__(self) -> "_PublicRestClient":
-        if self._session is None:
-            self._session = aiohttp.ClientSession(
-                timeout=self.timeout,
-                headers={"User-Agent": self._user_agent, "Accept": "application/json"},
-            )
-        return self
-
-    async def __aexit__(self, *_: object) -> None:
-        if self._owns_session and self._session is not None:
-            await self._session.close()
-            self._session = None
-
-    async def _get_json(self, path: str, params: Optional[dict[str, object]] = None) -> Any:
-        if self._session is None:
-            raise RuntimeError("Откройте клиент через async with перед запросом")
-        await self._rate_gate.wait()
-        async with self._semaphore:
-            try:
-                async with self._session.get(
-                    f"{self.base_url}{path}", params=params, timeout=self.timeout
-                ) as response:
-                    text = await response.text()
-                    if response.status == 429 or response.status >= 500:
-                        retry_after = response.headers.get("Retry-After")
-                        raise PublicFeedError(
-                            f"HTTP {response.status} для {path}; retry_after={retry_after or 'unknown'}"
-                        )
-                    if response.status < 200 or response.status >= 300:
-                        raise PublicFeedError(f"HTTP {response.status} для {path}")
-                    try:
-                        payload = json.loads(text)
-                    except (ValueError, TypeError) as exc:
-                        raise PublicFeedError(f"Некорректный JSON от {path}") from exc
-                    return payload
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                raise PublicFeedError(f"Ошибка запроса {path}: {type(exc).__name__}") from exc
-
-
-class BinancePublicFeed(_PublicRestClient):
-    """Read-only market data for active USDT-M perpetual contracts."""
-
-    def __init__(
-        self,
-        *,
-        base_url: str = BINANCE_FUTURES_REST,
-        timeout_s: float = 12.0,
-        concurrency: int = 4,
-        min_interval_s: float = 0.05,
-        session: Optional[aiohttp.ClientSession] = None,
-    ) -> None:
-        super().__init__(base_url=base_url, timeout_s=timeout_s,
-                         concurrency=concurrency, min_interval_s=min_interval_s,
-                         session=session, user_agent="EdgeHunter-GridDCA-Screener/1.0")
+    async def _get_json(self, path, params=None):
+        method, weight = {
+            "/fapi/v1/ticker/24hr": ("fapiPublicGetTicker24hr", 40),
+            "/fapi/v1/ticker/bookTicker": ("fapiPublicGetTickerBookTicker", 5),
+            "/futures/data/openInterestHist": ("fapiDataGetOpenInterestHist", 1),
+        }[path]
+        return await self.transport.rest("binanceusdm", method, params or {}, weight=weight)
 
     async def active_perpetuals(self) -> dict[str, BinancePerpetual]:
-        payload = await self._get_json("/fapi/v1/exchangeInfo")
+        client = self.transport.clients["binanceusdm"]
+        payload = {"symbols": [client.market(row.symbol)["info"]
+                               for row in self.transport.instruments["binanceusdm"].values()]}
         if not isinstance(payload, dict) or not isinstance(payload.get("symbols"), list):
             raise PublicFeedError("Binance exchangeInfo: ожидался объект symbols[]")
         result: dict[str, BinancePerpetual] = {}
@@ -239,9 +151,7 @@ class BinancePublicFeed(_PublicRestClient):
     async def klines_4h(self, symbol: str, *, limit: int = 60) -> list[list[Any]]:
         if not 1 <= limit <= 1500:
             raise ValueError("limit должен быть от 1 до 1500")
-        payload = await self._get_json(
-            "/fapi/v1/klines", {"symbol": symbol, "interval": "4h", "limit": limit}
-        )
+        payload = await self.transport.binance_klines(symbol, "4h", limit)
         if not isinstance(payload, list):
             raise PublicFeedError("Binance klines: ожидался список свечей")
         return [row for row in payload if isinstance(row, list) and len(row) >= 12]
@@ -273,34 +183,14 @@ class BinancePublicFeed(_PublicRestClient):
         return result
 
 
-class BingXPublicFeed(_PublicRestClient):
-    """Read-only BingX swap market data; no API credentials are accepted."""
-
-    def __init__(
-        self,
-        *,
-        base_url: str = BINGX_PUBLIC_REST,
-        timeout_s: float = 12.0,
-        concurrency: int = 4,
-        min_interval_s: float = 0.025,
-        session: Optional[aiohttp.ClientSession] = None,
-        contract_cache_ttl_s: float = CONTRACT_CACHE_TTL_S,
-    ) -> None:
-        super().__init__(base_url=base_url, timeout_s=timeout_s,
-                         concurrency=concurrency, min_interval_s=min_interval_s,
-                         session=session, user_agent="EdgeHunter-GridDCA-Screener/1.0")
-        self.contract_cache_ttl_s = max(0.0, contract_cache_ttl_s)
-        self._contract_cache: Optional[dict[str, BingXContractSpec]] = None
-        self._contract_cache_until = 0.0
+class BingXPublicFeed:
+    def __init__(self, transport) -> None:
+        self.transport = transport
 
     async def contract_specs(self, *, force_refresh: bool = False) -> dict[str, BingXContractSpec]:
         """Return active contract specs, cached for six hours by default."""
-        now = time.monotonic()
-        if (not force_refresh and self._contract_cache is not None
-                and now < self._contract_cache_until):
-            return self._contract_cache.copy()
-        payload = await self._get_json("/openApi/swap/v2/quote/contracts")
-        rows = _bingx_data_list(payload, "contracts")
+        markets = await self.transport.rest("bingx", "load_markets", force_refresh)
+        rows = [market["info"] for market in markets.values() if market.get("swap")]
         fetched_at_ms = _now_ms()
         result: dict[str, BingXContractSpec] = {}
         for row in rows:
@@ -324,13 +214,11 @@ class BingXPublicFeed(_PublicRestClient):
                 str(symbol), asset_key, tick_size, _decimal(row.get("tradeMinUSDT")),
                 min(max_values) if max_values else None, fetched_at_ms,
             )
-        self._contract_cache = result
-        self._contract_cache_until = time.monotonic() + self.contract_cache_ttl_s
-        return result.copy()
+        return result
 
     async def funding_rates(self) -> dict[str, BingXFundingRate]:
         """Fetch the full public funding snapshot; deliberately never cached."""
-        payload = await self._get_json("/openApi/swap/v2/quote/premiumIndex")
+        payload = await self.transport.rest("bingx", "swapV2PublicGetQuotePremiumIndex")
         rows = _bingx_data_list(payload, "premiumIndex")
         result: dict[str, BingXFundingRate] = {}
         for row in rows:

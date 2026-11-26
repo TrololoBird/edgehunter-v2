@@ -217,6 +217,17 @@ def create_app(
             "parquet": app.state.health_parquet,
         })
 
+    @app.get("/api/market-venues")
+    async def market_venues() -> dict[str, Any]:
+        venue_stats = getattr(app.state.feed, "venue_stats", None)
+        return {"venues": venue_stats() if venue_stats else {}}
+
+    @app.get("/api/market-derivatives")
+    async def market_derivatives(symbol: str = "BTCUSDT") -> dict[str, Any]:
+        symbol = _normalize_symbol(symbol)
+        data = getattr(app.state.feed, "derivatives", {})
+        return _safe({"symbol": symbol, "aggregate": data.get(symbol)})
+
     @app.get("/api/macro")
     async def macro() -> dict[str, Any]:
         snap = app.state.external_snapshot

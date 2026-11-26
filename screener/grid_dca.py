@@ -328,24 +328,17 @@ class GridDcaScreener:
         self.last_cycle_stats: dict[str, object] = {}
         self._cycle_http_errors = 0
         self._cycle_http_429 = 0
-        self._binance = BinancePublicFeed(
-            concurrency=config.http_concurrency,
-            min_interval_s=60.0 / config.requests_per_minute_binance,
-        )
-        self._bingx = BingXPublicFeed(
-            concurrency=config.http_concurrency,
-            min_interval_s=60.0 / config.requests_per_minute_bingx,
-        )
+        self._binance = BinancePublicFeed(feed.transport)
+        self._bingx = BingXPublicFeed(feed.transport)
 
     def stop(self) -> None:
         self._stop.set()
 
     async def run(self) -> None:
-        async with self._binance, self._bingx:
-            await run_periodic(
-                self._scheduled_cycle, self._stop,
-                interval_seconds=self.interval_minutes * 60,
-            )
+        await run_periodic(
+            self._scheduled_cycle, self._stop,
+            interval_seconds=self.interval_minutes * 60,
+        )
 
     async def run_cycle(self) -> list[ScreenerResult]:
         async with self._cycle_lock:
