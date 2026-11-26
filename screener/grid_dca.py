@@ -345,7 +345,6 @@ class GridDcaScreener:
             await run_periodic(
                 self._scheduled_cycle, self._stop,
                 interval_seconds=self.interval_minutes * 60,
-                lock=self._cycle_lock,
             )
 
     async def run_cycle(self) -> list[ScreenerResult]:
@@ -537,7 +536,7 @@ class GridDcaScreener:
                         _candle_row(pair.binance_symbol, candle) for candle in candles[-60:]
                     ]
                     continue
-                logger.info(
+                logger.debug(
                     "Grid/DCA %s has %d closed 4h candles in feed; fetching 60 from Binance REST",
                     pair.binance_symbol, len(candles),
                 )

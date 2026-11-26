@@ -385,6 +385,7 @@ async def _run() -> None:
 
 
 def main() -> None:
+    logging.basicConfig(level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info").upper())
     try:
         import uvloop
         uvloop.install()

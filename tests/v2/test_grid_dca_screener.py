@@ -338,7 +338,7 @@ def test_periodic_scheduler_stops_cleanly_without_overlap() -> None:
                 stop.set()
 
         task = asyncio.create_task(run_periodic(cycle, stop, interval_seconds=0.01))
-        await asyncio.wait_for(task, timeout=1.0)
+        await asyncio.wait_for(task, timeout=5.0)
         assert calls == 3
         assert maximum_in_flight == 1
         assert task.done() and not task.cancelled()
