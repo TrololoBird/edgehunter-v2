@@ -346,7 +346,7 @@ def test_periodic_scheduler_stops_cleanly_without_overlap() -> None:
     asyncio.run(scenario())
 
 
-def test_screener_api_modes_presets_watchlist_crud_and_grid_validation(tmp_path: Path) -> None:
+def test_screener_api_modes_presets_and_read_only_watchlist(tmp_path: Path) -> None:
     db_path = tmp_path / "screener-api.db"
     repo = SQLiteRepo(db_path)
 
@@ -359,6 +359,14 @@ def test_screener_api_modes_presets_watchlist_crud_and_grid_validation(tmp_path:
             _api_row("DOGE", "SKIP", 0.80, 0.0),
             _api_row("MISSING", "DATA_INSUFFICIENT", None, None),
         ])
+        bot_id = await repo.add_manual_bot(
+            symbol="BTC/USDT:USDT", bot_type="GRID", side="LONG", now_ms=1000,
+            grid_lower=90, grid_upper=110,
+        )
+        alert_time = time.time_ns() // 1_000_000
+        await repo.register_manual_bot_alert(
+            bot_id, "ADX_ABOVE_30", now_ms=alert_time, cooldown_ms=ALERT_COOLDOWN_MS,
+        )
 
     asyncio.run(seed())
     app = create_app(db_path=db_path, initialize_db=False, screener_write_token="test-secret")
@@ -376,53 +384,26 @@ def test_screener_api_modes_presets_watchlist_crud_and_grid_validation(tmp_path:
             "/api/screener/grid-dca?mode=dca").json()["items"]] == ["BTC", "SOL"]
         assert client.get("/api/screener/grid-dca?mode=invalid").status_code == 422
 
-        invalid = client.post("/api/screener/watchlist", json={
-            "symbol": "BTCUSDT", "bot_type": "GRID", "side": "LONG",
-            "grid_lower": 110, "grid_upper": 100,
-        }, headers={"X-Screener-Token": "test-secret"})
-        assert invalid.status_code == 422
-        unauthorized = client.post("/api/screener/watchlist", json={
-            "symbol": "BTCUSDT", "bot_type": "GRID", "side": "LONG",
-            "grid_lower": 90, "grid_upper": 110,
-        })
-        assert unauthorized.status_code == 403
-        wrong_token = client.post("/api/screener/watchlist", json={
-            "symbol": "BTCUSDT", "bot_type": "GRID", "side": "LONG",
-            "grid_lower": 90, "grid_upper": 110,
-        }, headers={"X-Screener-Token": "wrong"})
-        assert wrong_token.status_code == 403
-        created = client.post("/api/screener/watchlist", json={
-            "symbol": "btc-usdt", "exchange": "BINGX", "bot_type": "GRID", "side": "LONG",
-            "grid_lower": 90, "grid_upper": 110,
-        }, headers={"X-Screener-Token": "test-secret"})
-        assert created.status_code == 200
-        body = created.json()
-        assert body["symbol"] == "BTC/USDT:USDT"
-        assert body["exchange"] == "bingx"
-        bot_id = body["bot_id"]
-        now = time.time_ns() // 1_000_000
-        asyncio.run(repo.register_manual_bot_alert(
-            bot_id, "ADX_ABOVE_30", now_ms=now, cooldown_ms=ALERT_COOLDOWN_MS,
-        ))
         watch = client.get("/api/screener/watchlist").json()["items"]
         assert len(watch) == 1
         assert watch[0]["status"] == "ALERT"
         assert watch[0]["last_alert_code"] == "ADX_ABOVE_30"
         assert watch[0]["metrics"]["er"] == 0.10
-        assert client.delete(f"/api/screener/watchlist/{bot_id}").status_code == 403
+        bot_id = watch[0]["bot_id"]
+        payload = {
+            "symbol": "BTCUSDT", "bot_type": "GRID", "side": "LONG",
+            "grid_lower": 90, "grid_upper": 110,
+        }
+        assert client.post("/api/screener/watchlist", json=payload,
+                           headers={"X-Screener-Token": "test-secret"}).status_code == 403
         assert client.delete(f"/api/screener/watchlist/{bot_id}",
-                             headers={"X-Screener-Token": "wrong"}).status_code == 403
-        removed = client.delete(f"/api/screener/watchlist/{bot_id}",
-                                headers={"X-Screener-Token": "test-secret"})
-        assert removed.status_code == 200 and removed.json()["active"] is False
-        assert client.get("/api/screener/watchlist").json()["items"] == []
-        assert client.delete("/api/screener/watchlist/9999",
-                             headers={"X-Screener-Token": "test-secret"}).status_code == 404
+                             headers={"X-Screener-Token": "test-secret"}).status_code == 403
+        assert len(client.get("/api/screener/watchlist").json()["items"]) == 1
 
 
-def test_screener_watchlist_write_routes_fail_closed_without_configured_token(tmp_path: Path) -> None:
+def test_screener_watchlist_write_routes_always_fail_closed(tmp_path: Path) -> None:
     db_path = tmp_path / "screener-no-write-token.db"
-    app = create_app(db_path=db_path)
+    app = create_app(db_path=db_path, screener_write_token="configured-token")
     payload = {
         "symbol": "BTCUSDT", "bot_type": "GRID", "side": "LONG",
         "grid_lower": 90, "grid_upper": 110,
@@ -434,6 +415,8 @@ def test_screener_watchlist_write_routes_fail_closed_without_configured_token(tm
         assert client.delete("/api/screener/watchlist/1").status_code == 403
         assert client.delete("/api/screener/watchlist/1",
                              headers={"X-Screener-Token": "any-token"}).status_code == 403
+        assert client.delete("/api/screener/watchlist/1",
+                             headers={"X-Screener-Token": "configured-token"}).status_code == 403
 
 
 def _metrics(**overrides: object) -> ScreenerMetrics:

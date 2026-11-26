@@ -39,25 +39,6 @@
         </div>
         <div id="screener-content" class="table-wrap"><div class="empty">Загрузка…</div></div>
       </div>
-      <div class="panel">
-        <div class="panel-head"><div><h2>Watchlist · Active Manual Bots</h2><span class="muted">Ручные боты BingX, только мониторинг</span></div></div>
-        <div class="watchlist-token">
-          <label for="screener-write-token">Токен записи Watchlist</label>
-          <input id="screener-write-token" type="password" autocomplete="off" placeholder="EDGEHUNTER_SCREENER_WRITE_TOKEN">
-          <button id="save-screener-token" type="button">Сохранить токен</button>
-          <span id="screener-token-message" class="muted" role="status"></span>
-        </div>
-        <form id="watchlist-form" class="watchlist-form">
-          <label>Symbol<input name="symbol" placeholder="BTCUSDT" required minlength="2" maxlength="40"></label>
-          <label>Тип<select name="bot_type"><option value="GRID">GRID</option><option value="DCA">DCA</option></select></label>
-          <label>Сторона<select name="side"><option>NEUTRAL</option><option>LONG</option><option>SHORT</option></select></label>
-          <label class="grid-field">Grid lower<input name="grid_lower" type="number" min="0" step="any"></label>
-          <label class="grid-field">Grid upper<input name="grid_upper" type="number" min="0" step="any"></label>
-          <label class="dca-field">DCA entry<input name="dca_entry" type="number" min="0" step="any"></label>
-          <button type="submit">Добавить</button><span id="watchlist-message" class="muted" role="status"></span>
-        </form>
-        <div id="watchlist-content" class="table-wrap"></div>
-      </div>
     </section>
     <section id="view-stats" class="view"><div class="panel"><h1>Парная статистика A/B</h1><div id="stats-content"></div></div></section>
     <section id="view-health" class="view"><div class="panel"><h1>Состояние процесса</h1><div id="health-content" class="health-grid"></div></div></section>

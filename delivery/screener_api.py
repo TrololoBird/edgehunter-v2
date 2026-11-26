@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import hmac
 import json
-import math
 import time
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Header, HTTPException, Query, Request, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from screener.symbols import canonical_asset_key
 
@@ -18,16 +15,6 @@ ALERT_COOLDOWN_MS = 4 * 60 * 60 * 1000
 CLASSIFICATION_RANK = {
     "BOTH_READY": 0, "GRID_READY": 1, "DCA_READY": 2, "SKIP": 3, "DATA_INSUFFICIENT": 4,
 }
-
-
-class ManualBotRequest(BaseModel):
-    symbol: str = Field(min_length=2, max_length=40)
-    exchange: str = "bingx"
-    bot_type: Literal["GRID", "DCA"]
-    side: Literal["LONG", "SHORT", "NEUTRAL"] = "NEUTRAL"
-    grid_lower: Optional[float] = None
-    grid_upper: Optional[float] = None
-    dca_entry: Optional[float] = None
 
 
 @router.get("/grid-dca")
@@ -95,60 +82,15 @@ async def watchlist(request: Request) -> dict[str, Any]:
     return {"items": items, "count": len(items)}
 
 
-@router.post("/watchlist", status_code=status.HTTP_200_OK)
-async def add_watchlist_bot(
-    request: Request,
-    body: ManualBotRequest,
-    x_screener_token: Optional[str] = Header(default=None, alias="X-Screener-Token"),
-) -> dict[str, Any]:
-    _require_write_token(request, x_screener_token)
-    exchange = body.exchange.strip().lower()
-    if exchange != "bingx":
-        raise HTTPException(status_code=422, detail="Поддерживается только exchange='bingx'")
-    try:
-        symbol = f"{canonical_asset_key(body.symbol)}/USDT:USDT"
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail="Ожидается USDT perpetual symbol") from exc
-    if body.bot_type == "GRID":
-        if (body.grid_lower is None or body.grid_upper is None
-                or not math.isfinite(body.grid_lower) or not math.isfinite(body.grid_upper)
-                or body.grid_lower <= 0 or body.grid_lower >= body.grid_upper):
-            raise HTTPException(status_code=422, detail="Для GRID нужны 0 < grid_lower < grid_upper")
-    elif (body.dca_entry is None or not math.isfinite(body.dca_entry) or body.dca_entry <= 0):
-        raise HTTPException(status_code=422, detail="Для DCA требуется положительный dca_entry")
-    try:
-        bot_id = await request.app.state.repository.add_manual_bot(
-            symbol=symbol, exchange="BingX", bot_type=body.bot_type, side=body.side,
-            now_ms=int(time.time() * 1000), grid_lower=body.grid_lower,
-            grid_upper=body.grid_upper, dca_entry=body.dca_entry,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return {"bot_id": bot_id, "symbol": symbol, "exchange": "bingx",
-            "bot_type": body.bot_type, "side": body.side, "active": True}
+@router.post("/watchlist")
+async def deny_watchlist_write() -> None:
+    raise HTTPException(status_code=403, detail="Watchlist доступен только для чтения")
 
 
 @router.delete("/watchlist/{bot_id}")
-async def remove_watchlist_bot(
-    request: Request,
-    bot_id: int,
-    x_screener_token: Optional[str] = Header(default=None, alias="X-Screener-Token"),
-) -> dict[str, Any]:
-    _require_write_token(request, x_screener_token)
-    existing = await request.app.state.repository.get_manual_bot(bot_id)
-    if existing is None:
-        raise HTTPException(status_code=404, detail="Бот не найден")
-    await request.app.state.repository.update_manual_bot(
-        bot_id, active=0, updated_at_ms=int(time.time() * 1000),
-    )
-    return {"bot_id": bot_id, "active": False}
-
-
-def _require_write_token(request: Request, supplied: Optional[str]) -> None:
-    expected = getattr(request.app.state, "screener_write_token", "")
-    if (not expected or not supplied
-            or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))):
-        raise HTTPException(status_code=403, detail="Неверный или не настроенный X-Screener-Token")
+async def deny_watchlist_delete(bot_id: int) -> None:
+    del bot_id
+    raise HTTPException(status_code=403, detail="Watchlist доступен только для чтения")
 
 
 def _screener_item(row: dict[str, Any]) -> dict[str, Any]:
