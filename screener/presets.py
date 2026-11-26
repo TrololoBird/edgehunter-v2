@@ -29,6 +29,7 @@ class DcaPreset:
     base_order_usdt: Decimal
     recommended_max_leverage: int
     dca_min_deposit_usdt: Decimal
+    side: str = "LONG"
 
 
 def round_price_to_tick(price: float | Decimal, tick_size: float | Decimal, *, mode: str) -> Decimal:
@@ -55,6 +56,8 @@ def build_grid_preset(
     min_notional_usdt: Optional[Decimal],
     bingx_max_leverage: Optional[Decimal],
     max_leverage_cap: int = 5,
+    min_qty: Optional[Decimal] = None,
+    contract_size: Optional[Decimal] = None,
 ) -> Optional[GridPreset]:
     if tick_size is None or not _finite_positive(close) or not _finite_positive(atr):
         return None
@@ -74,9 +77,12 @@ def build_grid_preset(
     if lower <= 0 or upper <= lower:
         return None
 
-    step_pct = _clip(natr * 0.20, 0.5, 2.0)
-    levels = math.floor(math.log(float(upper / lower)) / math.log(1.0 + step_pct / 100.0))
+    raw_step_pct = _clip(natr * 0.20, 0.5, 2.0)
+    levels = math.floor(math.log(float(upper / lower)) / math.log(1.0 + raw_step_pct / 100.0))
     levels = max(10, min(100, levels))
+    step_pct = (float(upper / lower) ** (1.0 / levels) - 1.0) * 100.0
+    if not math.isfinite(step_pct) or step_pct <= 0.12:
+        return None
 
     max_distance = float(max(abs(close_decimal - sl_lower), abs(sl_upper - close_decimal)) / close_decimal)
     leverage_ceiling = _leverage_ceiling(max_leverage_cap, bingx_max_leverage)
@@ -85,8 +91,10 @@ def build_grid_preset(
     else:
         leverage = max(1, min(leverage_ceiling, math.floor(1.0 / (max_distance * 1.5))))
 
-    min_notional = _min_notional(min_notional_usdt)
-    deposit = (Decimal(levels) * min_notional / Decimal(leverage) * Decimal("1.25"))
+    min_order = _effective_min_order(
+        min_notional_usdt, min_qty=min_qty, contract_size=contract_size, close=close_decimal,
+    )
+    deposit = (Decimal(levels) * min_order / Decimal(leverage) * Decimal("1.25"))
     return GridPreset(lower, upper, sl_lower, sl_upper, step_pct, levels,
                       leverage, deposit.quantize(Decimal("0.01")))
 
@@ -98,26 +106,39 @@ def build_dca_preset(
     bingx_max_leverage: Optional[Decimal],
     dca_base_order_usdt: Decimal = Decimal("10.0"),
     max_leverage_cap: int = 5,
+    direction: str = "NEUTRAL",
+    close: Optional[float] = None,
+    min_qty: Optional[Decimal] = None,
+    contract_size: Optional[Decimal] = None,
 ) -> Optional[DcaPreset]:
     if not math.isfinite(natr) or natr <= 0 or max_leverage_cap < 1:
         return None
-    base_floor = _min_notional(min_notional_usdt)
+    close_decimal = Decimal(str(close)) if close is not None and _finite_positive(close) else None
+    base_floor = _effective_min_order(
+        min_notional_usdt, min_qty=min_qty, contract_size=contract_size, close=close_decimal,
+    )
     base_order = max(base_floor, _decimal(dca_base_order_usdt, "dca_base_order_usdt"))
     if base_order <= 0:
         return None
     step_pct = _clip(natr * 0.60, 1.5, 5.0)
     tp_pct = _clip(natr * 0.30, 0.8, 3.0)
     multiplier = 1.2 if natr > 5.0 else 1.5
-    max_additions = max(4, min(8, math.ceil(natr * 3.5 / step_pct)))
+    max_additions = max(4, min(8, math.ceil(13.0 / step_pct)))
     leverage = _leverage_ceiling(max_leverage_cap, bingx_max_leverage)
+    side = "SHORT" if direction == "SHORT" else "LONG"
     total_notional = sum(
         (base_order * (Decimal(str(multiplier)) ** index)
          for index in range(max_additions + 1)),
         start=Decimal(0),
     )
-    deposit = total_notional / Decimal(leverage) * Decimal("1.35")
+    if side == "SHORT":
+        adverse_move = (1.0 + step_pct / 100.0) ** max_additions - 1.0
+        buffer_mult = max(Decimal("1.50"), Decimal(str(round(1.35 + adverse_move, 2))))
+    else:
+        buffer_mult = Decimal("1.35")
+    deposit = total_notional / Decimal(leverage) * buffer_mult
     return DcaPreset(step_pct, tp_pct, multiplier, max_additions, base_order,
-                     leverage, deposit.quantize(Decimal("0.01")))
+                     leverage, deposit.quantize(Decimal("0.01")), side)
 
 
 def _leverage_ceiling(cap: int, bingx_max: Optional[Decimal]) -> int:
@@ -133,6 +154,23 @@ def _min_notional(value: Optional[Decimal]) -> Decimal:
     if value is None or not value.is_finite() or value <= 0:
         return Decimal("5.0")
     return value
+
+
+def _effective_min_order(
+    min_notional_usdt: Optional[Decimal],
+    *,
+    min_qty: Optional[Decimal],
+    contract_size: Optional[Decimal],
+    close: Optional[Decimal],
+) -> Decimal:
+    floor_usdt = _min_notional(min_notional_usdt)
+    if (min_qty is not None and min_qty.is_finite() and min_qty > 0
+            and close is not None and close.is_finite() and close > 0):
+        c_size = contract_size if contract_size is not None and contract_size.is_finite() and contract_size > 0 else Decimal("1")
+        qty_usdt = min_qty * c_size * close
+        if qty_usdt > floor_usdt:
+            return qty_usdt
+    return floor_usdt
 
 
 def _decimal(value: float | Decimal, name: str) -> Decimal:

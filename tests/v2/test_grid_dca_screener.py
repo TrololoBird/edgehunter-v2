@@ -109,7 +109,27 @@ def test_decimal_tick_rounding_and_grid_dca_deposit_fallbacks() -> None:
     assert dca.recommended_max_leverage == 5
     assert dca.base_order_usdt == Decimal("10.0")
     assert dca.max_additions == 6
+    assert dca.side == "LONG"
     assert dca.dca_min_deposit_usdt == Decimal("86.86")
+
+    dca_short = build_dca_preset(
+        natr=2.8, min_notional_usdt=Decimal("2"), bingx_max_leverage=None,
+        dca_base_order_usdt=Decimal("10.0"), direction="SHORT",
+    )
+    assert dca_short is not None and dca_short.side == "SHORT"
+    assert dca_short.max_additions == 8
+    assert dca_short.dca_min_deposit_usdt > Decimal("86.86")
+
+    grid_clamped = build_grid_preset(
+        close=100.0, atr=2.0, natr=2.5, range_low=97.0, range_high=103.0,
+        tick_size=tick, min_notional_usdt=Decimal("2"), bingx_max_leverage=None,
+        min_qty=Decimal("0.1"), contract_size=Decimal("1"),
+    )
+    assert grid_clamped is not None
+    assert grid_clamped.levels == 12
+    expected_step = (float(grid_clamped.grid_upper / grid_clamped.grid_lower) ** (1.0 / 12) - 1.0) * 100.0
+    assert grid_clamped.step_pct == pytest.approx(expected_step)
+    assert grid_clamped.grid_min_deposit_usdt == Decimal("30.00")
 
     capped = build_dca_preset(
         natr=4.0, min_notional_usdt=Decimal("2"), bingx_max_leverage=Decimal("3"),

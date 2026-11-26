@@ -229,7 +229,7 @@
   }
   function renderDcaPreset(p) {
     if(!p) return '—';
-    return `Step ${fmt(p.step_pct,2)}% · TP ${fmt(p.tp_pct,2)}% · Mult ${fmt(p.multiplier,2)}x · Adds ${fmt(p.max_additions,0)} · Lev ${fmt(p.recommended_max_leverage,0)}x · Min ${fmt(p.dca_min_deposit_usdt,2)} USDT`;
+    return `${esc(p.side || 'LONG')} · Step ${fmt(p.step_pct,2)}% · TP ${fmt(p.tp_pct,2)}% · Mult ${fmt(p.multiplier,2)}x · Adds ${fmt(p.max_additions,0)} · Lev ${fmt(p.recommended_max_leverage,0)}x · Min ${fmt(p.dca_min_deposit_usdt,2)} USDT`;
   }
   async function loadGridDca() {
     const mode=$('screener-mode').value;

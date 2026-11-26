@@ -80,6 +80,8 @@ class ScreenerMetrics:
     bingx_max_leverage: Optional[Decimal] = None
     stale_fields: tuple[str, ...] = ()
     ema50: Optional[float] = None
+    bingx_min_qty: Optional[Decimal] = None
+    bingx_contract_size: Optional[Decimal] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,12 +270,18 @@ def classify_metrics(
         min_notional_usdt=metrics.bingx_min_notional_usdt,
         bingx_max_leverage=metrics.bingx_max_leverage,
         max_leverage_cap=config.max_leverage_cap,
+        min_qty=metrics.bingx_min_qty,
+        contract_size=metrics.bingx_contract_size,
     ) if classification in {"BOTH_READY", "GRID_READY"} else None
     dca_preset = build_dca_preset(
         natr=natr, min_notional_usdt=metrics.bingx_min_notional_usdt,
         bingx_max_leverage=metrics.bingx_max_leverage,
         dca_base_order_usdt=config.dca_base_order_usdt,
         max_leverage_cap=config.max_leverage_cap,
+        direction=direction,
+        close=metrics.close,
+        min_qty=metrics.bingx_min_qty,
+        contract_size=metrics.bingx_contract_size,
     ) if classification in {"BOTH_READY", "DCA_READY"} else None
     absent = tuple(name for name, required, value in (
         ("GRID_PRESET", classification in {"BOTH_READY", "GRID_READY"}, grid_preset),
@@ -485,6 +493,8 @@ class GridDcaScreener:
                 bingx_max_leverage=spec.max_leverage if spec else None,
                 stale_fields=("KLINES_REST_FAILED",) if pair.binance_symbol in failed_symbols else (),
                 ema50=feature.get("ema50"),
+                bingx_min_qty=spec.min_qty if spec else None,
+                bingx_contract_size=spec.contract_size if spec else None,
             )
             result = classify_metrics(snapshot_metrics, self.config)
             metrics.append(snapshot_metrics)

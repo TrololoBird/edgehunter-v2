@@ -294,8 +294,18 @@ def evaluate_trend_breakout(ctx: StrategyContext) -> StrategyDecision:
                          missing_fields=("price_up_oi_down",))
     if ctx.price_up_oi_down:
         return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="OI_UNWIND_ONLY")
-    if ctx.spot_cvd_direction != (1 if direction == "LONG" else -1) or ctx.futures_cvd_direction != (1 if direction == "LONG" else -1):
+    signed = 1 if direction == "LONG" else -1
+    if ctx.spot_cvd_direction is None or ctx.futures_cvd_direction is None:
+        absent = tuple(name for name, value in (
+            ("spot_cvd_direction", ctx.spot_cvd_direction),
+            ("futures_cvd_direction", ctx.futures_cvd_direction),
+        ) if value is None)
+        return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="DATA_DEGRADED",
+                         missing_fields=absent)
+    if ctx.spot_cvd_direction != signed:
         return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="NO_SPOT_CONFIRM")
+    if ctx.futures_cvd_direction != signed:
+        return _decision("TREND_BREAKOUT", ctx, direction, matched=True, reason="NO_FUTURES_CONFIRM")
     if ctx.oi_change_pct is None or ctx.rvol is None:
         absent = tuple(name for name, value in (("oi_change_pct", ctx.oi_change_pct),
                                                  ("rvol", ctx.rvol)) if value is None)

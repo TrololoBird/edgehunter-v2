@@ -53,6 +53,8 @@ class BingXContractSpec:
     min_notional_usdt: Optional[Decimal]
     max_leverage: Optional[Decimal]
     cached_at_ms: int
+    min_qty: Optional[Decimal] = None
+    contract_size: Optional[Decimal] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,10 +184,11 @@ class BingXPublicFeed:
     async def contract_specs(self, *, force_refresh: bool = False) -> dict[str, BingXContractSpec]:
         """Return active contract specs, cached for six hours by default."""
         markets = await self.transport.rest("bingx", "load_markets", force_refresh)
-        rows = [market["info"] for market in markets.values() if market.get("swap")]
+        swap_markets = [market for market in markets.values() if market.get("swap")]
         fetched_at_ms = _now_ms()
         result: dict[str, BingXContractSpec] = {}
-        for row in rows:
+        for market in swap_markets:
+            row = market.get("info")
             if not isinstance(row, dict) or row.get("status") not in (1, "1"):
                 continue
             symbol = row.get("symbol")
@@ -195,16 +198,21 @@ class BingXPublicFeed:
                 continue
             precision = _int(row.get("pricePrecision"))
             tick_size = Decimal(1).scaleb(-precision) if precision is not None and precision >= 0 else None
+            limits = market.get("limits") or {}
             max_values = [
                 value for value in (
+                    _decimal((limits.get("leverage") or {}).get("max")),
                     _decimal(row.get("maxLeverage")),
                     _decimal(row.get("maxLongLeverage")),
                     _decimal(row.get("maxShortLeverage")),
                 ) if value is not None and value > 0
             ]
+            min_qty = _decimal((limits.get("amount") or {}).get("min")) or _decimal(row.get("tradeMinQuantity"))
+            contract_size = _decimal(market.get("contractSize"))
             result[asset_key] = BingXContractSpec(
                 str(symbol), asset_key, tick_size, _decimal(row.get("tradeMinUSDT")),
                 min(max_values) if max_values else None, fetched_at_ms,
+                min_qty=min_qty, contract_size=contract_size,
             )
         return result
 

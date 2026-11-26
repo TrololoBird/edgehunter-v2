@@ -140,11 +140,23 @@ def test_strategy_rejection_reasons_are_explicit_in_russian() -> None:
     unwind = evaluate_trend_breakout(_ctx("TREND_BREAKOUT", candle=breakout_bar, price_up_oi_down=True))
     assert unwind.reject_reason == "OI_UNWIND_ONLY"
 
-    no_spot = evaluate_trend_breakout(
+    degraded_spot = evaluate_trend_breakout(
         _ctx("TREND_BREAKOUT", candle=breakout_bar, spot_cvd_direction=None)
+    )
+    assert degraded_spot.reject_reason == "DATA_DEGRADED"
+    assert "spot_cvd_direction" in degraded_spot.missing_fields
+
+    no_spot = evaluate_trend_breakout(
+        _ctx("TREND_BREAKOUT", candle=breakout_bar, spot_cvd_direction=-1)
     )
     assert no_spot.reject_reason == "NO_SPOT_CONFIRM"
     assert no_spot.reject_reason_ru == REJECT_REASONS_RU["NO_SPOT_CONFIRM"]
+
+    no_futures = evaluate_trend_breakout(
+        _ctx("TREND_BREAKOUT", candle=breakout_bar, futures_cvd_direction=-1)
+    )
+    assert no_futures.reject_reason == "NO_FUTURES_CONFIRM"
+    assert no_futures.reject_reason_ru == REJECT_REASONS_RU["NO_FUTURES_CONFIRM"]
 
     too_wide = evaluate_trend_breakout(
         _ctx("TREND_BREAKOUT", candle=breakout_bar, trend_swing_price=80.0)
