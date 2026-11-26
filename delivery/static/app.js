@@ -52,24 +52,26 @@
   };
   const symBtn = (sym) => `<button type="button" class="sym-link" data-open-symbol="${esc(sym)}">${esc(sym)}</button>`;
 
-  function makeChart(node, height, showTime = true) {
+  function makeChart(node, height, showTime = true, usdAxis = false) {
     if (!window.LightweightCharts) return null;
-    const chart = LightweightCharts.createChart(node, {
+    const opts = {
       height, autoSize: true, attributionLogo: true,
       layout: { background: { type: 'solid', color: C.card }, textColor: C.muted, fontFamily: 'Inter,system-ui,sans-serif' },
       grid: { vertLines: { color: C.border }, horzLines: { color: C.border } },
       rightPriceScale: { borderColor: C.border, minimumWidth: 74 },
       timeScale: { borderColor: C.border, visible: showTime, timeVisible: true, secondsVisible: false, fixLeftEdge: true, fixRightEdge: true },
       crosshair: { vertLine: { color: C.muted }, horzLine: { color: C.muted } },
-    });
+    };
+    if (usdAxis) opts.localization = { priceFormatter: (p) => fmtUsd(p) };
+    const chart = LightweightCharts.createChart(node, opts);
     return chart;
   }
 
   function initializeCharts() {
     if (state.charts || !window.LightweightCharts) return;
-    const price = makeChart($('price-chart'), 370, true);
-    const oi = makeChart($('oi-chart'), 100, false);
-    const cvd = makeChart($('cvd-chart'), 100, true);
+    const price = makeChart($('price-chart'), 370, true, false);
+    const oi = makeChart($('oi-chart'), 100, false, true);
+    const cvd = makeChart($('cvd-chart'), 100, true, true);
     if (!price || !oi || !cvd) return;
     const main = price.addSeries(LightweightCharts.CandlestickSeries, {
       upColor: C.green, downColor: C.red, borderVisible: false, wickUpColor: C.green, wickDownColor: C.red,
@@ -197,7 +199,7 @@
       row.innerHTML = `<span class="price-range ${side === 'long' ? 'red' : 'green'}">${fmtPrice(bin.price)}</span><div class="liq-track"><i class="liq-layer fact ${side}" style="width:${factWidth}%"></i><i class="liq-layer cex ${side}" style="width:${cexWidth}%"></i></div><span class="liq-usd">${fmtUsd(bin.notional_usd)}</span>`;
       return row;
     }));
-    $('magnet-summary').textContent = `↑ ${fmtPrice(liq?.top_magnet?.price)} (${fmtUsd(liq?.top_magnet?.notional_usd)}) · ↓ ${fmtPrice(liq?.bottom_magnet?.price)} (${fmtUsd(liq?.bottom_magnet?.notional_usd)}) · Cascade ${fmtUsd(liq?.cascade_threshold)}`;
+    $('magnet-summary').textContent = `↑ ${fmtPrice(liq?.top_magnet?.price)} (${fmtUsd(liq?.top_magnet?.notional_usd)}) · ↓ ${fmtPrice(liq?.bottom_magnet?.price)} (${fmtUsd(liq?.bottom_magnet?.notional_usd)}) · Cascade ${fmtPrice(liq?.cascade_threshold)}`;
   }
 
   function table(headers, rows, htmlCols = new Set()) {
@@ -232,11 +234,18 @@
   async function loadPumpDump() {
     try {
       const data = await api('pump-dump');
-      const phases = data.phases || [];
-      $('pump-dump-meta').textContent = `Активных фаз: ${phases.length} · Сигналов: ${(data.signals||[]).length} · cfg ${data.config_hash || '—'}`;
-      $('pump-dump-phases').innerHTML = phases.length
-        ? phases.map(p => `<div class="metric-card"><small>${esc(p.symbol)} · ${esc(p.phase)}</small><strong>${fmt(p.pump_pct,1)}%</strong><div class="muted">VWAP ${fmtPrice(p.imp_vwap)} · POC ${fmtPrice(p.imp_poc)}</div></div>`).join('')
+      const allPhases = data.phases || [];
+      const activePhases = allPhases.filter(p => p.phase !== 'COMPRESSION');
+      const compPhases = allPhases.filter(p => p.phase === 'COMPRESSION');
+      $('pump-dump-meta').textContent = `Импульсных фаз: ${activePhases.length} · Сжатие: ${compPhases.length} · Сигналов: ${(data.signals||[]).length} · cfg ${data.config_hash || '—'}`;
+      const cardsHtml = activePhases.length
+        ? `<div class="stats-grid" style="margin-bottom:12px">${activePhases.map(p => `<div class="metric-card"><small>${symBtn(p.symbol)} · ${esc(p.phase)}</small><strong>${fmt(p.pump_pct,1)}%</strong><div class="muted">VWAP ${fmtPrice(p.imp_vwap)} · POC ${fmtPrice(p.imp_poc)}</div></div>`).join('')}</div>`
+        : '';
+      const compHtml = compPhases.length
+        ? `<div class="comp-bar"><span>Сжатие (${compPhases.length}):</span>${compPhases.map(p => `<span class="comp-pill">${symBtn(p.symbol)} <span>${fmtPrice(p.range_low)}–${fmtPrice(p.range_high)}</span></span>`).join('')}</div>`
         : '<div class="empty">Нет активных фаз вне NEUTRAL</div>';
+      $('pump-dump-phases').className = '';
+      $('pump-dump-phases').innerHTML = cardsHtml + compHtml;
       const rows = (data.signals || []).map(x => {
         const o1h = x.outcomes?.['1h'];
         const o4h = x.outcomes?.['4h'];

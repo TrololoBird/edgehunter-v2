@@ -18,3 +18,5 @@
 .reject-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
 .reject-chip{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:11px;color:var(--muted)}
 .reject-chip b{color:var(--text)}
+.comp-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 14px;font-size:11px;color:var(--muted)}
+.comp-pill{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:3px 8px;display:inline-flex;align-items:center;gap:6px}
