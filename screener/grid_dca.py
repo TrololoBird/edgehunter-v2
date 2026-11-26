@@ -272,6 +272,7 @@ def classify_metrics(
         max_leverage_cap=config.max_leverage_cap,
         min_qty=metrics.bingx_min_qty,
         contract_size=metrics.bingx_contract_size,
+        direction=direction,
     ) if classification in {"BOTH_READY", "GRID_READY"} else None
     dca_preset = build_dca_preset(
         natr=natr, min_notional_usdt=metrics.bingx_min_notional_usdt,
@@ -280,6 +281,7 @@ def classify_metrics(
         max_leverage_cap=config.max_leverage_cap,
         direction=direction,
         close=metrics.close,
+        tick_size=metrics.bingx_tick_size,
         min_qty=metrics.bingx_min_qty,
         contract_size=metrics.bingx_contract_size,
     ) if classification in {"BOTH_READY", "DCA_READY"} else None

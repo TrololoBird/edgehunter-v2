@@ -18,6 +18,7 @@ class GridPreset:
     levels: int
     recommended_max_leverage: int
     grid_min_deposit_usdt: Decimal
+    side: str = "NEUTRAL"
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +31,8 @@ class DcaPreset:
     recommended_max_leverage: int
     dca_min_deposit_usdt: Decimal
     side: str = "LONG"
+    tp_roi_pct: float = 0.0
+    sl_price: Optional[Decimal] = None
 
 
 def round_price_to_tick(price: float | Decimal, tick_size: float | Decimal, *, mode: str) -> Decimal:
@@ -58,6 +61,7 @@ def build_grid_preset(
     max_leverage_cap: int = 5,
     min_qty: Optional[Decimal] = None,
     contract_size: Optional[Decimal] = None,
+    direction: str = "NEUTRAL",
 ) -> Optional[GridPreset]:
     if tick_size is None or not _finite_positive(close) or not _finite_positive(atr):
         return None
@@ -95,8 +99,9 @@ def build_grid_preset(
         min_notional_usdt, min_qty=min_qty, contract_size=contract_size, close=close_decimal,
     )
     deposit = (Decimal(levels) * min_order / Decimal(leverage) * Decimal("1.25"))
+    side = direction if direction in {"LONG", "SHORT"} else "NEUTRAL"
     return GridPreset(lower, upper, sl_lower, sl_upper, step_pct, levels,
-                      leverage, deposit.quantize(Decimal("0.01")))
+                      leverage, deposit.quantize(Decimal("0.01")), side)
 
 
 def build_dca_preset(
@@ -108,6 +113,7 @@ def build_dca_preset(
     max_leverage_cap: int = 5,
     direction: str = "NEUTRAL",
     close: Optional[float] = None,
+    tick_size: Optional[Decimal] = None,
     min_qty: Optional[Decimal] = None,
     contract_size: Optional[Decimal] = None,
 ) -> Optional[DcaPreset]:
@@ -137,8 +143,22 @@ def build_dca_preset(
     else:
         buffer_mult = Decimal("1.35")
     deposit = total_notional / Decimal(leverage) * buffer_mult
+    tp_roi_pct = tp_pct * leverage
+    sl_price: Optional[Decimal] = None
+    if close_decimal is not None:
+        buf = max(0.01, step_pct / 200.0)
+        if side == "SHORT":
+            last_order = float(close_decimal) * ((1.0 + step_pct / 100.0) ** max_additions)
+            raw_sl = last_order * (1.0 + buf)
+            sl_price = (round_price_to_tick(raw_sl, tick_size, mode="ceil")
+                        if tick_size is not None and tick_size > 0 else Decimal(str(round(raw_sl, 6))))
+        else:
+            last_order = float(close_decimal) * ((1.0 - step_pct / 100.0) ** max_additions)
+            raw_sl = max(1e-9, last_order * (1.0 - buf))
+            sl_price = (round_price_to_tick(raw_sl, tick_size, mode="floor")
+                        if tick_size is not None and tick_size > 0 else Decimal(str(round(raw_sl, 6))))
     return DcaPreset(step_pct, tp_pct, multiplier, max_additions, base_order,
-                     leverage, deposit.quantize(Decimal("0.01")), side)
+                     leverage, deposit.quantize(Decimal("0.01")), side, tp_roi_pct, sl_price)
 
 
 def _leverage_ceiling(cap: int, bingx_max: Optional[Decimal]) -> int:
