@@ -1,0 +1,282 @@
+"""Shared public exchange clients, budgets and conversion for EdgeHunter v2."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import re
+import time
+from collections import defaultdict, deque
+from contextvars import ContextVar
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+from typing import Any
+
+import ccxt.pro as pro
+
+from data.instruments import AssetId, InstrumentId
+
+logger = logging.getLogger(__name__)
+VENUES = ("binanceusdm", "bybit", "bingx", "hyperliquid", "okx")
+_MARKET_OPTIONS = {
+    "binanceusdm": ["linear"],
+    "bybit": ["linear"],
+    "bingx": ["swap"],
+    "hyperliquid": ["swap"],
+    "okx": ["swap"],
+}
+_priority: ContextVar[tuple[bool, int]] = ContextVar("exchange_priority", default=(False, 1))
+_BAN_UNTIL = re.compile(r"banned until (\d{12,})")
+
+
+class VenueBudget:
+    """Local reserve for interactive traffic with shared exchange cooldown."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.used = 0
+        self.minute = -1
+        self.resume_at = 0.0
+        self.backoff = 1.0
+        self.http_429 = 0
+
+    def roll(self, now: float) -> None:
+        minute = int(now // 60)
+        if self.minute != minute:
+            self.minute, self.used = minute, 0
+
+    async def acquire(self, *, interactive: bool, weight: int) -> None:
+        ceiling = self.limit if interactive else int(self.limit * 0.75)
+        if not 0 < weight <= ceiling:
+            raise ValueError("REST weight exceeds request budget")
+        while True:
+            blocked = self.resume_at - time.monotonic()
+            if blocked > 0:
+                await asyncio.sleep(blocked)
+                continue
+            now = time.time()
+            self.roll(now)
+            if self.used + weight <= ceiling:
+                self.used += weight
+                return
+            await asyncio.sleep(60 - now % 60 + 0.05)
+
+    def observe(self, status: int, headers: Any, body: str) -> None:
+        self.roll(time.time())
+        headers = {k.lower(): v for k, v in (headers or {}).items()}
+        try:
+            self.used = max(self.used, int(headers.get("x-mbx-used-weight-1m", 0)))
+        except (TypeError, ValueError):
+            pass
+        if status not in (418, 429):
+            if 200 <= status < 300:
+                self.backoff = 1.0
+            return
+        self.http_429 += status == 429
+        delay = self.backoff
+        retry = headers.get("retry-after")
+        if retry:
+            try:
+                delay = float(retry)
+            except ValueError:
+                try:
+                    delay = parsedate_to_datetime(retry).timestamp() - time.time()
+                except (TypeError, ValueError, OverflowError):
+                    pass
+        ban = _BAN_UNTIL.search(body or "")
+        if ban:
+            delay = max(delay, int(ban[1]) / 1000 - time.time())
+        self.resume_at = max(self.resume_at, time.monotonic() + max(1.0, delay))
+        self.backoff = min(60.0, self.backoff * 2)
+
+
+class _BudgetedClient:
+    def __init__(self, config: dict[str, Any], budget: VenueBudget) -> None:
+        self.budget = budget
+        super().__init__(config)
+
+    async def fetch(self, url, method="GET", headers=None, body=None):
+        interactive, weight = _priority.get()
+        await self.budget.acquire(interactive=interactive, weight=weight)
+        return await super().fetch(url, method, headers, body)
+
+    def on_rest_response(self, status_code, status_text, url, method,
+                         response_headers, response_body, request_headers, request_body):
+        self.budget.observe(status_code, response_headers, response_body)
+        return super().on_rest_response(status_code, status_text, url, method,
+                                        response_headers, response_body, request_headers, request_body)
+
+
+@dataclass(frozen=True, slots=True)
+class DerivativePoint:
+    ts_ms: int
+    oi_usd: float | None
+    funding_rate: float | None = None
+    funding_hours: float | None = None
+
+
+def aggregate_derivatives(
+    current: dict[str, DerivativePoint],
+    previous: dict[str, DerivativePoint],
+    *,
+    now_ms: int,
+    max_age_ms: int,
+    previous_as_of_ms: int,
+) -> tuple[float | None, float | None, float | None]:
+    """Fresh OI, matched-source OI change in percent, OI-weighted 8h funding."""
+    fresh = {venue: p for venue, p in current.items()
+             if 0 <= now_ms - p.ts_ms <= max_age_ms
+             and p.oi_usd is not None and math.isfinite(p.oi_usd) and p.oi_usd > 0}
+    matched = {venue: previous[venue] for venue in fresh if venue in previous
+               and 0 <= previous_as_of_ms - previous[venue].ts_ms <= max_age_ms
+               and previous[venue].oi_usd is not None and math.isfinite(previous[venue].oi_usd)
+               and previous[venue].oi_usd > 0}
+    baseline = sum(p.oi_usd for p in matched.values())
+    change = (sum(fresh[key].oi_usd for key in matched) / baseline - 1) * 100 if baseline else None
+    funded = [p for p in fresh.values() if p.funding_rate is not None and math.isfinite(p.funding_rate)
+              and p.funding_hours and math.isfinite(p.funding_hours) and p.funding_hours > 0]
+    weight = sum(p.oi_usd for p in funded)
+    funding = sum(p.funding_rate * 8 / p.funding_hours * p.oi_usd for p in funded) / weight if weight else None
+    return sum(p.oi_usd for p in fresh.values()) if fresh else None, change, funding
+
+
+@dataclass(frozen=True, slots=True)
+class Liquidation:
+    instrument: InstrumentId
+    ts_ms: int
+    price: float
+    notional_usd: float
+    side: str
+
+
+def normalize_liquidation(instrument: InstrumentId, row: dict[str, Any]) -> Liquidation | None:
+    if row.get("side") not in {"buy", "sell"}:
+        return None
+    try:
+        price = float(row["price"])
+        ts_ms = int(row["timestamp"])
+        value = row.get("quoteValue")
+        if value is None:
+            value = float(row["contracts"]) * float(instrument.contract_size) * price
+        value = float(value)
+    except (TypeError, ValueError, OverflowError, KeyError):
+        return None
+    if ts_ms <= 0 or not math.isfinite(price) or price <= 0 or not math.isfinite(value) or value <= 0:
+        return None
+    return Liquidation(instrument, ts_ms, price, value, "long" if row["side"] == "sell" else "short")
+
+
+class _BingXSwapOnly:
+    async def fetch_markets(self, params=None):
+        return await self.fetch_swap_markets(params or {})
+
+
+class _BinanceClosedCandles:
+    on_closed_candle = None
+
+    def handle_ohlcv(self, client, message):
+        super().handle_ohlcv(client, message)
+        row = message.get("k") or {}
+        if row.get("x") is True and self.on_closed_candle is not None:
+            self.on_closed_candle(row)
+
+
+class MultiExchangeTransport:
+    def __init__(self) -> None:
+        self.clients: dict[str, Any] = {}
+        self.instruments: dict[str, dict[str, InstrumentId]] = {}
+        self.by_asset: dict[AssetId, list[InstrumentId]] = defaultdict(list)
+        self.oi_samples: dict[InstrumentId, deque[DerivativePoint]] = {}
+        self._liquidations_seen: dict[tuple, float] = {}
+        for venue in VENUES:
+            mixin = {"bingx": (_BingXSwapOnly,), "binanceusdm": (_BinanceClosedCandles,)}.get(venue, ())
+            adapter = type(f"Budgeted{venue}", (_BudgetedClient, *mixin, getattr(pro, venue)), {})
+            self.clients[venue] = adapter({
+                "enableRateLimit": True,
+                "timeout": 12000,
+                "newUpdates": True,
+                "options": {"defaultType": "swap", "fetchMarkets": {"types": _MARKET_OPTIONS[venue]},
+                            "tradesLimit": 256, "OHLCVLimit": 64, "liquidationsLimit": 256},
+            }, VenueBudget(1800 if venue == "binanceusdm" else 1200))
+
+    async def __aenter__(self) -> MultiExchangeTransport:
+        async def load(venue: str) -> None:
+            markets = await self.rest(venue, "load_markets")
+            instruments = {}
+            for market in markets.values():
+                instrument = InstrumentId.from_market(venue, market)
+                if instrument is not None:
+                    instruments[instrument.native_id] = instrument
+                    self.by_asset[instrument.asset].append(instrument)
+            if not instruments:
+                raise RuntimeError(f"{venue}: no eligible perpetual markets")
+            self.instruments[venue] = instruments
+            logger.info("CCXT %s loaded %d perpetual markets", venue, len(instruments))
+
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                for venue in VENUES:
+                    tasks.create_task(load(venue), name=f"ccxt-markets-{venue}")
+        except BaseException:
+            await self.close()
+            raise
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        await asyncio.gather(*(client.close() for client in self.clients.values()))
+
+    async def rest(self, venue: str, method: str, *args: Any,
+                   interactive: bool = False, weight: int = 1, **kwargs: Any) -> Any:
+        token = _priority.set((interactive, weight))
+        try:
+            return await getattr(self.clients[venue], method)(*args, **kwargs)
+        finally:
+            _priority.reset(token)
+
+    async def binance_klines(self, symbol: str, timeframe: str, limit: int,
+                             *, interactive: bool = False) -> list[list[Any]]:
+        # Unified OHLCV omits quote volume and taker-buy quote volume.
+        weight = 1 if limit < 100 else 2 if limit < 500 else 5 if limit <= 1000 else 10
+        return await self.rest("binanceusdm", "fapiPublicGetKlines",
+                               {"symbol": symbol, "interval": timeframe, "limit": limit},
+                               interactive=interactive, weight=weight)
+
+    async def positions(self, address: str) -> list[dict[str, Any]]:
+        return await self.rest("hyperliquid", "fetch_positions", None, {"user": address}, weight=2)
+
+    async def open_interest_history(self, instrument: InstrumentId, timeframe: str,
+                                    limit: int) -> list[dict[str, Any]]:
+        exchange = self.clients[instrument.venue]
+        if exchange.has.get("fetchOpenInterestHistory"):
+            return await self.rest(instrument.venue, "fetch_open_interest_history",
+                                   instrument.symbol, timeframe, None, limit)
+        samples = list(self.oi_samples.get(instrument, ()))
+        return [{"timestamp": p.ts_ms, "openInterestValue": p.oi_usd} for p in samples[-limit:]]
+
+    def record_derivative(self, instrument: InstrumentId, point: DerivativePoint) -> None:
+        samples = self.oi_samples.setdefault(instrument, deque(maxlen=1024))
+        if not samples or point.ts_ms > samples[-1].ts_ms:
+            samples.append(point)
+
+    def new_liquidations(self, venue: str, rows: list[dict]) -> list[Liquidation]:
+        by_symbol = {item.symbol: item for item in self.instruments[venue].values()}
+        now = time.monotonic()
+        self._liquidations_seen = {key: stamp for key, stamp in self._liquidations_seen.items()
+                                   if now - stamp < 300}
+        result = []
+        for row in rows:
+            instrument = by_symbol.get(row.get("symbol"))
+            if instrument is None:
+                continue
+            event = normalize_liquidation(instrument, row)
+            if event is None:
+                continue
+            key = (instrument, row.get("id") or (event.ts_ms, event.side, event.price, event.notional_usd))
+            if key not in self._liquidations_seen:
+                self._liquidations_seen[key] = now
+                result.append(event)
+        return result
