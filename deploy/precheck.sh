@@ -6,10 +6,10 @@ PY=${EDGEHUNTER_PYTHON:-.venv/bin/python}
 
 if [ -x .venv/bin/ruff ]; then
   .venv/bin/ruff check --no-cache --select F,E9 --exclude tests \
-    app.py config.py soak.py core data delivery engine execution snapshot storage strategies
+    app.py config.py soak.py core data delivery engine execution snapshot storage strategies screener
 fi
 
-find app.py config.py soak.py core data delivery engine execution snapshot storage strategies \
+find app.py config.py soak.py core data delivery engine execution snapshot storage strategies screener \
   -type f -name '*.py' -print0 | xargs -0 "$PY" -m py_compile
 
 "$PY" - <<'PY'

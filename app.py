@@ -9,6 +9,7 @@ import signal
 import time
 from pathlib import Path
 from typing import Any, Optional
+from decimal import Decimal
 
 os.environ.setdefault("POLARS_MAX_THREADS", "2")
 os.environ.setdefault("_RJEM_MALLOC_CONF", "dirty_decay_ms:500,muzzy_decay_ms:0")
@@ -27,6 +28,7 @@ from soak import _analyze
 from storage.parquet_recorder import ParquetRecorder
 from storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
 from strategies.diagnostics import StrategyRejectDiagnostics
+from screener.grid_dca import GridDcaScreener, ScreenerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +65,7 @@ class EdgeHunterApp:
         self.server: Any = None
         self._shutdown_complete = False
         self._runtime_errors: dict[str, int] = {}
+        self.grid_dca_screener: Optional[GridDcaScreener] = None
 
     def _record_error(self, source: str, exc: Exception) -> None:
         self._runtime_errors[source] = self._runtime_errors.get(source, 0) + 1
@@ -80,20 +83,41 @@ class EdgeHunterApp:
         self._refresh_integration_status()
         web = create_app(db_path=self.db_path, feed=self.feed, external_snapshot=self.external_snapshot,
                          initialize_db=False, reject_diagnostics=self.reject_diagnostics,
-                         runtime_errors=self._runtime_errors, integrations=self.integrations)
+                         runtime_errors=self._runtime_errors, integrations=self.integrations,
+                         screener_write_token=self.settings.screener_write_token)
         self.web_app = web
         config = uvicorn.Config(web, host=self.host, port=self.port, log_level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
         self.server = uvicorn.Server(config)
+        prime_task = asyncio.create_task(self._prime_history(), name="v2-history-prime")
         self._tasks = [
             asyncio.create_task(self.server.serve(), name="v2-web"),
             asyncio.create_task(self.feed.run(), name="v2-binance-streams"),
-            asyncio.create_task(self._prime_history(), name="v2-history-prime"),
+            prime_task,
             asyncio.create_task(self._seed_parquet(), name="v2-parquet-seed"),
             asyncio.create_task(self._data_pipeline(), name="v2-data-pipeline"),
             asyncio.create_task(self._external_refresh_loop(), name="v2-external-feeds"),
         ]
         if self.bot is not None:
             self._tasks.append(asyncio.create_task(self.bot.run(), name="v2-telegram"))
+        if self.settings.grid_dca_enabled:
+            self.grid_dca_screener = GridDcaScreener(
+                config=ScreenerConfig(
+                    min_volume_24h_usdt=Decimal(str(self.settings.grid_dca_min_volume_usdt)),
+                    max_spread_pct=Decimal(str(self.settings.grid_dca_max_spread_pct)),
+                    history_hours=self.settings.grid_dca_history_hours,
+                    max_symbols_per_cycle=self.settings.grid_dca_max_symbols_per_cycle,
+                    http_concurrency=self.settings.grid_dca_http_concurrency,
+                    requests_per_minute_binance=self.settings.grid_dca_requests_per_minute_binance,
+                    requests_per_minute_bingx=self.settings.grid_dca_requests_per_minute_bingx,
+                    dca_base_order_usdt=Decimal(str(self.settings.grid_dca_base_order_usdt)),
+                ),
+                interval_minutes=self.settings.grid_dca_interval_minutes,
+                feed=self.feed, repository=self.repo, telegram_bot=self.bot,
+                on_error=self._record_error,
+            )
+            self._tasks.append(asyncio.create_task(
+                self._grid_dca_after_history(prime_task), name="v2-grid-dca-screener",
+            ))
         await self._stop.wait()
         await self.shutdown()
 
@@ -109,6 +133,8 @@ class EdgeHunterApp:
         self._stop.set()
         if self.server is not None:
             self.server.should_exit = True
+        if self.grid_dca_screener is not None:
+            self.grid_dca_screener.stop()
         if self.feed is not None:
             await self.feed.stop()
         if self.bot is not None:
@@ -141,6 +167,13 @@ class EdgeHunterApp:
         except TimeoutError:
             self._record_error("sqlite_close_timeout", TimeoutError("SQLite close exceeded 0.5 seconds"))
         await self.renderer.close()
+
+    async def _grid_dca_after_history(self, prime_task: asyncio.Task[Any]) -> None:
+        if self.grid_dca_screener is None:
+            return
+        await prime_task
+        if not self._stop.is_set():
+            await self.grid_dca_screener.run()
 
     async def _seed_parquet(self) -> None:
         assert self.feed is not None

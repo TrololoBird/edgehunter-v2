@@ -3,6 +3,7 @@
   const C = { bg: '#0B111B', card: '#131B29', border: '#1E293B', text: '#E6EDF7', muted: '#8A99B2', green: '#10B981', red: '#EF4444', amber: '#F59E0B', blue: '#3B82F6' };
   const $ = (id) => document.getElementById(id);
   const state = { symbol: 'BTCUSDT', tf: '15m', direction: 'LONG', tab: 'analytics', coin: null, charts: null, allZones: false };
+  const SCREENER_TOKEN_KEY = 'edgehunter.screenerWriteToken';
   const esc = (value) => String(value ?? '—').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
   const fmt = (value, digits = 4) => value === null || value === undefined || !Number.isFinite(Number(value)) ? '—' : Number(value).toLocaleString('ru-RU', { maximumFractionDigits: digits });
   const fetchJson = async (url) => { const r = await fetch(url); if (!r.ok) throw new Error(`${r.status} ${r.statusText}`); return r.json(); };
@@ -160,6 +161,58 @@
     const entries = [['API',data.status],['Данные',data.data_quality_ok === null?'нет фида':data.data_quality_ok?'OK':'проверить'],['RSS MiB',fmt(data.rss_bytes/1048576,1)],['Аптайм, ч',fmt(data.uptime_seconds/3600,2)],['WS lag, ms',fmt(data.ws_lag_ms)],['WS decode errors',fmt(data.ws_decode_errors)],['SQLite WAL',data.sqlite_wal?.mode],['WAL bytes',data.sqlite_wal?.wal_bytes],['Parquet files',data.parquet?.files],['NRestarts',data.NRestarts]];
     $('health-content').innerHTML=entries.map(([label,value])=>`<div class="metric-card"><small>${esc(label)}</small><strong>${esc(value)}</strong></div>`).join('');
   }
+  function renderGridPreset(p) {
+    if(!p) return '—';
+    return `Lower–Upper ${fmt(p.grid_lower)}–${fmt(p.grid_upper)} · SL ${fmt(p.grid_sl_lower)}–${fmt(p.grid_sl_upper)} · Step ${fmt(p.step_pct,2)}% · ${fmt(p.levels,0)} levels · Lev ${fmt(p.recommended_max_leverage,0)}x · Min ${fmt(p.grid_min_deposit_usdt,2)} USDT`;
+  }
+  function renderDcaPreset(p) {
+    if(!p) return '—';
+    return `Step ${fmt(p.step_pct,2)}% · TP ${fmt(p.tp_pct,2)}% · Mult ${fmt(p.multiplier,2)}x · Adds ${fmt(p.max_additions,0)} · Lev ${fmt(p.recommended_max_leverage,0)}x · Min ${fmt(p.dca_min_deposit_usdt,2)} USDT`;
+  }
+  async function loadGridDca() {
+    const mode=$('screener-mode').value;
+    const data=await fetchJson(`/api/screener/grid-dca?mode=${encodeURIComponent(mode)}`);
+    const rows=data.items||[];
+    $('screener-meta').textContent=`${data.count||0} пар · обновлено ${rows.length?new Date(rows[0].as_of_ms).toLocaleString('ru-RU'):'—'}`;
+    if(!rows.length){$('screener-content').innerHTML='<div class="empty">Нет срезов. Скринер выключен или цикл ещё не записывал результаты.</div>';return;}
+    $('screener-content').innerHTML=`<table class="screener-table"><thead><tr><th>Symbol</th><th>Status</th><th>Hours</th><th>NATR</th><th>ER</th><th>ADX</th><th>OI 24h%</th><th>Funding</th><th>Range Pos%</th><th>Warnings / Data</th><th>Presets</th></tr></thead><tbody>${rows.map(x=>{
+      const statusClass=({BOTH_READY:'ready',GRID_READY:'ready',DCA_READY:'ready',SKIP:'skip',DATA_INSUFFICIENT:'insufficient'})[x.classification]||'skip';
+      const flags=[...(x.warning_flags||[]),...(x.data_status&&x.data_status!=='OK'?[x.data_status]:[])];
+      const preset=`<details><summary>Показать</summary><div class="preset-lines"><div><b>Grid</b> ${esc(renderGridPreset(x.grid_preset))}</div><div><b>DCA</b> ${esc(renderDcaPreset(x.dca_preset))}</div></div></details>`;
+      return `<tr><td>${esc(x.symbol)}</td><td><span class="screener-status ${statusClass}">${esc(x.classification)}</span></td><td>${fmt(x.hours_in_regime,1)}</td><td>${fmt(x.natr,2)}</td><td>${fmt(x.er,3)}</td><td>${fmt(x.adx,1)}</td><td>${fmt(x.oi_change_24h_pct,2)}</td><td>${fmt(x.funding_rate,5)}</td><td>${fmt(x.range_pos_pct,1)}</td><td>${flags.length?flags.map(flag=>`<span class="warning-tag">${esc(flag)}</span>`).join(' '):'—'}${x.reject_reasons?.length?`<small class="reject-line">${esc(x.reject_reasons.join(', '))}</small>`:''}</td><td>${preset}</td></tr>`;
+    }).join('')}</tbody></table>`;
+  }
+  async function loadWatchlist() {
+    const data=await api('screener/watchlist');
+    const rows=data.items||[];
+    if(!rows.length){$('watchlist-content').innerHTML='<div class="empty">Нет активных ручных ботов в watchlist</div>';return;}
+    $('watchlist-content').innerHTML=`<table><thead><tr><th>Symbol</th><th>Type / Side</th><th>Bounds / Entry</th><th>Status</th><th>Current</th><th>Last alert</th><th></th></tr></thead><tbody>${rows.map(x=>{
+      const bounds=x.bot_type==='GRID'?`${fmt(x.grid_lower)}–${fmt(x.grid_upper)}`:`Entry ${fmt(x.dca_entry)}`;
+      const badge=x.status==='ALERT'?'<span class="screener-status alert">Alert</span>':'<span class="screener-status ready">OK</span>';
+      const current=x.metrics?`ADX ${fmt(x.metrics.adx,1)} · ER ${fmt(x.metrics.er,3)} · OI ${fmt(x.metrics.oi_change_24h_pct,1)}% · F ${fmt(x.metrics.funding_rate,5)}`:'—';
+      const alert=x.last_alert_code?`${x.last_alert_code} · ${x.last_alert_at_ms?new Date(x.last_alert_at_ms).toLocaleString('ru-RU'):''}`:'—';
+      return `<tr><td>${esc(x.symbol)}</td><td>${esc(x.bot_type)} / ${esc(x.side)}</td><td>${bounds}</td><td>${badge}</td><td>${esc(current)}</td><td>${esc(alert)}</td><td><button class="small-button" data-remove-bot="${esc(x.bot_id)}">Удалить</button></td></tr>`;
+    }).join('')}</tbody></table>`;
+  }
+  async function loadGridDcaView() { await Promise.all([loadGridDca(),loadWatchlist()]); }
+  function updateWatchlistFields() {
+    const isGrid=$('watchlist-form').elements.bot_type.value==='GRID';
+    document.querySelectorAll('.grid-field').forEach(node=>{node.hidden=!isGrid;const input=node.querySelector('input');if(input)input.required=isGrid;});
+    document.querySelectorAll('.dca-field').forEach(node=>{node.hidden=isGrid;const input=node.querySelector('input');if(input)input.required=!isGrid;});
+  }
+  async function submitWatchlist(event) {
+    event.preventDefault();const form=$('watchlist-form');const fd=new FormData(form);const type=fd.get('bot_type');
+    const payload={symbol:fd.get('symbol'),exchange:'bingx',bot_type:type,side:fd.get('side')};
+    if(type==='GRID'){payload.grid_lower=Number(fd.get('grid_lower'));payload.grid_upper=Number(fd.get('grid_upper'));}
+    else payload.dca_entry=Number(fd.get('dca_entry'));
+    const message=$('watchlist-message');message.textContent='Сохранение…';
+    try {const response=await fetch('/api/screener/watchlist',{method:'POST',headers:{'Content-Type':'application/json','X-Screener-Token':$('screener-write-token').value},body:JSON.stringify(payload)});const data=await response.json();if(!response.ok)throw new Error(data.detail||`${response.status}`);form.reset();updateWatchlistFields();message.textContent=`Добавлен ${data.symbol}`;await loadWatchlist();}
+    catch(error){message.textContent=`Ошибка: ${error.message}`;}
+  }
+  async function removeWatchlistBot(botId) {
+    try {const response=await fetch(`/api/screener/watchlist/${encodeURIComponent(botId)}`,{method:'DELETE',headers:{'X-Screener-Token':$('screener-write-token').value}});if(!response.ok)throw new Error(`${response.status}`);await loadWatchlist();}
+    catch(error){$('watchlist-message').textContent=`Ошибка удаления: ${error.message}`;}
+  }
   async function loadMacro() {
     const data=await api('macro');const m=data.metrics||{};
     $('macro-line').textContent=`US10Y ${fmt(m.US10Y)} · DXY ${fmt(m.DXY)} · USDJPY ${fmt(m.USDJPY)} · Gold ${fmt(m.Gold)} · Oil ${fmt(m.Oil)} · Nasdaq ${fmt(m.Nasdaq)} · VIX ${fmt(m.VIX)} · ${data.calendar?.event_name || 'календарь —'}`;
@@ -176,6 +229,7 @@
       if(tab==='anomalies') await loadAnomalies();
       if(tab==='scalp-map') await loadScalp();
       if(tab==='liquidations') await loadLiq();
+      if(tab==='grid-dca') await loadGridDcaView();
       if(tab==='stats') await loadStats();
       if(tab==='health') await loadHealth();
     } catch(error) { console.error(error); }
@@ -202,7 +256,18 @@
   $('all-zones').addEventListener('change',event=>{state.allZones=event.target.checked;if(state.coin)drawCoin(state.coin);});
   $('events-toggle').addEventListener('change',event=>{if(event.target.checked)activateTab('anomalies');});
   $('anomaly-filter').addEventListener('change',loadAnomalies);
+  $('screener-mode').addEventListener('change',()=>loadGridDca().catch(error=>console.error(error)));
+  $('watchlist-form').elements.bot_type.addEventListener('change',updateWatchlistFields);
+  $('watchlist-form').addEventListener('submit',submitWatchlist);
+  $('watchlist-content').addEventListener('click',event=>{const button=event.target.closest('[data-remove-bot]');if(button)removeWatchlistBot(button.dataset.removeBot);});
+  $('screener-write-token').value=localStorage.getItem(SCREENER_TOKEN_KEY)||'';
+  $('save-screener-token').addEventListener('click',()=>{
+    localStorage.setItem(SCREENER_TOKEN_KEY,$('screener-write-token').value);
+    $('screener-token-message').textContent='Токен сохранён в этом браузере';
+  });
+  updateWatchlistFields();
   connectWs();
   Promise.allSettled([loadCoin(),loadMacro(),loadHealth(),loadScalp()]);
   setInterval(()=>loadMacro().catch(()=>{}),60000);
+  setInterval(()=>{if(state.tab==='grid-dca')loadGridDcaView().catch(()=>{});},30000);
 })();

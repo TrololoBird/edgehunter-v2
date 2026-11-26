@@ -17,7 +17,7 @@
     <div id="health-dot" class="health-dot" title="Состояние"></div>
   </header>
   <nav class="tabs" id="tabs">
-    <button data-tab="analytics" class="active">Аналитика / Сценарий</button><button data-tab="funnel">Воронка</button><button data-tab="anomalies">Аномалии</button><button data-tab="scalp-map">Скальп-карта</button><button data-tab="liquidations">Ликвидации</button><button data-tab="stats">Статистика</button><button data-tab="health">Здоровье</button>
+    <button data-tab="analytics" class="active">Аналитика / Сценарий</button><button data-tab="funnel">Воронка</button><button data-tab="anomalies">Аномалии</button><button data-tab="scalp-map">Скальп-карта</button><button data-tab="liquidations">Ликвидации</button><button data-tab="grid-dca">Grid / DCA Screener</button><button data-tab="stats">Статистика</button><button data-tab="health">Здоровье</button>
   </nav>
   <main>
     <section id="view-analytics" class="view active">
@@ -32,6 +32,33 @@
     <section id="view-anomalies" class="view"><div class="panel"><div class="panel-head"><h1>Потоковые аномалии</h1><select id="anomaly-filter"><option value="AT_ZONE">У зоны</option><option value="ALL">Все</option><option value="VACUUM">В пустоте</option></select></div><div id="anomaly-content" class="table-wrap"></div></div></section>
     <section id="view-scalp-map" class="view"><div class="panel"><h1>Скальп-карта · топ-70</h1><div id="scalp-content" class="table-wrap"></div></div></section>
     <section id="view-liquidations" class="view"><div class="panel"><div class="panel-head"><h1>Профиль ликвидаций</h1><span id="liq-detail-title" class="muted"></span></div><div id="liq-content"></div></div></section>
+    <section id="view-grid-dca" class="view">
+      <div class="panel">
+        <div class="panel-head"><div><h1>Grid / DCA Screener</h1><span id="screener-meta" class="muted">Актуальный срез</span></div>
+          <label class="toolbar">Режим <select id="screener-mode"><option value="all">All</option><option value="grid">Grid Ready</option><option value="dca">DCA Ready</option></select></label>
+        </div>
+        <div id="screener-content" class="table-wrap"><div class="empty">Загрузка…</div></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><div><h2>Watchlist · Active Manual Bots</h2><span class="muted">Ручные боты BingX, только мониторинг</span></div></div>
+        <div class="watchlist-token">
+          <label for="screener-write-token">Токен записи Watchlist</label>
+          <input id="screener-write-token" type="password" autocomplete="off" placeholder="EDGEHUNTER_SCREENER_WRITE_TOKEN">
+          <button id="save-screener-token" type="button">Сохранить токен</button>
+          <span id="screener-token-message" class="muted" role="status"></span>
+        </div>
+        <form id="watchlist-form" class="watchlist-form">
+          <label>Symbol<input name="symbol" placeholder="BTCUSDT" required minlength="2" maxlength="40"></label>
+          <label>Тип<select name="bot_type"><option value="GRID">GRID</option><option value="DCA">DCA</option></select></label>
+          <label>Сторона<select name="side"><option>NEUTRAL</option><option>LONG</option><option>SHORT</option></select></label>
+          <label class="grid-field">Grid lower<input name="grid_lower" type="number" min="0" step="any"></label>
+          <label class="grid-field">Grid upper<input name="grid_upper" type="number" min="0" step="any"></label>
+          <label class="dca-field">DCA entry<input name="dca_entry" type="number" min="0" step="any"></label>
+          <button type="submit">Добавить</button><span id="watchlist-message" class="muted" role="status"></span>
+        </form>
+        <div id="watchlist-content" class="table-wrap"></div>
+      </div>
+    </section>
     <section id="view-stats" class="view"><div class="panel"><h1>Парная статистика A/B</h1><div id="stats-content"></div></div></section>
     <section id="view-health" class="view"><div class="panel"><h1>Состояние процесса</h1><div id="health-content" class="health-grid"></div></div></section>
   </main>

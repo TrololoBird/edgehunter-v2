@@ -4,6 +4,7 @@ import asyncio
 import json
 import sqlite3
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -142,6 +143,62 @@ CREATE TABLE IF NOT EXISTS macro_events (
     tg_msg_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_macro_events_ts ON macro_events(ts_ms);
+CREATE TABLE IF NOT EXISTS screener_grid_dca_latest (
+    symbol TEXT PRIMARY KEY,
+    as_of_ms INTEGER NOT NULL,
+    classification TEXT NOT NULL CHECK (classification IN
+        ('GRID_READY','DCA_READY','BOTH_READY','SKIP','DATA_INSUFFICIENT')),
+    warning_flags_json TEXT NOT NULL,
+    reject_reasons_json TEXT NOT NULL,
+    metrics_json TEXT NOT NULL,
+    grid_preset_json TEXT,
+    dca_preset_json TEXT,
+    hours_in_regime REAL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_grid_dca_latest_asof ON screener_grid_dca_latest(as_of_ms);
+CREATE TABLE IF NOT EXISTS screener_grid_dca_history (
+    id INTEGER PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    as_of_ms INTEGER NOT NULL,
+    classification TEXT NOT NULL CHECK (classification IN
+        ('GRID_READY','DCA_READY','BOTH_READY','SKIP','DATA_INSUFFICIENT')),
+    warning_flags_json TEXT NOT NULL,
+    reject_reasons_json TEXT NOT NULL,
+    metrics_json TEXT NOT NULL,
+    grid_preset_json TEXT,
+    dca_preset_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_grid_dca_history_symbol_asof
+    ON screener_grid_dca_history(symbol, as_of_ms);
+CREATE INDEX IF NOT EXISTS idx_grid_dca_history_asof
+    ON screener_grid_dca_history(as_of_ms);
+CREATE TABLE IF NOT EXISTS active_manual_bots (
+    bot_id INTEGER PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    exchange TEXT NOT NULL DEFAULT 'BingX',
+    bot_type TEXT NOT NULL CHECK (bot_type IN ('GRID','DCA')),
+    side TEXT NOT NULL CHECK (side IN ('LONG','SHORT','NEUTRAL')),
+    grid_lower REAL,
+    grid_upper REAL,
+    dca_entry REAL,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    last_alert_code TEXT,
+    last_alert_at_ms INTEGER,
+    CHECK (bot_type != 'GRID' OR (grid_lower IS NOT NULL AND grid_upper IS NOT NULL
+                                  AND grid_lower < grid_upper)),
+    CHECK (bot_type != 'DCA' OR dca_entry IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS idx_manual_bots_active_symbol
+    ON active_manual_bots(active, symbol);
+CREATE TABLE IF NOT EXISTS active_manual_bot_alerts (
+    bot_id INTEGER NOT NULL REFERENCES active_manual_bots(bot_id) ON DELETE CASCADE,
+    alert_code TEXT NOT NULL,
+    last_alert_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(bot_id, alert_code)
+);
 """
 
 
@@ -211,6 +268,38 @@ class SQLiteRepo:
                     connection.execute(f"ALTER TABLE trades_outcomes ADD COLUMN {name} {sql_type}")
             connection.execute("DROP VIEW IF EXISTS outcomes_ab")
             connection.executescript(_SCHEMA)
+            self._migrate_grid_screener(connection)
+
+    @staticmethod
+    def _migrate_grid_screener(connection: sqlite3.Connection) -> None:
+        """Additive migrations for installations with an earlier screener schema."""
+        required_columns = {
+            "screener_grid_dca_latest": {
+                "warning_flags_json": "TEXT NOT NULL DEFAULT '[]'",
+                "reject_reasons_json": "TEXT NOT NULL DEFAULT '[]'",
+                "metrics_json": "TEXT NOT NULL DEFAULT '{}'",
+                "grid_preset_json": "TEXT", "dca_preset_json": "TEXT",
+                "hours_in_regime": "REAL", "updated_at_ms": "INTEGER NOT NULL DEFAULT 0",
+            },
+            "screener_grid_dca_history": {
+                "warning_flags_json": "TEXT NOT NULL DEFAULT '[]'",
+                "reject_reasons_json": "TEXT NOT NULL DEFAULT '[]'",
+                "metrics_json": "TEXT NOT NULL DEFAULT '{}'",
+                "grid_preset_json": "TEXT", "dca_preset_json": "TEXT",
+            },
+            "active_manual_bots": {
+                "exchange": "TEXT NOT NULL DEFAULT 'BingX'", "bot_type": "TEXT NOT NULL DEFAULT 'GRID'",
+                "side": "TEXT NOT NULL DEFAULT 'NEUTRAL'", "grid_lower": "REAL",
+                "grid_upper": "REAL", "dca_entry": "REAL", "active": "INTEGER NOT NULL DEFAULT 1",
+                "created_at_ms": "INTEGER NOT NULL DEFAULT 0", "updated_at_ms": "INTEGER NOT NULL DEFAULT 0",
+                "last_alert_code": "TEXT", "last_alert_at_ms": "INTEGER",
+            },
+        }
+        for table, columns in required_columns.items():
+            present = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+            for name, definition in columns.items():
+                if name not in present:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
     async def upsert_asset_meta(
         self,
@@ -541,3 +630,323 @@ class SQLiteRepo:
                    previous=excluded.previous, actual=excluded.actual, tg_msg_id=excluded.tg_msg_id""",
                 (event_id, ts_ms, currency, event_name, impact, forecast, previous, actual, tg_msg_id),
             )
+
+    async def upsert_screener_latest_batch(self, rows: list[dict[str, Any]]) -> None:
+        await self._run_write(self._upsert_screener_latest_batch_sync, rows)
+
+    def _upsert_screener_latest_batch_sync(self, rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            return
+        sql = """INSERT INTO screener_grid_dca_latest (
+            symbol,as_of_ms,classification,warning_flags_json,reject_reasons_json,
+            metrics_json,grid_preset_json,dca_preset_json,hours_in_regime,updated_at_ms
+        ) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(symbol) DO UPDATE SET
+            as_of_ms=excluded.as_of_ms,classification=excluded.classification,
+            warning_flags_json=excluded.warning_flags_json,
+            reject_reasons_json=excluded.reject_reasons_json,metrics_json=excluded.metrics_json,
+            grid_preset_json=excluded.grid_preset_json,dca_preset_json=excluded.dca_preset_json,
+            hours_in_regime=excluded.hours_in_regime,updated_at_ms=excluded.updated_at_ms"""
+        values = [self._latest_values(row) for row in rows]
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.executemany(sql, values)
+
+    async def record_screener_history(self, rows: list[dict[str, Any]]) -> None:
+        await self._run_write(self._record_screener_history_sync, rows)
+
+    def _record_screener_history_sync(self, rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            return
+        sql = """INSERT INTO screener_grid_dca_history (
+            symbol,as_of_ms,classification,warning_flags_json,reject_reasons_json,
+            metrics_json,grid_preset_json,dca_preset_json
+        ) VALUES (?,?,?,?,?,?,?,?)"""
+        values = [(
+            row["symbol"], int(row["as_of_ms"]), row["classification"],
+            _json_value(row.get("warning_flags", row.get("warning_flags_json", [])), "[]"),
+            _json_value(row.get("reject_reasons", row.get("reject_reasons_json", [])), "[]"),
+            _json_value(row.get("metrics", row.get("metrics_json", {})), "{}"),
+            _json_value(row.get("grid_preset", row.get("grid_preset_json")), None),
+            _json_value(row.get("dca_preset", row.get("dca_preset_json")), None),
+        ) for row in rows]
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.executemany(sql, values)
+
+    async def save_screener_cycle(
+        self, rows: list[dict[str, Any]], *, now_ms: int, history_hours: int
+    ) -> None:
+        """Atomically append history and replace latest snapshots in one short txn."""
+        await self._run_write(self._save_screener_cycle_sync, rows, now_ms, history_hours)
+
+    def _save_screener_cycle_sync(
+        self, rows: list[dict[str, Any]], now_ms: int, history_hours: int
+    ) -> None:
+        if not rows:
+            return
+        history_limit = now_ms - history_hours * 60 * 60 * 1000
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for row in rows:
+                values = self._latest_values(row)
+                history_values = (
+                    row["symbol"], int(row["as_of_ms"]), row["classification"],
+                    values[3], values[4], values[5], values[6], values[7],
+                )
+                connection.execute(
+                    """INSERT INTO screener_grid_dca_history (
+                        symbol,as_of_ms,classification,warning_flags_json,reject_reasons_json,
+                        metrics_json,grid_preset_json,dca_preset_json
+                    ) VALUES (?,?,?,?,?,?,?,?)""", history_values,
+                )
+                hours = self._hours_in_regime_sync(
+                    connection, str(row["symbol"]), str(row["classification"]),
+                    now_ms, history_limit,
+                )
+                latest_values = (*values[:8], hours, values[9])
+                connection.execute(
+                    """INSERT INTO screener_grid_dca_latest (
+                        symbol,as_of_ms,classification,warning_flags_json,reject_reasons_json,
+                        metrics_json,grid_preset_json,dca_preset_json,hours_in_regime,updated_at_ms
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(symbol) DO UPDATE SET
+                        as_of_ms=excluded.as_of_ms,classification=excluded.classification,
+                        warning_flags_json=excluded.warning_flags_json,
+                        reject_reasons_json=excluded.reject_reasons_json,metrics_json=excluded.metrics_json,
+                        grid_preset_json=excluded.grid_preset_json,dca_preset_json=excluded.dca_preset_json,
+                        hours_in_regime=excluded.hours_in_regime,updated_at_ms=excluded.updated_at_ms""",
+                    latest_values,
+                )
+
+    @staticmethod
+    def _latest_values(row: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            row["symbol"], int(row["as_of_ms"]), row["classification"],
+            _json_value(row.get("warning_flags", row.get("warning_flags_json", [])), "[]"),
+            _json_value(row.get("reject_reasons", row.get("reject_reasons_json", [])), "[]"),
+            _json_value(row.get("metrics", row.get("metrics_json", {})), "{}"),
+            _json_value(row.get("grid_preset", row.get("grid_preset_json")), None),
+            _json_value(row.get("dca_preset", row.get("dca_preset_json")), None),
+            row.get("hours_in_regime"), int(row.get("updated_at_ms", row["as_of_ms"])),
+        )
+
+    async def prune_screener_history(
+        self, *, now_ms: int, history_hours: int = 72, batch_size: int = 1000
+    ) -> int:
+        if history_hours < 1 or batch_size < 1:
+            raise ValueError("history_hours и batch_size должны быть положительными")
+        return await self._run_write(
+            self._prune_screener_history_sync, now_ms, history_hours, batch_size,
+        )
+
+    def _prune_screener_history_sync(self, now_ms: int, history_hours: int, batch_size: int) -> int:
+        cutoff = now_ms - history_hours * 60 * 60 * 1000
+        deleted = 0
+        while True:
+            with self._connection() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                cursor = connection.execute(
+                    """DELETE FROM screener_grid_dca_history WHERE id IN (
+                        SELECT id FROM screener_grid_dca_history WHERE as_of_ms < ?
+                        ORDER BY as_of_ms LIMIT ?
+                    )""", (cutoff, batch_size),
+                )
+                count = cursor.rowcount
+            deleted += count
+            if count < batch_size:
+                return deleted
+
+    async def hours_in_regime(
+        self, symbol: str, classification: str, *, now_ms: int, history_hours: int = 72
+    ) -> Optional[float]:
+        cutoff = now_ms - history_hours * 60 * 60 * 1000
+        return await asyncio.to_thread(
+            self._hours_in_regime_read_sync, symbol, classification, now_ms, cutoff,
+        )
+
+    def _hours_in_regime_read_sync(
+        self, symbol: str, classification: str, now_ms: int, cutoff_ms: int
+    ) -> Optional[float]:
+        with self._connection() as connection:
+            return self._hours_in_regime_sync(connection, symbol, classification, now_ms, cutoff_ms)
+
+    @staticmethod
+    def _hours_in_regime_sync(
+        connection: sqlite3.Connection, symbol: str, classification: str,
+        now_ms: int, cutoff_ms: int,
+    ) -> Optional[float]:
+        rows = connection.execute(
+            """SELECT as_of_ms,classification FROM screener_grid_dca_history
+               WHERE symbol=? AND as_of_ms>=? ORDER BY as_of_ms DESC""",
+            (symbol, cutoff_ms),
+        ).fetchall()
+        if not rows:
+            return None
+        if rows[0]["classification"] != classification:
+            return 0.0
+        earliest = int(rows[0]["as_of_ms"])
+        for row in rows[1:]:
+            if row["classification"] != classification:
+                break
+            earliest = int(row["as_of_ms"])
+        return max(0.0, (now_ms - earliest) / 3_600_000)
+
+    async def add_manual_bot(
+        self, *, symbol: str, bot_type: str, side: str, now_ms: int,
+        exchange: str = "BingX", grid_lower: Optional[float] = None,
+        grid_upper: Optional[float] = None, dca_entry: Optional[float] = None,
+    ) -> int:
+        bot_type = bot_type.upper()
+        side = side.upper()
+        if bot_type not in {"GRID", "DCA"} or side not in {"LONG", "SHORT", "NEUTRAL"}:
+            raise ValueError("Недопустимый bot_type или side")
+        if bot_type == "GRID" and (grid_lower is None or grid_upper is None or grid_lower >= grid_upper):
+            raise ValueError("Для GRID требуются grid_lower < grid_upper")
+        if bot_type == "DCA" and dca_entry is None:
+            raise ValueError("Для DCA требуется dca_entry")
+        return await self._run_write(
+            self._add_manual_bot_sync, symbol, bot_type, side, now_ms, exchange,
+            grid_lower, grid_upper, dca_entry,
+        )
+
+    def _add_manual_bot_sync(
+        self, symbol: str, bot_type: str, side: str, now_ms: int, exchange: str,
+        grid_lower: Optional[float], grid_upper: Optional[float], dca_entry: Optional[float],
+    ) -> int:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """INSERT INTO active_manual_bots (
+                    symbol,exchange,bot_type,side,grid_lower,grid_upper,dca_entry,active,
+                    created_at_ms,updated_at_ms
+                ) VALUES (?,?,?,?,?,?,?,1,?,?)""",
+                (symbol, exchange, bot_type, side, grid_lower, grid_upper, dca_entry, now_ms, now_ms),
+            )
+            return int(cursor.lastrowid)
+
+    async def update_manual_bot(self, bot_id: int, **changes: Any) -> None:
+        allowed = {"symbol", "exchange", "bot_type", "side", "grid_lower", "grid_upper",
+                   "dca_entry", "active", "updated_at_ms"}
+        if not changes or set(changes) - allowed:
+            raise ValueError("Недопустимые поля обновления manual bot")
+        if "bot_type" in changes and changes["bot_type"] not in {"GRID", "DCA"}:
+            raise ValueError("Недопустимый bot_type")
+        if "side" in changes and changes["side"] not in {"LONG", "SHORT", "NEUTRAL"}:
+            raise ValueError("Недопустимый side")
+        await self._run_write(self._update_manual_bot_sync, bot_id, changes)
+
+    def _update_manual_bot_sync(self, bot_id: int, changes: dict[str, Any]) -> None:
+        assignments = ",".join(f"{name}=?" for name in changes)
+        with self._connection() as connection:
+            cursor = connection.execute(
+                f"UPDATE active_manual_bots SET {assignments} WHERE bot_id=?",
+                (*changes.values(), bot_id),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError(f"manual bot {bot_id} не найден")
+
+    async def delete_manual_bot(self, bot_id: int) -> None:
+        await self._run_write(self._delete_manual_bot_sync, bot_id)
+
+    def _delete_manual_bot_sync(self, bot_id: int) -> None:
+        with self._connection() as connection:
+            connection.execute("DELETE FROM active_manual_bots WHERE bot_id=?", (bot_id,))
+
+    async def list_active_manual_bots(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_active_manual_bots_sync)
+
+    def _list_active_manual_bots_sync(self) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            return [dict(row) for row in connection.execute(
+                "SELECT * FROM active_manual_bots WHERE active=1 ORDER BY bot_id"
+            )]
+
+    async def list_manual_bots(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_manual_bots_sync)
+
+    def _list_manual_bots_sync(self) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            return [dict(row) for row in connection.execute(
+                "SELECT * FROM active_manual_bots ORDER BY bot_id"
+            )]
+
+    async def get_manual_bot(self, bot_id: int) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_manual_bot_sync, bot_id)
+
+    def _get_manual_bot_sync(self, bot_id: int) -> Optional[dict[str, Any]]:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM active_manual_bots WHERE bot_id=?", (bot_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    async def register_manual_bot_alert(
+        self, bot_id: int, alert_code: str, *, now_ms: int, cooldown_ms: int
+    ) -> bool:
+        return await self._run_write(
+            self._register_manual_bot_alert_sync, bot_id, alert_code, now_ms, cooldown_ms,
+        )
+
+    def _register_manual_bot_alert_sync(
+        self, bot_id: int, alert_code: str, now_ms: int, cooldown_ms: int
+    ) -> bool:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            bot = connection.execute(
+                "SELECT 1 FROM active_manual_bots WHERE bot_id=? AND active=1", (bot_id,),
+            ).fetchone()
+            if bot is None:
+                return False
+            previous = connection.execute(
+                "SELECT last_alert_at_ms FROM active_manual_bot_alerts WHERE bot_id=? AND alert_code=?",
+                (bot_id, alert_code),
+            ).fetchone()
+            if previous is not None and now_ms - int(previous[0]) < cooldown_ms:
+                return False
+            connection.execute(
+                """INSERT INTO active_manual_bot_alerts(bot_id,alert_code,last_alert_at_ms)
+                   VALUES(?,?,?) ON CONFLICT(bot_id,alert_code) DO UPDATE
+                   SET last_alert_at_ms=excluded.last_alert_at_ms""",
+                (bot_id, alert_code, now_ms),
+            )
+            connection.execute(
+                "UPDATE active_manual_bots SET last_alert_code=?,last_alert_at_ms=? WHERE bot_id=?",
+                (alert_code, now_ms, bot_id),
+            )
+            return True
+
+    async def release_manual_bot_alert(self, bot_id: int, alert_code: str, *, now_ms: int) -> None:
+        await self._run_write(self._release_manual_bot_alert_sync, bot_id, alert_code, now_ms)
+
+    def _release_manual_bot_alert_sync(self, bot_id: int, alert_code: str, now_ms: int) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                "DELETE FROM active_manual_bot_alerts WHERE bot_id=? AND alert_code=? AND last_alert_at_ms=?",
+                (bot_id, alert_code, now_ms),
+            )
+            previous = connection.execute(
+                "SELECT alert_code,last_alert_at_ms FROM active_manual_bot_alerts "
+                "WHERE bot_id=? ORDER BY last_alert_at_ms DESC LIMIT 1", (bot_id,),
+            ).fetchone()
+            connection.execute(
+                "UPDATE active_manual_bots SET last_alert_code=?,last_alert_at_ms=? "
+                "WHERE bot_id=? AND last_alert_code=? AND last_alert_at_ms=?",
+                (previous["alert_code"] if previous else None,
+                 previous["last_alert_at_ms"] if previous else None,
+                 bot_id, alert_code, now_ms),
+            )
+
+
+def _json_value(value: Any, default: Optional[str]) -> Optional[str]:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=_json_default)
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return str(value)
+    if hasattr(value, "__dataclass_fields__"):
+        from dataclasses import asdict
+        return asdict(value)
+    raise TypeError(f"Не сериализуется в JSON: {type(value).__name__}")

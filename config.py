@@ -35,6 +35,17 @@ class RuntimeConfig:
     bingx_api_secret: Optional[str] = field(default=None, repr=False)
     bingx_dry_run: bool = True
     macro_endpoints: Mapping[str, str] = field(default_factory=dict)
+    grid_dca_enabled: bool = False
+    grid_dca_interval_minutes: int = 20
+    grid_dca_min_volume_usdt: float = 30_000_000.0
+    grid_dca_max_spread_pct: float = 0.05
+    grid_dca_history_hours: int = 72
+    grid_dca_max_symbols_per_cycle: int = 100
+    grid_dca_http_concurrency: int = 4
+    grid_dca_requests_per_minute_binance: int = 120
+    grid_dca_requests_per_minute_bingx: int = 120
+    grid_dca_base_order_usdt: float = 10.0
+    screener_write_token: str = field(default="", repr=False)
 
 
 def load_runtime_config(
@@ -43,8 +54,8 @@ def load_runtime_config(
 ) -> RuntimeConfig:
     """Load v2 integrations from environment and selected non-secret TOML keys.
 
-    Only ``notify`` and ``v2.external_feeds`` are read from TOML. Legacy ML,
-    executor and recorder settings are intentionally ignored.
+    Only supported ``notify`` and ``v2`` integration keys are read from TOML.
+    Legacy ML, executor and recorder settings are intentionally ignored.
     """
     env = os.environ if environ is None else environ
     configured_path = config_path or env.get("EDGEHUNTER_V2_CONFIG")
@@ -64,6 +75,8 @@ def load_runtime_config(
     v2 = v2 if isinstance(v2, dict) else {}
     external = v2.get("external_feeds")
     external = external if isinstance(external, dict) else {}
+    grid_dca = v2.get("grid_dca_screener")
+    grid_dca = grid_dca if isinstance(grid_dca, dict) else {}
 
     token = _first(env, "EDGEHUNTER_V2_TG_TOKEN", "TG_BOT_TOKEN", "TELEGRAM_BOT_TOKEN")
     chat_id = _first(env, "EDGEHUNTER_V2_TG_CHAT_ID", "TG_CHAT_ID")
@@ -94,7 +107,51 @@ def load_runtime_config(
     secret = _first(env, "BINGX_VST_API_SECRET", "BINGX_API_SECRET")
     dry_setting = _first(env, "EDGEHUNTER_BINGX_VST_DRY_RUN")
     dry_run = (dry_setting.lower() not in {"0", "false", "no", "off"}) if dry_setting else not bool(key and secret)
-    return RuntimeConfig(token, chat_id, topic_ids, key, secret, dry_run, endpoints)
+    enabled = _boolean(_env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_ENABLED", "enabled"), False)
+    interval = _integer(_env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_INTERVAL_MINUTES", "interval_minutes"), 20)
+    if not 15 <= interval <= 30:
+        raise ValueError("EDGEHUNTER_GRID_DCA_INTERVAL_MINUTES должен быть от 15 до 30")
+    min_volume = _positive_float(
+        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_MIN_VOLUME_USDT", "min_volume_24h_usdt"),
+        30_000_000.0, allow_zero=False,
+    )
+    max_spread = _positive_float(
+        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_MAX_SPREAD_PCT", "max_spread_pct"),
+        0.05, allow_zero=False,
+    )
+    history_hours = _positive_integer(
+        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_HISTORY_HOURS", "history_hours"), 72,
+    )
+    max_symbols = _positive_integer(
+        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_MAX_SYMBOLS_PER_CYCLE", "max_symbols_per_cycle"), 100,
+    )
+    http_concurrency = _positive_integer(
+        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_HTTP_CONCURRENCY", "http_concurrency"), 4,
+    )
+    binance_rpm = _positive_integer(
+        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_REQUESTS_PER_MINUTE_BINANCE", "requests_per_minute_binance"), 120,
+    )
+    bingx_rpm = _positive_integer(
+        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_REQUESTS_PER_MINUTE_BINGX", "requests_per_minute_bingx"), 120,
+    )
+    base_order = _positive_float(
+        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_BASE_ORDER_USDT", "base_order_usdt"),
+        10.0, allow_zero=False,
+    )
+    screener_write_token = _first(env, "EDGEHUNTER_SCREENER_WRITE_TOKEN")
+    if screener_write_token is None:
+        screener_write_token = _string(grid_dca.get("write_token")) or ""
+    return RuntimeConfig(
+        telegram_token=token, telegram_chat_id=chat_id, telegram_topic_ids=topic_ids,
+        bingx_api_key=key, bingx_api_secret=secret, bingx_dry_run=dry_run,
+        macro_endpoints=endpoints, grid_dca_enabled=enabled,
+        grid_dca_interval_minutes=interval, grid_dca_min_volume_usdt=min_volume,
+        grid_dca_max_spread_pct=max_spread, grid_dca_history_hours=history_hours,
+        grid_dca_max_symbols_per_cycle=max_symbols, grid_dca_http_concurrency=http_concurrency,
+        grid_dca_requests_per_minute_binance=binance_rpm,
+        grid_dca_requests_per_minute_bingx=bingx_rpm, grid_dca_base_order_usdt=base_order,
+        screener_write_token=screener_write_token,
+    )
 
 
 def _first(env: Mapping[str, str], *names: str) -> Optional[str]:
@@ -110,3 +167,49 @@ def _string(value: object) -> Optional[str]:
         return None
     result = str(value).strip()
     return result or None
+
+
+def _env_or_toml(env: Mapping[str, str], config: Mapping[str, object], env_name: str, key: str) -> object:
+    value = _first(env, env_name)
+    return value if value is not None else config.get(key)
+
+
+def _boolean(value: object, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Ожидалось булево значение, получено {value!r}")
+
+
+def _integer(value: object, default: int) -> int:
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError(f"Ожидалось целое число, получено {value!r}") from exc
+
+
+def _positive_integer(value: object, default: int) -> int:
+    result = _integer(value, default)
+    if result < 1:
+        raise ValueError(f"Значение должно быть положительным, получено {result}")
+    return result
+
+
+def _positive_float(value: object, default: float, *, allow_zero: bool) -> float:
+    if value is None:
+        return default
+    try:
+        result = float(value)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError(f"Ожидалось число, получено {value!r}") from exc
+    if not (result >= 0 if allow_zero else result > 0) or result == float("inf") or result != result:
+        raise ValueError(f"Значение должно быть конечным и {'неотрицательным' if allow_zero else 'положительным'}")
+    return result

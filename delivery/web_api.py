@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from core.friction import estimate_friction
@@ -90,6 +90,7 @@ def create_app(
     reject_diagnostics: Any = None,
     runtime_errors: Optional[dict[str, int]] = None,
     integrations: Optional[dict[str, Any]] = None,
+    screener_write_token: str = "",
     initialize_db: bool = True,
 ) -> FastAPI:
     from storage.sqlite_repo import SQLiteRepo
@@ -112,6 +113,7 @@ def create_app(
         app.state.reject_diagnostics = reject_diagnostics
         app.state.runtime_errors = runtime_errors if runtime_errors is not None else {}
         app.state.integrations = integrations if integrations is not None else {}
+        app.state.screener_write_token = screener_write_token
         app.state.ws_clients = set()
         app.state.scalp_cache = None
         try:
@@ -129,13 +131,20 @@ def create_app(
     app.state.reject_diagnostics = reject_diagnostics
     app.state.runtime_errors = runtime_errors if runtime_errors is not None else {}
     app.state.integrations = integrations if integrations is not None else {}
+    app.state.screener_write_token = screener_write_token
     app.state.ws_clients = set()
     app.state.scalp_cache = None
     app.mount("/static", StaticFiles(directory=STATIC, check_dir=False), name="static")
+    from delivery.screener_api import router as screener_router
+    app.include_router(screener_router)
 
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:
         return FileResponse(STATIC / "index.html")
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> Response:
+        return Response(status_code=204)
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
