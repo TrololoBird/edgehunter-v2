@@ -96,6 +96,7 @@ def create_app(
     runtime_errors: Optional[dict[str, int]] = None,
     integrations: Optional[dict[str, Any]] = None,
     screener_write_token: str = "",
+    pump_dump_engine: Any = None,
     initialize_db: bool = True,
 ) -> FastAPI:
     from storage.sqlite_repo import SQLiteRepo
@@ -133,6 +134,7 @@ def create_app(
         app.state.runtime_errors = runtime_errors if runtime_errors is not None else {}
         app.state.integrations = integrations if integrations is not None else {}
         app.state.screener_write_token = screener_write_token
+        app.state.pump_dump_engine = pump_dump_engine
         app.state.ws_clients = set()
         app.state.scalp_cache = None
         try:
@@ -166,6 +168,7 @@ def create_app(
     app.state.runtime_errors = runtime_errors if runtime_errors is not None else {}
     app.state.integrations = integrations if integrations is not None else {}
     app.state.screener_write_token = screener_write_token
+    app.state.pump_dump_engine = pump_dump_engine
     app.state.ws_clients = set()
     app.state.scalp_cache = None
     app.state.health_journal = None
@@ -420,6 +423,40 @@ def create_app(
     @app.get("/api/scalp-map")
     async def scalp_map() -> dict[str, Any]:
         return app.state.scalp_cache or {"items": []}
+
+    @app.get("/api/pump-dump")
+    async def pump_dump() -> dict[str, Any]:
+        engine = app.state.pump_dump_engine
+        phases = []
+        if engine is not None:
+            for sym, st in sorted(engine.states.items()):
+                if st.phase != "NEUTRAL":
+                    pump_pct = (
+                        ((st.impulse_high - st.base_price) / st.base_price * 100.0)
+                        if st.impulse_high and st.base_price and st.base_price > 0 else 0.0
+                    )
+                    phases.append({
+                        "symbol": sym, "phase": st.phase, "base_price": st.base_price,
+                        "range_low": st.range_low, "range_high": st.range_high,
+                        "impulse_high": st.impulse_high, "imp_vwap": st.imp_vwap,
+                        "imp_poc": st.imp_poc, "mss_level": st.last_protected_hl,
+                        "pump_pct": pump_pct,
+                    })
+        signals = await app.state.read_pool.fetch_all(
+            "SELECT * FROM pump_dump_signals ORDER BY ts_ms DESC LIMIT 100"
+        )
+        outcomes = await app.state.read_pool.fetch_all(
+            "SELECT * FROM pump_dump_outcomes ORDER BY evaluated_at_ms DESC LIMIT 200"
+        )
+        by_sig: dict[str, dict[str, Any]] = {}
+        for row in outcomes:
+            by_sig.setdefault(row["signal_id"], {})[row["horizon"]] = {
+                "mfe_pct": row["mfe_pct"], "mae_pct": row["mae_pct"],
+                "ret_close_pct": row["ret_close_pct"], "failure_tag": row["failure_tag"],
+            }
+        for sig in signals:
+            sig["outcomes"] = by_sig.get(sig["signal_id"], {})
+        return _safe({"phases": phases, "signals": signals, "config_hash": engine.config.config_hash if engine else None})
 
     @app.get("/api/liquidations")
     async def liquidations(symbol: str = "BTCUSDT") -> dict[str, Any]:

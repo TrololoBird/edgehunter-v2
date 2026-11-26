@@ -193,6 +193,60 @@ CREATE TABLE IF NOT EXISTS active_manual_bots (
                                   AND grid_lower < grid_upper)),
     CHECK (bot_type != 'DCA' OR dca_entry IS NOT NULL)
 );
+CREATE TABLE IF NOT EXISTS pump_dump_signals (
+    signal_id TEXT PRIMARY KEY,
+    ts_ms INTEGER NOT NULL,
+    symbol TEXT NOT NULL,
+    signal_type TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    prev_state TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    config_hash TEXT NOT NULL,
+    soft_score INTEGER NOT NULL,
+    price_last REAL NOT NULL,
+    bid1 REAL,
+    ask1 REAL,
+    is_perp_only INTEGER NOT NULL DEFAULT 0,
+    pump_pct_from_base REAL NOT NULL,
+    vwap_dist_pct REAL,
+    poc_dist_pct REAL,
+    mss_level REAL,
+    rvol_15m REAL NOT NULL,
+    vol_z_15m REAL NOT NULL,
+    eff_ratio REAL NOT NULL,
+    upper_wick REAL NOT NULL,
+    oi_coin REAL,
+    oi_usd REAL,
+    oi_chg_15m REAL,
+    oi_chg_1h REAL,
+    oi_chg_4h REAL,
+    funding_8h_norm REAL,
+    funding_interval_h INTEGER NOT NULL DEFAULT 8,
+    funding_window_tag TEXT NOT NULL,
+    perp_norm_delta_15m REAL,
+    spot_norm_delta_15m REAL,
+    liq_short_5m_usd REAL NOT NULL DEFAULT 0,
+    liq_long_5m_usd REAL NOT NULL DEFAULT 0,
+    top_pos_ls_ratio REAL,
+    global_acc_ls_ratio REAL,
+    spread_bps REAL,
+    obi_20 REAL,
+    lvi_bid REAL,
+    rules_json TEXT NOT NULL,
+    invalidated_by_signal_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pump_dump_signals_ts ON pump_dump_signals(ts_ms);
+CREATE TABLE IF NOT EXISTS pump_dump_outcomes (
+    signal_id TEXT NOT NULL,
+    horizon TEXT NOT NULL,
+    evaluated_at_ms INTEGER NOT NULL,
+    entry_price REAL NOT NULL,
+    mfe_pct REAL NOT NULL,
+    mae_pct REAL NOT NULL,
+    ret_close_pct REAL NOT NULL,
+    failure_tag TEXT NOT NULL,
+    PRIMARY KEY (signal_id, horizon)
+);
 CREATE INDEX IF NOT EXISTS idx_manual_bots_active_symbol
     ON active_manual_bots(active, symbol);
 CREATE TABLE IF NOT EXISTS active_manual_bot_alerts (
@@ -922,6 +976,78 @@ class SQLiteRepo:
 
     async def release_manual_bot_alert(self, bot_id: int, alert_code: str, *, now_ms: int) -> None:
         await self._run_write(self._release_manual_bot_alert_sync, bot_id, alert_code, now_ms)
+
+    async def record_pump_dump_signal(self, signal: Any) -> None:
+        await self._run_write(self._record_pump_dump_signal_sync, signal)
+
+    def _record_pump_dump_signal_sync(self, signal: Any) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT OR IGNORE INTO pump_dump_signals (
+                    signal_id,ts_ms,symbol,signal_type,direction,prev_state,phase,config_hash,
+                    soft_score,price_last,bid1,ask1,is_perp_only,pump_pct_from_base,vwap_dist_pct,
+                    poc_dist_pct,mss_level,rvol_15m,vol_z_15m,eff_ratio,upper_wick,oi_coin,oi_usd,
+                    oi_chg_15m,oi_chg_1h,oi_chg_4h,funding_8h_norm,funding_interval_h,
+                    funding_window_tag,perp_norm_delta_15m,spot_norm_delta_15m,liq_short_5m_usd,
+                    liq_long_5m_usd,top_pos_ls_ratio,global_acc_ls_ratio,spread_bps,obi_20,lvi_bid,
+                    rules_json,invalidated_by_signal_id
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    signal.signal_id, int(signal.ts_ms), signal.symbol, signal.signal_type,
+                    signal.direction, signal.prev_state, signal.phase, signal.config_hash,
+                    int(signal.soft_score), float(signal.price_last), signal.bid1, signal.ask1,
+                    int(bool(signal.is_perp_only)), float(signal.pump_pct_from_base),
+                    signal.vwap_dist_pct, signal.poc_dist_pct, signal.mss_level,
+                    float(signal.rvol_15m), float(signal.vol_z_15m), float(signal.eff_ratio),
+                    float(signal.upper_wick), signal.oi_coin, signal.oi_usd, signal.oi_chg_15m,
+                    signal.oi_chg_1h, signal.oi_chg_4h, signal.funding_8h_norm,
+                    int(signal.funding_interval_h), signal.funding_window_tag,
+                    signal.perp_norm_delta_15m, signal.spot_norm_delta_15m,
+                    float(signal.liq_short_5m_usd), float(signal.liq_long_5m_usd),
+                    signal.top_pos_ls_ratio, signal.global_acc_ls_ratio, signal.spread_bps,
+                    signal.obi_20, signal.lvi_bid, _json_value(list(signal.rules_matched), "[]"),
+                    signal.invalidated_by_signal_id,
+                ),
+            )
+
+    async def pending_pump_dump_signals(self, *, since_ms: int) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._pending_pump_dump_signals_sync, since_ms)
+
+    def _pending_pump_dump_signals_sync(self, since_ms: int) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT s.signal_id,s.ts_ms,s.symbol,s.direction,s.price_last,s.spread_bps,
+                          s.lvi_bid,s.funding_window_tag,
+                          GROUP_CONCAT(o.horizon) AS done_horizons
+                   FROM pump_dump_signals s
+                   LEFT JOIN pump_dump_outcomes o ON o.signal_id = s.signal_id
+                   WHERE s.ts_ms >= ?
+                   GROUP BY s.signal_id""",
+                (since_ms,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    async def record_pump_dump_outcome(
+        self, signal_id: str, horizon: str, evaluated_at_ms: int,
+        entry_price: float, mfe_pct: float, mae_pct: float, ret_close_pct: float, failure_tag: str,
+    ) -> None:
+        await self._run_write(
+            self._record_pump_dump_outcome_sync,
+            signal_id, horizon, evaluated_at_ms, entry_price, mfe_pct, mae_pct, ret_close_pct, failure_tag,
+        )
+
+    def _record_pump_dump_outcome_sync(
+        self, signal_id: str, horizon: str, evaluated_at_ms: int,
+        entry_price: float, mfe_pct: float, mae_pct: float, ret_close_pct: float, failure_tag: str,
+    ) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT OR IGNORE INTO pump_dump_outcomes (
+                    signal_id,horizon,evaluated_at_ms,entry_price,mfe_pct,mae_pct,ret_close_pct,failure_tag
+                ) VALUES (?,?,?,?,?,?,?,?)""",
+                (signal_id, horizon, int(evaluated_at_ms), float(entry_price),
+                 float(mfe_pct), float(mae_pct), float(ret_close_pct), failure_tag),
+            )
 
     def _release_manual_bot_alert_sync(self, bot_id: int, alert_code: str, now_ms: int) -> None:
         with self._connection() as connection:

@@ -186,6 +186,37 @@
       $('anomaly-content').innerHTML = `<div class="empty red">Не удалось загрузить аномалии: ${esc(error.message)}</div>`;
     }
   }
+  async function loadPumpDump() {
+    try {
+      const data = await api('pump-dump');
+      const phases = data.phases || [];
+      $('pump-dump-meta').textContent = `Активных фаз: ${phases.length} · Сигналов: ${(data.signals||[]).length} · cfg ${data.config_hash || '—'}`;
+      $('pump-dump-phases').innerHTML = phases.length
+        ? phases.map(p => `<div class="metric-card"><small>${esc(p.symbol)} · ${esc(p.phase)}</small><strong>${fmt(p.pump_pct,1)}%</strong><div class="muted">VWAP ${fmtPrice(p.imp_vwap)} · POC ${fmtPrice(p.imp_poc)}</div></div>`).join('')
+        : '<div class="empty">Нет активных фаз вне NEUTRAL</div>';
+      const rows = (data.signals || []).map(x => {
+        const o1h = x.outcomes?.['1h'];
+        const o4h = x.outcomes?.['4h'];
+        const outcomeStr = o4h ? `4h: +${fmt(o4h.mfe_pct,1)}%/${fmt(o4h.mae_pct,1)}% (${o4h.failure_tag})`
+          : o1h ? `1h: +${fmt(o1h.mfe_pct,1)}%/${fmt(o1h.mae_pct,1)}%` : 'Ожидание';
+        return {
+          ts: new Date(x.ts_ms).toLocaleString('ru-RU'),
+          symbol: x.symbol,
+          type: `${x.signal_type} (${x.direction})`,
+          price: fmtPrice(x.price_last),
+          pump: `${fmt(x.pump_pct_from_base, 1)}%`,
+          rvol: fmt(x.rvol_15m, 2),
+          oi15: x.oi_chg_15m !== null && x.oi_chg_15m !== undefined ? `${fmt(x.oi_chg_15m, 2)}%` : '—',
+          f8h: x.funding_8h_norm !== null && x.funding_8h_norm !== undefined ? `${fmt(x.funding_8h_norm * 100, 3)}%` : '—',
+          score: x.soft_score,
+          outcome: outcomeStr,
+        };
+      });
+      $('pump-dump-content').innerHTML = table([['Время','ts'],['Символ','symbol'],['Сигнал','type'],['Цена','price'],['Памп%','pump'],['RVOL','rvol'],['ΔOI 15m','oi15'],['F 8h','f8h'],['Score','score'],['Исход MFE/MAE','outcome']], rows);
+    } catch (error) {
+      $('pump-dump-content').innerHTML = `<div class="empty red">Не удалось загрузить детектор: ${esc(error.message)}</div>`;
+    }
+  }
   async function loadScalp() {
     const data = await api('scalp-map');
     const rows = (data.items||[]).map(item => ({
@@ -263,6 +294,7 @@
       if(tab==='analytics') await loadCoin();
       if(tab==='funnel') await loadFunnel();
       if(tab==='anomalies') await loadAnomalies();
+      if(tab==='pump-dump') await loadPumpDump();
       if(tab==='scalp-map') await loadScalp();
       if(tab==='liquidations') await loadLiq();
       if(tab==='grid-dca') await loadGridDcaView();

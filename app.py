@@ -22,6 +22,7 @@ from config import TOPICS, load_runtime_config
 from delivery.card_renderer import CardRenderer
 from delivery.tg_bot import TelegramBot
 from engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
+from engine.pump_dump import PumpDumpEngine, evaluate_outcome_horizon
 from execution.bingx_vst import BingXVSTDemoExecutor, VST_BASE_URL
 from execution.signal_book import SignalBook
 from soak import _analyze
@@ -66,6 +67,7 @@ class EdgeHunterApp:
         self._shutdown_complete = False
         self._runtime_errors: dict[str, int] = {}
         self.grid_dca_screener: Optional[GridDcaScreener] = None
+        self.pump_dump_engine = PumpDumpEngine()
 
     def _record_error(self, source: str, exc: Exception) -> None:
         self._runtime_errors[source] = self._runtime_errors.get(source, 0) + 1
@@ -86,7 +88,8 @@ class EdgeHunterApp:
         web = create_app(db_path=self.db_path, feed=self.feed, external_snapshot=self.external_snapshot,
                          initialize_db=False, reject_diagnostics=self.reject_diagnostics,
                          runtime_errors=self._runtime_errors, integrations=self.integrations,
-                         screener_write_token=self.settings.screener_write_token)
+                         screener_write_token=self.settings.screener_write_token,
+                         pump_dump_engine=self.pump_dump_engine)
         self.web_app = web
         config = uvicorn.Config(web, host=self.host, port=self.port, log_level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
         self.server = uvicorn.Server(config)
@@ -244,7 +247,30 @@ class EdgeHunterApp:
                     except Exception as exc:
                         self._record_error("strategy_evaluation", exc)
                         continue
+                    try:
+                        flows = self.feed.store.flow_points(symbol, as_of_ms=now_ms)
+                        liqs = self.feed.store.liquidation_points(symbol, as_of_ms=now_ms)
+                        derivs = self.feed.store.derivatives(symbol, as_of_ms=now_ms)
+                        pd_sig = self.pump_dump_engine.evaluate(snapshot, flows, liqs, derivatives=derivs)
+                        if pd_sig is not None:
+                            await self.repo.record_pump_dump_signal(pd_sig)
+                            if self.bot is not None:
+                                f8 = f"{pd_sig.funding_8h_norm * 100:.3f}%" if pd_sig.funding_8h_norm is not None else "—"
+                                oi15 = f"{pd_sig.oi_chg_15m:+.2f}%" if pd_sig.oi_chg_15m is not None else "—"
+                                msg = (
+                                    f"<b>{pd_sig.symbol} · {pd_sig.signal_type}</b> ({pd_sig.direction})\n"
+                                    f"Цена: {pd_sig.price_last:.6g} · Памп: {pd_sig.pump_pct_from_base:+.1f}%\n"
+                                    f"RVOL: {pd_sig.rvol_15m:.2f} · ΔOI 15m: {oi15} · F8h: {f8}\n"
+                                    f"Score: {pd_sig.soft_score} · Win: {pd_sig.funding_window_tag}"
+                                )
+                                await self.bot.send(msg, topic="Паттерны")
+                    except Exception as exc:
+                        self._record_error("pump_dump_eval", exc)
                     await asyncio.sleep(0.01)
+                try:
+                    await self._evaluate_pump_dump_outcomes(now_ms)
+                except Exception as exc:
+                    self._record_error("pump_dump_outcomes", exc)
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=2.0)
             except TimeoutError:
@@ -258,6 +284,36 @@ class EdgeHunterApp:
         if self.web_app is not None:
             self.web_app.state.external_snapshot = self.external_snapshot
         self._refresh_integration_status()
+
+    async def _evaluate_pump_dump_outcomes(self, now_ms: int) -> None:
+        assert self.feed is not None
+        horizons = (("15m", 15 * 60_000), ("1h", 3600_000), ("4h", 4 * 3600_000), ("24h", 24 * 3600_000))
+        pending = await self.repo.pending_pump_dump_signals(since_ms=now_ms - 26 * 3600_000)
+        for row in pending:
+            done = set((row.get("done_horizons") or "").split(","))
+            ts_ms = int(row["ts_ms"])
+            candles_1m = self.feed.store.candles(row["symbol"], "1m", as_of_ms=now_ms)
+            if not candles_1m:
+                continue
+            for label, h_ms in horizons:
+                if label in done or now_ms < ts_ms + h_ms + 120_000:
+                    continue
+                outcome = evaluate_outcome_horizon(
+                    direction=row["direction"],
+                    entry_price=float(row["price_last"]),
+                    candles_1m=candles_1m,
+                    ts_ms=ts_ms,
+                    horizon_ms=h_ms,
+                    spread_bps=row.get("spread_bps"),
+                    lvi_bid=row.get("lvi_bid"),
+                    funding_window_tag=row.get("funding_window_tag") or "NORMAL",
+                )
+                if outcome is None:
+                    continue
+                mfe, mae, ret, tag = outcome
+                await self.repo.record_pump_dump_outcome(
+                    row["signal_id"], label, now_ms, float(row["price_last"]), mfe, mae, ret, tag,
+                )
 
     async def _persist_asset_metadata(self) -> None:
         assert self.feed is not None
@@ -275,6 +331,36 @@ class EdgeHunterApp:
     async def _prepare_bingx(self) -> None:
         if self.demo_executor.dry_run:
             self._refresh_integration_status()
+
+    async def _evaluate_pump_dump_outcomes(self, now_ms: int) -> None:
+        assert self.feed is not None
+        horizons = (("15m", 15 * 60_000), ("1h", 3600_000), ("4h", 4 * 3600_000), ("24h", 24 * 3600_000))
+        pending = await self.repo.pending_pump_dump_signals(since_ms=now_ms - 26 * 3600_000)
+        for row in pending:
+            done = set((row.get("done_horizons") or "").split(","))
+            ts_ms = int(row["ts_ms"])
+            candles_1m = self.feed.store.candles(row["symbol"], "1m", as_of_ms=now_ms)
+            if not candles_1m:
+                continue
+            for label, h_ms in horizons:
+                if label in done or now_ms < ts_ms + h_ms + 120_000:
+                    continue
+                outcome = evaluate_outcome_horizon(
+                    direction=row["direction"],
+                    entry_price=float(row["price_last"]),
+                    candles_1m=candles_1m,
+                    ts_ms=ts_ms,
+                    horizon_ms=h_ms,
+                    spread_bps=row.get("spread_bps"),
+                    lvi_bid=row.get("lvi_bid"),
+                    funding_window_tag=row.get("funding_window_tag") or "NORMAL",
+                )
+                if outcome is None:
+                    continue
+                mfe, mae, ret, tag = outcome
+                await self.repo.record_pump_dump_outcome(
+                    row["signal_id"], label, now_ms, float(row["price_last"]), mfe, mae, ret, tag,
+                )
             return
         try:
             self._bingx_authenticated = await self.demo_executor.verify_account()
@@ -285,6 +371,36 @@ class EdgeHunterApp:
             self.demo_executor.dry_run = True
             self._record_error("bingx_vst_auth", exc)
         self._refresh_integration_status()
+
+    async def _evaluate_pump_dump_outcomes(self, now_ms: int) -> None:
+        assert self.feed is not None
+        horizons = (("15m", 15 * 60_000), ("1h", 3600_000), ("4h", 4 * 3600_000), ("24h", 24 * 3600_000))
+        pending = await self.repo.pending_pump_dump_signals(since_ms=now_ms - 26 * 3600_000)
+        for row in pending:
+            done = set((row.get("done_horizons") or "").split(","))
+            ts_ms = int(row["ts_ms"])
+            candles_1m = self.feed.store.candles(row["symbol"], "1m", as_of_ms=now_ms)
+            if not candles_1m:
+                continue
+            for label, h_ms in horizons:
+                if label in done or now_ms < ts_ms + h_ms + 120_000:
+                    continue
+                outcome = evaluate_outcome_horizon(
+                    direction=row["direction"],
+                    entry_price=float(row["price_last"]),
+                    candles_1m=candles_1m,
+                    ts_ms=ts_ms,
+                    horizon_ms=h_ms,
+                    spread_bps=row.get("spread_bps"),
+                    lvi_bid=row.get("lvi_bid"),
+                    funding_window_tag=row.get("funding_window_tag") or "NORMAL",
+                )
+                if outcome is None:
+                    continue
+                mfe, mae, ret, tag = outcome
+                await self.repo.record_pump_dump_outcome(
+                    row["signal_id"], label, now_ms, float(row["price_last"]), mfe, mae, ret, tag,
+                )
 
     def _refresh_integration_status(self) -> None:
         macro = getattr(self.external_snapshot, "macro", {}) or {}

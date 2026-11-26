@@ -17,7 +17,7 @@
     <div id="health-dot" class="health-dot" title="Состояние"></div>
   </header>
   <nav class="tabs" id="tabs">
-    <button data-tab="analytics" class="active">Аналитика / Сценарий</button><button data-tab="funnel">Воронка</button><button data-tab="anomalies">Аномалии</button><button data-tab="scalp-map">Скальп-карта</button><button data-tab="liquidations">Ликвидации</button><button data-tab="grid-dca">Grid / DCA Screener</button><button data-tab="stats">Статистика</button><button data-tab="health">Здоровье</button>
+    <button data-tab="analytics" class="active">Аналитика / Сценарий</button><button data-tab="funnel">Воронка</button><button data-tab="anomalies">Аномалии</button><button data-tab="pump-dump">Пампы / Дампы</button><button data-tab="scalp-map">Скальп-карта</button><button data-tab="liquidations">Ликвидации</button><button data-tab="grid-dca">Grid / DCA Screener</button><button data-tab="stats">Статистика</button><button data-tab="health">Здоровье</button>
   </nav>
   <main>
     <section id="view-analytics" class="view active">
@@ -30,6 +30,7 @@
     </section>
     <section id="view-funnel" class="view"><div id="funnel-content" class="stage-grid"></div></section>
     <section id="view-anomalies" class="view"><div class="panel"><div class="panel-head"><h1>Потоковые аномалии</h1><select id="anomaly-filter"><option value="AT_ZONE">У зоны</option><option value="ALL">Все</option><option value="VACUUM">В пустоте</option></select></div><div id="anomaly-content" class="table-wrap"></div></div></section>
+    <section id="view-pump-dump" class="view"><div class="panel"><div class="panel-head"><h1>Детектор пампов / дампов</h1><span id="pump-dump-meta" class="muted">Микроструктура перпетуалов</span></div><div id="pump-dump-phases" class="stats-grid" style="margin-bottom:14px"></div><div id="pump-dump-content" class="table-wrap"></div></div></section>
     <section id="view-scalp-map" class="view"><div class="panel"><h1>Скальп-карта · топ-70</h1><div id="scalp-content" class="table-wrap"></div></div></section>
     <section id="view-liquidations" class="view"><div class="panel"><div class="panel-head"><h1>Профиль ликвидаций</h1><span id="liq-detail-title" class="muted"></span></div><div id="liq-content"></div></div></section>
     <section id="view-grid-dca" class="view">
