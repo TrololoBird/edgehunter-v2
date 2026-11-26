@@ -225,8 +225,9 @@ def create_app(
     @app.get("/api/market-derivatives")
     async def market_derivatives(symbol: str = "BTCUSDT") -> dict[str, Any]:
         symbol = _normalize_symbol(symbol)
-        data = getattr(app.state.feed, "derivatives", {})
-        return _safe({"symbol": symbol, "aggregate": data.get(symbol)})
+        store = getattr(app.state.feed, "store", None)
+        data = store.derivatives(symbol, as_of_ms=_now_ms()) if store is not None else None
+        return _safe({"symbol": symbol, "aggregate": data})
 
     @app.get("/api/macro")
     async def macro() -> dict[str, Any]:
@@ -352,6 +353,9 @@ def create_app(
             scenario = next((row for row in decisions if row["matched"] and row["reject_reason_ru"]), None)
         series = getattr(snapshot, TIMEFRAME_NAMES[timeframe]) or ()
         post_impulse = _post_impulse(snapshot)
+        store = getattr(feed_obj, "store", None)
+        derivatives = store.derivatives(symbol, as_of_ms=snapshot.as_of_ms) if store else None
+        events = store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms) if store else ()
         return _safe({
             "symbol": symbol, "timeframe": timeframe, "as_of_ms": snapshot.as_of_ms,
             "price": snapshot.price, "tick_size": snapshot.tick_size,
@@ -362,7 +366,13 @@ def create_app(
             "checklist": {"price": snapshot.price is not None, "atr": snapshot.atr_15m is not None,
                           "orderbook": snapshot.bids is not None and snapshot.asks is not None,
                           "oi": len(oi) >= 2, "friction": friction is not None},
-            "liquidation": asdict(liq),
+            "derivatives": derivatives,
+            "secondary_market": getattr(feed_obj, "secondary_market", lambda _: {})(symbol),
+            "liquidation": {**asdict(liq), "observed_events": [
+                {"ts_ms": event.ts_ms, "venue": event.venue, "side": event.side,
+                 "price": event.price, "notional_usd": event.notional_usd}
+                for event in events if event.venue
+            ]},
             "flows": [{"ts_ms": row.ts_ms, "oi_usd": row.oi_usd, "spot_cvd": row.spot_cvd,
                        "futures_cvd": row.futures_cvd} for row in flows[-500:]],
             "anomalies": [asdict(event) for event in anomaly_rows],

@@ -55,20 +55,28 @@ class MarketFeed:
         self._latest_ws_delay = None
         self._started = None
         self.received: Counter = Counter()
-        self.derivatives: dict[str, dict] = {}
+        self._cvd_seed_cutoffs: dict[str, int] = {}
+        self._unseeded_trade_minutes: dict[str, dict[int, float]] = {}
+        self._invalid_candles = 0
         self._stream_keys: set[str] = set()
         self._trade_cursors: dict[tuple[str, str], tuple[int, set]] = {}
         self._last_book: dict[tuple[str, str], float] = {}
-        self._secondary_data: dict[tuple[str, str, str], object] = {}
-        self._staged_books: dict[tuple[str, str], dict] = {}
+        self._secondary_market: dict[tuple[str, str, str], object] = {}
 
     @property
     def stats(self) -> FeedStats:
-        return FeedStats(len(self.symbols), len(self._stream_keys), self._messages, 0, 0, 0,
+        return FeedStats(len(self.symbols), len(self._stream_keys), self._messages, 0, self._invalid_candles, 0,
                          self._latest_ws_delay,
                          time.monotonic() - self._started if self._started is not None else None,
                          self._reconnects, self._stream_errors, self._rest_errors,
                          len(self.spot_symbols), len(self.symbols) - len(self.spot_symbols))
+
+    def secondary_market(self, symbol: str) -> dict:
+        result = {}
+        for (venue, name, kind), value in self._secondary_market.items():
+            if name == symbol:
+                result.setdefault(venue, {})[kind] = value
+        return result
 
     def venue_stats(self) -> dict:
         result = {}
@@ -131,11 +139,17 @@ class MarketFeed:
 
     async def _load_one(self, symbol: str, timeframe: str, limit: int, *, interactive=False) -> None:
         rows = await self.transport.binance_klines(symbol, timeframe, limit, interactive=interactive)
-        stamp = now_ms()
+        self._ingest_klines(symbol, timeframe, rows, as_of_ms=now_ms())
+
+    def _ingest_klines(self, symbol, timeframe, rows, *, as_of_ms):
         for row in rows:
-            if int(row[6]) < stamp:
-                self.store.append_candle(symbol, timeframe, Candle(
-                    int(row[0]), *map(float, row[1:6]), float(row[7]), float(row[10])))
+            try:
+                if int(row[6]) < as_of_ms:
+                    self.store.append_candle(symbol, timeframe, Candle(
+                        int(row[0]), *map(float, row[1:6]), float(row[7]), float(row[10])))
+            except (IndexError, TypeError, ValueError, OverflowError) as exc:
+                self._invalid_candles += 1
+                logger.warning("Skipping invalid CCXT candle %s %s: %s", symbol, timeframe, exc)
 
     async def _load_oi(self, symbol: str) -> None:
         instrument = self.transport.instruments[BINANCE][symbol]
@@ -186,7 +200,12 @@ class MarketFeed:
                                   require_taker_buy_quote=True)
         if not bars:
             return 0
-        live_delta = self._futures_cvd.get(symbol, 0.0)
+        cutoff = bars[-1].ts_ms + TIMEFRAME_MS["1m"]
+        if symbol in self._cvd_seed_cutoffs:
+            return 0
+        pending = self._unseeded_trade_minutes.pop(symbol, {})
+        live_delta = sum(delta for minute, delta in pending.items() if minute >= cutoff)
+        self._cvd_seed_cutoffs[symbol] = cutoff
         cumulative = 0.0
         written = 0
         for candle in bars:
@@ -252,7 +271,18 @@ class MarketFeed:
             self._trade_cursors[key] = (stamp, seen)
             self._latest_ws_delay = max(0, now_ms() - stamp)
             totals = self._spot_cvd if venue == "binance-spot" else self._futures_cvd
-            totals[symbol] = totals.get(symbol, 0.0) + (value if side == "buy" else -value)
+            signed = value if side == "buy" else -value
+            if venue == BINANCE:
+                cutoff = self._cvd_seed_cutoffs.get(symbol)
+                if cutoff is not None and stamp < cutoff:
+                    continue
+                if cutoff is None:
+                    pending = self._unseeded_trade_minutes.setdefault(symbol, {})
+                    minute = stamp // 60_000 * 60_000
+                    pending[minute] = pending.get(minute, 0.0) + signed
+                    if len(pending) > 120:
+                        del pending[min(pending)]
+            totals[symbol] = totals.get(symbol, 0.0) + signed
 
     def _book(self, venue, book, names):
         name = names.get(book.get("symbol"))
@@ -268,7 +298,7 @@ class MarketFeed:
         if venue == BINANCE:
             self.store.append_book(name, stamp, bids, asks)
         else:
-            self._staged_books[key] = {"ts_ms": stamp, "bids": bids, "asks": asks}
+            self._secondary_market[venue, name, "book"] = {"ts_ms": stamp, "bids": bids, "asks": asks}
 
     def _tickers(self, rows, names):
         for symbol, row in rows.items():
@@ -286,7 +316,7 @@ class MarketFeed:
                 market = self.transport.instruments[BINANCE][name]
                 price = event.price / event.instrument.multiplier * market.multiplier
                 self.store.append_liquidation(name, ts_ms=event.ts_ms, price=price,
-                                              notional_usd=event.notional_usd, side=event.side)
+                                              notional_usd=event.notional_usd, side=event.side, venue=venue)
                 self.received[venue, "liquidation_events"] += 1
 
     async def _poll_derivatives(self, venue, instruments, names):
@@ -376,12 +406,18 @@ class MarketFeed:
                     break
         oi, change, funding = aggregate_derivatives(
             current, previous, now_ms=now, max_age_ms=300_000, previous_as_of_ms=baseline)
-        self.derivatives[symbol] = {
+        fresh = {key: point for key, point in current.items()
+                 if 0 <= now - point.ts_ms <= 300_000 and point.oi_usd is not None and point.oi_usd > 0}
+        funding_venues = [key for key, point in fresh.items()
+                          if point.funding_hours and point.funding_rate is not None]
+        self.store.set_derivatives(symbol, {
+            "as_of_ms": now,
+            "oi_venues": sorted(fresh), "funding_venues": sorted(funding_venues),
             "oi_usd": oi, "oi_change_24h_pct": change, "funding_8h": funding,
             "venues": {key: {"ts_ms": point.ts_ms, "oi_usd": point.oi_usd,
                              "funding": point.funding_rate, "funding_hours": point.funding_hours}
                        for key, point in current.items()},
-        }
+        })
 
     async def _flush_flow(self):
         while not self._stop.is_set():
@@ -459,7 +495,7 @@ class MarketFeed:
     def _start_secondary(self, start, venue, client, symbols, names):
         def put(symbol, kind, data):
             if symbol in names:
-                self._secondary_data[venue, symbol, kind] = data
+                self._secondary_market[venue, names[symbol], kind] = data
 
         if client.has.get("watchOrderBookForSymbols"):
             start(venue, "books", client.watch_order_book_for_symbols, (symbols,),

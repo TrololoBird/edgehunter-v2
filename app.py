@@ -40,7 +40,7 @@ class EdgeHunterApp:
         self.host, self.port, self.top_n = host, port, top_n
         self.settings = load_runtime_config()
         self.repo = SQLiteRepo(self.db_path)
-        self.recorder = ParquetRecorder(self.parquet_path, batch_size=2500, queue_size=10_000)
+        self.recorder = ParquetRecorder(self.parquet_path, batch_size=12_000, queue_size=20_000, flush_interval=150.0)
         self.external_feeds = ExternalFeeds(macro=MacroFeed(self.settings.macro_endpoints or None))
         self.external_snapshot: Any = None
         self.reject_diagnostics = StrategyRejectDiagnostics()
@@ -219,7 +219,7 @@ class EdgeHunterApp:
                     if candle.ts_ms > last:
                         await self.recorder.record_candle(symbol, timeframe, candle)
                         self._last_candle[key] = candle.ts_ms
-                latest = self.feed.store.latest_flow_point(symbol, as_of_ms=now_ms)
+                latest = self.feed.store.latest_archival_flow(symbol, as_of_ms=now_ms)
                 if latest is not None and latest.ts_ms > self._last_flow.get(symbol, -1):
                     await self.recorder.record_flow(symbol, latest)
                     self._last_flow[symbol] = latest.ts_ms

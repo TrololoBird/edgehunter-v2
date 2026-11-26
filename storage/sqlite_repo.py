@@ -682,11 +682,10 @@ class SQLiteRepo:
     def _save_screener_cycle_sync(
         self, rows: list[dict[str, Any]], now_ms: int, history_hours: int
     ) -> None:
-        if not rows:
-            return
         history_limit = now_ms - history_hours * 60 * 60 * 1000
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            connection.execute("DELETE FROM screener_grid_dca_latest")
             for row in rows:
                 values = self._latest_values(row)
                 history_values = (

@@ -40,7 +40,7 @@ _FLOW_DTYPE = np.dtype([
 ])
 _LIQ_DTYPE = np.dtype([
     ("ts_ms", "<i8"), ("price", "<f8"), ("notional_usd", "<f8"),
-    ("side", "i1"), ("layer", "u1"),
+    ("side", "i1"), ("layer", "u1"), ("venue", "U24"),
 ])
 
 
@@ -77,6 +77,7 @@ class LiquidationPoint:
     notional_usd: float
     side: str
     layer: str
+    venue: str | None = None
 
 
 class CandleRingBuffer:
@@ -289,6 +290,7 @@ class SnapshotStore:
         self._liq_heads: dict[str, int] = {}
         self._liq_counts: dict[str, int] = {}
         self._metadata: dict[str, AssetMetadata] = {}
+        self._derivatives: dict[str, dict] = {}
         self._last_market: dict[str, tuple[int, Optional[float], Optional[float], Optional[float], Optional[float]]] = {}
         for symbol in symbols:
             self.ensure_symbol(symbol)
@@ -355,7 +357,7 @@ class SnapshotStore:
 
     def append_liquidation(
         self, symbol: str, *, ts_ms: int, price: float, notional_usd: float,
-        side: str, layer: str = "cex_est",
+        side: str, layer: str = "cex_est", venue: str | None = None,
     ) -> None:
         if ts_ms < 0 or not all(math.isfinite(value) and value > 0 for value in (price, notional_usd)):
             raise ValueError("Цена и номинал ликвидации должны быть конечными и положительными")
@@ -365,7 +367,7 @@ class SnapshotStore:
         head = self._liq_heads[symbol]
         self._liquidations[symbol][head] = (
             ts_ms, price, notional_usd, 1 if side == "long" else -1,
-            1 if layer == "hyperliquid_fact" else 0,
+            1 if layer == "hyperliquid_fact" else 0, venue or "",
         )
         self._liq_heads[symbol] = (head + 1) % self._liq_capacity
         self._liq_counts[symbol] = min(self._liq_counts[symbol] + 1, self._liq_capacity)
@@ -412,6 +414,24 @@ class SnapshotStore:
         ring = self._flows.get(symbol)
         return ring.latest(as_of_ms=as_of_ms) if ring is not None else None
 
+    def set_derivatives(self, symbol: str, snapshot: dict) -> None:
+        self._derivatives[symbol] = snapshot
+
+    def derivatives(self, symbol: str, *, as_of_ms: int) -> dict | None:
+        snapshot = self._derivatives.get(symbol)
+        if snapshot and 0 <= as_of_ms - snapshot["as_of_ms"] <= 300_000:
+            return snapshot
+        return None
+
+    def latest_archival_flow(self, symbol: str, *, as_of_ms: int) -> FlowPoint | None:
+        point = self.latest_flow_point(symbol, as_of_ms=as_of_ms)
+        if point is None:
+            return None
+        derivatives = self.derivatives(symbol, as_of_ms=as_of_ms)
+        oi = derivatives.get("oi_usd") if derivatives else None
+        return FlowPoint(point.ts_ms, point.spot_cvd, point.futures_cvd,
+                         oi if oi is not None else point.oi_usd)
+
     def latest_market(self, symbol: str) -> Optional[tuple[int, Optional[float], Optional[float], Optional[float], Optional[float]]]:
         return self._last_market.get(symbol)
     def flow_points(self, symbol: str, *, as_of_ms: int) -> tuple[FlowPoint, ...]:
@@ -437,7 +457,7 @@ class SnapshotStore:
             result.append(LiquidationPoint(
                 int(row["ts_ms"]), float(row["price"]), float(row["notional_usd"]),
                 "long" if row["side"] == 1 else "short",
-                "hyperliquid_fact" if row["layer"] == 1 else "cex_est",
+                "hyperliquid_fact" if row["layer"] == 1 else "cex_est", str(row["venue"]) or None,
             ))
         return tuple(result)
 

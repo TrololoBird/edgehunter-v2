@@ -235,7 +235,7 @@ def test_sqlite_grid_screener_serializes_concurrent_cycle_writes(tmp_path: Path)
         ))
         connection = sqlite3.connect(f"file:{repo.db_path}?mode=ro", uri=True)
         try:
-            assert connection.execute("SELECT count(*) FROM screener_grid_dca_latest").fetchone()[0] == 40
+            assert connection.execute("SELECT count(*) FROM screener_grid_dca_latest").fetchone()[0] == 1
             assert connection.execute("SELECT count(*) FROM screener_grid_dca_history").fetchone()[0] == 40
         finally:
             connection.close()
