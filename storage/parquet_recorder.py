@@ -37,12 +37,15 @@ class ParquetRecord:
 class ParquetRecorder:
     """Batch records off-loop into monthly zstd Parquet partitions."""
 
-    def __init__(self, root: str | Path = "data/parquet", *, batch_size: int = 1000, queue_size: int = 20_000) -> None:
-        if batch_size < 1 or queue_size < batch_size:
+    def __init__(self, root: str | Path = "data/parquet", *, batch_size: int = 1000, queue_size: int = 20_000,
+                 flush_interval: float = 30.0) -> None:
+        if batch_size < 1 or queue_size < batch_size or flush_interval <= 0:
             raise ValueError("Некорректные лимиты Parquet очереди")
         self.root = Path(root)
         self.batch_size = batch_size
-        self.queue: asyncio.Queue[Optional[ParquetRecord]] = asyncio.Queue(queue_size)
+        self.flush_interval = flush_interval
+        self._max_timestamps: dict[Path, int] = {}
+        self.queue: asyncio.Queue[ParquetRecord | asyncio.Future[None] | None] = asyncio.Queue(queue_size)
         self._worker: Optional[asyncio.Task[None]] = None
         self._write_lock = asyncio.Lock()
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-parquet")
@@ -87,16 +90,20 @@ class ParquetRecorder:
         await self.queue.put(record)
 
     async def flush(self) -> None:
-        await self.queue.join()
+        if self._worker is not None:
+            marker = asyncio.get_running_loop().create_future()
+            await self.queue.put(marker)
+            done, _ = await asyncio.wait((marker, self._worker), return_when=asyncio.FIRST_COMPLETED)
+            if self._worker in done:
+                await self._worker
+            await marker
 
     async def close(self) -> None:
-        if self._worker is None:
-            self._pool.shutdown(wait=False, cancel_futures=True)
-            return
         try:
-            await self.queue.join()
-            await self.queue.put(None)
-            await asyncio.wait_for(self._worker, timeout=2.0)
+            if self._worker is not None:
+                await self.flush()
+                await self.queue.put(None)
+                await self._worker
         finally:
             if self._worker is not None and not self._worker.done():
                 self._worker.cancel()
@@ -104,29 +111,40 @@ class ParquetRecorder:
             self._pool.shutdown(wait=False, cancel_futures=True)
 
     async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
+        batch: list[ParquetRecord] = []
+        deadline = 0.0
         while True:
-            first = await self.queue.get()
-            if first is None:
-                self.queue.task_done()
-                return
-            batch = [first]
-            while len(batch) < self.batch_size:
-                try:
-                    item = self.queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                if item is None:
-                    self.queue.task_done()
-                    await self._write(batch)
-                    for _ in batch:
-                        self.queue.task_done()
-                    return
-                batch.append(item)
+            timed_out = False
             try:
+                if batch:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError
+                    item = await asyncio.wait_for(self.queue.get(), remaining)
+                else:
+                    item = await self.queue.get()
+            except asyncio.TimeoutError:
+                item = None
+                timed_out = True
+            if isinstance(item, ParquetRecord):
+                if not batch:
+                    deadline = loop.time() + self.flush_interval
+                batch.append(item)
+                if len(batch) < self.batch_size:
+                    continue
+            if batch:
                 await self._write(batch)
-            finally:
                 for _ in batch:
                     self.queue.task_done()
+                batch = []
+            if timed_out or isinstance(item, ParquetRecord):
+                continue
+            self.queue.task_done()
+            if item is None:
+                return
+            if not item.done():
+                item.set_result(None)
 
     async def _write(self, batch: list[ParquetRecord]) -> None:
         async with self._write_lock:
@@ -150,16 +168,19 @@ class ParquetRecorder:
             # Preserve legacy monthly data and append immutable timestamped segments.
             # Read only the timestamp column from the legacy partition to avoid
             # rewriting the full history on every service restart.
-            max_ts = -1
-            if legacy_path.exists():
-                old_ts = pl.read_parquet(legacy_path, columns=["ts_ms"])
-                if old_ts.height:
-                    max_ts = int(old_ts.select(pl.col("ts_ms").max()).item())
-            segment_paths = list(folder.glob(f"{legacy_path.stem}-*.parquet"))
-            for segment in segment_paths:
-                match = re.search(r"-(\d+)-(\d+)\.parquet$", segment.name)
-                if match:
-                    max_ts = max(max_ts, int(match.group(2)))
+            if legacy_path not in self._max_timestamps:
+                max_ts = -1
+                if legacy_path.exists():
+                    old_ts = pl.read_parquet(legacy_path, columns=["ts_ms"])
+                    if old_ts.height:
+                        max_ts = int(old_ts.select(pl.col("ts_ms").max()).item())
+                segment_paths = list(folder.glob(f"{legacy_path.stem}-*.parquet"))
+                for segment in segment_paths:
+                    match = re.search(r"-(\d+)-(\d+)\.parquet$", segment.name)
+                    if match:
+                        max_ts = max(max_ts, int(match.group(2)))
+                self._max_timestamps[legacy_path] = max_ts
+            max_ts = self._max_timestamps[legacy_path]
             incoming = incoming.filter(pl.col("ts_ms") > max_ts)
             if incoming.is_empty():
                 continue
@@ -171,6 +192,7 @@ class ParquetRecorder:
             temp = path.with_name(f".{path.stem}.{os.getpid()}.{time.time_ns()}.tmp.parquet")
             incoming.write_parquet(temp, compression="zstd")
             temp.replace(path)
+            self._max_timestamps[legacy_path] = last_ts
 
     @staticmethod
     def read(path: str | Path) -> pl.DataFrame:

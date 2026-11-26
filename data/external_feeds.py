@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import csv
 import io
 import json
@@ -63,7 +64,24 @@ class ExternalSnapshot:
     external_feed_errors: int = 0
 
 
-class HyperliquidFeed:
+class _SessionOwner:
+    _session: Optional[aiohttp.ClientSession] = None
+
+    @asynccontextmanager
+    async def session(self, **options: Any):
+        if self._session is not None:
+            yield self._session
+        else:
+            async with aiohttp.ClientSession(**options) as session:
+                yield session
+
+    async def close(self) -> None:
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
+
+
+class HyperliquidFeed(_SessionOwner):
     """Poll clearinghouse states for explicitly curated wallet addresses."""
 
     def __init__(
@@ -148,7 +166,7 @@ class HyperliquidFeed:
                     self._record_error("invalid_payload")
                     return None
 
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with self.session(timeout=timeout) as session:
             payloads = await asyncio.gather(*(get(wallet, session) for wallet in batch))
         successful = [(wallet, payload) for wallet, payload in zip(batch, payloads, strict=True)
                       if payload is not None]
@@ -190,7 +208,7 @@ class HyperliquidFeed:
         """Check public Hyperliquid API reachability without inventing wallet facts."""
         timeout = aiohttp.ClientTimeout(total=self.timeout_s)
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with self.session(timeout=timeout) as session:
                 async with session.post(self.endpoint, json={"type": "meta"}) as response:
                     response.raise_for_status()
                     payload = await response.json()
@@ -212,7 +230,7 @@ class HyperliquidFeed:
             return None
 
 
-class MacroFeed:
+class MacroFeed(_SessionOwner):
     """Fetch public market/calendar series; failed providers remain None."""
 
     def __init__(self, endpoints: Optional[Mapping[str, str]] = None, *, timeout_s: float = 8.0) -> None:
@@ -237,7 +255,7 @@ class MacroFeed:
         if not self.endpoints:
             return result
         timeout = aiohttp.ClientTimeout(total=self.timeout_s)
-        async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "Mozilla/5.0 EdgeHunterV2/2.0"}) as session:
+        async with self.session(timeout=timeout, headers={"User-Agent": "Mozilla/5.0 EdgeHunterV2/2.0"}) as session:
             async def request(key: str, url: str) -> tuple[str, Optional[Any]]:
                 try:
                     async with session.get(url) as response:
@@ -272,6 +290,19 @@ class ExternalFeeds:
     def __init__(self, hyperliquid: Optional[HyperliquidFeed] = None, macro: Optional[MacroFeed] = None) -> None:
         self.hyperliquid = hyperliquid or HyperliquidFeed()
         self.macro = macro or MacroFeed()
+        self._macro_cache: dict[str, Any] = {}
+        self._public_info: Optional[bool] = None
+
+    async def __aenter__(self) -> "ExternalFeeds":
+        self.hyperliquid._session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=self.hyperliquid.timeout_s))
+        self.macro._session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=self.macro.timeout_s),
+            headers={"User-Agent": "Mozilla/5.0 EdgeHunterV2/2.0"})
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await asyncio.gather(self.hyperliquid.close(), self.macro.close())
 
     @property
     def error_count(self) -> int:
@@ -281,7 +312,11 @@ class ExternalFeeds:
         hl, public_info, macro = await asyncio.gather(
             self.hyperliquid.fetch_positions(), self.hyperliquid.probe_public_info(), self.macro.fetch()
         )
-        return ExternalSnapshot(time.time_ns() // 1_000_000, hl, public_info, macro,
+        self._macro_cache.update((key, value) for key, value in macro.items() if value is not None)
+        if public_info is not None:
+            self._public_info = public_info
+        return ExternalSnapshot(time.time_ns() // 1_000_000, hl, self._public_info,
+                                {**macro, **self._macro_cache},
                                 external_feed_errors=self.error_count)
 
 

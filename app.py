@@ -40,7 +40,7 @@ class EdgeHunterApp:
         self.host, self.port, self.top_n = host, port, top_n
         self.settings = load_runtime_config()
         self.repo = SQLiteRepo(self.db_path)
-        self.recorder = ParquetRecorder(self.parquet_path, batch_size=500, queue_size=10_000)
+        self.recorder = ParquetRecorder(self.parquet_path, batch_size=2500, queue_size=10_000)
         self.external_feeds = ExternalFeeds(macro=MacroFeed(self.settings.macro_endpoints or None))
         self.external_snapshot: Any = None
         self.reject_diagnostics = StrategyRejectDiagnostics()
@@ -74,6 +74,7 @@ class EdgeHunterApp:
     async def run(self) -> None:
         await self.repo.initialize()
         await self.recorder.start()
+        await self.external_feeds.__aenter__()
         await self._prepare_bingx()
         self.feed = BinanceFeed(top_n=self.top_n)
         await self.feed.__aenter__()
@@ -155,6 +156,7 @@ class EdgeHunterApp:
                 if error is not None:
                     self._record_error(f"task:{task.get_name()}", error)
         self._tasks.clear()
+        await self.external_feeds.__aexit__(None, None, None)
         if self.feed is not None:
             await self.feed.__aexit__(None, None, None)
             self.feed = None

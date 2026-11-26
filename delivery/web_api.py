@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import os
 import sqlite3
@@ -29,6 +30,8 @@ from strategies.fsm import REJECT_REASONS_RU
 from strategies.post_impulse import analyze_post_impulse
 from strategies.patterns import detect_pattern_expansion
 from strategies.rules import StrategyContext, evaluate_strategy
+
+logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = Path(__file__).resolve().parent / "static"
@@ -139,6 +142,8 @@ def create_app(
             asyncio.create_task(refresh_health_cache(), name="health-resources"),
             asyncio.create_task(refresh_parquet_cache(), name="health-parquet"),
         ]
+        if feed is not None:
+            tasks.append(asyncio.create_task(refresh_scalp_cache(), name="scalp-map-refresh"))
         try:
             yield
         finally:
@@ -388,48 +393,30 @@ def create_app(
             rows = [row for row in rows if row["in_zone"] == 0]
         return _safe({"filter": filter, "items": rows})
 
+    async def refresh_scalp_cache() -> None:
+        while True:
+            try:
+                signals = await pool.fetch_all(
+                    "SELECT symbol,state FROM signals WHERE state IN ('FORMING','PENDING','IN_TRADE') "
+                    "ORDER BY formed_at_ms DESC"
+                )
+                stages = {}
+                for row in signals:
+                    stages.setdefault(row["symbol"], row["state"])
+                positions = getattr(app.state.external_snapshot, "hyperliquid_positions", None)
+                items = []
+                for symbol in feed.symbols:
+                    store = feed.store.copy_symbol(symbol)
+                    item = await asyncio.to_thread(_scalp_item, store, symbol, stages, positions, _now_ms())
+                    items.append(item)
+                app.state.scalp_cache = _safe({"items": items})
+            except Exception:
+                logger.exception("Scalp map refresh failed")
+            await asyncio.sleep(30)
+
     @app.get("/api/scalp-map")
     async def scalp_map() -> dict[str, Any]:
-        feed_obj = app.state.feed
-        if feed_obj is None:
-            return {"items": []}
-        cached = app.state.scalp_cache
-        if cached is not None and time.monotonic() - cached[0] < 30:
-            return cached[1]
-        signals = await app.state.read_pool.fetch_all(
-            "SELECT symbol,state FROM signals WHERE state IN ('FORMING','PENDING','IN_TRADE') ORDER BY formed_at_ms DESC"
-        )
-        stages = {}
-        for row in signals:
-            stages.setdefault(row["symbol"], row["state"])
-        items = []
-        for symbol in feed_obj.symbols:
-            snap = feed_obj.store.build_snapshot(symbol, as_of_ms=_now_ms())
-            select = LevelEngine().build(snap)
-            distance = min((max(zone.low - snap.price, 0.0, snap.price - zone.high)
-                            for zone in select.zones), default=None) if snap.price is not None else None
-            flows = feed_obj.store.flow_points(symbol, as_of_ms=snap.as_of_ms)
-            oi = [point.oi_usd for point in flows if point.oi_usd is not None]
-            cex = cex_input_from_oi_history(
-                flows, reference_price=snap.price, as_of_ms=snap.as_of_ms,
-                price_history=snap.candles_1m or (), price_bar_ms=60_000,
-            )
-            liq = LiquidationMapEngine().build(as_of_ms=snap.as_of_ms, reference_price=snap.price,
-                hyperliquid_positions=getattr(app.state.external_snapshot, "hyperliquid_positions", None),
-                cex=cex, tick_size=snap.tick_size, atr_1h=snap.atr_1h, symbol=snap.symbol)
-            volumes = [bar.quote_volume for bar in (snap.candles_15m or ()) if bar.quote_volume is not None]
-            rvol = (volumes[-1] / (sum(volumes[-21:-1]) / 20)
-                    if len(volumes) >= 21 and sum(volumes[-21:-1]) > 0 else None)
-            items.append({"symbol": symbol, "price": snap.price, "zone_distance_atr":
-                          distance / snap.atr_15m if distance is not None and snap.atr_15m else None,
-                          "rvol": rvol, "spot_cvd": snap.spot_cvd, "futures_cvd": snap.futures_cvd,
-                          "has_spot_market": snap.has_spot_market,
-                          "oi_delta": oi[-1] - oi[-2] if len(oi) >= 2 else None,
-                          "stage": stages.get(symbol),
-                          "top_magnet": liq.top_magnet.price if liq.top_magnet else None})
-        result = _safe({"items": items})
-        app.state.scalp_cache = (time.monotonic(), result)
-        return result
+        return app.state.scalp_cache or {"items": []}
 
     @app.get("/api/liquidations")
     async def liquidations(symbol: str = "BTCUSDT") -> dict[str, Any]:
@@ -629,3 +616,29 @@ def _safe(value: Any) -> Any:
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     return str(value)
+
+
+def _scalp_item(store, symbol, stages, positions, as_of_ms):
+    snap = store.build_snapshot(symbol, as_of_ms=as_of_ms)
+    select = LevelEngine().build(snap)
+    distance = min((max(zone.low - snap.price, 0.0, snap.price - zone.high)
+                    for zone in select.zones), default=None) if snap.price is not None else None
+    flows = store.flow_points(symbol, as_of_ms=snap.as_of_ms)
+    oi = [point.oi_usd for point in flows if point.oi_usd is not None]
+    cex = cex_input_from_oi_history(
+        flows, reference_price=snap.price, as_of_ms=snap.as_of_ms,
+        price_history=snap.candles_1m or (), price_bar_ms=60_000,
+    )
+    liq = LiquidationMapEngine().build(as_of_ms=snap.as_of_ms, reference_price=snap.price,
+        hyperliquid_positions=positions,
+        cex=cex, tick_size=snap.tick_size, atr_1h=snap.atr_1h, symbol=snap.symbol)
+    volumes = [bar.quote_volume for bar in (snap.candles_15m or ()) if bar.quote_volume is not None]
+    rvol = (volumes[-1] / (sum(volumes[-21:-1]) / 20)
+            if len(volumes) >= 21 and sum(volumes[-21:-1]) > 0 else None)
+    return {"symbol": symbol, "price": snap.price, "zone_distance_atr":
+                  distance / snap.atr_15m if distance is not None and snap.atr_15m else None,
+                  "rvol": rvol, "spot_cvd": snap.spot_cvd, "futures_cvd": snap.futures_cvd,
+                  "has_spot_market": snap.has_spot_market,
+                  "oi_delta": oi[-1] - oi[-2] if len(oi) >= 2 else None,
+                  "stage": stages.get(symbol),
+                  "top_magnet": liq.top_magnet.price if liq.top_magnet else None}

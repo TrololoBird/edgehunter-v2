@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import math
 from dataclasses import dataclass
 from typing import Optional, Sequence
@@ -439,6 +440,16 @@ class SnapshotStore:
                 "hyperliquid_fact" if row["layer"] == 1 else "cex_est",
             ))
         return tuple(result)
+
+    def copy_symbol(self, symbol: str) -> "SnapshotStore":
+        """Copy one symbol's rings on their owning thread for worker calculations."""
+        result = SnapshotStore()
+        for name in ("_candles", "_flows", "_books", "_book_heads", "_liquidations",
+                     "_liq_heads", "_liq_counts", "_metadata", "_last_market"):
+            source = getattr(self, name)
+            if symbol in source:
+                getattr(result, name)[symbol] = deepcopy(source[symbol])
+        return result
 
     def build_snapshot(self, symbol: str, *, as_of_ms: int) -> MarketSnapshot:
         buffers = self._candles.get(symbol)
