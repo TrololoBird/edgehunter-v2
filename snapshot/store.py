@@ -284,6 +284,7 @@ class SnapshotStore:
             raise ValueError("Вместимость потоковых колец должна быть положительной")
         self._candles: dict[str, dict[str, CandleRingBuffer]] = {}
         self._flows: dict[str, _FlowRing] = {}
+        self._oi_flows: dict[str, _FlowRing] = {}
         self._books: dict[str, list[Optional[BookPoint]]] = {}
         self._book_heads: dict[str, int] = {}
         self._liquidations: dict[str, np.ndarray] = {}
@@ -304,6 +305,7 @@ class SnapshotStore:
             timeframe: CandleRingBuffer(self._capacities[timeframe]) for timeframe in TIMEFRAME_MS
         }
         self._flows[symbol] = _FlowRing(self._flow_capacity)
+        self._oi_flows[symbol] = _FlowRing(min(self._flow_capacity, 500))
         self._books[symbol] = [None] * self._book_capacity
         self._book_heads[symbol] = 0
         self._liquidations[symbol] = np.empty(self._liq_capacity, dtype=_LIQ_DTYPE)
@@ -437,6 +439,14 @@ class SnapshotStore:
     def flow_points(self, symbol: str, *, as_of_ms: int) -> tuple[FlowPoint, ...]:
         return self._flows[symbol].snapshot(as_of_ms=as_of_ms) if symbol in self._flows else ()
 
+    def append_oi(self, symbol: str, ts_ms: int, oi_usd: float) -> None:
+        self.ensure_symbol(symbol)
+        self._oi_flows[symbol].append(ts_ms, None, None, oi_usd)
+
+    def oi_points(self, symbol: str, *, as_of_ms: int) -> tuple[FlowPoint, ...]:
+        ring = self._oi_flows.get(symbol)
+        return ring.snapshot(as_of_ms=as_of_ms) if ring is not None else ()
+
     def latest_book(self, symbol: str, *, as_of_ms: int, max_age_ms: int = 2_000) -> Optional[BookPoint]:
         if symbol not in self._books:
             return None
@@ -464,7 +474,7 @@ class SnapshotStore:
     def copy_symbol(self, symbol: str) -> "SnapshotStore":
         """Copy one symbol's rings on their owning thread for worker calculations."""
         result = SnapshotStore()
-        for name in ("_candles", "_flows", "_books", "_book_heads", "_liquidations",
+        for name in ("_candles", "_flows", "_oi_flows", "_books", "_book_heads", "_liquidations",
                      "_liq_heads", "_liq_counts", "_metadata", "_last_market"):
             source = getattr(self, name)
             if symbol in source:

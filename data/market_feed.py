@@ -158,6 +158,7 @@ class MarketFeed:
             value, stamp = number(row.get("openInterestValue")), row.get("timestamp")
             if value is not None and stamp is not None:
                 self.store.append_flow(symbol, stamp, spot_cvd=None, futures_cvd=None, oi_usd=value)
+                self.store.append_oi(symbol, stamp, value)
 
     async def prime_history(self, *, limit: int = 499) -> None:
         semaphore = asyncio.Semaphore(8)
@@ -376,6 +377,8 @@ class MarketFeed:
                         if deriv and deriv.get("oi_usd") is not None:
                             self.store.append_flow(name, now_ms(), spot_cvd=None, futures_cvd=None, oi_usd=deriv["oi_usd"])
                     if venue == BINANCE:
+                        if oi is not None:
+                            self.store.append_oi(name, stamp, oi)
                         try:
                             g, t = await asyncio.gather(*(
                                 self.transport.rest(BINANCE, method, {
@@ -397,10 +400,11 @@ class MarketFeed:
                     self._rest_errors += 1
                     logger.warning("CCXT %s OI %s failed: %s", venue, instrument.native_id, str(exc)[:180])
             for symbol in self.symbols:
-                deriv = self.store.derivatives(symbol)
+                stamp = now_ms()
+                deriv = self.store.derivatives(symbol, as_of_ms=stamp)
                 agg_oi = deriv.get("oi_usd") if deriv else None
                 if agg_oi is not None:
-                    self.store.append_flow(symbol, now_ms(), spot_cvd=None, futures_cvd=None, oi_usd=agg_oi)
+                    self.store.append_flow(symbol, stamp, spot_cvd=None, futures_cvd=None, oi_usd=agg_oi)
             await asyncio.sleep(60)
 
     def _publish_derivatives(self, symbol, asset):
@@ -438,8 +442,9 @@ class MarketFeed:
     async def _flush_flow(self):
         while not self._stop.is_set():
             for symbol in self.symbols:
+                futures_cvd = self._futures_cvd.get(symbol) if symbol in self._cvd_seed_cutoffs else None
                 self.store.append_flow(symbol, now_ms(), spot_cvd=self._spot_cvd.get(symbol),
-                                       futures_cvd=self._futures_cvd.get(symbol), oi_usd=None)
+                                       futures_cvd=futures_cvd, oi_usd=None)
             await asyncio.sleep(1)
 
     async def run(self, *, duration_s=None):

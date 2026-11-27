@@ -360,6 +360,8 @@ def create_app(
             ]},
             "flows": [{"ts_ms": row.ts_ms, "oi_usd": row.oi_usd, "spot_cvd": row.spot_cvd,
                        "futures_cvd": row.futures_cvd} for row in flows[-500:]],
+            "oi_history": [{"ts_ms": row.ts_ms, "oi_usd": row.oi_usd}
+                           for row in store.oi_points(symbol, as_of_ms=snapshot.as_of_ms)] if store else [],
             "anomalies": [asdict(event) for event in anomaly_rows],
             "post_impulse": asdict(post_impulse) if post_impulse is not None else None,
         })
@@ -662,7 +664,8 @@ def _scalp_item(store, symbol, stages, positions, as_of_ms):
     distance = min((max(zone.low - snap.price, 0.0, snap.price - zone.high)
                     for zone in select.zones), default=None) if snap.price is not None else None
     flows = store.flow_points(symbol, as_of_ms=snap.as_of_ms)
-    oi = [point.oi_usd for point in flows if point.oi_usd is not None]
+    oi = [point.oi_usd for point in store.oi_points(symbol, as_of_ms=snap.as_of_ms)
+          if point.oi_usd is not None]
     cex = cex_input_from_oi_history(
         flows, reference_price=snap.price, as_of_ms=snap.as_of_ms,
         price_history=snap.candles_1m or (), price_bar_ms=60_000,
