@@ -189,7 +189,16 @@ class BingXVSTDemoExecutor:
         order_id = row["order_id"]
         key, value = ("orderId", order_id) if order_id else ("clientOrderId", row["client_order_id"])
         params = {"symbol": row["exchange_symbol"], key: value}
-        reply = await self._request("GET", ORDER_PATH, params)
+        try:
+            reply = await self._request("GET", ORDER_PATH, params)
+        except RuntimeError as exc:
+            if "код 109421" in str(exc) and not order_id:
+                await self.repository.record_vst_order_response(
+                    row["signal_id"], order_id=None, state="FAILED",
+                    response={"error": str(exc)}, submission=False,
+                )
+                return
+            raise
         validate_order_identity(row, reply)
         needs_cancel = order_needs_cancel(reply)
         await self.store_order_response(row["signal_id"], reply)
