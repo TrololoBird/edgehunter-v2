@@ -121,3 +121,32 @@ def test_parquet_bulk_write_groups_seed_records_once(tmp_path) -> None:
         assert recorder.read(files[0]).height == 5
         await recorder.close()
     asyncio.run(check())
+
+
+def test_parquet_backfill_preserves_old_keys_before_and_after_compaction(tmp_path):
+    from storage.parquet_compact import compact
+
+    async def check():
+        now = 1_760_000_000_000
+
+        def row(offset, value):
+            return ParquetRecord("BTCUSDT", "flow", now + offset, oi_usd=value)
+
+        recorder = ParquetRecorder(tmp_path)
+        await recorder.record_batch([row(0, 10), row(2000, 12)])
+        await recorder.record_batch([row(1000, 11), row(2000, 99)])
+        assert compact(tmp_path, before_ms=now + 2000) == (1, 0, 1, 1)
+        assert compact(tmp_path, before_ms=now + 4000) == (1, 1, 3, 3)
+        await recorder.close()
+
+        restarted = ParquetRecorder(tmp_path)
+        await restarted.record_batch([row(0, 99), row(500, 10.5), row(1000, 99)])
+        await restarted.close()
+        assert compact(tmp_path, before_ms=now + 4000) == (1, 1, 4, 4)
+        assert compact(tmp_path, before_ms=now + 4000) == (0, 0, 0, 0)
+        path, = tmp_path.rglob("*.parquet")
+        result = ParquetRecorder.read(path)
+        assert result["ts_ms"].to_list() == [now, now + 500, now + 1000, now + 2000]
+        assert result["oi_usd"].to_list() == [10, 10.5, 11, 12]
+
+    asyncio.run(check())

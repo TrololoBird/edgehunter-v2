@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import signal
 import time
 from pathlib import Path
@@ -19,6 +20,7 @@ import uvicorn
 from data.market_feed import MarketFeed
 from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
 from config import TOPICS, load_runtime_config
+from core.types import SignalPlan
 from delivery.card_renderer import CardRenderer
 from delivery.tg_bot import TelegramBot
 from engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
@@ -41,7 +43,7 @@ class EdgeHunterApp:
         self.host, self.port, self.top_n = host, port, top_n
         self.settings = load_runtime_config()
         self.repo = SQLiteRepo(self.db_path)
-        self.recorder = ParquetRecorder(self.parquet_path, batch_size=12_000, queue_size=20_000, flush_interval=150.0)
+        self.recorder = ParquetRecorder(self.parquet_path, batch_size=35_000, queue_size=60_000, flush_interval=900.0)
         self.external_feeds = ExternalFeeds(macro=MacroFeed(self.settings.macro_endpoints or None))
         self.external_snapshot: Any = None
         self.reject_diagnostics = StrategyRejectDiagnostics()
@@ -66,12 +68,22 @@ class EdgeHunterApp:
         self.server: Any = None
         self._shutdown_complete = False
         self._runtime_errors: dict[str, int] = {}
+        self._history_ready = asyncio.Event()
         self.grid_dca_screener: Optional[GridDcaScreener] = None
         self.pump_dump_engine = PumpDumpEngine()
 
-    def _record_error(self, source: str, exc: Exception) -> None:
+    def _record_error(self, source: str, exc: Exception, *, symbol: str = "—",
+                      as_of_ms: int | None = None, signal_id: str = "—") -> None:
         self._runtime_errors[source] = self._runtime_errors.get(source, 0) + 1
-        logger.error("v2 runtime error in %s (%s)", source, type(exc).__name__)
+        message = str(exc)
+        for secret in (self.demo_executor.api_key, self.demo_executor.secret,
+                       self.settings.screener_write_token, self.settings.telegram_token):
+            if secret:
+                message = message.replace(secret, "<redacted>")
+        message = re.sub(r"https?://[^\s]+", "<url>", message)
+        message = re.sub(r"(?i)(signature|api[_-]?key|token|secret)=[^&\s]+", r"\1=<redacted>", message)
+        logger.error("v2 stage=%s symbol=%s as_of_ms=%s signal=%s %s: %s", source, symbol,
+                     as_of_ms, signal_id, type(exc).__name__, " ".join(message.split())[:500])
 
     async def run(self) -> None:
         await self.repo.initialize()
@@ -101,6 +113,7 @@ class EdgeHunterApp:
             asyncio.create_task(self._seed_parquet(), name="v2-parquet-seed"),
             asyncio.create_task(self._data_pipeline(), name="v2-data-pipeline"),
             asyncio.create_task(self._signal_lifecycle_loop(), name="v2-signal-lifecycle"),
+            asyncio.create_task(self._cancel_expired_vst_orders(), name="v2-vst-expirations"),
             asyncio.create_task(self._external_refresh_loop(), name="v2-external-feeds"),
         ]
         if self.bot is not None:
@@ -166,9 +179,9 @@ class EdgeHunterApp:
             await self.feed.__aexit__(None, None, None)
             self.feed = None
         try:
-            await asyncio.wait_for(self.recorder.close(), timeout=2.5)
+            await asyncio.wait_for(self.recorder.close(), timeout=20.0)
         except TimeoutError:
-            self._record_error("parquet_close_timeout", TimeoutError("Parquet flush and close exceeded 2.5 seconds"))
+            self._record_error("parquet_close_timeout", TimeoutError("Parquet flush and close exceeded 20 seconds"))
         try:
             await asyncio.wait_for(self.repo.close(), timeout=0.5)
         except TimeoutError:
@@ -186,26 +199,29 @@ class EdgeHunterApp:
 
     async def _seed_parquet(self) -> None:
         assert self.feed is not None
+        await self._history_ready.wait()
         seed_as_of = time.time_ns() // 1_000_000
         for symbol in self.feed.symbols:
             for timeframe in ("1m", "5m", "15m", "1h", "4h", "1d", "1w"):
                 rows = self.feed.store.candles(symbol, timeframe, as_of_ms=seed_as_of)
                 if rows:
                     await self.recorder.record_candles(symbol, timeframe, rows)
-                    self._last_candle[(symbol, timeframe)] = rows[-1].ts_ms
             flows = self.feed.store.flow_points(symbol, as_of_ms=seed_as_of)
             if flows:
                 await self.recorder.record_flow_points(symbol, flows)
-                self._last_flow[symbol] = flows[-1].ts_ms
 
     async def _prime_history(self) -> None:
         assert self.feed is not None
-        try:
-            await self.feed.prime_history()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self._record_error("history_prime", exc)
+        while not self._stop.is_set():
+            try:
+                await self.feed.prime_history()
+            except Exception as exc:
+                self._record_error("history_prime", exc)
+                await asyncio.sleep(15)
+            else:
+                self._history_ready.set()
+                logger.info("Initial market history ready; strategy evaluations enabled")
+                return
 
     async def _signal_lifecycle_loop(self) -> None:
         assert self.feed is not None
@@ -223,6 +239,24 @@ class EdgeHunterApp:
                         logger.warning("Signal replay failed for %s: %s", row["signal_id"], exc)
             except Exception as exc:
                 self._record_error("signal_lifecycle_scan", exc)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=15.0)
+            except TimeoutError:
+                pass
+
+    async def _cancel_expired_vst_orders(self) -> None:
+        if self.demo_executor.dry_run:
+            return
+        while not self._stop.is_set():
+            try:
+                for row in await self.repo.expired_vst_orders():
+                    try:
+                        await self.demo_executor.cancel_expired_order(row)
+                    except Exception as exc:
+                        self._record_error("vst_cancel", exc, symbol=row["exchange_symbol"],
+                                           signal_id=row["signal_id"])
+            except Exception as exc:
+                self._record_error("vst_cancel_scan", exc)
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=15.0)
             except TimeoutError:
@@ -248,13 +282,14 @@ class EdgeHunterApp:
                 if latest is not None and latest.ts_ms > self._last_flow.get(symbol, -1):
                     await self.recorder.record_flow(symbol, latest)
                     self._last_flow[symbol] = latest.ts_ms
-            if time.monotonic() - self._last_analyzed >= 60:
+            if self._history_ready.is_set() and time.monotonic() - self._last_analyzed >= 60:
                 self._last_analyzed = time.monotonic()
                 for symbol in self.feed.symbols:
+                    demo_plans: list[SignalPlan] = []
                     try:
                         snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
                         result = await _analyze(snapshot, self.feed, self.external_snapshot,
-                            signal_book, executor, self.repo, summary_only=True)
+                            signal_book, None, self.repo, summary_only=True, demo_plans=demo_plans)
                         strategy_counts = result.get("strategy_results_by_strategy", {})
                         if not strategy_counts:
                             strategy_counts = {
@@ -267,8 +302,14 @@ class EdgeHunterApp:
                             result.get("degraded_fields_by_strategy", {}),
                         )
                     except Exception as exc:
-                        self._record_error("strategy_evaluation", exc)
+                        self._record_error("strategy_evaluation", exc, symbol=symbol, as_of_ms=now_ms)
                         continue
+                    for plan in demo_plans:
+                        try:
+                            await executor.execute(plan)
+                        except Exception as exc:
+                            self._record_error("vst_submit", exc, symbol=symbol, as_of_ms=now_ms,
+                                               signal_id=plan.signal_id)
                     try:
                         flows = self.feed.store.flow_points(symbol, as_of_ms=now_ms)
                         liqs = self.feed.store.liquidation_points(symbol, as_of_ms=now_ms)
@@ -351,47 +392,14 @@ class EdgeHunterApp:
             )
 
     async def _prepare_bingx(self) -> None:
-        if self.demo_executor.dry_run:
-            self._refresh_integration_status()
-
-    async def _evaluate_pump_dump_outcomes(self, now_ms: int) -> None:
-        assert self.feed is not None
-        horizons = (("15m", 15 * 60_000), ("1h", 3600_000), ("4h", 4 * 3600_000), ("24h", 24 * 3600_000))
-        pending = await self.repo.pending_pump_dump_signals(since_ms=now_ms - 26 * 3600_000)
-        for row in pending:
-            done = set((row.get("done_horizons") or "").split(","))
-            ts_ms = int(row["ts_ms"])
-            candles_1m = self.feed.store.candles(row["symbol"], "1m", as_of_ms=now_ms)
-            if not candles_1m:
-                continue
-            for label, h_ms in horizons:
-                if label in done or now_ms < ts_ms + h_ms + 120_000:
-                    continue
-                outcome = evaluate_outcome_horizon(
-                    direction=row["direction"],
-                    entry_price=float(row["price_last"]),
-                    candles_1m=candles_1m,
-                    ts_ms=ts_ms,
-                    horizon_ms=h_ms,
-                    spread_bps=row.get("spread_bps"),
-                    lvi_bid=row.get("lvi_bid"),
-                    funding_window_tag=row.get("funding_window_tag") or "NORMAL",
-                )
-                if outcome is None:
-                    continue
-                mfe, mae, ret, tag = outcome
-                await self.repo.record_pump_dump_outcome(
-                    row["signal_id"], label, now_ms, float(row["price_last"]), mfe, mae, ret, tag,
-                )
-            return
-        try:
-            self._bingx_authenticated = await self.demo_executor.verify_account()
-            if not self._bingx_authenticated:
+        if not self.demo_executor.dry_run:
+            try:
+                self._bingx_authenticated = await self.demo_executor.verify_account()
+                if not self._bingx_authenticated:
+                    raise RuntimeError("VST balance verification unavailable")
+            except Exception as exc:
                 self.demo_executor.dry_run = True
-                self._record_error("bingx_vst_auth", RuntimeError("VST balance verification unavailable"))
-        except Exception as exc:
-            self.demo_executor.dry_run = True
-            self._record_error("bingx_vst_auth", exc)
+                self._record_error("bingx_vst_auth", exc)
         self._refresh_integration_status()
 
     async def _evaluate_pump_dump_outcomes(self, now_ms: int) -> None:

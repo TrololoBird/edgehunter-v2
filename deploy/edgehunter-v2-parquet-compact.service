@@ -1,0 +1,15 @@
+[Unit]
+Description=Compact sealed EdgeHunter v2 Parquet segments
+
+[Service]
+Type=oneshot
+User=edgehunter
+Group=edgehunter
+WorkingDirectory=/opt/edgehunter-v2-live
+Environment=EDGEHUNTER_PARQUET_DIR=/opt/edgehunter-v2-live/data/parquet
+Environment=POLARS_MAX_THREADS=2
+ExecStart=/opt/edgehunter-v2-live/.venv/bin/python -m storage.parquet_compact
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true

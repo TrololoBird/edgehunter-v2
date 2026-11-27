@@ -161,3 +161,68 @@ def test_read_pool_shutdown_waits_for_cancelled_sqlite_query(tmp_path):
             await shutdown
 
     asyncio.run(check())
+
+
+def test_vst_client_order_id_uses_the_complete_signal_id():
+    from dataclasses import replace
+
+    executor = BingXVSTDemoExecutor()
+    a = replace(plan(), signal_id="牛来USDT:SFP_REVERSAL:1795745700000")
+    b = replace(a, signal_id="牛来USDT:SFP_REVERSAL:1795746600000")
+    ids = [asyncio.run(executor.execute(p)).client_order_id for p in (a, b, a)]
+    assert ids[0] != ids[1] and ids[0] == ids[2]
+    assert all(1 <= len(value) <= 40 and value.isascii() and value == value.lower() for value in ids)
+
+
+def test_vst_order_journal_survives_restart_and_only_queues_expired_limits(tmp_path):
+    import json
+    from dataclasses import replace
+
+    from execution.bingx_vst import order_needs_cancel
+    from storage.sqlite_repo import SQLiteRepo
+
+    async def check():
+        path = tmp_path / "vst.sqlite"
+        repo = SQLiteRepo(path)
+        await repo.initialize()
+        executor = BingXVSTDemoExecutor(repository=repo)
+        a = replace(plan(), zone_id=None)
+        b = replace(a, signal_id="filled")
+        uncertain = replace(a, signal_id="lost-response")
+        for p in (a, b, uncertain):
+            await repo.create_signal(p)
+            assert await repo.reserve_vst_order(p.signal_id, executor.client_order_id(p.signal_id), "BTC-USDT")
+            assert not await repo.reserve_vst_order(p.signal_id, executor.client_order_id(p.signal_id), "BTC-USDT")
+        accepted = {"order": {"orderID": "1804500833554730456", "status": "NEW"}}
+        assert await executor.store_order_response(a.signal_id, accepted, submission=True) == (
+            "1804500833554730456", "OPEN"
+        )
+        await executor.store_order_response(b.signal_id, {"orderId": "2", "status": "FILLED"}, submission=True)
+        assert not await repo.expired_vst_orders()
+        await repo.update_signal_state(a.signal_id, "EXPIRED", closed_at_ms=1_700_000_001_001)
+        await repo.update_signal_state(b.signal_id, "MISSED", closed_at_ms=1_700_000_001_001)
+        await repo.update_signal_state(uncertain.signal_id, "MISSED", closed_at_ms=1_700_000_001_002)
+        await repo.close()
+
+        repo = SQLiteRepo(path)
+        await repo.initialize()
+        executor = BingXVSTDemoExecutor(repository=repo)
+        rows = await repo.expired_vst_orders()
+        assert [r["signal_id"] for r in rows] == [a.signal_id, uncertain.signal_id]
+        assert rows[0]["order_id"] == "1804500833554730456"
+        assert json.loads(rows[0]["submission_json"]) == accepted
+        assert rows[1]["order_id"] is None and rows[1]["client_order_id"] == executor.client_order_id(uncertain.signal_id)
+        partial = {"order": {"status": "PARTIALLYFILLED", "executedQty": "0.025"}}
+        cancelled = {"order": {**partial["order"], "status": "CANCELED"}}
+        assert order_needs_cancel(partial)
+        assert not order_needs_cancel(cancelled)
+        assert not order_needs_cancel({"status": "FILLED"})
+        assert await executor.store_order_response(a.signal_id, cancelled) == (None, "CANCELLED")
+        assert [r["signal_id"] for r in await repo.expired_vst_orders()] == [uncertain.signal_id]
+        saved = await repo.get_vst_order(a.signal_id)
+        assert saved["order_id"] == "1804500833554730456"
+        assert json.loads(saved["completion_json"]) == cancelled
+        assert not await repo.reserve_vst_order(a.signal_id, "different", "BTC-USDT")
+        await repo.close()
+
+    asyncio.run(check())

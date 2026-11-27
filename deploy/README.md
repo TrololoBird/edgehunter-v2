@@ -68,3 +68,24 @@ ML training/retraining and the legacy strategy research runners are not part of
 the current runtime workflow. Keep the demo executor disabled until the open
 execution safety has been separately reviewed, including reconciliation,
 in-flight risk limits, order identity, failure handling, and restart behavior.
+
+## Компакция Parquet EdgeHunter v2
+
+После обновления и перезапуска `edgehunter-v2.service` установите таймер:
+
+```bash
+sudo install -m 644 deploy/edgehunter-v2-parquet-compact.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now edgehunter-v2-parquet-compact.timer
+```
+
+Таймер запускается ежедневно в 03:15 UTC и объединяет завершённые сегменты
+до начала текущих суток UTC. Для однократного сжатия накопившихся сегментов
+текущих суток используйте из корня проекта:
+
+```bash
+sudo -u edgehunter .venv/bin/python -m storage.parquet_compact --include-open-day
+```
+
+Запись и компакция используют общий lock каждой месячной партиции. До удаления
+старых файлов новый файл проверяется повторным чтением и публикуется атомарно.

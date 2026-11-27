@@ -88,6 +88,15 @@ CREATE TABLE IF NOT EXISTS signals (
     snapshot_ref TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_signals_symbol_formed ON signals(symbol, formed_at_ms);
+CREATE TABLE IF NOT EXISTS vst_demo_orders (
+    signal_id TEXT PRIMARY KEY REFERENCES signals(signal_id),
+    client_order_id TEXT NOT NULL UNIQUE,
+    exchange_symbol TEXT NOT NULL,
+    order_id TEXT,
+    state TEXT NOT NULL CHECK (state IN ('SUBMITTING','OPEN','CANCELLED','FILLED','FAILED','EXPIRED')),
+    submission_json TEXT,
+    completion_json TEXT
+);
 CREATE TABLE IF NOT EXISTS signal_zone_uses (
     signal_id TEXT PRIMARY KEY REFERENCES signals(signal_id),
     symbol TEXT NOT NULL,
@@ -730,6 +739,48 @@ class SQLiteRepo:
 
     async def get_ab_outcome(self, signal_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self._get_one_sync, "outcomes_ab", "signal_id", signal_id)
+
+    async def reserve_vst_order(self, signal_id: str, client_id: str, symbol: str) -> bool:
+        return await self._run_write(self._reserve_vst_order_sync, signal_id, client_id, symbol)
+
+    def _reserve_vst_order_sync(self, signal_id: str, client_id: str, symbol: str) -> bool:
+        with self._connection() as conn:
+            cursor = conn.execute(
+                """INSERT INTO vst_demo_orders(signal_id,client_order_id,exchange_symbol,state)
+                   SELECT signal_id,?,?,'SUBMITTING' FROM signals WHERE signal_id=? AND state='PENDING'
+                   ON CONFLICT(signal_id) DO NOTHING""",
+                (client_id, symbol, signal_id),
+            )
+            return cursor.rowcount == 1
+
+    async def get_vst_order(self, signal_id: str) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_one_sync, "vst_demo_orders", "signal_id", signal_id)
+
+    async def record_vst_order_response(
+        self, signal_id: str, *, order_id: Optional[str], state: str,
+        response: dict[str, Any], submission: bool = False,
+    ) -> None:
+        await self._run_write(self._save_vst_order_response, signal_id, order_id, state, response, submission)
+
+    def _save_vst_order_response(self, signal_id, order_id, state, response, submission) -> None:
+        column = "submission_json" if submission else "completion_json"
+        with self._connection() as conn:
+            conn.execute(
+                f"""UPDATE vst_demo_orders SET order_id=COALESCE(?,order_id), state=?, {column}=?
+                    WHERE signal_id=? AND state IN ('SUBMITTING','OPEN')""",
+                (order_id, state, json.dumps(response, ensure_ascii=False), signal_id),
+            )
+
+    async def expired_vst_orders(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._expired_vst_orders_sync)
+
+    def _expired_vst_orders_sync(self) -> list[dict[str, Any]]:
+        with self._connection() as conn:
+            return [dict(row) for row in conn.execute(
+                """SELECT o.* FROM vst_demo_orders o JOIN signals s USING(signal_id)
+                   WHERE s.state IN ('EXPIRED','MISSED') AND o.state IN ('SUBMITTING','OPEN')
+                   ORDER BY s.closed_at_ms, s.signal_id"""
+            )]
 
     async def record_vst_execution(
         self, signal_id: str, *, order_id: Optional[str], fill_px: Optional[float],

@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily EdgeHunter v2 Parquet compaction at 03:15 UTC
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

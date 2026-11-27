@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-import os
 import re
 import time
 from dataclasses import asdict, dataclass
@@ -15,6 +14,7 @@ import polars as pl
 
 from core.types import Candle
 from snapshot.store import FlowPoint
+from storage.parquet_compact import ROW_KEY, partition_lock, partition_segments, publish_parquet
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,7 +44,6 @@ class ParquetRecorder:
         self.root = Path(root)
         self.batch_size = batch_size
         self.flush_interval = flush_interval
-        self._max_timestamps: dict[Path, int] = {}
         self.queue: asyncio.Queue[ParquetRecord | asyncio.Future[None] | None] = asyncio.Queue(queue_size)
         self._worker: Optional[asyncio.Task[None]] = None
         self._write_lock = asyncio.Lock()
@@ -160,39 +159,28 @@ class ParquetRecorder:
             folder = self.root / symbol / timeframe
             path = folder / f"{month}.parquet"
             groups.setdefault(path, []).append(asdict(record))
-        for legacy_path, rows in groups.items():
-            folder = legacy_path.parent
-            folder.mkdir(parents=True, exist_ok=True)
-            incoming = pl.DataFrame(rows)
-            incoming = incoming.unique(subset=["symbol", "timeframe", "ts_ms"], keep="last").sort("ts_ms")
-            # Preserve legacy monthly data and append immutable timestamped segments.
-            # Read only the timestamp column from the legacy partition to avoid
-            # rewriting the full history on every service restart.
-            if legacy_path not in self._max_timestamps:
-                max_ts = -1
-                if legacy_path.exists():
-                    old_ts = pl.read_parquet(legacy_path, columns=["ts_ms"])
-                    if old_ts.height:
-                        max_ts = int(old_ts.select(pl.col("ts_ms").max()).item())
-                segment_paths = list(folder.glob(f"{legacy_path.stem}-*.parquet"))
-                for segment in segment_paths:
-                    match = re.search(r"-(\d+)-(\d+)\.parquet$", segment.name)
-                    if match:
-                        max_ts = max(max_ts, int(match.group(2)))
-                self._max_timestamps[legacy_path] = max_ts
-            max_ts = self._max_timestamps[legacy_path]
-            incoming = incoming.filter(pl.col("ts_ms") > max_ts)
-            if incoming.is_empty():
-                continue
-            first_ts = int(incoming["ts_ms"].min())
-            last_ts = int(incoming["ts_ms"].max())
-            path = folder / f"{legacy_path.stem}-{first_ts}-{last_ts}.parquet"
-            if path.exists():
-                continue
-            temp = path.with_name(f".{path.stem}.{os.getpid()}.{time.time_ns()}.tmp.parquet")
-            incoming.write_parquet(temp, compression="zstd")
-            temp.replace(path)
-            self._max_timestamps[legacy_path] = last_ts
+        for base, rows in groups.items():
+            base.parent.mkdir(parents=True, exist_ok=True)
+            incoming = pl.DataFrame(
+                rows, schema_overrides={key: pl.Float64 for key in rows[0] if key not in ROW_KEY},
+            ).unique(subset=ROW_KEY, keep="last").sort(ROW_KEY)
+            first, last = int(incoming["ts_ms"].min()), int(incoming["ts_ms"].max())
+            with partition_lock(base):
+                segments = partition_segments(base)
+                overlapping = [path for path, lo, hi in segments if lo <= last and first <= hi]
+                if base.exists():
+                    overlapping.insert(0, base)
+                if overlapping:
+                    existing = (
+                        pl.scan_parquet(overlapping).filter(pl.col("ts_ms").is_between(first, last))
+                        .select(ROW_KEY).collect().unique()
+                    )
+                    incoming = incoming.join(existing, on=ROW_KEY, how="anti")
+                if incoming.is_empty():
+                    continue
+                lo, hi = int(incoming["ts_ms"].min()), int(incoming["ts_ms"].max())
+                path = base.with_name(f"{base.stem}-{lo}-{hi}-{time.time_ns()}.parquet")
+                publish_parquet(incoming, path)
 
     @staticmethod
     def read(path: str | Path) -> pl.DataFrame:

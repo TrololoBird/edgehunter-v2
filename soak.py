@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from core.friction import estimate_friction
-from core.types import AnomalyEvent
+from core.types import AnomalyEvent, SignalPlan
 from data.market_feed import MarketFeed
 from data.external_feeds import ExternalFeeds
 from engine.anomalies import AnomalyDetector, AnomalyFrame
@@ -93,7 +93,7 @@ async def _run_feed(feed, repo, signal_book, executor, duration_s, report_path):
 
 async def _analyze(snapshot: Any, feed: MarketFeed, external: Any,
                    signal_book: SignalBook, executor: DryRunDemoExecutor, repo: SQLiteRepo,
-                   *, summary_only: bool = False) -> dict[str, Any]:
+                   *, summary_only: bool = False, demo_plans: list[SignalPlan] | None = None) -> dict[str, Any]:
     positions = getattr(external, "hyperliquid_positions", external)
     selection = await asyncio.to_thread(LevelEngine().build, snapshot)
     snapshot = replace(snapshot, zones=selection.zones)
@@ -180,8 +180,10 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any,
                               "matched": decision.matched and blocker is None,
                               "reason": blocker or decision.reject_reason_ru or decision.reject_reason,
                               "missing_fields": list(decision.missing_fields)})
-            if decision.plan is not None and repo is not None and blocker is None:
-                if decision.plan.state == "PENDING" and executor is not None:
+            if decision.plan is not None and repo is not None and blocker is None and decision.plan.state == "PENDING":
+                if demo_plans is not None:
+                    demo_plans.append(decision.plan)
+                elif executor is not None:
                     await executor.execute(decision.plan)
                     dryrun_count += 1
     result = {
