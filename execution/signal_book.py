@@ -6,11 +6,38 @@ import hashlib
 import math
 import random
 import statistics
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol, Sequence
 from statistics import NormalDist
 
 from core.types import Candle, SignalPlan
+from snapshot.store import TIMEFRAME_MS
+from strategies.fsm import pending_deadline_ms
+
+MINUTE_MS = TIMEFRAME_MS["1m"]
+PLAN_TIMEFRAME_MS = TIMEFRAME_MS["15m"]
+TRADE_TTL_MS = 12 * PLAN_TIMEFRAME_MS
+
+
+def _activation_ms(row: dict[str, Any]) -> int:
+    stamp = max(row["formed_at_ms"], row["triggered_at_ms"] or 0)
+    ref = row.get("snapshot_ref") or ""
+    raw = ref.removeprefix("as_of_ms:")
+    return max(stamp, int(raw)) if ref.startswith("as_of_ms:") and raw.isdecimal() else stamp
+
+
+def signal_replay_window(row: dict[str, Any], as_of_ms: int) -> tuple[int, int]:
+    """Return the bounded interval of minute opens needed to reconstruct this signal."""
+    if row["state"] == "IN_TRADE":
+        entered = row["entered_at_ms"]
+        start = entered - MINUTE_MS
+        deadline = entered + TRADE_TTL_MS
+    else:
+        activated = _activation_ms(row)
+        start = (activated + MINUTE_MS - 1) // MINUTE_MS * MINUTE_MS
+        expiry = pending_deadline_ms(activated, timeframe_ms=PLAN_TIMEFRAME_MS)
+        deadline = expiry + TRADE_TTL_MS
+    return start, min(as_of_ms, deadline) // MINUTE_MS * MINUTE_MS
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +126,77 @@ class SignalBook:
         self._trades: dict[str, _Trade] = {}
         self._vst_receipts: dict[str, DemoReceipt] = {}
 
+    async def replay_active(
+        self, row: dict[str, Any], candles: Sequence[Candle], *, as_of_ms: int
+    ) -> None:
+        """Reconstruct an active signal from a contiguous, causal sequence of closed bars."""
+        plan = SignalPlan(
+            row["signal_id"], row["symbol"], row["strategy_id"], row["direction"], row["state"],
+            row["formed_at_ms"], row["triggered_at_ms"], row["entry_price"], row["sl_price"],
+            row["tp1_price"], row["tp2_price"], row["cost_pct"], row["rr_net"],
+            row["zone_id"], row["reject_reason"],
+        )
+        if plan.entry is None or plan.sl is None or plan.tp1 is None:
+            raise ValueError(f"Неполный план: {plan.signal_id}")
+        start, end = signal_replay_window(row, as_of_ms)
+        if end <= start:
+            return
+        expires = pending_deadline_ms(_activation_ms(row), timeframe_ms=PLAN_TIMEFRAME_MS)
+        entered = row["entered_at_ms"]
+        cursor = start
+        long_side = plan.direction == "LONG"
+        try:
+            for candle in candles:
+                if candle.ts_ms < cursor:
+                    continue
+                if candle.ts_ms != cursor or cursor >= end:
+                    break
+                close = cursor + MINUTE_MS
+                if entered is None:
+                    if close > expires:
+                        break
+                    hit_entry = candle.low <= plan.entry <= candle.high
+                    hit_stop = candle.low <= plan.sl if long_side else candle.high >= plan.sl
+                    hit_target = candle.high >= plan.tp1 if long_side else candle.low <= plan.tp1
+                    opened_past_exit = (candle.open <= plan.sl or candle.open >= plan.tp1) if long_side else (
+                        candle.open >= plan.sl or candle.open <= plan.tp1
+                    )
+                    if opened_past_exit or (not hit_entry and (hit_stop or hit_target)):
+                        await self.repository.update_signal_state(plan.signal_id, "MISSED", closed_at_ms=close)
+                        return
+                    if hit_entry:
+                        self._open_replayed_trade(plan, close)
+                        await self.repository.update_signal_state(plan.signal_id, "IN_TRADE", entered_at_ms=close)
+                        entered = close
+                elif plan.signal_id not in self._trades:
+                    self._open_replayed_trade(plan, entered)
+                if entered is not None:
+                    if close == entered:
+                        # A favorable excursion could have happened before the fill.
+                        # A stop crossed from the valid side must pass the limit first.
+                        candle = replace(
+                            candle, open=plan.entry, close=plan.entry,
+                            high=plan.entry if long_side else candle.high,
+                            low=candle.low if long_side else plan.entry,
+                        )
+                    outcome = await self.on_closed_candle(
+                        plan.signal_id, candle, as_of_ms=as_of_ms, close_signal=True,
+                        entry_bar=close == entered,
+                    )
+                    if outcome is not None:
+                        return
+                cursor = close
+            if entered is None and as_of_ms >= expires and cursor >= expires // MINUTE_MS * MINUTE_MS:
+                await self.repository.update_signal_state(plan.signal_id, "EXPIRED", closed_at_ms=expires)
+        finally:
+            self._trades.pop(plan.signal_id, None)
+
+    def _open_replayed_trade(self, plan: SignalPlan, entered: int) -> None:
+        self.open_trade(
+            replace(plan, state="IN_TRADE"), entry_ms=entered,
+            deadline_ms=entered + TRADE_TTL_MS, timeframe_ms=MINUTE_MS,
+        )
+
     def attach_vst_receipt(self, signal_id: str, receipt: DemoReceipt) -> None:
         """Keep actual VST order facts for persistence when the virtual outcome closes."""
         if receipt.dry_run:
@@ -143,7 +241,8 @@ class SignalBook:
         )
 
     async def on_closed_candle(
-        self, signal_id: str, candle: Candle, *, as_of_ms: int
+        self, signal_id: str, candle: Candle, *, as_of_ms: int,
+        close_signal: bool = False, entry_bar: bool = False,
     ) -> Optional[dict[str, Any]]:
         trade = self._trades.get(signal_id)
         if trade is None:
@@ -151,7 +250,9 @@ class SignalBook:
         close_ts = candle.ts_ms + trade.timeframe_ms
         if close_ts > as_of_ms:
             raise ValueError("Незакрытая свеча не может обновлять SignalBook")
-        if close_ts <= trade.last_bar_end_ms or candle.ts_ms < trade.entry_ms:
+        if close_ts <= trade.last_bar_end_ms or (
+            candle.ts_ms < trade.entry_ms and not (entry_bar and close_ts == trade.entry_ms)
+        ):
             raise ValueError("Свечи должны поступать строго по времени после входа")
         trade.last_bar_end_ms = close_ts
         self._update_excursions(trade, candle)
@@ -175,6 +276,7 @@ class SignalBook:
                     signal_id=signal_id,
                     track_a=a.as_repository_dict(),
                     track_b=b.as_repository_dict(),
+                    **({"close_signal": True} if close_signal else {}),
                 )
                 receipt = self._vst_receipts.get(signal_id)
                 if receipt is not None and hasattr(self.repository, "record_vst_execution"):

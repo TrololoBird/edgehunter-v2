@@ -141,7 +141,9 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any,
     strategy_results: Counter[str] = Counter()
     strategy_results_by_strategy: dict[str, Counter[str]] = {}
     degraded_fields_by_strategy: dict[str, Counter[str]] = {}
-    flow = flow_confirmation(snapshot, flows)
+    flow = flow_confirmation(snapshot, flows, oi_history=feed.store.oi_points(
+        snapshot.symbol, as_of_ms=snapshot.as_of_ms,
+    ))
     pattern = detect_pattern_expansion(snapshot)
     macro = getattr(external, "macro", {}) or {}
     macro_as_of_ms = getattr(external, "as_of_ms", None)

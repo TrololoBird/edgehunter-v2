@@ -22,7 +22,10 @@ def _sign(value: float) -> int:
     return (value > 0) - (value < 0)
 
 
-def flow_confirmation(snapshot: MarketSnapshot, flows: tuple[FlowPoint, ...]) -> FlowConfirmation:
+def flow_confirmation(
+    snapshot: MarketSnapshot, flows: tuple[FlowPoint, ...], *,
+    oi_history: tuple[FlowPoint, ...] | None = None,
+) -> FlowConfirmation:
     width = TIMEFRAME_MS["15m"]
     bars = tuple(c for c in (snapshot.candles_15m or ()) if c.ts_ms + width <= snapshot.as_of_ms)
     if not bars:
@@ -30,10 +33,12 @@ def flow_confirmation(snapshot: MarketSnapshot, flows: tuple[FlowPoint, ...]) ->
     start = bars[-1].ts_ms
     mid, end = start + width // 2, start + width
 
-    def anchors(field: str, tolerance_ms: int) -> tuple[float | None, ...]:
+    def anchors(
+        field: str, tolerance_ms: int, points: tuple[FlowPoint, ...] = flows,
+    ) -> tuple[float | None, ...]:
         stamps = (start, mid, end)
         values: list[float | None] = [None] * len(stamps)
-        for point in reversed(flows):
+        for point in reversed(points):
             if point.ts_ms < start - tolerance_ms:
                 break
             value = getattr(point, field)
@@ -48,7 +53,9 @@ def flow_confirmation(snapshot: MarketSnapshot, flows: tuple[FlowPoint, ...]) ->
 
     spot_start, _, spot_end = anchors("spot_cvd", 5000)
     futures_start, futures_mid, futures_end = anchors("futures_cvd", 5000)
-    oi_start, _, oi_end = anchors("oi_usd", 300_000)
+    # The Binance 5m history has its own retention and a consistent USD basis.
+    oi_points = flows if oi_history is None else oi_history
+    oi_start, _, oi_end = anchors("oi_usd", 300_000, oi_points)
     oi = (oi_end - oi_start) / oi_start if oi_start and oi_end is not None else None
     if futures_start is not None and futures_mid is not None and futures_end is not None:
         first = _sign(futures_mid - futures_start)

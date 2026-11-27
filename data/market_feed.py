@@ -141,15 +141,36 @@ class MarketFeed:
         rows = await self.transport.binance_klines(symbol, timeframe, limit, interactive=interactive)
         self._ingest_klines(symbol, timeframe, rows, as_of_ms=now_ms())
 
+    async def signal_candles(self, symbol: str, *, start_ms: int, end_ms: int) -> tuple[Candle, ...]:
+        width = TIMEFRAME_MS["1m"]
+        opens = range(start_ms, end_ms, width)
+        if not opens:
+            return ()
+        by_open = {c.ts_ms: c for c in self.store.candles(
+            symbol, "1m", as_of_ms=end_ms, require_taker_buy_quote=False
+        )}
+        missing = [stamp for stamp in opens if stamp not in by_open]
+        if missing:
+            first, end = missing[0], missing[-1] + width
+            rows = await self.transport.binance_klines(
+                symbol, "1m", limit=(end - first) // width, start_ms=first, end_ms=end,
+            )
+            by_open.update((c.ts_ms, c) for c in self._ingest_klines(symbol, "1m", rows, as_of_ms=end))
+        return tuple(by_open[stamp] for stamp in opens if stamp in by_open)
+
     def _ingest_klines(self, symbol, timeframe, rows, *, as_of_ms):
+        candles = []
         for row in rows:
             try:
                 if int(row[6]) < as_of_ms:
-                    self.store.append_candle(symbol, timeframe, Candle(
-                        int(row[0]), *map(float, row[1:6]), float(row[7]), float(row[10])))
+                    candle = Candle(int(row[0]), *map(float, row[1:6]), float(row[7]), float(row[10]))
+                    self.store.append_candle(symbol, timeframe, candle)
+                    candles.append(candle)
             except (IndexError, TypeError, ValueError, OverflowError) as exc:
                 self._invalid_candles += 1
                 logger.warning("Skipping invalid CCXT candle %s %s: %s", symbol, timeframe, exc)
+
+        return candles
 
     async def _load_oi(self, symbol: str) -> None:
         instrument = self.transport.instruments[BINANCE][symbol]

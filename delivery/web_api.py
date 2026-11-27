@@ -307,7 +307,9 @@ def create_app(
                                             tick_size=snapshot.tick_size, atr_1h=snapshot.atr_1h,
                                             symbol=snapshot.symbol)
         decisions = []
-        flow = flow_confirmation(snapshot, flows)
+        store = getattr(feed_obj, "store", None)
+        oi_history = store.oi_points(symbol, as_of_ms=snapshot.as_of_ms) if store else ()
+        flow = flow_confirmation(snapshot, flows, oi_history=oi_history)
         pattern = detect_pattern_expansion(snapshot)
         macro_distance = _macro_event_distance(external, snapshot.as_of_ms)
         for zone in zones:
@@ -338,7 +340,6 @@ def create_app(
             scenario = next((row for row in decisions if row["matched"] and row["reject_reason_ru"]), None)
         series = getattr(snapshot, TIMEFRAME_NAMES[timeframe]) or ()
         post_impulse = _post_impulse(snapshot)
-        store = getattr(feed_obj, "store", None)
         derivatives = store.derivatives(symbol, as_of_ms=snapshot.as_of_ms) if store else None
         events = store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms) if store else ()
         return _safe({
@@ -361,7 +362,7 @@ def create_app(
             "flows": [{"ts_ms": row.ts_ms, "oi_usd": row.oi_usd, "spot_cvd": row.spot_cvd,
                        "futures_cvd": row.futures_cvd} for row in flows[-500:]],
             "oi_history": [{"ts_ms": row.ts_ms, "oi_usd": row.oi_usd}
-                           for row in store.oi_points(symbol, as_of_ms=snapshot.as_of_ms)] if store else [],
+                           for row in oi_history],
             "anomalies": [asdict(event) for event in anomaly_rows],
             "post_impulse": asdict(post_impulse) if post_impulse is not None else None,
         })

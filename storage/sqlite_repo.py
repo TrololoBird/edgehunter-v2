@@ -552,6 +552,15 @@ class SQLiteRepo:
                 (new_state, triggered, entered, closed, signal_id),
             )
 
+    async def active_signals(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._active_signals_sync)
+
+    def _active_signals_sync(self) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            return [dict(row) for row in connection.execute(
+                "SELECT * FROM signals WHERE state IN ('PENDING', 'IN_TRADE') ORDER BY formed_at_ms"
+            )]
+
     async def get_signal(self, signal_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self._get_one_sync, "signals", "signal_id", signal_id)
 
@@ -613,15 +622,24 @@ class SQLiteRepo:
         signal_id: str,
         track_a: dict[str, Any],
         track_b: dict[str, Any],
+        close_signal: bool = False,
     ) -> None:
         """Persist paired track outcomes; outcomes_ab is a read-only derived view."""
-        await self._run_write(self._record_ab_outcomes_sync, signal_id, track_a, track_b)
+        await self._run_write(self._record_ab_outcomes_sync, signal_id, track_a, track_b, close_signal)
 
     def _record_ab_outcomes_sync(
-        self, signal_id: str, track_a: dict[str, Any], track_b: dict[str, Any]
+        self, signal_id: str, track_a: dict[str, Any], track_b: dict[str, Any], close_signal: bool
     ) -> None:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if close_signal:
+                changed = connection.execute(
+                    "UPDATE signals SET state='OUTCOME', closed_at_ms=? "
+                    "WHERE signal_id=? AND state='IN_TRADE'",
+                    (max(track_a["exit_ts_ms"], track_b["exit_ts_ms"]), signal_id),
+                )
+                if changed.rowcount != 1:
+                    raise ValueError(f"Сигнал не находится в IN_TRADE: {signal_id}")
             for track_type, outcome in (
                 ("TRACK_A_BE", track_a),
                 ("TRACK_B_HOLD", track_b),

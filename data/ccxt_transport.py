@@ -252,11 +252,16 @@ class MultiExchangeTransport:
             _priority.reset(token)
 
     async def binance_klines(self, symbol: str, timeframe: str, limit: int,
-                             *, interactive: bool = False) -> list[list[Any]]:
+                             *, interactive: bool = False, start_ms: int | None = None,
+                             end_ms: int | None = None) -> list[list[Any]]:
         # Unified OHLCV omits quote volume and taker-buy quote volume.
         weight = 1 if limit < 100 else 2 if limit < 500 else 5 if limit <= 1000 else 10
-        return await self.rest("binanceusdm", "fapiPublicGetKlines",
-                               {"symbol": symbol, "interval": timeframe, "limit": limit},
+        params = {"symbol": symbol, "interval": timeframe, "limit": limit}
+        if start_ms is not None:
+            params["startTime"] = start_ms
+        if end_ms is not None:
+            params["endTime"] = end_ms - 1
+        return await self.rest("binanceusdm", "fapiPublicGetKlines", params,
                                interactive=interactive, weight=weight)
 
     async def positions(self, address: str) -> list[dict[str, Any]]:

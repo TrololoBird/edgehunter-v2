@@ -359,3 +359,82 @@ def test_flow_confirmation_uses_trigger_window_and_counter_sweep_is_directional(
     assert evaluate_trend_breakout(ctx).plan is not None
     ctx = replace(ctx, candles={"15m": (trigger,), "4h": (resistance_sweep,)})
     assert evaluate_trend_breakout(ctx).plan is None
+
+
+def test_active_signal_replay_persists_outcomes_and_terminal_states(tmp_path):
+    from execution.signal_book import MINUTE_MS, PLAN_TIMEFRAME_MS, TRADE_TTL_MS
+
+    async def scenario():
+        repo = SQLiteRepo(tmp_path / "active.db")
+        await repo.initialize()
+        plan = SignalPlan("fill", SYMBOL, "SFP_REVERSAL", "LONG", "PENDING", 0, 0,
+                          100.0, 95.0, 105.0, 110.0, 0.001, 0.0, None, None)
+        await repo.create_signal(plan, snapshot_ref="as_of_ms:30000")
+        await repo.create_signal(replace(plan, signal_id="miss"))
+        await repo.create_signal(replace(plan, signal_id="expire"))
+        await repo.create_signal(replace(plan, signal_id="timeout"))
+        book = SignalBook(repo)
+        minute = MINUTE_MS
+        pre_activation = Candle(0, 106, 111, 99, 101, 1)
+        fill = Candle(minute, 102, 110, 99, 102, 1)
+        target = Candle(2 * minute, 103, 111, 102, 110, 1)
+        rows = {row["signal_id"]: row for row in await repo.active_signals()}
+        await book.replay_active(rows["fill"], (pre_activation, fill), as_of_ms=2 * minute - 1)
+        assert (await repo.get_signal("fill"))["state"] == "PENDING"
+        await book.replay_active(rows["fill"], (pre_activation, fill), as_of_ms=2 * minute)
+        trade = await repo.get_signal("fill")
+        assert (trade["state"], trade["entered_at_ms"]) == ("IN_TRADE", 2 * minute)
+        assert await repo.get_ab_outcome("fill") is None
+
+        # Restart from SQLite and reconstruct the entry bar and both tracks.
+        book = SignalBook(repo)
+        await book.replay_active(trade, (target,), as_of_ms=3 * minute)
+        assert (await repo.get_signal("fill"))["state"] == "IN_TRADE"
+        await book.replay_active(trade, (fill, target), as_of_ms=3 * minute)
+        stored = await repo.get_signal("fill")
+        pair = await repo.get_ab_outcome("fill")
+        assert (stored["state"], stored["closed_at_ms"]) == ("OUTCOME", 3 * minute)
+        assert (pair["track_a_exit_reason"], pair["track_b_exit_reason"]) == ("TP2", "TP2")
+        assert pair["track_b_r"] > pair["track_a_r"] > 0
+
+        await book.replay_active(rows["miss"], (pre_activation,), as_of_ms=minute)
+        assert (await repo.get_signal("miss"))["state"] == "MISSED"
+        assert await repo.get_ab_outcome("miss") is None
+
+        expiry = 12 * PLAN_TIMEFRAME_MS
+        waiting = tuple(Candle(ts, 102, 103, 101, 102, 1) for ts in range(0, expiry, minute))
+        await book.replay_active(rows["expire"], waiting[1:], as_of_ms=expiry)
+        assert (await repo.get_signal("expire"))["state"] == "PENDING"
+        await book.replay_active(rows["expire"], waiting, as_of_ms=expiry)
+        expired = await repo.get_signal("expire")
+        assert (expired["state"], expired["closed_at_ms"]) == ("EXPIRED", expiry)
+        assert await repo.get_ab_outcome("expire") is None
+
+        deadline = minute + TRADE_TTL_MS
+        holding = (Candle(0, 102, 103, 99, 102, 1),) + tuple(
+            Candle(ts, 102, 103, 101, 102, 1) for ts in range(minute, deadline, minute)
+        )
+        await book.replay_active(rows["timeout"], holding, as_of_ms=deadline)
+        timed_out = await repo.get_ab_outcome("timeout")
+        assert timed_out["track_a_exit_reason"] == timed_out["track_b_exit_reason"] == "TIME_STOP"
+        assert not await repo.active_signals()
+        await repo.close()
+
+    asyncio.run(scenario())
+
+
+def test_flow_confirmation_uses_sparse_causal_binance_oi():
+    from snapshot.store import FlowPoint
+    from strategies.market_context import flow_confirmation
+
+    start, end = 900_000, 1_800_000
+    bars = (Candle(0, 99, 101, 98, 100, 10), Candle(start, 100, 104, 99, 103, 10))
+    snap = replace(_snapshot(as_of=end + 60_000), candles_15m=bars)
+    flows = (FlowPoint(start + 5_000, 10, 10, 5000), FlowPoint(end, 12, 12, 6000))
+    baseline = FlowPoint(start - 299_000, None, None, 1000)
+    latest = FlowPoint(end - 120_000, None, None, 950)
+    future = FlowPoint(end + 1, None, None, 2000)
+    result = flow_confirmation(snap, flows, oi_history=(baseline, latest, future))
+    assert result.price_up_oi_down is True
+    assert result.oi_change_pct == -0.05
+    assert flow_confirmation(snap, flows, oi_history=(latest, future)).price_up_oi_down is None

@@ -24,7 +24,7 @@ from delivery.tg_bot import TelegramBot
 from engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
 from engine.pump_dump import PumpDumpEngine, evaluate_outcome_horizon
 from execution.bingx_vst import BingXVSTDemoExecutor, VST_BASE_URL
-from execution.signal_book import SignalBook
+from execution.signal_book import SignalBook, signal_replay_window
 from soak import _analyze
 from storage.parquet_recorder import ParquetRecorder
 from storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
@@ -100,6 +100,7 @@ class EdgeHunterApp:
             prime_task,
             asyncio.create_task(self._seed_parquet(), name="v2-parquet-seed"),
             asyncio.create_task(self._data_pipeline(), name="v2-data-pipeline"),
+            asyncio.create_task(self._signal_lifecycle_loop(), name="v2-signal-lifecycle"),
             asyncio.create_task(self._external_refresh_loop(), name="v2-external-feeds"),
         ]
         if self.bot is not None:
@@ -205,6 +206,27 @@ class EdgeHunterApp:
             raise
         except Exception as exc:
             self._record_error("history_prime", exc)
+
+    async def _signal_lifecycle_loop(self) -> None:
+        assert self.feed is not None
+        book = SignalBook(self.repo)
+        while not self._stop.is_set():
+            try:
+                now_ms = time.time_ns() // 1_000_000
+                for row in await self.repo.active_signals():
+                    try:
+                        start, end = signal_replay_window(row, now_ms)
+                        candles = await self.feed.signal_candles(row["symbol"], start_ms=start, end_ms=end)
+                        await book.replay_active(row, candles, as_of_ms=now_ms)
+                    except Exception as exc:
+                        self._record_error("signal_lifecycle", exc)
+                        logger.warning("Signal replay failed for %s: %s", row["signal_id"], exc)
+            except Exception as exc:
+                self._record_error("signal_lifecycle_scan", exc)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=15.0)
+            except TimeoutError:
+                pass
 
     async def _data_pipeline(self) -> None:
         assert self.feed is not None
