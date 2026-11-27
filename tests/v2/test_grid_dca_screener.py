@@ -183,10 +183,14 @@ def test_all_classification_values(overrides: dict[str, object], expected: str) 
 
 
 def test_direction_classification_rules() -> None:
-    assert classify_metrics(_metrics(adx=18.0, er=0.15, range_pos_pct=50.0, close=105.0, ema50=100.0)).direction == "NEUTRAL"
-    assert classify_metrics(_metrics(adx=24.0, er=0.25, range_pos_pct=50.0, close=105.0, ema50=100.0)).direction == "LONG"
-    assert classify_metrics(_metrics(adx=24.0, er=0.25, range_pos_pct=50.0, close=95.0, ema50=100.0)).direction == "SHORT"
-    assert classify_metrics(_metrics(adx=24.0, er=0.25, range_pos_pct=80.0, close=105.0, ema50=100.0)).direction == "NEUTRAL"
+    assert classify_metrics(_metrics(adx=18.0, er=0.15, range_pos_pct=50.0, close=105.0, ema21=100.0)).direction == "NEUTRAL"
+    assert classify_metrics(_metrics(adx=24.0, er=0.25, range_pos_pct=50.0, close=105.0, ema21=100.0)).direction == "LONG"
+    assert classify_metrics(_metrics(adx=24.0, er=0.25, range_pos_pct=50.0, close=95.0, ema21=100.0)).direction == "SHORT"
+    assert classify_metrics(_metrics(adx=15.0, er=0.15, range_pos_pct=95.0, close=105.0, ema21=100.0)).direction == "LONG"
+    high_long = classify_metrics(_metrics(adx=15.0, er=0.15, range_pos_pct=95.0, close=105.0, ema21=100.0))
+    assert high_long.classification == "SKIP" and "DCA_RANGE_EXTREME" in high_long.reject_reasons
+    low_short = classify_metrics(_metrics(adx=15.0, er=0.15, range_pos_pct=10.0, close=95.0, ema21=100.0))
+    assert low_short.classification == "SKIP" and "DCA_RANGE_EXTREME" in low_short.reject_reasons
 
 
 def test_config_env_and_toml_defaults_and_interval_validation(tmp_path: Path) -> None:

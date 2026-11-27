@@ -82,6 +82,7 @@ class ScreenerMetrics:
     ema50: Optional[float] = None
     bingx_min_qty: Optional[Decimal] = None
     bingx_contract_size: Optional[Decimal] = None
+    ema21: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,10 +103,11 @@ def classify_direction(metrics: ScreenerMetrics) -> str:
     if (adx is not None and er is not None and range_pos is not None
             and adx < 20.0 and er < 0.20 and 25.0 <= range_pos <= 75.0):
         return "NEUTRAL"
-    if metrics.close is not None and metrics.ema50 is not None and range_pos is not None:
-        if metrics.close > metrics.ema50 and range_pos < 75.0:
+    ema_trend = metrics.ema21 if metrics.ema21 is not None else metrics.ema50
+    if metrics.close is not None and ema_trend is not None:
+        if metrics.close > ema_trend:
             return "LONG"
-        if metrics.close < metrics.ema50 and range_pos > 25.0:
+        if metrics.close < ema_trend:
             return "SHORT"
     return "NEUTRAL"
 
@@ -244,14 +246,18 @@ def classify_metrics(
     assert funding is not None and oi is not None
     natr, er, adx, range_pos = metrics.natr, metrics.er, metrics.adx, metrics.range_pos_pct
     assert natr is not None and er is not None and adx is not None and range_pos is not None
+    direction = classify_direction(metrics)
+    dca_side = "SHORT" if direction == "SHORT" else "LONG"
     grid_ok = (
         2.0 <= natr <= 7.0 and er <= 0.30 and adx <= 25.0
         and abs(funding) <= 0.0003 and abs(oi) <= 15.0
-        and 25.0 <= range_pos <= 75.0
+        and 20.0 <= range_pos <= 80.0
     )
+    dca_range_ok = range_pos <= 80.0 if dca_side == "LONG" else range_pos >= 20.0
     dca_ok = (
         2.5 <= natr <= 9.0 and er <= 0.45 and adx <= 30.0
         and abs(funding) <= 0.0005 and abs(oi) <= 20.0
+        and dca_range_ok
     )
     if grid_ok and dca_ok:
         classification = "BOTH_READY"
@@ -262,7 +268,6 @@ def classify_metrics(
     else:
         classification = "SKIP"
 
-    direction = classify_direction(metrics)
     grid_preset = build_grid_preset(
         close=metrics.close, atr=metrics.atr, natr=natr,
         range_low=metrics.range_low, range_high=metrics.range_high,
@@ -315,7 +320,7 @@ def _rejected_conditions(metrics: ScreenerMetrics) -> list[str]:
         reasons.append("GRID_FUNDING")
     if oi is not None and abs(oi) > 15.0:
         reasons.append("GRID_OI_CHANGE")
-    if range_pos is not None and not 25.0 <= range_pos <= 75.0:
+    if range_pos is not None and not 20.0 <= range_pos <= 80.0:
         reasons.append("GRID_RANGE_POSITION")
     if natr is not None and not 2.5 <= natr <= 9.0:
         reasons.append("DCA_NATR")
@@ -327,6 +332,10 @@ def _rejected_conditions(metrics: ScreenerMetrics) -> list[str]:
         reasons.append("DCA_FUNDING")
     if oi is not None and abs(oi) > 20.0:
         reasons.append("DCA_OI_CHANGE")
+    if range_pos is not None:
+        dca_side = "SHORT" if classify_direction(metrics) == "SHORT" else "LONG"
+        if (dca_side == "LONG" and range_pos > 80.0) or (dca_side == "SHORT" and range_pos < 20.0):
+            reasons.append("DCA_RANGE_EXTREME")
     return reasons
 
 
@@ -494,7 +503,8 @@ class GridDcaScreener:
                 bingx_min_notional_usdt=spec.min_notional_usdt if spec else None,
                 bingx_max_leverage=spec.max_leverage if spec else None,
                 stale_fields=("KLINES_REST_FAILED",) if pair.binance_symbol in failed_symbols else (),
-                ema50=feature.get("ema50"),
+                ema50=feature.get("ema21"),
+                ema21=feature.get("ema21"),
                 bingx_min_qty=spec.min_qty if spec else None,
                 bingx_contract_size=spec.contract_size if spec else None,
             )

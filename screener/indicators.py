@@ -131,14 +131,14 @@ def calculate_indicators(
     )
     adx_seed_index = 2 * period - 2
     adx_expr = _wilder_rma("_dx", period, adx_seed_index)
-    ema50_expr = pl.col("close").ewm_mean(span=50, adjust=False, min_samples=50).over("symbol")
-    frame = frame.with_columns(adx_expr.alias("adx"), ema50_expr.alias("ema50"))
+    ema21_expr = pl.col("close").ewm_mean(span=21, adjust=False, min_samples=21).over("symbol")
+    frame = frame.with_columns(adx_expr.alias("adx"), ema21_expr.alias("ema21"))
     latest = frame.filter(pl.col("_idx") == pl.col("_idx").max().over("symbol"))
     return latest.select(
         pl.col("symbol"), pl.lit(as_of_ms, dtype=pl.Int64).alias("as_of_ms"),
         pl.col("ts_ms").cast(pl.Int64).alias("candle_ts_ms"),
         pl.col("_idx").add(1).cast(pl.Int64).alias("candle_count"),
-        pl.col("close"), "atr", "natr", "er", "adx", "ema50", "range_low", "range_high",
+        pl.col("close"), "atr", "natr", "er", "adx", "ema21", "range_low", "range_high",
         "range_pos_pct", "max_wick_pct",
     )
 
@@ -161,7 +161,7 @@ def _empty_features() -> pl.DataFrame:
     return pl.DataFrame(schema={
         "symbol": pl.String, "as_of_ms": pl.Int64, "candle_ts_ms": pl.Int64,
         "candle_count": pl.Int64, "close": pl.Float64, "atr": pl.Float64,
-        "natr": pl.Float64, "er": pl.Float64, "adx": pl.Float64, "ema50": pl.Float64,
+        "natr": pl.Float64, "er": pl.Float64, "adx": pl.Float64, "ema21": pl.Float64,
         "range_low": pl.Float64, "range_high": pl.Float64,
         "range_pos_pct": pl.Float64, "max_wick_pct": pl.Float64,
     })
