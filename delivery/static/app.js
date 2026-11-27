@@ -169,11 +169,18 @@
       row.innerHTML = `<div><span class="tag ${sideBadge}">${esc(formatZoneLabel(zone))}</span> <span class="price-range">${fmtPrice(zone.low)} – ${fmtPrice(zone.high)}</span><span class="tag">${esc(distPct)}</span><span class="tag">${esc((zone.sources || []).join(', '))}</span><span class="tag">${esc((zone.tags || []).join(' · '))}</span></div><span class="zone-score">${fmt(zone.score, 2)}</span><span class="muted">×${esc(zone.touches)}</span>`;
       return row;
     }));
-    drawScenario(data.scenario, data.checklist, data.scenario_direction);
+    const hasSpotPts = (data.flows || []).some(x => x.spot_cvd !== null && x.spot_cvd !== undefined);
+    const spotLeg = $('cvd-spot-legend');
+    if (spotLeg) {
+      const noSpot = data.has_spot_market === false || !hasSpotPts;
+      spotLeg.innerHTML = `<i style="background:${noSpot ? C.muted : C.green}"></i>${noSpot ? 'Spot CVD (нет на Binance)' : 'Spot CVD'}`;
+      spotLeg.classList.toggle('muted', noSpot);
+    }
+    drawScenario(data.scenario, data.checklist, data.scenario_direction, data.flow_anchor_issues);
     drawLiquidation(data.liquidation);
     const impulse = data.post_impulse;
     $('post-impulse').textContent = impulse
-      ? `${dateTime(impulse.impulse_ts_ms)} · ${impulse.direction} · ${percent(impulse.impulse_return * 100)} · аналогов: ${fmt(impulse.analog_count, 0)}${impulse.low_sample_warning ? ' · малая выборка' : ''}`
+      ? `Импульс ${impulse.direction === 'UP' ? 'вверх' : 'вниз'} ${percent(impulse.impulse_return * 100)} (${dateTime(impulse.impulse_ts_ms)}) · аналогов: ${fmt(impulse.analog_count, 0)}${impulse.low_sample_warning ? ' (малая выборка)' : ''}`
       : 'Недостаточно данных для аналогов';
   }
 
@@ -211,13 +218,15 @@
     });
   }
 
-  function drawScenario(scenario, checks, direction) {
+  function drawScenario(scenario, checks, direction, anchorIssues) {
     const plan = scenario?.plan;
     $('scenario-state').textContent = plan ? `${direction} · ${plan.strategy_id}` : 'Нет валидного плана';
     $('scenario-state').className = `badge ${plan ? 'blue' : 'amber'}`;
     if (!plan) {
       const reject = scenario?.reject_reason_ru || 'Нет подтверждённого сценария';
-      $('scenario-body').textContent = `${reject} · чеклист: ${Object.entries(checks || {}).map(([k,v]) => `${k} ${v ? '✓' : '—'}`).join(' / ')}`;
+      const missing = (scenario?.missing_fields || []).length ? ` · нет: ${(scenario.missing_fields || []).join(', ')}` : '';
+      const issues = (anchorIssues || []).length ? ` · поток: ${(anchorIssues || []).join(', ')}` : '';
+      $('scenario-body').textContent = `${reject}${missing}${issues} · чеклист: ${Object.entries(checks || {}).map(([k,v]) => `${k} ${v ? '✓' : '—'}`).join(' / ')}`;
       return;
     }
     $('scenario-body').innerHTML = `<div class="scenario-grid">${[['Entry', plan.entry], ['SL', plan.sl], ['TP1', plan.tp1], ['TP2', plan.tp2]].map(([n,v]) => `<div class="scenario-item"><small>${n}</small><b class="price-range">${fmt(v)}</b></div>`).join('')}</div><div>Net R:R <b class="blue">${fmt(plan.rr_net, 2)}</b> · издержки <b>${fmt(plan.cost_pct * 100, 3)}%</b></div><div class="muted">${Object.entries(checks || {}).map(([k,v]) => `${esc(k)} ${v ? '✓' : '—'}`).join(' · ')}</div>`;
