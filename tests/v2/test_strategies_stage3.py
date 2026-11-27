@@ -30,8 +30,8 @@ from strategies.rules import (
 SYMBOL = "BTC/USDT:USDT"
 COST = FrictionCost(0.001, 0.0001, 0.0001, 0.0, 0.0012, False)
 TARGETS = (
-    Zone("t1", SYMBOL, 109.9, 110.1, "resistance", 7.0, ("pdh",), (), 0, 1, 1, True),
-    Zone("t2", SYMBOL, 119.9, 120.1, "resistance", 7.0, ("pwh",), (), 0, 1, 1, True),
+    Zone("t1", SYMBOL, 104.5, 104.6, "resistance", 7.0, ("pdh",), (), 0, 1, 1, True),
+    Zone("t2", SYMBOL, 107.9, 108.1, "resistance", 7.0, ("pwh",), (), 0, 1, 1, True),
 )
 
 
@@ -55,7 +55,7 @@ def _ctx(
         snapshot=_snapshot(as_of=candle.ts_ms + 900_000),
         zone=zone or _zone(),
         candles={"15m": (candle,), "1h": (candle,)},
-        target_zones=TARGETS,
+        target_zones=(replace(TARGETS[0], low=104.1), TARGETS[1]) if strategy == "ABSORPTION_BOUNCE" else TARGETS,
         friction=COST,
         rvol=2.2,
         liq_cascade=True,
@@ -72,7 +72,7 @@ def _ctx(
         pattern_confirmed_at=100,
         pattern_compression=0.7,
         pattern_boundary=100.5,
-        trend_swing_price=99.5,
+        trend_swing_price=99.65,
     )
     return replace(ctx, **changes)
 
@@ -114,7 +114,7 @@ def test_fsm_transition_writes_through_to_sqlite(tmp_path) -> None:
 
 
 def test_four_strategy_rules_accept_only_closed_causal_context() -> None:
-    sfp_bar = Candle(0, 100.6, 100.7, 99.5, 100.3, 12.0)
+    sfp_bar = Candle(0, 100.2, 100.7, 99.5, 100.3, 12.0)
     sfp = evaluate_sfp_reversal(_ctx("SFP_REVERSAL", candle=sfp_bar, zone=_zone(100.0, 101.0)))
     assert sfp.plan is not None and sfp.plan.strategy_id == "SFP_REVERSAL"
 
@@ -185,7 +185,7 @@ def test_strategy_rejection_reasons_are_explicit_in_russian() -> None:
 
 
 def test_conflict_priority_and_dry_run_never_submits_network_order() -> None:
-    bar = Candle(0, 100.6, 100.7, 99.5, 100.3, 12.0)
+    bar = Candle(0, 100.2, 100.7, 99.5, 100.3, 12.0)
     sfp = evaluate_sfp_reversal(_ctx("SFP_REVERSAL", candle=bar, zone=_zone(100, 101)))
     plan = sfp.plan
     assert plan is not None
@@ -305,17 +305,20 @@ def test_wilson_interval_is_none_for_no_observations() -> None:
 def test_four_validated_plans_persist_through_live_writer(tmp_path):
     from soak import persist_new_plan
 
-    sfp_bar = Candle(0, 100.6, 100.7, 99.5, 100.3, 12.0)
+    sfp_bar = Candle(0, 100.2, 100.7, 99.5, 100.3, 12.0)
     breakout = Candle(0, 99.9, 101.8, 99.7, 101.5, 14.0)
     abs_bar = Candle(0, 99.8, 100.1, 98.8, 99.8, 12.0)
     pattern = Candle(0, 101.0, 102.0, 100.8, 101.5, 12.0)
     cases = (
         (evaluate_sfp_reversal, _ctx("SFP_REVERSAL", candle=sfp_bar,
                                      zone=_zone(100, 101), sweep_extreme=None)),
-        (evaluate_trend_breakout, _ctx("TREND_BREAKOUT", candle=breakout)),
+        (evaluate_trend_breakout, _ctx("TREND_BREAKOUT", candle=breakout,
+                                        zone=replace(_zone(97.5, 98.5), zone_id="breakout-zone"))),
         (evaluate_absorption_bounce, _ctx("ABSORPTION_BOUNCE", candle=abs_bar,
+                                          zone=replace(_zone(98.8, 99.5), zone_id="absorption-zone"),
                                           l2_absorption_ratio=None)),
-        (evaluate_pattern_expansion, _ctx("PATTERN_EXPANSION", candle=pattern, pattern_stop=100.5)),
+        (evaluate_pattern_expansion, _ctx("PATTERN_EXPANSION", candle=pattern, pattern_stop=100.5,
+                                          zone=replace(_zone(101.05, 101.4), zone_id="pattern-zone"))),
     )
 
     async def check():
@@ -438,3 +441,82 @@ def test_flow_confirmation_uses_sparse_causal_binance_oi():
     assert result.price_up_oi_down is True
     assert result.oi_change_pct == -0.05
     assert flow_confirmation(snap, flows, oi_history=(latest, future)).price_up_oi_down is None
+
+
+def test_zone_admission_is_atomic_and_only_rearms_on_new_structure(tmp_path):
+    async def check():
+        path = tmp_path / "zone-admission.db"
+        repo = SQLiteRepo(path)
+        await repo.initialize()
+        mirror = SQLiteRepo(path)
+        zone = replace(_zone(), structure_confirmed_at=1)
+        base = SignalPlan("first", SYMBOL, "SFP_REVERSAL", "LONG", "PENDING", 5, 5,
+                          100, 99, 103, 105, 0.001, 2, zone.zone_id, None)
+        competing = replace(base, signal_id="parallel", strategy_id="TREND_BREAKOUT")
+        reasons = await asyncio.gather(repo.admit_signal(zone, base, 6), mirror.admit_signal(zone, competing, 6))
+        assert reasons.count(None) == reasons.count("ZONE_ALREADY_TRADED") == 1
+        first, = await repo.active_signals()
+        other = replace(zone, zone_id="unrelated", low=80, high=81)
+        short = replace(base, signal_id="opposite", direction="SHORT", zone_id=other.zone_id)
+        assert await mirror.admit_signal(other, short, 7) == "ACTIVE_DIRECTION_CONFLICT"
+        await repo.update_signal_state(first["signal_id"], "IN_TRADE", entered_at_ms=7)
+        assert await mirror.admit_signal(other, short, 8) == "ACTIVE_DIRECTION_CONFLICT"
+        await repo.update_signal_state(first["signal_id"], "OUTCOME", closed_at_ms=9)
+        await repo.close()
+
+        restarted = SQLiteRepo(path)
+        await restarted.initialize()
+        shifted = replace(zone, zone_id="rebuilt", high=100.2, confirmed_at=10)
+        retry = replace(base, signal_id="next", zone_id=shifted.zone_id, formed_at_ms=11, triggered_at_ms=11)
+        assert await restarted.admit_signal(shifted, retry, 12) == "ZONE_ALREADY_TRADED"
+        assert await restarted.admit_signal(shifted, replace(retry, strategy_id="PATTERN_EXPANSION"), 12) == "ZONE_ALREADY_TRADED"
+        assert await restarted.admit_signal(replace(shifted, structure_confirmed_at=13), retry, 14) == "ZONE_ALREADY_TRADED"
+        assert await restarted.admit_signal(replace(shifted, structure_confirmed_at=10), retry, 12) is None
+        await restarted.close()
+
+    asyncio.run(check())
+
+
+def test_sfp_candle_filter_is_directional_and_allows_strong_opposite_body():
+    zone = _zone(100, 101)
+    for candle in (Candle(0, 100.5, 101.4, 100.3, 100.9, 1), Candle(0, 100.5, 100.6, 99.6, 100.1, 1)):
+        rejection = evaluate_sfp_reversal(_ctx("SFP_REVERSAL", candle=candle, zone=zone, sweep_extreme=None))
+        assert rejection.reject_reason == "SFP_NO_REJECTION"
+    bullish_pin = Candle(0, 100.5, 100.6, 99.5, 100.4, 1)
+    assert evaluate_sfp_reversal(_ctx("SFP_REVERSAL", candle=bullish_pin, zone=zone, sweep_extreme=None)).plan
+
+
+def test_htf_conflict_requires_a_closed_local_structure_break():
+    from strategies.market_context import htf_regime
+
+    w = 14_400_000
+    trigger = 8 * w
+    h4 = tuple(Candle(i*w, 60+i*4, 63+i*4, 59+i*4, 62+i*4, 1) for i in range(9))
+    h1 = tuple(Candle(trigger-i*3_600_000, 100-i, 102-i, 99-i, 101-i, 1) for i in range(8, 0, -1))
+    w15 = 900_000
+    prior = tuple(Candle(trigger-(5-i)*w15, 101.1, 101.3, low, 101.1, 1)
+                  for i, low in enumerate((100.9, 100.8, 100.45, 100.75, 100.7)))
+    zone = _zone(100.7, 101)
+    targets = (replace(TARGETS[0], low=97.2, high=97.3), replace(TARGETS[1], low=94.2, high=94.3))
+    for close, expected in ((100.65, "HTF_TREND_CONFLICT"), (100.25, None)):
+        bar = Candle(trigger, 101.0, 101.6, 100.15, close, 1)
+        base = _ctx("SFP_REVERSAL", candle=bar, zone=zone, target_zones=targets, sweep_extreme=None)
+        snap = replace(base.snapshot, candles_4h=h4, candles_1h=h1, candles_15m=(*prior, bar))
+        regime = htf_regime(snap)
+        assert regime.trend_1h == regime.trend_4h == 1
+        assert regime.local_break == (-1 if expected is None else 0)
+        decision = evaluate_sfp_reversal(replace(base, snapshot=snap, regime=regime))
+        assert decision.reject_reason == expected
+        assert (decision.plan is not None) == (expected is None)
+
+
+def test_target_horizon_rejects_far_structural_levels_and_deduplicates_ticks():
+    candle = Candle(0, 100.2, 100.7, 99.5, 100.3, 12)
+    base = _ctx("SFP_REVERSAL", candle=candle, zone=_zone(100, 101), sweep_extreme=None)
+    duplicate = replace(TARGETS[0], zone_id="same-tick", low=104.501)
+    valid = evaluate_sfp_reversal(replace(base, target_zones=(*TARGETS, duplicate)))
+    assert valid.plan and valid.plan.tp1 < valid.plan.tp2
+    far = replace(TARGETS[0], low=107, high=107.1)
+    assert evaluate_sfp_reversal(replace(base, target_zones=(far, TARGETS[1]))).reject_reason == "TP1_TOO_FAR"
+    outer = replace(TARGETS[1], low=112, high=112.1)
+    assert evaluate_sfp_reversal(replace(base, target_zones=(TARGETS[0], outer))).reject_reason == "TP2_TOO_FAR"

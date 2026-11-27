@@ -11,6 +11,7 @@ from core.math_utils import round_to_tick
 from core.types import Candle, MarketSnapshot, SignalPlan, Zone
 from strategies.patterns import MAX_TRIANGLE_COMPRESSION
 from strategies.fsm import REJECT_REASONS_RU
+from strategies.market_context import HTFRegime, htf_regime
 
 
 STRATEGY_PRIORITY = {
@@ -19,6 +20,9 @@ STRATEGY_PRIORITY = {
     "TREND_BREAKOUT": 2,
     "PATTERN_EXPANSION": 3,
 }
+MAX_TP1_ATR_15M = 4.5
+MAX_TP2_ATR_15M = 10.0
+
 _TIMEFRAME_MS = {"5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000}
 
 
@@ -50,6 +54,7 @@ class StrategyContext:
     use_sfp_limit_entry: bool = False
     pattern_detection_complete: Optional[bool] = None
     has_spot_market: Optional[bool] = None
+    regime: Optional[HTFRegime] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +126,10 @@ def _valid_context(ctx: StrategyContext, timeframe: str) -> tuple[Optional[Candl
 def _directional_targets(ctx: StrategyContext, direction: str, entry: float) -> tuple[Optional[float], Optional[float]]:
     if ctx.target_zones is None:
         return None, None
-    candidates = []
+    candidates: set[float] = set()
+    tick = ctx.snapshot.tick_size
+    assert tick is not None
+    rounding = "floor" if direction == "LONG" else "ceil"
     for zone in ctx.target_zones:
         if (not zone.is_active or zone.symbol != ctx.snapshot.symbol or zone.confirmed_at is None
                 or zone.extreme_ts is None or zone.extreme_ts > zone.confirmed_at):
@@ -131,11 +139,11 @@ def _directional_targets(ctx: StrategyContext, direction: str, entry: float) -> 
         if (not math.isfinite(zone.low) or not math.isfinite(zone.high)
                 or zone.low <= 0 or zone.low > zone.high):
             continue
-        price = zone.low if direction == "LONG" else zone.high
+        price = round_to_tick(zone.low if direction == "LONG" else zone.high, tick, rounding)
         if (direction == "LONG" and price > entry) or (direction == "SHORT" and price < entry):
-            candidates.append(price)
-    candidates.sort(reverse=direction == "SHORT")
-    return (candidates[0], candidates[1]) if len(candidates) >= 2 else (None, None)
+            candidates.add(price)
+    ordered = sorted(candidates, reverse=direction == "SHORT")
+    return (ordered[0], ordered[1]) if len(ordered) >= 2 else (None, None)
 
 
 def _build_plan(
@@ -156,8 +164,8 @@ def _build_plan(
         return _decision(strategy, ctx, direction, matched=True, reason="DATA_DEGRADED",
                           missing_fields=unavailable)
     entry = round_to_tick(entry_override if entry_override is not None else candle.close, snap.tick_size, "nearest")
-    tp1_raw, tp2_raw = _directional_targets(ctx, direction, entry)
-    if tp1_raw is None or tp2_raw is None:
+    tp1, tp2 = _directional_targets(ctx, direction, entry)
+    if tp1 is None or tp2 is None:
         return _decision(strategy, ctx, direction, matched=True, reason="DATA_DEGRADED",
                           missing_fields=("target_zones.two_directional_targets",))
     mode = "floor" if direction == "LONG" else "ceil"
@@ -173,8 +181,14 @@ def _build_plan(
     if abs(entry - stop) > 2.5 * atr:
         return _decision(strategy, ctx, direction, matched=True, reason="STOP_TOO_WIDE")
     sl = round_to_tick(stop, snap.tick_size, mode)
-    tp1 = round_to_tick(tp1_raw, snap.tick_size, mode)
-    tp2 = round_to_tick(tp2_raw, snap.tick_size, mode)
+    horizon_atr = snap.atr_15m
+    if horizon_atr is None or not math.isfinite(horizon_atr) or horizon_atr <= 0:
+        return _decision(strategy, ctx, direction, matched=True, reason="DATA_DEGRADED",
+                         missing_fields=("atr_15m",))
+    if abs(tp1 - entry) > MAX_TP1_ATR_15M * horizon_atr:
+        return _decision(strategy, ctx, direction, matched=True, reason="TP1_TOO_FAR")
+    if abs(tp2 - entry) > MAX_TP2_ATR_15M * horizon_atr:
+        return _decision(strategy, ctx, direction, matched=True, reason="TP2_TOO_FAR")
     viable, reason_ru = is_viable_target(entry, tp1, sl, ctx.friction.total_pct)
     target_floor = max(4.0 * ctx.friction.total_pct, 0.8 * atr / entry)
     if abs(tp1 - entry) / entry < target_floor:
@@ -228,8 +242,23 @@ def evaluate_sfp_reversal(ctx: StrategyContext) -> StrategyDecision:
     if not candidates:
         return _decision("SFP_REVERSAL", ctx, None, matched=False)
     direction = candidates[0]
-    wick = (ctx.zone.low - candle.low) if direction == "LONG" else (candle.high - ctx.zone.high)
     amplitude = candle.high - candle.low
+    if direction == "SHORT":
+        rejection = candle.close < candle.open or (
+            candle.high - max(candle.open, candle.close) >= 0.40 * amplitude
+            and candle.close - candle.low <= amplitude / 3
+        )
+    else:
+        rejection = candle.close > candle.open or (
+            min(candle.open, candle.close) - candle.low >= 0.40 * amplitude
+            and candle.high - candle.close <= amplitude / 3
+        )
+    if not rejection:
+        return _decision("SFP_REVERSAL", ctx, direction, matched=True, reason="SFP_NO_REJECTION")
+    regime = ctx.regime if ctx.regime is not None else htf_regime(ctx.snapshot)
+    if regime.conflicts_with(direction):
+        return _decision("SFP_REVERSAL", ctx, direction, matched=True, reason="HTF_TREND_CONFLICT")
+    wick = (ctx.zone.low - candle.low) if direction == "LONG" else (candle.high - ctx.zone.high)
     valid_flow = (
         ctx.liq_cascade is True
         or (ctx.oi_change_pct is not None and ctx.oi_change_pct < -0.003)

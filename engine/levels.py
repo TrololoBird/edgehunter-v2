@@ -646,8 +646,13 @@ class LevelEngine:
             return None
         identity = f"{snapshot.symbol}|{round(low, 12)}|{round(high, 12)}|{','.join(sources)}"
         zone_id = "lz-" + hashlib.sha1(identity.encode()).hexdigest()[:16]
+        structure_stamp = max(
+            (row.confirmed_at for row in cluster
+             if row.source.startswith("swing_") and row.confirmed_at is not None),
+            default=None,
+        )
         zone = Zone(zone_id, snapshot.symbol, low, high, side, score, sources, tuple(sorted(attached)),
-                    touches, extreme, confirmed, True)
+                    touches, extreme, confirmed, True, structure_stamp)
         details = (
             ("source_base", base), ("confluence", confluence), ("tag_bonus", tag_bonus),
             ("touch_penalty", touch_penalty), ("score", score),

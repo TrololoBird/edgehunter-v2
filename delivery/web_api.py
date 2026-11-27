@@ -28,7 +28,7 @@ from execution.signal_book import evaluate_ab
 from snapshot.store import TIMEFRAME_MS
 from strategies.fsm import REJECT_REASONS_RU
 from strategies.post_impulse import analyze_post_impulse
-from strategies.market_context import flow_confirmation
+from strategies.market_context import flow_confirmation, htf_regime
 from strategies.patterns import detect_pattern_expansion
 from strategies.rules import StrategyContext, evaluate_strategy
 
@@ -50,8 +50,11 @@ class ReadOnlySQLitePool:
         self.size = size
         self._available: asyncio.LifoQueue[sqlite3.Connection] = asyncio.LifoQueue(size)
         self._connections: list[sqlite3.Connection] = []
+        self._queries: set[asyncio.Task[list[dict[str, Any]]]] = set()
+        self._closing = False
 
     async def open(self) -> None:
+        self._closing = False
         await asyncio.to_thread(self.path.parent.mkdir, parents=True, exist_ok=True)
         for _ in range(self.size):
             connection = await asyncio.to_thread(self._open_sync)
@@ -67,6 +70,20 @@ class ReadOnlySQLitePool:
         return connection
 
     async def fetch_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        if self._closing:
+            raise RuntimeError("Read-only SQLite pool is closing")
+        query = asyncio.create_task(self._query(sql, params))
+        self._queries.add(query)
+        query.add_done_callback(self._query_finished)
+        # Cancelling an HTTP or refresh task does not stop sqlite3 in the worker thread.
+        return await asyncio.shield(query)
+
+    def _query_finished(self, query: asyncio.Task[list[dict[str, Any]]]) -> None:
+        self._queries.discard(query)
+        if not query.cancelled():
+            query.exception()
+
+    async def _query(self, sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
         connection = await self._available.get()
         try:
             return await asyncio.to_thread(self._fetch_sync, connection, sql, params)
@@ -78,7 +95,11 @@ class ReadOnlySQLitePool:
         return [dict(row) for row in connection.execute(sql, params).fetchall()]
 
     async def close(self) -> None:
+        self._closing = True
+        await asyncio.gather(*(asyncio.shield(query) for query in self._queries), return_exceptions=True)
         connections, self._connections = self._connections, []
+        for _ in connections:
+            self._available.get_nowait()
         await asyncio.gather(*(asyncio.to_thread(connection.close) for connection in connections))
 
     async def pragma(self, sql: str) -> Any:
@@ -311,6 +332,7 @@ def create_app(
         oi_history = store.oi_points(symbol, as_of_ms=snapshot.as_of_ms) if store else ()
         flow = flow_confirmation(snapshot, flows, oi_history=oi_history)
         pattern = detect_pattern_expansion(snapshot)
+        regime = htf_regime(snapshot)
         macro_distance = _macro_event_distance(external, snapshot.as_of_ms)
         for zone in zones:
             ctx = StrategyContext(snapshot, zone, {tf: getattr(snapshot, key) or ()
@@ -326,14 +348,16 @@ def create_app(
                 pattern_compression=pattern.compression,
                 pattern_boundary=pattern.boundary,
                 pattern_stop=pattern.stop,
-                pattern_detection_complete=pattern.complete)
+                pattern_detection_complete=pattern.complete, regime=regime)
             for strategy in STRATEGIES:
                 decision = evaluate_strategy(strategy, ctx)
                 if decision.direction in (None, direction):
+                    blocker = await repository.signal_blocker(zone, decision.plan) if decision.plan else None
                     decisions.append({"strategy_id": strategy, "direction": decision.direction,
-                                      "matched": decision.matched, "plan": asdict(decision.plan) if decision.plan else None,
-                                      "reject_reason": decision.reject_reason,
-                                      "reject_reason_ru": decision.reject_reason_ru,
+                                      "matched": decision.matched,
+                                      "plan": asdict(decision.plan) if decision.plan and not blocker else None,
+                                      "reject_reason": blocker or decision.reject_reason,
+                                      "reject_reason_ru": REJECT_REASONS_RU.get(blocker) if blocker else decision.reject_reason_ru,
                                       "missing_fields": list(decision.missing_fields)})
         scenario = next((row for row in decisions if row["plan"] is not None), None)
         if scenario is None:
@@ -348,7 +372,8 @@ def create_app(
             "has_spot_market": snapshot.has_spot_market,
             "candles": [asdict(candle) for candle in series],
             "zones": [asdict(zone) for zone in zones], "zone_diagnostics": asdict(selection),
-            "scenario": scenario, "scenario_direction": direction, "friction": asdict(friction) if friction else None,
+            "scenario": scenario, "scenario_direction": direction, "htf_regime": asdict(regime),
+            "friction": asdict(friction) if friction else None,
             "checklist": {"price": snapshot.price is not None, "atr": snapshot.atr_15m is not None,
                           "orderbook": snapshot.bids is not None and snapshot.asks is not None,
                           "oi": len(oi) >= 2, "friction": friction is not None},

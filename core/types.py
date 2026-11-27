@@ -32,6 +32,7 @@ class Zone:
     extreme_ts: Optional[int]
     confirmed_at: Optional[int]
     is_active: bool
+    structure_confirmed_at: Optional[int] = None
 
 
 @dataclass(frozen=True, slots=True)

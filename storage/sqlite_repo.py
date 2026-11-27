@@ -88,6 +88,16 @@ CREATE TABLE IF NOT EXISTS signals (
     snapshot_ref TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_signals_symbol_formed ON signals(symbol, formed_at_ms);
+CREATE TABLE IF NOT EXISTS signal_zone_uses (
+    signal_id TEXT PRIMARY KEY REFERENCES signals(signal_id),
+    symbol TEXT NOT NULL,
+    zone_id TEXT NOT NULL,
+    low_price REAL NOT NULL,
+    high_price REAL NOT NULL,
+    activated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_signal_zone_uses_symbol_time
+ON signal_zone_uses(symbol, activated_at_ms DESC);
 CREATE TABLE IF NOT EXISTS trades_outcomes (
     id INTEGER PRIMARY KEY,
     signal_id TEXT NOT NULL REFERENCES signals(signal_id),
@@ -329,6 +339,15 @@ class SQLiteRepo:
                     connection.execute(f"ALTER TABLE trades_outcomes ADD COLUMN {name} {sql_type}")
             connection.execute("DROP VIEW IF EXISTS outcomes_ab")
             connection.executescript(_SCHEMA)
+            connection.execute("""
+                INSERT OR IGNORE INTO signal_zone_uses
+                SELECT s.signal_id, s.symbol, s.zone_id, z.low_price, z.high_price,
+                       MAX(s.formed_at_ms, CASE WHEN s.snapshot_ref LIKE 'as_of_ms:%'
+                           THEN CAST(SUBSTR(s.snapshot_ref, 10) AS INTEGER) ELSE 0 END)
+                FROM signals s JOIN zones z USING(zone_id)
+                WHERE s.strategy_id IN ('SFP_REVERSAL','TREND_BREAKOUT')
+                  AND s.state IN ('PENDING','IN_TRADE','OUTCOME','EXPIRED','MISSED','INVALIDATED')
+            """)
             self._migrate_grid_screener(connection)
 
     @staticmethod
@@ -499,20 +518,67 @@ class SQLiteRepo:
 
     def _create_signal_sync(self, plan: SignalPlan, entered: Optional[int], closed: Optional[int], topic: Optional[int], root: Optional[int], snapshot: Optional[str]) -> None:
         with self._connection() as connection:
-            connection.execute(
-                """INSERT INTO signals (
-                    signal_id, symbol, strategy_id, direction, state, formed_at_ms,
-                    triggered_at_ms, entered_at_ms, closed_at_ms, entry_price, sl_price,
-                    tp1_price, tp2_price, cost_pct, rr_net, zone_id, tg_topic_id,
-                    tg_root_msg_id, reject_reason, snapshot_ref
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    plan.signal_id, plan.symbol, plan.strategy_id, plan.direction, plan.state,
-                    plan.formed_at_ms, plan.triggered_at_ms, entered, closed, plan.entry,
-                    plan.sl, plan.tp1, plan.tp2, plan.cost_pct, plan.rr_net, plan.zone_id,
-                    topic, root, plan.reject_reason, snapshot,
-                ),
-            )
+            self._insert_signal_row(connection, plan, entered, closed, topic, root, snapshot)
+
+    async def admit_signal(self, zone: Zone, plan: SignalPlan, as_of_ms: int) -> Optional[str]:
+        return await self._run_write(self._admit_signal_sync, zone, plan, as_of_ms)
+
+    def _admit_signal_sync(self, zone: Zone, plan: SignalPlan, as_of_ms: int) -> Optional[str]:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            reason = self._signal_blocker(connection, zone, plan)
+            if reason is not None:
+                return reason
+            self._upsert_zone_row(connection, zone)
+            self._insert_signal_row(connection, plan, None, None, None, None, f"as_of_ms:{as_of_ms}")
+            if plan.strategy_id in {"SFP_REVERSAL", "TREND_BREAKOUT"}:
+                connection.execute(
+                    "INSERT INTO signal_zone_uses VALUES (?, ?, ?, ?, ?, ?)",
+                    (plan.signal_id, plan.symbol, zone.zone_id, zone.low, zone.high, as_of_ms),
+                )
+            return None
+
+    async def signal_blocker(self, zone: Zone, plan: SignalPlan) -> Optional[str]:
+        return await asyncio.to_thread(self._signal_blocker_sync, zone, plan)
+
+    def _signal_blocker_sync(self, zone: Zone, plan: SignalPlan) -> Optional[str]:
+        with self._connection() as connection:
+            return self._signal_blocker(connection, zone, plan)
+
+    @staticmethod
+    def _signal_blocker(connection, zone: Zone, plan: SignalPlan) -> Optional[str]:
+        if connection.execute("SELECT 1 FROM signals WHERE signal_id=?", (plan.signal_id,)).fetchone():
+            return "SIGNAL_ALREADY_EXISTS"
+        if connection.execute(
+            "SELECT 1 FROM signals WHERE symbol=? AND direction<>? AND state IN ('PENDING','IN_TRADE') LIMIT 1",
+            (plan.symbol, plan.direction),
+        ).fetchone():
+            return "ACTIVE_DIRECTION_CONFLICT"
+        last_use = connection.execute("""
+            SELECT MAX(activated_at_ms) FROM signal_zone_uses
+            WHERE symbol=? AND (zone_id=? OR (low_price<=? AND high_price>=?))
+        """, (plan.symbol, zone.zone_id, zone.high, zone.low)).fetchone()[0]
+        stamp = zone.structure_confirmed_at
+        if last_use is not None and not (stamp is not None and last_use < stamp <= plan.formed_at_ms):
+            return "ZONE_ALREADY_TRADED"
+        return None
+
+    @staticmethod
+    def _insert_signal_row(connection, plan, entered, closed, topic, root, snapshot) -> None:
+        connection.execute(
+            """INSERT INTO signals (
+                signal_id, symbol, strategy_id, direction, state, formed_at_ms,
+                triggered_at_ms, entered_at_ms, closed_at_ms, entry_price, sl_price,
+                tp1_price, tp2_price, cost_pct, rr_net, zone_id, tg_topic_id,
+                tg_root_msg_id, reject_reason, snapshot_ref
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                plan.signal_id, plan.symbol, plan.strategy_id, plan.direction, plan.state,
+                plan.formed_at_ms, plan.triggered_at_ms, entered, closed, plan.entry,
+                plan.sl, plan.tp1, plan.tp2, plan.cost_pct, plan.rr_net, plan.zone_id,
+                topic, root, plan.reject_reason, snapshot,
+            ),
+        )
 
     async def update_signal_state(
         self,

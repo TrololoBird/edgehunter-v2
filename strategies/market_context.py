@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from core.types import MarketSnapshot
+from core.types import Candle, MarketSnapshot
 from snapshot.store import FlowPoint, TIMEFRAME_MS
 
 
@@ -74,4 +74,64 @@ def flow_confirmation(
         _sign(spot_end - spot_start) if spot_start is not None and spot_end is not None else None,
         _sign(futures_end - futures_start) if futures_start is not None and futures_end is not None else None,
         flip,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class HTFRegime:
+    trend_1h: int = 0
+    trend_4h: int = 0
+    local_break: int = 0
+
+    def conflicts_with(self, direction: str) -> bool:
+        side = 1 if direction == "LONG" else -1
+        dominant_trend = self.trend_4h or self.trend_1h
+        return dominant_trend == -side and self.local_break != side
+
+
+def _closed_bars(snapshot: MarketSnapshot, timeframe: str) -> tuple[Candle, ...]:
+    width = TIMEFRAME_MS[timeframe]
+    return tuple(sorted(
+        (bar for bar in (getattr(snapshot, f"candles_{timeframe}") or ())
+         if bar.ts_ms + width <= snapshot.as_of_ms),
+        key=lambda bar: bar.ts_ms,
+    ))
+
+
+def _range_trend(bars: tuple[Candle, ...]) -> int:
+    if len(bars) < 8:
+        return 0
+    first, last = bars[-8:-4], bars[-4:]
+    shift = _sign(max(x.high for x in last) - max(x.high for x in first))
+    if not shift or _sign(min(x.low for x in last) - min(x.low for x in first)) != shift:
+        return 0
+    typical_range = sum(x.high - x.low for x in bars[-8:]) / 8
+    return shift if shift * (last[-1].close - first[-1].close) >= typical_range > 0 else 0
+
+
+def _confirmed_local_break(bars: tuple[Candle, ...]) -> int:
+    prior = bars[-22:-1]
+    if len(prior) < 5:
+        return 0
+    before, close = prior[-1].close, bars[-1].close
+    highs, lows = [], []
+    for i in range(2, len(prior) - 2):
+        pivot = prior[i]
+        neighbors = (*prior[i-2:i], *prior[i+1:i+3])
+        if pivot.high > max(x.high for x in neighbors):
+            highs.append(pivot.high)
+        if pivot.low < min(x.low for x in neighbors):
+            lows.append(pivot.low)
+    if highs and before <= highs[-1] < close:
+        return 1
+    if lows and close < lows[-1] <= before:
+        return -1
+    return 0
+
+
+def htf_regime(snapshot: MarketSnapshot) -> HTFRegime:
+    return HTFRegime(
+        _range_trend(_closed_bars(snapshot, "1h")),
+        _range_trend(_closed_bars(snapshot, "4h")),
+        _confirmed_local_break(_closed_bars(snapshot, "15m")),
     )

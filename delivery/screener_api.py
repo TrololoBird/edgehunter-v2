@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -100,14 +101,25 @@ def _screener_item(row: dict[str, Any]) -> dict[str, Any]:
     data_status = "STALE" if stale else (
         "INSUFFICIENT" if row["classification"] == "DATA_INSUFFICIENT" else "OK"
     )
+    grid = _json_object_or_none(row.get("grid_preset_json"))
+    if grid:
+        try:
+            lower, upper = Decimal(str(grid["grid_lower"])), Decimal(str(grid["grid_upper"]))
+            levels = Decimal(str(grid["levels"]))
+            if lower.is_finite() and upper.is_finite() and levels.is_finite() and upper > lower > 0 and levels > 0:
+                grid["grid_interval_usdt"] = format((upper - lower) / levels, "f")
+        except (KeyError, InvalidOperation):
+            pass
+    dca = _json_object_or_none(row.get("dca_preset_json"))
+    if dca and "tp_pct" in dca:
+        dca["tp_price_pct"] = dca["tp_pct"]
     result = {
         "symbol": row["symbol"], "classification": row["classification"],
         "direction": row.get("direction") or "NEUTRAL",
         "hours_in_regime": row["hours_in_regime"], "warning_flags": _json_list(row.get("warning_flags_json")),
         "reject_reasons": reject_reasons, "data_status": data_status,
         "as_of_ms": row["as_of_ms"],
-        "grid_preset": _json_object_or_none(row.get("grid_preset_json")),
-        "dca_preset": _json_object_or_none(row.get("dca_preset_json")),
+        "grid_preset": grid, "dca_preset": dca,
     }
     result.update(_public_metrics(metrics))
     return result

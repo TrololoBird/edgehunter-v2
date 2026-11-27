@@ -124,3 +124,40 @@ def _rss_bytes() -> int:
     import resource
     value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return int(value * (1024 if os.name == "posix" else 1))
+
+
+def test_read_pool_shutdown_waits_for_cancelled_sqlite_query(tmp_path):
+    import threading
+    from contextlib import suppress
+
+    from delivery.web_api import ReadOnlySQLitePool
+    from storage.sqlite_repo import SQLiteRepo
+
+    async def check():
+        path = tmp_path / "pool.sqlite3"
+        await SQLiteRepo(path).initialize()
+        pool = ReadOnlySQLitePool(path, size=1)
+        await pool.open()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_value():
+            entered.set()
+            return release.wait(5)
+
+        pool._connections[0].create_function("slow_value", 0, slow_value)
+        request = asyncio.create_task(pool.fetch_all("SELECT slow_value()"))
+        assert await asyncio.to_thread(entered.wait, 5)
+        request.cancel()
+        with suppress(asyncio.CancelledError):
+            await request
+        shutdown = asyncio.create_task(pool.close())
+        try:
+            await asyncio.sleep(0)
+            assert not shutdown.done()
+            assert pool._available.empty()
+        finally:
+            release.set()
+            await shutdown
+
+    asyncio.run(check())

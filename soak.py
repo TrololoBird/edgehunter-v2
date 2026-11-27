@@ -22,7 +22,7 @@ from engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
 from execution.signal_book import DryRunDemoExecutor, SignalBook
 from storage.sqlite_repo import SQLiteRepo
 from strategies.rules import StrategyContext, evaluate_strategy
-from strategies.market_context import flow_confirmation
+from strategies.market_context import flow_confirmation, htf_regime
 from strategies.patterns import detect_pattern_expansion
 
 
@@ -145,6 +145,7 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any,
         snapshot.symbol, as_of_ms=snapshot.as_of_ms,
     ))
     pattern = detect_pattern_expansion(snapshot)
+    regime = htf_regime(snapshot)
     macro = getattr(external, "macro", {}) or {}
     macro_as_of_ms = getattr(external, "as_of_ms", None)
     macro_distance = _next_macro_event_distance_min(macro, macro_as_of_ms, snapshot.as_of_ms)
@@ -163,23 +164,26 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any,
             pattern_boundary=pattern.boundary,
             pattern_stop=pattern.stop,
             pattern_detection_complete=pattern.complete,
-            has_spot_market=snapshot.has_spot_market)
+            has_spot_market=snapshot.has_spot_market, regime=regime)
         for strategy in ("SFP_REVERSAL", "TREND_BREAKOUT", "ABSORPTION_BOUNCE", "PATTERN_EXPANSION"):
             decision = evaluate_strategy(strategy, context)
-            result_code = decision.reject_reason or ("MATCHED" if decision.matched else "NO_MATCH")
+            blocker = None
+            if decision.plan is not None and repo is not None:
+                blocker = await repo.admit_signal(zone, decision.plan, snapshot.as_of_ms)
+            result_code = blocker or decision.reject_reason or ("MATCHED" if decision.matched else "NO_MATCH")
             strategy_results[result_code] += 1
             strategy_results_by_strategy.setdefault(strategy, Counter())[result_code] += 1
             if decision.reject_reason == "DATA_DEGRADED":
                 fields = decision.missing_fields or ("unspecified",)
                 degraded_fields_by_strategy.setdefault(strategy, Counter()).update(fields)
             decisions.append({"strategy": strategy, "zone_id": zone.zone_id,
-                              "matched": decision.matched, "reason": decision.reject_reason_ru or decision.reject_reason,
+                              "matched": decision.matched and blocker is None,
+                              "reason": blocker or decision.reject_reason_ru or decision.reject_reason,
                               "missing_fields": list(decision.missing_fields)})
-            if decision.plan is not None and repo is not None:
-                if await persist_new_plan(repo, zone, decision.plan, snapshot.as_of_ms):
-                    if decision.plan.state == "PENDING" and executor is not None:
-                        await executor.execute(decision.plan)
-                        dryrun_count += 1
+            if decision.plan is not None and repo is not None and blocker is None:
+                if decision.plan.state == "PENDING" and executor is not None:
+                    await executor.execute(decision.plan)
+                    dryrun_count += 1
     result = {
         "zone_count": len(selection.zones), "anomaly_count": len(anomalies),
         "strategy_results": dict(strategy_results),
@@ -219,11 +223,7 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any,
 
 
 async def persist_new_plan(repo, zone, plan, as_of_ms: int) -> bool:
-    if await repo.get_signal(plan.signal_id) is not None:
-        return False
-    await repo.upsert_zone(zone)
-    await repo.create_signal(plan, snapshot_ref=f"as_of_ms:{as_of_ms}")
-    return True
+    return await repo.admit_signal(zone, plan, as_of_ms) is None
 
 
 def _next_macro_event_distance_min(
