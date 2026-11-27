@@ -25,7 +25,7 @@ from delivery.card_renderer import CardRenderer
 from delivery.tg_bot import TelegramBot
 from engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
 from engine.pump_dump import PumpDumpEngine, evaluate_outcome_horizon
-from execution.bingx_vst import BingXVSTDemoExecutor, VST_BASE_URL
+from execution.bingx_vst import BingXVSTDemoExecutor, VST_BASE_URL, VSTCancelError
 from execution.signal_book import SignalBook, signal_replay_window
 from soak import _analyze
 from storage.parquet_recorder import ParquetRecorder
@@ -69,6 +69,7 @@ class EdgeHunterApp:
         self._shutdown_complete = False
         self._runtime_errors: dict[str, int] = {}
         self._history_ready = asyncio.Event()
+        self._archive_writer_failed = False
         self.grid_dca_screener: Optional[GridDcaScreener] = None
         self.pump_dump_engine = PumpDumpEngine()
 
@@ -101,6 +102,7 @@ class EdgeHunterApp:
                          initialize_db=False, reject_diagnostics=self.reject_diagnostics,
                          runtime_errors=self._runtime_errors, integrations=self.integrations,
                          screener_write_token=self.settings.screener_write_token,
+                         screener_snapshot_max_age_ms=2 * self.settings.grid_dca_interval_minutes * 60_000,
                          pump_dump_engine=self.pump_dump_engine)
         self.web_app = web
         config = uvicorn.Config(web, host=self.host, port=self.port, log_level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
@@ -113,7 +115,7 @@ class EdgeHunterApp:
             asyncio.create_task(self._seed_parquet(), name="v2-parquet-seed"),
             asyncio.create_task(self._data_pipeline(), name="v2-data-pipeline"),
             asyncio.create_task(self._signal_lifecycle_loop(), name="v2-signal-lifecycle"),
-            asyncio.create_task(self._cancel_expired_vst_orders(), name="v2-vst-expirations"),
+            asyncio.create_task(self._reconcile_vst_orders(), name="v2-vst-reconciliation"),
             asyncio.create_task(self._external_refresh_loop(), name="v2-external-feeds"),
         ]
         if self.bot is not None:
@@ -182,6 +184,8 @@ class EdgeHunterApp:
             await asyncio.wait_for(self.recorder.close(), timeout=20.0)
         except TimeoutError:
             self._record_error("parquet_close_timeout", TimeoutError("Parquet flush and close exceeded 20 seconds"))
+        except Exception as exc:
+            self._record_error("parquet_close", exc)
         try:
             await asyncio.wait_for(self.repo.close(), timeout=0.5)
         except TimeoutError:
@@ -232,11 +236,17 @@ class EdgeHunterApp:
                 for row in await self.repo.active_signals():
                     try:
                         start, end = signal_replay_window(row, now_ms)
-                        candles = await self.feed.signal_candles(row["symbol"], start_ms=start, end_ms=end)
-                        await book.replay_active(row, candles, as_of_ms=now_ms)
+                        window = await self.feed.signal_candles(row["symbol"], start_ms=start, end_ms=end)
+                        if window.recovered:
+                            try:
+                                await self.recorder.record_candles(row["symbol"], "1m", window.recovered)
+                            except Exception as exc:
+                                self._record_error("signal_backfill_archive", exc, symbol=row["symbol"],
+                                                   as_of_ms=now_ms, signal_id=row["signal_id"])
+                        await book.replay_active(row, window.candles, as_of_ms=now_ms)
                     except Exception as exc:
-                        self._record_error("signal_lifecycle", exc)
-                        logger.warning("Signal replay failed for %s: %s", row["signal_id"], exc)
+                        self._record_error("signal_lifecycle", exc, symbol=row["symbol"],
+                                           as_of_ms=now_ms, signal_id=row["signal_id"])
             except Exception as exc:
                 self._record_error("signal_lifecycle_scan", exc)
             try:
@@ -244,23 +254,40 @@ class EdgeHunterApp:
             except TimeoutError:
                 pass
 
-    async def _cancel_expired_vst_orders(self) -> None:
+    async def _reconcile_vst_orders(self) -> None:
         if self.demo_executor.dry_run:
             return
         while not self._stop.is_set():
             try:
-                for row in await self.repo.expired_vst_orders():
+                for row in await self.repo.claim_vst_checks(now_ms=time.time_ns() // 1_000_000):
                     try:
-                        await self.demo_executor.cancel_expired_order(row)
+                        await self.demo_executor.reconcile_order(row)
                     except Exception as exc:
-                        self._record_error("vst_cancel", exc, symbol=row["exchange_symbol"],
-                                           signal_id=row["signal_id"])
+                        source = "vst_cancel" if isinstance(exc, VSTCancelError) else "vst_reconcile"
+                        self._record_error(source, exc, symbol=row["exchange_symbol"], signal_id=row["signal_id"])
             except Exception as exc:
-                self._record_error("vst_cancel_scan", exc)
+                self._record_error("vst_reconcile_scan", exc)
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=15.0)
             except TimeoutError:
                 pass
+
+    async def _archive_market_updates(self, now_ms: int) -> None:
+        assert self.feed is not None
+        for symbol in self.feed.symbols:
+            for timeframe in ("1m", "5m", "15m", "1h", "4h", "1d", "1w"):
+                candle = self.feed.store.latest_candle(symbol, timeframe, as_of_ms=now_ms)
+                if candle is None:
+                    continue
+                key = (symbol, timeframe)
+                last = self._last_candle.get(key, -1)
+                if candle.ts_ms > last:
+                    await self.recorder.record_candle(symbol, timeframe, candle)
+                    self._last_candle[key] = candle.ts_ms
+            latest = self.feed.store.latest_archival_flow(symbol, as_of_ms=now_ms)
+            if latest is not None and latest.ts_ms > self._last_flow.get(symbol, -1):
+                await self.recorder.record_flow(symbol, latest)
+                self._last_flow[symbol] = latest.ts_ms
 
     async def _data_pipeline(self) -> None:
         assert self.feed is not None
@@ -268,20 +295,12 @@ class EdgeHunterApp:
         signal_book = SignalBook(self.repo)
         while not self._stop.is_set():
             now_ms = time.time_ns() // 1_000_000
-            for symbol in self.feed.symbols:
-                for timeframe in ("1m", "5m", "15m", "1h", "4h", "1d", "1w"):
-                    candle = self.feed.store.latest_candle(symbol, timeframe, as_of_ms=now_ms)
-                    if candle is None:
-                        continue
-                    key = (symbol, timeframe)
-                    last = self._last_candle.get(key, -1)
-                    if candle.ts_ms > last:
-                        await self.recorder.record_candle(symbol, timeframe, candle)
-                        self._last_candle[key] = candle.ts_ms
-                latest = self.feed.store.latest_archival_flow(symbol, as_of_ms=now_ms)
-                if latest is not None and latest.ts_ms > self._last_flow.get(symbol, -1):
-                    await self.recorder.record_flow(symbol, latest)
-                    self._last_flow[symbol] = latest.ts_ms
+            if not self._archive_writer_failed:
+                try:
+                    await self._archive_market_updates(now_ms)
+                except Exception as exc:
+                    self._archive_writer_failed = True
+                    self._record_error("parquet_writer", exc, as_of_ms=now_ms)
             if self._history_ready.is_set() and time.monotonic() - self._last_analyzed >= 60:
                 self._last_analyzed = time.monotonic()
                 for symbol in self.feed.symbols:

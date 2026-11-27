@@ -150,3 +150,37 @@ def test_parquet_backfill_preserves_old_keys_before_and_after_compaction(tmp_pat
         assert result["oi_usd"].to_list() == [10, 10.5, 11, 12]
 
     asyncio.run(check())
+
+
+def test_candle_limits_apply_after_causal_and_quality_filters():
+    ring = CandleRingBuffer(4)
+    ring.append(candle(0))
+    ring.append(candle(60_000))
+    ring.append(candle(120_000, taker=None))
+    ring.append(candle(180_000))
+    assert ring.snapshot(as_of_ms=179_999, interval_ms=60_000, max_items=1) == (candle(60_000),)
+    assert ring.snapshot(as_of_ms=180_000, interval_ms=60_000, max_items=1) == (candle(60_000),)
+    assert ring.snapshot(as_of_ms=180_000, interval_ms=60_000, max_items=0) == ()
+    assert ring.latest_closed(as_of_ms=180_000, interval_ms=60_000) == candle(60_000)
+    assert ring.latest_closed(as_of_ms=180_000, interval_ms=60_000,
+                              require_taker_buy_quote=False) == candle(120_000, taker=None)
+
+
+def test_parquet_queue_reports_real_filesystem_failure_without_hanging(tmp_path):
+    import pytest
+
+    async def check():
+        root = tmp_path / "not-a-directory"
+        root.write_text("regular file")
+        recorder = ParquetRecorder(root, batch_size=1, queue_size=1)
+        await recorder.start()
+        tick = ParquetRecord("BTCUSDT", "flow", 1_760_000_000_000, oi_usd=1.0)
+        await recorder.record(tick)
+        with pytest.raises(OSError):
+            await asyncio.wait_for(recorder.flush(), timeout=2)
+        with pytest.raises(OSError):
+            await asyncio.wait_for(recorder.record(tick), timeout=2)
+        with pytest.raises(OSError):
+            await asyncio.wait_for(recorder.close(), timeout=2)
+
+    asyncio.run(check())

@@ -520,3 +520,23 @@ def test_target_horizon_rejects_far_structural_levels_and_deduplicates_ticks():
     assert evaluate_sfp_reversal(replace(base, target_zones=(far, TARGETS[1]))).reject_reason == "TP1_TOO_FAR"
     outer = replace(TARGETS[1], low=112, high=112.1)
     assert evaluate_sfp_reversal(replace(base, target_zones=(TARGETS[0], outer))).reject_reason == "TP2_TOO_FAR"
+
+
+def test_flow_anchor_diagnostics_separate_stale_missing_and_perp_only():
+    from snapshot.store import FlowPoint
+    from strategies.market_context import flow_confirmation
+
+    start, end = 900_000, 1_800_000
+    snap = replace(_snapshot(as_of=end + 2), has_spot_market=True, candles_15m=(
+        Candle(0, 99, 101, 98, 100, 10), Candle(start, 100, 104, 99, 103, 10),
+    ))
+    rows = (FlowPoint(start - 5001, 10, None, None), FlowPoint(end - 5000, 20, 20, None),
+            FlowPoint(end + 1, 30, 30, None))
+    flow = flow_confirmation(snap, rows)
+    assert flow.spot_cvd_direction is None and flow.futures_cvd_direction is None
+    assert "spot_cvd.start.stale" in flow.anchor_issues
+    assert "spot_cvd.end.stale" not in flow.anchor_issues
+    assert "futures_cvd.start.no_sample" in flow.anchor_issues
+    assert "futures_cvd.end.no_sample" not in flow.anchor_issues
+    perp = flow_confirmation(replace(snap, has_spot_market=False), rows)
+    assert [x for x in perp.anchor_issues if x.startswith("spot_cvd.")] == ["spot_cvd.no_spot_market"]

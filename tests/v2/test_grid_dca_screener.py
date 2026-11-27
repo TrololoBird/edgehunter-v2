@@ -407,7 +407,8 @@ def test_screener_api_modes_presets_and_read_only_watchlist(tmp_path: Path) -> N
         )
 
     asyncio.run(seed())
-    app = create_app(db_path=db_path, initialize_db=False, screener_write_token="test-secret")
+    app = create_app(db_path=db_path, initialize_db=False, screener_write_token="test-secret",
+                     screener_snapshot_max_age_ms=40 * 60_000)
     with TestClient(app) as client:
         assert client.get("/favicon.ico").status_code == 204
         all_rows = client.get("/api/screener/grid-dca?mode=all").json()["items"]
@@ -415,6 +416,9 @@ def test_screener_api_modes_presets_and_read_only_watchlist(tmp_path: Path) -> N
         assert all_rows[0]["hours_in_regime"] == 3.5
         assert all_rows[0]["direction"] == "NEUTRAL"
         assert all_rows[0]["grid_preset"]["grid_lower"] == "95.2"
+        assert all_rows[0]["data_status"] == "STALE"
+        assert all_rows[0]["age_ms"] > 40 * 60_000
+        assert all_rows[0]["classification"] == "BOTH_READY"
         assert Decimal(all_rows[0]["grid_preset"]["grid_interval_usdt"]) == Decimal("10.1") / 12
         assert all_rows[0]["dca_preset"]["tp_price_pct"] == 1.2
         assert all_rows[0]["dca_preset"]["max_additions"] == 6

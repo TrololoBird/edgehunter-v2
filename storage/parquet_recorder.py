@@ -86,12 +86,33 @@ class ParquetRecorder:
     async def record(self, record: ParquetRecord) -> None:
         if self._worker is None:
             await self.start()
-        await self.queue.put(record)
+        await self._enqueue(record)
+
+    async def _enqueue(self, item: ParquetRecord | asyncio.Future[None] | None) -> None:
+        worker = self._worker
+        assert worker is not None
+        if worker.done():
+            await worker
+            raise RuntimeError("Parquet writer stopped")
+        try:
+            self.queue.put_nowait(item)
+        except asyncio.QueueFull:
+            put = asyncio.create_task(self.queue.put(item))
+            try:
+                await asyncio.wait((worker, put), return_when=asyncio.FIRST_COMPLETED)
+                if worker.done():
+                    await worker
+                    raise RuntimeError("Parquet writer stopped")
+                await put
+            finally:
+                if not put.done():
+                    put.cancel()
+                    await asyncio.gather(put, return_exceptions=True)
 
     async def flush(self) -> None:
         if self._worker is not None:
             marker = asyncio.get_running_loop().create_future()
-            await self.queue.put(marker)
+            await self._enqueue(marker)
             done, _ = await asyncio.wait((marker, self._worker), return_when=asyncio.FIRST_COMPLETED)
             if self._worker in done:
                 await self._worker

@@ -2,13 +2,23 @@
 
 import asyncio
 import json
+import math
 import sqlite3
+import time
 from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from core.types import AnomalyEvent, SignalPlan, Zone
+
+
+def _positive_number(value: Any) -> Optional[float]:
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
 
 
 DEFAULT_DB_PATH = Path("data/edgehunter_v2_clean.db")
@@ -95,7 +105,10 @@ CREATE TABLE IF NOT EXISTS vst_demo_orders (
     order_id TEXT,
     state TEXT NOT NULL CHECK (state IN ('SUBMITTING','OPEN','CANCELLED','FILLED','FAILED','EXPIRED')),
     submission_json TEXT,
-    completion_json TEXT
+    completion_json TEXT,
+    fill_price REAL,
+    filled_qty REAL,
+    next_check_at_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS signal_zone_uses (
     signal_id TEXT PRIMARY KEY REFERENCES signals(signal_id),
@@ -341,6 +354,11 @@ class SQLiteRepo:
                 )
             if "zone_distance_atr" not in anomaly_columns:
                 connection.execute("ALTER TABLE anomalies ADD COLUMN zone_distance_atr REAL")
+            vst_columns = {row["name"] for row in connection.execute("PRAGMA table_info(vst_demo_orders)")}
+            for name, sql_type in (("next_check_at_ms", "INTEGER NOT NULL DEFAULT 0"),
+                                   ("fill_price", "REAL"), ("filled_qty", "REAL")):
+                if name not in vst_columns:
+                    connection.execute(f"ALTER TABLE vst_demo_orders ADD COLUMN {name} {sql_type}")
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(trades_outcomes)")}
             for name, sql_type in (("vst_order_id", "TEXT"), ("vst_fill_px", "REAL"),
                                    ("vst_slippage_bps", "REAL"), ("vst_pnl_usdt", "REAL")):
@@ -746,10 +764,10 @@ class SQLiteRepo:
     def _reserve_vst_order_sync(self, signal_id: str, client_id: str, symbol: str) -> bool:
         with self._connection() as conn:
             cursor = conn.execute(
-                """INSERT INTO vst_demo_orders(signal_id,client_order_id,exchange_symbol,state)
-                   SELECT signal_id,?,?,'SUBMITTING' FROM signals WHERE signal_id=? AND state='PENDING'
+                """INSERT INTO vst_demo_orders(signal_id,client_order_id,exchange_symbol,state,next_check_at_ms)
+                   SELECT signal_id,?,?,'SUBMITTING',? FROM signals WHERE signal_id=? AND state='PENDING'
                    ON CONFLICT(signal_id) DO NOTHING""",
-                (client_id, symbol, signal_id),
+                (client_id, symbol, time.time_ns() // 1_000_000 + 30_000, signal_id),
             )
             return cursor.rowcount == 1
 
@@ -764,23 +782,42 @@ class SQLiteRepo:
 
     def _save_vst_order_response(self, signal_id, order_id, state, response, submission) -> None:
         column = "submission_json" if submission else "completion_json"
+        order = response.get("order")
+        if not isinstance(order, dict):
+            order = response
+        price = _positive_number(order.get("avgPrice")) or _positive_number(order.get("fillPrice"))
+        quantity = _positive_number(order.get("executedQty"))
         with self._connection() as conn:
             conn.execute(
-                f"""UPDATE vst_demo_orders SET order_id=COALESCE(?,order_id), state=?, {column}=?
+                f"""UPDATE vst_demo_orders SET
+                        order_id=COALESCE(?,order_id), state=?, {column}=?,
+                        fill_price=CASE WHEN ? IS NOT NULL AND filled_qty IS NOT NULL AND ? < filled_qty
+                                        THEN fill_price ELSE COALESCE(?,fill_price) END,
+                        filled_qty=CASE WHEN ? IS NULL THEN filled_qty
+                                        ELSE MAX(COALESCE(filled_qty,0),?) END
                     WHERE signal_id=? AND state IN ('SUBMITTING','OPEN')""",
-                (order_id, state, json.dumps(response, ensure_ascii=False), signal_id),
+                (order_id, state, json.dumps(response, ensure_ascii=False),
+                 quantity, quantity, price, quantity, quantity, signal_id),
             )
 
-    async def expired_vst_orders(self) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._expired_vst_orders_sync)
+    async def claim_vst_checks(self, *, now_ms: int) -> list[dict[str, Any]]:
+        return await self._run_write(self._claim_vst_checks_sync, now_ms)
 
-    def _expired_vst_orders_sync(self) -> list[dict[str, Any]]:
+    def _claim_vst_checks_sync(self, now_ms: int) -> list[dict[str, Any]]:
         with self._connection() as conn:
-            return [dict(row) for row in conn.execute(
-                """SELECT o.* FROM vst_demo_orders o JOIN signals s USING(signal_id)
-                   WHERE s.state IN ('EXPIRED','MISSED') AND o.state IN ('SUBMITTING','OPEN')
-                   ORDER BY s.closed_at_ms, s.signal_id"""
+            conn.execute("BEGIN IMMEDIATE")
+            rows = [dict(row) for row in conn.execute(
+                """SELECT o.*, s.state AS signal_state
+                   FROM vst_demo_orders o JOIN signals s USING(signal_id)
+                   WHERE o.state IN ('SUBMITTING','OPEN') AND o.next_check_at_ms <= ?
+                   ORDER BY o.next_check_at_ms, o.signal_id LIMIT 10""",
+                (now_ms,),
             )]
+            conn.executemany(
+                "UPDATE vst_demo_orders SET next_check_at_ms=? WHERE signal_id=?",
+                [(now_ms + 60_000, row["signal_id"]) for row in rows],
+            )
+            return rows
 
     async def record_vst_execution(
         self, signal_id: str, *, order_id: Optional[str], fill_px: Optional[float],

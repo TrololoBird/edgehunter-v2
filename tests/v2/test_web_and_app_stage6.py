@@ -132,3 +132,42 @@ def test_read_only_pool_does_not_write(tmp_path) -> None:
     connection = __import__("sqlite3").connect(db)
     assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     connection.close()
+
+
+def test_stats_exposes_vst_journal_without_recounting_paired_outcomes(tmp_path):
+    db = tmp_path / "vst-stats.db"
+
+    async def seed():
+        repo = SQLiteRepo(db)
+        await repo.initialize()
+        for key in ("fully-filled", "awaiting-submit-result", "legacy"):
+            signal = SignalPlan(key, "BTCUSDT", "SFP_REVERSAL", "LONG", "PENDING",
+                                0, 0, 100, 99, 103, 104, 0.001, 2.0, None, None)
+            await repo.create_signal(signal)
+        assert await repo.reserve_vst_order("fully-filled", "client-one", "BTC-USDT")
+        assert await repo.reserve_vst_order("awaiting-submit-result", "client-two", "BTC-USDT")
+        await repo.record_vst_order_response("fully-filled", order_id="101", state="OPEN",
+                                             response={"order": {"status": "NEW"}}, submission=True)
+        await repo.record_vst_order_response("fully-filled", order_id="101", state="OPEN",
+                                             response={"order": {"avgPrice": "100", "executedQty": "0.2"}})
+        await repo.record_vst_order_response("fully-filled", order_id="101", state="OPEN",
+                                             response={"order": {"avgPrice": "99", "executedQty": "0.1"}})
+        await repo.record_vst_order_response("fully-filled", order_id="101", state="CANCELLED",
+                                             response={"order": {"status": "CANCELLED", "avgPrice": "0"}})
+        saved = await repo.get_vst_order("fully-filled")
+        assert saved["fill_price"] == 100 and saved["filled_qty"] == 0.2
+        outcome = {"exit_ts_ms": 120_000, "exit_price": 101, "exit_reason": "TP2", "pnl_r_net": 1}
+        for key, order in (("fully-filled", "101"), ("legacy", "99")):
+            await repo.update_signal_state(key, "IN_TRADE", entered_at_ms=60_000)
+            await repo.record_ab_outcomes(signal_id=key, track_a=outcome, track_b=outcome, close_signal=True)
+            await repo.record_vst_execution(key, order_id=order, fill_px=None, slippage_bps=None, pnl_usdt=None)
+        await repo.close()
+
+    asyncio.run(seed())
+    with TestClient(create_app(db_path=db, initialize_db=False)) as client:
+        data = client.get("/api/stats").json()
+        assert data["paired_tracks"]["count"] == 2
+        assert data["bingx_vst"] == {
+            "orders": 2, "fill_prices_known": 1, "pnl_known": 0,
+            "journal_states": {"CANCELLED": 1, "SUBMITTING": 1},
+        }

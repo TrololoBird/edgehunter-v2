@@ -18,6 +18,12 @@ BINANCE = "binanceusdm"
 
 
 @dataclass(frozen=True, slots=True)
+class SignalCandleWindow:
+    candles: tuple[Candle, ...] = ()
+    recovered: tuple[Candle, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class FeedStats:
     symbols_loaded: int
     ws_connections: int
@@ -141,22 +147,25 @@ class MarketFeed:
         rows = await self.transport.binance_klines(symbol, timeframe, limit, interactive=interactive)
         self._ingest_klines(symbol, timeframe, rows, as_of_ms=now_ms())
 
-    async def signal_candles(self, symbol: str, *, start_ms: int, end_ms: int) -> tuple[Candle, ...]:
+    async def signal_candles(self, symbol: str, *, start_ms: int, end_ms: int) -> SignalCandleWindow:
         width = TIMEFRAME_MS["1m"]
         opens = range(start_ms, end_ms, width)
         if not opens:
-            return ()
+            return SignalCandleWindow()
         by_open = {c.ts_ms: c for c in self.store.candles(
             symbol, "1m", as_of_ms=end_ms, require_taker_buy_quote=False
         )}
-        missing = [stamp for stamp in opens if stamp not in by_open]
+        missing = set(opens) - by_open.keys()
+        recovered: tuple[Candle, ...] = ()
         if missing:
-            first, end = missing[0], missing[-1] + width
+            first, end = min(missing), max(missing) + width
             rows = await self.transport.binance_klines(
                 symbol, "1m", limit=(end - first) // width, start_ms=first, end_ms=end,
             )
-            by_open.update((c.ts_ms, c) for c in self._ingest_klines(symbol, "1m", rows, as_of_ms=end))
-        return tuple(by_open[stamp] for stamp in opens if stamp in by_open)
+            for candle in self._ingest_klines(symbol, "1m", rows, as_of_ms=end):
+                by_open[candle.ts_ms] = candle
+            recovered = tuple(by_open[stamp] for stamp in sorted(missing & by_open.keys()))
+        return SignalCandleWindow(tuple(by_open[stamp] for stamp in opens if stamp in by_open), recovered)
 
     def _ingest_klines(self, symbol, timeframe, rows, *, as_of_ms):
         candles = []

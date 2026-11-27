@@ -174,11 +174,11 @@ def test_vst_client_order_id_uses_the_complete_signal_id():
     assert all(1 <= len(value) <= 40 and value.isascii() and value == value.lower() for value in ids)
 
 
-def test_vst_order_journal_survives_restart_and_only_queues_expired_limits(tmp_path):
+def test_vst_reconciliation_survives_restart_and_tracks_active_and_expired_limits(tmp_path):
     import json
     from dataclasses import replace
 
-    from execution.bingx_vst import order_needs_cancel
+    from execution.bingx_vst import order_needs_cancel, validate_order_identity
     from storage.sqlite_repo import SQLiteRepo
 
     async def check():
@@ -193,12 +193,21 @@ def test_vst_order_journal_survives_restart_and_only_queues_expired_limits(tmp_p
             await repo.create_signal(p)
             assert await repo.reserve_vst_order(p.signal_id, executor.client_order_id(p.signal_id), "BTC-USDT")
             assert not await repo.reserve_vst_order(p.signal_id, executor.client_order_id(p.signal_id), "BTC-USDT")
+        with pytest.raises(RuntimeError, match="не вернул ID"):
+            await executor.store_order_response(uncertain.signal_id, {}, submission=True)
+        assert (await repo.get_vst_order(uncertain.signal_id))["state"] == "SUBMITTING"
         accepted = {"order": {"orderID": "1804500833554730456", "status": "NEW"}}
         assert await executor.store_order_response(a.signal_id, accepted, submission=True) == (
             "1804500833554730456", "OPEN"
         )
         await executor.store_order_response(b.signal_id, {"orderId": "2", "status": "FILLED"}, submission=True)
-        assert not await repo.expired_vst_orders()
+        now = max((await repo.get_vst_order(a.signal_id))["next_check_at_ms"],
+                  (await repo.get_vst_order(uncertain.signal_id))["next_check_at_ms"])
+        assert not await repo.claim_vst_checks(now_ms=0)
+        ready = {r["signal_id"]: r for r in await repo.claim_vst_checks(now_ms=now)}
+        assert set(ready) == {a.signal_id, uncertain.signal_id}
+        assert all(r["signal_state"] == "PENDING" for r in ready.values())
+        assert not await repo.claim_vst_checks(now_ms=now)
         await repo.update_signal_state(a.signal_id, "EXPIRED", closed_at_ms=1_700_000_001_001)
         await repo.update_signal_state(b.signal_id, "MISSED", closed_at_ms=1_700_000_001_001)
         await repo.update_signal_state(uncertain.signal_id, "MISSED", closed_at_ms=1_700_000_001_002)
@@ -207,10 +216,17 @@ def test_vst_order_journal_survives_restart_and_only_queues_expired_limits(tmp_p
         repo = SQLiteRepo(path)
         await repo.initialize()
         executor = BingXVSTDemoExecutor(repository=repo)
-        rows = await repo.expired_vst_orders()
-        assert [r["signal_id"] for r in rows] == [a.signal_id, uncertain.signal_id]
+        assert not await repo.claim_vst_checks(now_ms=now + 59_999)
+        rows = {r["signal_id"]: r for r in await repo.claim_vst_checks(now_ms=now + 60_000)}
+        assert set(rows) == {a.signal_id, uncertain.signal_id}
+        assert rows[a.signal_id]["signal_state"] == "EXPIRED"
+        assert rows[uncertain.signal_id]["signal_state"] == "MISSED"
+        rows = [rows[a.signal_id], rows[uncertain.signal_id]]
         assert rows[0]["order_id"] == "1804500833554730456"
         assert json.loads(rows[0]["submission_json"]) == accepted
+        validate_order_identity(rows[0], accepted)
+        with pytest.raises(RuntimeError, match="другой заявки"):
+            validate_order_identity(rows[0], {"orderId": "123", "symbol": "BTC-USDT"})
         assert rows[1]["order_id"] is None and rows[1]["client_order_id"] == executor.client_order_id(uncertain.signal_id)
         partial = {"order": {"status": "PARTIALLYFILLED", "executedQty": "0.025"}}
         cancelled = {"order": {**partial["order"], "status": "CANCELED"}}
@@ -218,7 +234,7 @@ def test_vst_order_journal_survives_restart_and_only_queues_expired_limits(tmp_p
         assert not order_needs_cancel(cancelled)
         assert not order_needs_cancel({"status": "FILLED"})
         assert await executor.store_order_response(a.signal_id, cancelled) == (None, "CANCELLED")
-        assert [r["signal_id"] for r in await repo.expired_vst_orders()] == [uncertain.signal_id]
+        assert [r["signal_id"] for r in await repo.claim_vst_checks(now_ms=now + 120_000)] == [uncertain.signal_id]
         saved = await repo.get_vst_order(a.signal_id)
         assert saved["order_id"] == "1804500833554730456"
         assert json.loads(saved["completion_json"]) == cancelled

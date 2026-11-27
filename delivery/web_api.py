@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -117,6 +118,7 @@ def create_app(
     runtime_errors: Optional[dict[str, int]] = None,
     integrations: Optional[dict[str, Any]] = None,
     screener_write_token: str = "",
+    screener_snapshot_max_age_ms: int | None = None,
     pump_dump_engine: Any = None,
     initialize_db: bool = True,
 ) -> FastAPI:
@@ -137,7 +139,8 @@ def create_app(
 
     async def refresh_parquet_cache() -> None:
         while True:
-            app.state.health_parquet = await asyncio.to_thread(_parquet_stats, parquet_root)
+            counts = await asyncio.to_thread(_parquet_stats, parquet_root)
+            app.state.health_parquet = {**counts, "counted_at_ms": _now_ms()}
             await asyncio.sleep(300)
 
     @asynccontextmanager
@@ -181,6 +184,7 @@ def create_app(
     app = FastAPI(title="EdgeHunter v2", version="2.0", lifespan=lifespan)
     app.state.repository = repository
     app.state.read_pool = pool
+    app.state.screener_snapshot_max_age_ms = screener_snapshot_max_age_ms
     app.state.feed = feed
     app.state.external_snapshot = external_snapshot
     app.state.started_monotonic = started
@@ -194,7 +198,7 @@ def create_app(
     app.state.scalp_cache = None
     app.state.health_journal = None
     app.state.health_resources = {"rss_bytes": None, "wal_bytes": None}
-    app.state.health_parquet = {"available": None, "files": None}
+    app.state.health_parquet = {"available": None, "files": None, "counted_at_ms": None}
     app.mount("/static", StaticFiles(directory=STATIC, check_dir=False), name="static")
     from delivery.screener_api import router as screener_router
     app.include_router(screener_router)
@@ -376,8 +380,8 @@ def create_app(
             "friction": asdict(friction) if friction else None,
             "checklist": {"price": snapshot.price is not None, "atr": snapshot.atr_15m is not None,
                           "orderbook": snapshot.bids is not None and snapshot.asks is not None,
-                          "oi": len(oi) >= 2, "friction": friction is not None},
-            "derivatives": derivatives,
+                          "oi": flow.oi_change_pct is not None, "friction": friction is not None},
+            "derivatives": derivatives, "flow_anchor_issues": flow.anchor_issues,
             "secondary_market": getattr(feed_obj, "secondary_market", lambda _: {})(symbol),
             "liquidation": {**asdict(liq), "observed_events": [
                 {"ts_ms": event.ts_ms, "venue": event.venue, "side": event.side,
@@ -519,14 +523,16 @@ def create_app(
                 "be_whipsaw_rate": whipsaws / len(rows) if rows else None,
                 "mfe_r_mean": _mean(row.get("mfe_r") for row in rows),
                 "mae_r_mean": _mean(row.get("mae_r") for row in rows)}
-        vst = [row for row in outcomes if row.get("vst_order_id")]
+        journal = await app.state.read_pool.fetch_all(
+            "SELECT signal_id,order_id,state,fill_price,submission_json,completion_json FROM vst_demo_orders"
+        )
+        vst = _vst_summary(outcomes, journal)
         diagnostics = (app.state.reject_diagnostics.snapshot(as_of_ms=_now_ms())
                        if app.state.reject_diagnostics is not None else None)
         return _safe({"strategies": strategy_stats, "equity_curve": equity,
                       "paired_tracks": {"count": len(outcomes), "bca": "95%", "methods": "paired BCa bootstrap + sign-flip permutation",
                                         "be_whipsaw_rate": sum(int(row.get("be_whipsaw_flag") or 0) for row in outcomes) / len(outcomes) if outcomes else None},
-                      "bingx_vst": {"orders": len(vst), "fill_prices_known": sum(row.get("vst_fill_px") is not None for row in vst),
-                                    "pnl_known": sum(row.get("vst_pnl_usdt") is not None for row in vst)},
+                      "bingx_vst": vst,
                       "reject_summary": diagnostics})
 
     @app.websocket("/ws/live")
@@ -606,6 +612,31 @@ def _rss_bytes() -> Optional[int]:
         return int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
     except (OSError, ValueError, IndexError):
         return None
+
+
+def _vst_summary(outcomes: list[dict[str, Any]], journal: list[dict[str, Any]]) -> dict[str, Any]:
+    orders = {
+        row["signal_id"]: (row.get("vst_fill_px") is not None, row.get("vst_pnl_usdt") is not None)
+        for row in outcomes if row.get("vst_order_id")
+    }
+    states: dict[str, int] = {}
+    for row in journal:
+        states[row["state"]] = states.get(row["state"], 0) + 1
+        if not (row["order_id"] or row["submission_json"]):
+            continue
+        fill, pnl = orders.get(row["signal_id"], (False, False))
+        fill |= row["fill_price"] is not None
+        for field in ("submission_json", "completion_json"):
+            try:
+                payload = json.loads(row[field] or "{}")
+                order = payload.get("order", payload)
+                average = float(order.get("avgPrice") or order.get("fillPrice") or 0)
+                fill |= math.isfinite(average) and average > 0
+            except (AttributeError, TypeError, ValueError):
+                continue
+        orders[row["signal_id"]] = fill, pnl
+    return {"orders": len(orders), "fill_prices_known": sum(fill for fill, _ in orders.values()),
+            "pnl_known": sum(pnl for _, pnl in orders.values()), "journal_states": states}
 
 
 def _parquet_stats(root: Path) -> dict[str, bool | int | None]:

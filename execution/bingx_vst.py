@@ -20,6 +20,10 @@ ORDER_PATH = "/openApi/swap/v2/trade/order"
 TERMINAL_ORDER_STATES = {"CANCELLED", "FILLED", "FAILED", "EXPIRED"}
 
 
+class VSTCancelError(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True, slots=True)
 class ContractSpec:
     symbol: str
@@ -90,9 +94,11 @@ class BingXVSTDemoExecutor:
                 if response.status >= 400:
                     raise RuntimeError(f"BingX VST {method} {path}: HTTP {response.status}")
                 payload = await response.json()
-        if not isinstance(payload, dict) or payload.get("code", 0) not in (0, "0"):
+        if not isinstance(payload, dict) or payload.get("code") not in (0, "0"):
             code = str(payload.get("code", "")) if isinstance(payload, dict) else ""
-            raise RuntimeError(f"BingX VST {method} {path}: код {code if code.isdigit() else 'unknown'}")
+            msg = str(payload.get("msg", "")).strip()[:120] if isinstance(payload, dict) else ""
+            detail = f" ({msg})" if msg else ""
+            raise RuntimeError(f"BingX VST {method} {path}: код {code if code.isdigit() else 'unknown'}{detail}")
         return payload.get("data") or {}
 
     async def contract_spec(self, symbol: str) -> ContractSpec:
@@ -143,22 +149,33 @@ class BingXVSTDemoExecutor:
         side = "BUY" if plan.direction.upper() in {"LONG", "BUY"} else "SELL"
         if not await self.repository.reserve_vst_order(plan.signal_id, client_id, symbol):
             return DemoReceipt(client_id, False, False, "Сигнал закрыт или заявка уже зарегистрирована")
-        result = await self._request("POST", ORDER_PATH, {
-            "symbol": symbol, "side": side, "positionSide": "LONG" if side == "BUY" else "SHORT",
-            "type": "LIMIT", "price": self._quantize(plan.entry, spec.tick_size),
-            "quantity": quantity, "timeInForce": "GTC", "clientOrderId": client_id,
-        })
-        order_id, _ = await self.store_order_response(plan.signal_id, result, submission=True)
+        try:
+            result = await self._request("POST", ORDER_PATH, {
+                "symbol": symbol, "side": side, "positionSide": "LONG" if side == "BUY" else "SHORT",
+                "type": "LIMIT", "price": self._quantize(plan.entry, spec.tick_size),
+                "quantity": quantity, "timeInForce": "GTC", "clientOrderId": client_id,
+            })
+        except RuntimeError as exc:
+            if "код 109400" in str(exc):
+                await self.repository.record_vst_order_response(
+                    plan.signal_id, order_id=None, state="FAILED",
+                    response={"error": str(exc)}, submission=True,
+                )
+            raise
+        order_id, state = await self.store_order_response(plan.signal_id, result, submission=True)
         order = _order(result)
         fill = _optional(order.get("avgPrice") or order.get("fillPrice"))
         slip = self.slippage_bps(plan.entry, fill)
-        return DemoReceipt(client_id, True, False, "BingX VST order accepted", order_id, fill, slip, None, qty)
+        return DemoReceipt(client_id, state not in {"FAILED", "CANCELLED", "EXPIRED"}, False,
+                           f"BingX VST order state: {state}", order_id, fill, slip, None, qty)
 
     async def store_order_response(
         self, signal_id: str, response: dict[str, Any], *, submission: bool = False,
     ) -> tuple[Optional[str], str]:
         order = _order(response)
         order_id = str(order.get("orderID") or order.get("orderId") or "") or None
+        if submission and order_id is None:
+            raise RuntimeError("BingX VST не вернул ID заявки; результат отправки требует сверки")
         status = _order_status(response)
         state = status if status in TERMINAL_ORDER_STATES else "OPEN"
         await self.repository.record_vst_order_response(
@@ -166,18 +183,34 @@ class BingXVSTDemoExecutor:
         )
         return order_id, state
 
-    async def cancel_expired_order(self, row: dict[str, Any]) -> None:
+    async def reconcile_order(self, row: dict[str, Any]) -> None:
         if self.dry_run:
             return
         order_id = row["order_id"]
         key, value = ("orderId", order_id) if order_id else ("clientOrderId", row["client_order_id"])
         params = {"symbol": row["exchange_symbol"], key: value}
-        status_response = await self._request("GET", ORDER_PATH, params)
-        if order_needs_cancel(status_response):
-            status_response = await self._request("DELETE", ORDER_PATH, params)
-        _, state = await self.store_order_response(row["signal_id"], status_response)
+        reply = await self._request("GET", ORDER_PATH, params)
+        validate_order_identity(row, reply)
+        needs_cancel = order_needs_cancel(reply)
+        await self.store_order_response(row["signal_id"], reply)
+        if not needs_cancel:
+            return
+        # Read the live lifecycle state again; it may have changed during the request.
+        signal = await self.repository.get_signal(row["signal_id"])
+        if signal is None or signal["state"] not in {"EXPIRED", "MISSED"}:
+            return
+        order = _order(reply)
+        identified = order.get("orderID") or order.get("orderId")
+        if identified:
+            params = {"symbol": row["exchange_symbol"], "orderId": str(identified)}
+        try:
+            reply = await self._request("DELETE", ORDER_PATH, params)
+            validate_order_identity({**row, "order_id": params.get("orderId")}, reply)
+            _, state = await self.store_order_response(row["signal_id"], reply)
+        except Exception as exc:
+            raise VSTCancelError(str(exc)) from exc
         if state not in TERMINAL_ORDER_STATES:
-            raise RuntimeError("BingX VST ещё не подтвердил завершение заявки")
+            raise VSTCancelError("BingX VST ещё не подтвердил завершение заявки")
 
 
 def _order(response: dict[str, Any]) -> dict[str, Any]:
@@ -187,6 +220,18 @@ def _order(response: dict[str, Any]) -> dict[str, Any]:
 
 def _order_status(response: dict[str, Any]) -> str:
     return str(_order(response).get("status", "")).upper().replace("CANCELED", "CANCELLED")
+
+
+def validate_order_identity(row: dict[str, Any], response: dict[str, Any]) -> None:
+    order = _order(response)
+    checks = (
+        (row["order_id"], order.get("orderID") or order.get("orderId")),
+        (row["client_order_id"], order.get("clientOrderId") or order.get("clientOrderID")),
+        (row["exchange_symbol"], order.get("symbol")),
+    )
+    if any(expected and actual and str(expected).casefold() != str(actual).casefold()
+           for expected, actual in checks):
+        raise RuntimeError("BingX VST вернул данные другой заявки")
 
 
 def order_needs_cancel(response: dict[str, Any]) -> bool:

@@ -28,7 +28,10 @@ async def grid_dca(
                   metrics_json,grid_preset_json,dca_preset_json,hours_in_regime
            FROM screener_grid_dca_latest"""
     )
-    items = [_screener_item(row) for row in rows]
+    now_ms = time.time_ns() // 1_000_000
+    max_age = request.app.state.screener_snapshot_max_age_ms
+    items = [_screener_item(row, age_ms=max(0, now_ms - row["as_of_ms"]), max_age_ms=max_age)
+             for row in rows]
     if mode == "grid":
         items = [item for item in items if item["classification"] in {"BOTH_READY", "GRID_READY"}]
     elif mode == "dca":
@@ -94,10 +97,12 @@ async def deny_watchlist_delete(bot_id: int) -> None:
     raise HTTPException(status_code=403, detail="Watchlist доступен только для чтения")
 
 
-def _screener_item(row: dict[str, Any]) -> dict[str, Any]:
+def _screener_item(row: dict[str, Any], *, age_ms: int = 0,
+                   max_age_ms: int | None = None) -> dict[str, Any]:
     metrics = _json_object(row.get("metrics_json"))
     reject_reasons = _json_list(row.get("reject_reasons_json"))
-    stale = any(str(reason).startswith("STALE:") for reason in reject_reasons)
+    stale = (any(str(reason).startswith("STALE:") for reason in reject_reasons)
+             or (row["classification"] != "DATA_INSUFFICIENT" and max_age_ms is not None and age_ms > max_age_ms))
     data_status = "STALE" if stale else (
         "INSUFFICIENT" if row["classification"] == "DATA_INSUFFICIENT" else "OK"
     )
@@ -118,7 +123,7 @@ def _screener_item(row: dict[str, Any]) -> dict[str, Any]:
         "direction": row.get("direction") or "NEUTRAL",
         "hours_in_regime": row["hours_in_regime"], "warning_flags": _json_list(row.get("warning_flags_json")),
         "reject_reasons": reject_reasons, "data_status": data_status,
-        "as_of_ms": row["as_of_ms"],
+        "as_of_ms": row["as_of_ms"], "age_ms": age_ms,
         "grid_preset": grid, "dca_preset": dca,
     }
     result.update(_public_metrics(metrics))

@@ -136,17 +136,17 @@ class CandleRingBuffer:
         start = (self._head - self._count) % self.capacity
         indices = (start + np.arange(self._count)) % self.capacity
         rows = self._rows[indices]
+        eligible = rows["ts_ms"] <= as_of_ms - interval_ms
+        if require_taker_buy_quote:
+            eligible &= rows["quote_valid"] & rows["taker_valid"]
+        rows = rows[eligible]
         if max_items is not None:
-            rows = rows[-max_items:]
+            rows = rows[-max_items:] if max_items else rows[:0]
         out = []
         for row in rows:
             ts = int(row["ts_ms"])
-            if ts + interval_ms > as_of_ms:
-                continue
             quote_valid = bool(row["quote_valid"])
             taker_valid = bool(row["taker_valid"])
-            if require_taker_buy_quote and (not quote_valid or not taker_valid):
-                continue
             out.append(Candle(
                 ts, float(row["open"]), float(row["high"]), float(row["low"]),
                 float(row["close"]), float(row["volume"]),
@@ -157,19 +157,20 @@ class CandleRingBuffer:
 
     def latest_closed(self, *, as_of_ms: int, interval_ms: int,
                       require_taker_buy_quote: bool = True) -> Optional[Candle]:
-        if self._count == 0:
-            return None
-        row = self._rows[(self._head - 1) % self.capacity]
-        ts = int(row["ts_ms"])
-        if ts + interval_ms > as_of_ms:
-            return None
-        quote_valid, taker_valid = bool(row["quote_valid"]), bool(row["taker_valid"])
-        if require_taker_buy_quote and (not quote_valid or not taker_valid):
-            return None
-        return Candle(ts, float(row["open"]), float(row["high"]), float(row["low"]),
-                      float(row["close"]), float(row["volume"]),
-                      float(row["quote_volume"]) if quote_valid else None,
-                      float(row["taker_buy_quote"]) if taker_valid else None)
+        if interval_ms <= 0:
+            raise ValueError("interval_ms должен быть положительным")
+        cutoff = as_of_ms - interval_ms
+        for offset in range(1, self._count + 1):
+            row = self._rows[(self._head - offset) % self.capacity]
+            ts = int(row["ts_ms"])
+            quote_valid, taker_valid = bool(row["quote_valid"]), bool(row["taker_valid"])
+            if ts > cutoff or (require_taker_buy_quote and (not quote_valid or not taker_valid)):
+                continue
+            return Candle(ts, float(row["open"]), float(row["high"]), float(row["low"]),
+                          float(row["close"]), float(row["volume"]),
+                          float(row["quote_volume"]) if quote_valid else None,
+                          float(row["taker_buy_quote"]) if taker_valid else None)
+        return None
 
 
 class _FlowRing:
