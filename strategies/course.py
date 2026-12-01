@@ -203,7 +203,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         key = f"v{SIGNAL_LOGIC_VERSION}:{zone.zone_id}:{meta.kind}:{meta.entry_revision_ms or (close if mode == 'next_open' else meta.breakout_at_ms)}"
         plan = SignalPlan(key, snapshot.symbol, STRATEGIES[meta.kind], meta.direction, "PENDING",
                           close, close, entry, stop, tp1, tp2, 0.0, rr, zone.zone_id, None,
-                          meta.kind, tf, tf, mode, low, high)
+                          meta.kind, tf, tf, mode, low, high, atr)
         if tf in {"15m", "1h"} and daily and sign * (daily.close - daily.open) < 0:
             in_wick = (daily.low <= entry < min(daily.open, daily.close) if sign > 0
                        else max(daily.open, daily.close) < entry <= daily.high)

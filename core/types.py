@@ -101,6 +101,7 @@ class SignalPlan:
     entry_mode: str = "limit"
     invalidation_low: Optional[float] = None
     invalidation_high: Optional[float] = None
+    structure_atr: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)

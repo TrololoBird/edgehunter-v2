@@ -261,10 +261,6 @@ class EdgeHunterApp:
             self._record_error("parquet_close_timeout", TimeoutError("Parquet flush and close exceeded 20 seconds"))
         except Exception as exc:
             self._record_error("parquet_close", exc)
-        try:
-            await asyncio.wait_for(self.repo.close(), timeout=0.5)
-        except TimeoutError:
-            self._record_error("sqlite_close_timeout", TimeoutError("SQLite close exceeded 0.5 seconds"))
         await self.renderer.close()
 
     async def _grid_dca_after_history(self) -> None:
@@ -628,6 +624,12 @@ class EdgeHunterApp:
                         photo = chart.png
                     except Exception as exc:
                         self._record_error("course_card_render", exc, symbol=row["symbol"], signal_id=row["signal_id"])
+                    row = await self.repo.get_signal(row["signal_id"])
+                    if (row is None or row["state"] not in {"PENDING", "IN_TRADE"}
+                            or row["tg_root_msg_id"] is not None
+                            or self.feed.incomplete_signal_data(row["symbol"], time.time_ns() // 1_000_000)):
+                        continue
+                    row["setup"] = json.loads(row["setup_json"] or "{}")
                     await self.bot.publish_trade_event(
                         row["signal_id"],
                         render_course_card(row, anomalies=anomalies, tick_size=metadata.tick_size if metadata else None),

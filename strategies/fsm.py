@@ -32,6 +32,12 @@ class SignalRepository(Protocol):
 
 REJECT_REASONS_RU: dict[str, str] = {
     "COURSE_PUMP_DUMP_REGIME": "Активная фаза пампа/дампа или перегретый фандинг",
+    "COURSE_DUPLICATE_LEVEL": "Похожий уровень по этому сетапу уже опубликован в текущем окне",
+    "MISSED_OPEN_PAST_SL": "Открытие минутной свечи на стопе или за ним",
+    "MISSED_OPEN_PAST_TP1": "Открытие минутной свечи на TP1 или за ним",
+    "MISSED_SL_BEFORE_ENTRY": "Цена достигла стопа до входа",
+    "MISSED_TP1_BEFORE_ENTRY": "Цена достигла TP1 до входа",
+    "MISSED_OPEN_RR_BELOW_3": "R:R по цене открытия меньше 3",
     "COURSE_STALE_PRICE": "Нет актуальной цены: расчёт входа приостановлен",
     "COURSE_STALE_STRUCTURE": "Нет последней закрытой свечи исходного ТФ",
     "COURSE_ACTIVE_SYMBOL": "По паре уже есть активный сетап",

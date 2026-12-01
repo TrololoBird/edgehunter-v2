@@ -78,8 +78,9 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
     badge = " [HOT · без WS-стакана/деривативов]" if ctx.get("universe") == "hot_degraded" else ""
     if tf == "5m":
         badge += " [SCALP 5m]"
-    mode = "Next Open" if setup.get("entry_mode") == "next_open" else "Limit"
     fill = row.get("entry_fill_px")
+    status = ("🔵 МОДЕЛЬНЫЙ ВХОД УЖЕ ЗАФИКСИРОВАН" if row.get("state") == "IN_TRADE" else
+              "⚡ NEXT OPEN" if setup.get("entry_mode") == "next_open" else "⏳ ПЛАН (Limit)")
     fill_line = f" · модельный вход {_price(fill)}" if fill is not None else ""
     rr = geometry.get("rr", row.get("rr_net"))
     target_rr = f"{rr:.2f}" if rr is not None else "—"
@@ -109,10 +110,8 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
             factors.append(f"{side} / Цель {average} ({anchor}, {ctx[key]:.2f} ATR)")
     if geometry.get("wick_trap_1d"):
         factors.append("Контекст 1d: внутри дневной свечи (риск ловушки ТФ)")
-    htf = geometry.get("htf_context")
-    if htf:
-        factors.append(escape(f"Старший контекст {htf['tf']} {htf['direction']} ({htf['source']})"
-                              + (" · встречный" if htf["direction"] != row["direction"] else "")))
+    contexts = geometry.get("htf_contexts") or ([geometry["htf_context"]] if geometry.get("htf_context") else [])
+    htf = " / ".join(f"{item['tf']} {item['direction'] or '—'}" for item in contexts)
     bounds = setup.get("zone_bounds")
     low, high = bounds if isinstance(bounds, (list, tuple)) and len(bounds) == 2 else (
         geometry.get("value_low"), geometry.get("value_high"),
@@ -125,7 +124,9 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
     sign = 1 if row["direction"] == "LONG" else -1
     atr = (geometry.get("stop_buffer") or 0) / (geometry.get("stop_buffer_atr") or .25)
     tick_size = liquidity.get("tick_size") or tick_size
-    cancellation = f" · Отмена: 2 тела за {Decimal(str(boundary)):f}" if boundary is not None else ""
+    cancellation = f" · Отмена: 2 тела за {_pool_price(boundary, tick_size)}" if boundary is not None else ""
+    risk_pct, risk_atr = geometry.get("risk_pct"), geometry.get("risk_atr")
+    risk = f" · Риск {risk_pct:.2f}% / {risk_atr:.2f} ATR" if risk_pct is not None and risk_atr is not None else ""
     pool_labels = {"squeeze_to_stop": "Риск сквиза к SL", "stop_sweep": "Риск прокола стопа",
                    "near_entry": "Пул у входа"}
     pool_priority = {"stop_sweep": 0, "squeeze_to_stop": 1, "near_entry": 2}
@@ -151,11 +152,12 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
     liquidity_line = "\n" + "\n".join(signals) if signals else ""
     body = (
         f"<b>{escape(row['symbol'])} · {name} · {tf} · {escape(row['direction'])}{badge}</b>\n"
-        f"Вход ({mode}): {_price(row['entry_price'])}{fill_line} · Зона: {zone}\n"
-        f"Защита: {_price(geometry.get('protective_boundary'))} ({protection}) · "
-        f"SL: {_price(row['sl_price'])} (буфер 0.25 ATR){cancellation}\n"
+        f"<b>{status}</b>{risk}\n"
+        f"Вход: {_price(row['entry_price'])}{fill_line} · Зона: {zone}\n"
+        f"SL: {_price(row['sl_price'])}{cancellation} · Защита {protection}\n"
         f"TP1: {_price(row['tp1_price'])} ({_source(geometry.get('tp1_source'))}{rr1}) · "
         f"TP2: {_price(row['tp2_price'])} ({_source(geometry.get('tp2_source'))}, R:R {target_rr}){extended}\n"
-        f"<b>Факторы курса</b>\n{' · '.join(factors) or '—'}"
+        f"HTF: {escape(htf or '—')}"
     )
-    return with_market_context(body, ctx, include_events=True, anomalies=anomalies) + liquidity_line
+    summary = with_market_context(body, ctx, include_events=True, anomalies=anomalies)
+    return summary + f"\n<b>Факторы курса</b>\n{' · '.join(factors) or '—'}" + liquidity_line

@@ -15,6 +15,8 @@ from core.types import AnomalyEvent, SignalPlan, Zone
 from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
 from storage.microstructure_events import SCHEMA as MICROSTRUCTURE_SCHEMA
 from storage.microstructure_events import migrate as migrate_microstructure
+from snapshot.store import TIMEFRAME_MS
+from storage import trade_journal
 from strategies.course import SIGNAL_LOGIC_VERSION
 
 
@@ -309,14 +311,6 @@ class SQLiteRepo:
         """Create the six-table schema and enable WAL mode."""
         await self._run_write(self._initialize_sync)
 
-    async def close(self) -> None:
-        """Checkpoint the WAL after request and writer tasks have stopped."""
-        await asyncio.to_thread(self._checkpoint_sync)
-
-    def _checkpoint_sync(self) -> None:
-        with self._connection() as connection:
-            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
-
     async def _run_write(self, operation: Any, *args: Any) -> Any:
         """Serialize this repository's writes while keeping SQLite off the event loop."""
         async with self._write_lock:
@@ -349,7 +343,7 @@ class SQLiteRepo:
     def _initialize_sync(self) -> None:
         with self._connection() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
-            connection.executescript(_SCHEMA + MICROSTRUCTURE_SCHEMA)
+            connection.executescript(_SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
             minute_columns = {row["name"] for row in connection.execute("PRAGMA table_info(minute_alert_candidates)")}
             if "delivery_channel" not in minute_columns:
                 connection.execute(
@@ -366,7 +360,8 @@ class SQLiteRepo:
                     "INTEGER CHECK (has_spot_market IS NULL OR has_spot_market IN (0, 1))"
                 )
             signal_columns = {row["name"] for row in connection.execute("PRAGMA table_info(signals)")}
-            for name, sql_type in (("logic_version", "INTEGER"), ("setup_json", "TEXT"), ("entry_fill_px", "REAL")):
+            for name, sql_type in (("logic_version", "INTEGER"), ("setup_json", "TEXT"), ("entry_fill_px", "REAL"),
+                                   ("tg_published_at_ms", "INTEGER"), ("tg_chat_id", "TEXT")):
                 if name not in signal_columns:
                     connection.execute(f"ALTER TABLE signals ADD COLUMN {name} {sql_type}")
             zone_columns = {row["name"] for row in connection.execute("PRAGMA table_info(zones)")}
@@ -393,6 +388,7 @@ class SQLiteRepo:
                   AND s.entered_at_ms IS NOT NULL
             """)
             self._migrate_grid_screener(connection)
+            trade_journal.backfill_model(connection)
             connection.commit()
             migrate_microstructure(connection)
 
@@ -583,6 +579,7 @@ class SQLiteRepo:
                 )
                 if not cursor.rowcount:
                     return "COURSE_ACTIVE_SYMBOL"
+                trade_journal.sync_model(connection, replace_pending)
             reason = self._signal_blocker(connection, zone, plan)
             if reason is not None:
                 connection.rollback()
@@ -613,6 +610,16 @@ class SQLiteRepo:
         if connection.execute("SELECT 1 FROM signals WHERE signal_id=?", (plan.signal_id,)).fetchone():
             return "SIGNAL_ALREADY_EXISTS"
         if plan.setup_kind:
+            width = TIMEFRAME_MS.get(plan.structure_tf)
+            if plan.structure_atr and width and connection.execute("""
+                SELECT 1 FROM signals
+                WHERE symbol=? AND direction=? AND logic_version=?
+                  AND formed_at_ms BETWEEN ? AND ? AND ABS(entry_price-?)<=?
+                  AND json_extract(setup_json,'$.setup_kind')=?
+                  AND json_extract(setup_json,'$.structure_tf')=? LIMIT 1
+            """, (plan.symbol, plan.direction, SIGNAL_LOGIC_VERSION, plan.formed_at_ms - 4 * width,
+                  plan.formed_at_ms, plan.entry, .25 * plan.structure_atr, plan.setup_kind, plan.structure_tf)).fetchone():
+                return "COURSE_DUPLICATE_LEVEL"
             if connection.execute(
                 "SELECT 1 FROM signals WHERE symbol=? AND state IN ('PENDING','IN_TRADE') LIMIT 1",
                 (plan.symbol,),
@@ -668,6 +675,14 @@ class SQLiteRepo:
             ),
         )
 
+        trade_journal.sync_model(connection, plan.signal_id)
+
+    async def record_trade_events(self, signal_id: str, events, *, source: str = trade_journal.MODEL) -> None:
+        def write():
+            with self._connection() as connection:
+                trade_journal.write_events(connection, signal_id, source, events)
+        await self._run_write(write)
+
     async def update_signal_state(
         self,
         signal_id: str,
@@ -677,6 +692,7 @@ class SQLiteRepo:
         entered_at_ms: Optional[int] = None,
         closed_at_ms: Optional[int] = None,
         entry_fill_px: Optional[float] = None,
+        reject_reason: str | None = None,
     ) -> None:
         if new_state not in SIGNAL_STATES:
             raise ValueError(f"Неизвестное состояние сигнала: {new_state}")
@@ -688,10 +704,11 @@ class SQLiteRepo:
             entered_at_ms,
             closed_at_ms,
             entry_fill_px,
+            reject_reason,
         )
 
     def _update_signal_state_sync(self, signal_id: str, new_state: str, triggered: Optional[int], entered: Optional[int], closed: Optional[int],
-                                  entry_fill_px: Optional[float] = None) -> None:
+                                  entry_fill_px: Optional[float] = None, reject_reason: str | None = None) -> None:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("SELECT state FROM signals WHERE signal_id=?", (signal_id,)).fetchone()
@@ -705,9 +722,10 @@ class SQLiteRepo:
                    triggered_at_ms=COALESCE(?, triggered_at_ms),
                    entered_at_ms=COALESCE(?, entered_at_ms),
                    closed_at_ms=COALESCE(?, closed_at_ms),
-                   entry_fill_px=COALESCE(entry_fill_px, ?)
+                   entry_fill_px=COALESCE(entry_fill_px, ?),
+                   reject_reason=COALESCE(?, reject_reason)
                    WHERE signal_id=?""",
-                (new_state, triggered, entered, closed, entry_fill_px, signal_id),
+                (new_state, triggered, entered, closed, entry_fill_px, reject_reason, signal_id),
             )
             if new_state == "IN_TRADE":
                 connection.execute("""
@@ -719,6 +737,8 @@ class SQLiteRepo:
                     WHERE s.signal_id=? AND s.entered_at_ms IS NOT NULL
                       AND (s.setup_json IS NOT NULL OR s.strategy_id IN ('SFP_REVERSAL','TREND_BREAKOUT'))
                 """, (signal_id,))
+
+            trade_journal.sync_model(connection, signal_id, state_event=new_state != old_state)
 
     async def active_signals(self) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._active_signals_sync)
@@ -732,12 +752,14 @@ class SQLiteRepo:
     async def invalidate_pending_triangle(self, signal_id: str, at_ms: int) -> None:
         def write():
             with self._connection() as connection:
-                connection.execute(
+                changed = connection.execute(
                     """UPDATE signals SET state='INVALIDATED', closed_at_ms=?, reject_reason='TRIANGLE_PROJECTION_ENDED'
                        WHERE signal_id=? AND state='PENDING' AND logic_version=?
                          AND json_extract(setup_json,'$.setup_kind')='TRIANGLE'""",
                     (at_ms, signal_id, SIGNAL_LOGIC_VERSION),
                 )
+                if changed.rowcount:
+                    trade_journal.sync_model(connection, signal_id)
         await self._run_write(write)
 
     async def pending_triangle(self, symbol: str) -> Optional[dict[str, Any]]:
@@ -765,11 +787,13 @@ class SQLiteRepo:
     async def invalidate_pending_course(self, signal_id: str, *, cutoff: int, reason: str) -> None:
         def write():
             with self._connection() as connection:
-                connection.execute(
+                changed = connection.execute(
                     """UPDATE signals SET state='INVALIDATED', closed_at_ms=?, reject_reason=?
                        WHERE signal_id=? AND state='PENDING' AND logic_version=?""",
                     (cutoff, reason, signal_id, SIGNAL_LOGIC_VERSION),
                 )
+                if changed.rowcount:
+                    trade_journal.sync_model(connection, signal_id)
         await self._run_write(write)
 
     async def unpublished_pending_signals(self, since_ms: int, include_scalp: bool = True, *,
@@ -805,17 +829,16 @@ class SQLiteRepo:
     async def get_signal(self, signal_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self._get_one_sync, "signals", "signal_id", signal_id)
 
-    async def set_signal_telegram_root(self, signal_id: str, topic_id: Optional[int], message_id: Optional[int]) -> None:
-        await self._run_write(self._set_signal_telegram_root_sync, signal_id, topic_id, message_id)
-
-    def _set_signal_telegram_root_sync(self, signal_id: str, topic_id: Optional[int], message_id: Optional[int]) -> None:
-        with self._connection() as connection:
-            cursor = connection.execute(
-                "UPDATE signals SET tg_topic_id=?, tg_root_msg_id=? WHERE signal_id=?",
-                (topic_id, message_id, signal_id),
-            )
-            if not cursor.rowcount:
-                raise KeyError(f"Сигнал не найден: {signal_id}")
+    async def set_signal_telegram_root(
+        self, signal_id: str, topic_id: int | None, message_id: int, *, chat_id: str, published_at_ms: int,
+    ) -> None:
+        def write():
+            with self._connection() as connection:
+                connection.execute("""
+                    UPDATE signals SET tg_topic_id=?,tg_root_msg_id=?,tg_chat_id=?,tg_published_at_ms=?
+                    WHERE signal_id=? AND tg_root_msg_id IS NULL
+                """, (topic_id, message_id, chat_id, published_at_ms, signal_id))
+        await self._run_write(write)
 
     def _get_one_sync(self, table: str, key: str, value: str) -> Optional[dict[str, Any]]:
         # Table and key are selected only by the repository's fixed public methods.
@@ -864,15 +887,18 @@ class SQLiteRepo:
         track_a: dict[str, Any],
         track_b: dict[str, Any],
         close_signal: bool = False,
+        events=(),
     ) -> None:
-        """Persist paired track outcomes; outcomes_ab is a read-only derived view."""
-        await self._run_write(self._record_ab_outcomes_sync, signal_id, track_a, track_b, close_signal)
+        """Persist paired track outcomes and the final events in one transaction."""
+        await self._run_write(self._record_ab_outcomes_sync, signal_id, track_a, track_b, close_signal, events)
 
     def _record_ab_outcomes_sync(
-        self, signal_id: str, track_a: dict[str, Any], track_b: dict[str, Any], close_signal: bool
+        self, signal_id: str, track_a: dict[str, Any], track_b: dict[str, Any], close_signal: bool, events,
     ) -> None:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            trade_journal.sync_model(connection, signal_id, state_event=False)
+            trade_journal.write_events(connection, signal_id, trade_journal.MODEL, events)
             if close_signal:
                 changed = connection.execute(
                     "UPDATE signals SET state='OUTCOME', closed_at_ms=? "
@@ -881,6 +907,7 @@ class SQLiteRepo:
                 )
                 if changed.rowcount != 1:
                     raise ValueError(f"Сигнал не находится в IN_TRADE: {signal_id}")
+                trade_journal.sync_model(connection, signal_id)
             for track_type, outcome in (
                 ("TRACK_A_BE", track_a),
                 ("TRACK_B_HOLD", track_b),
@@ -902,6 +929,13 @@ class SQLiteRepo:
                         outcome.get("mae_r"), outcome.get("bingx_order_id"),
                     ),
                 )
+
+                trade_journal.write_events(connection, signal_id, trade_journal.MODEL, ({
+                    "kind": "TRACK_CLOSED", "track": track_type, "event_ts_ms": outcome["exit_ts_ms"],
+                    "price": outcome["exit_price"], "reason": outcome["exit_reason"],
+                    "details": {"pnl_r": outcome.get("pnl_r_net"), "mfe_r": outcome.get("mfe_r"),
+                                "mae_r": outcome.get("mae_r")},
+                },))
 
     async def get_ab_outcome(self, signal_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self._get_one_sync, "outcomes_ab", "signal_id", signal_id)

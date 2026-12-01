@@ -7,7 +7,7 @@ import json
 import math
 import random
 import statistics
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional, Protocol, Sequence
 from statistics import NormalDist
 
@@ -139,6 +139,7 @@ class _Trade:
     origin_open: float | None = None
     adverse_bodies: int = 0
     invalidated_at_ms: int | None = None
+    touched_targets: set[str] = field(default_factory=set)
 
 
 class SignalBook:
@@ -182,15 +183,24 @@ class SignalBook:
                     hit_entry = candle.low <= plan.entry <= candle.high
                     hit_stop = candle.low <= plan.sl if long_side else candle.high >= plan.sl
                     hit_target = candle.high >= plan.tp1 if long_side else candle.low <= plan.tp1
-                    opened_past_exit = (candle.open <= plan.sl or candle.open >= plan.tp1) if long_side else (
-                        candle.open >= plan.sl or candle.open <= plan.tp1
-                    )
                     sign = 1 if long_side else -1
                     at_open = plan.setup_kind is not None and (
                         plan.entry_mode == "next_open" or sign * (candle.open - plan.entry) <= 0
                     )
-                    if opened_past_exit or (not at_open and not hit_entry and (hit_stop or hit_target)):
-                        await self.repository.update_signal_state(plan.signal_id, "MISSED", closed_at_ms=close)
+                    reason = None
+                    if sign * (candle.open - plan.sl) <= 0:
+                        reason = "MISSED_OPEN_PAST_SL"
+                    elif sign * (candle.open - plan.tp1) >= 0:
+                        reason = "MISSED_OPEN_PAST_TP1"
+                    elif not at_open and not hit_entry:
+                        if hit_stop:
+                            reason = "MISSED_SL_BEFORE_ENTRY"
+                        elif hit_target:
+                            reason = "MISSED_TP1_BEFORE_ENTRY"
+                    if reason:
+                        await self.repository.update_signal_state(
+                            plan.signal_id, "MISSED", closed_at_ms=close, reject_reason=reason,
+                        )
                         return
                     if at_open:
                         if candle.open <= 0:
@@ -198,7 +208,9 @@ class SignalBook:
                         risk = sign * (candle.open - plan.sl) / candle.open + plan.cost_pct
                         reward = sign * (plan.tp2 - candle.open) / candle.open - plan.cost_pct
                         if risk <= 0 or reward / risk < TARGET_NET_R:
-                            await self.repository.update_signal_state(plan.signal_id, "MISSED", closed_at_ms=close)
+                            await self.repository.update_signal_state(
+                                plan.signal_id, "MISSED", closed_at_ms=close, reject_reason="MISSED_OPEN_RR_BELOW_3",
+                            )
                             return
                         hit_entry, fill = True, candle.open
                     if hit_entry:
@@ -303,10 +315,25 @@ class SignalBook:
         self._update_excursions(trade, candle)
         if trade.plan.setup_kind:
             self._update_structure(trade, candle, close_ts)
+        events = []
+        extreme = candle.high if trade.direction_sign > 0 else candle.low
+        for target, price in (("TP1", trade.plan.tp1), ("TP2", trade.plan.tp2)):
+            if target not in trade.touched_targets and trade.direction_sign * (extreme - price) >= 0:
+                trade.touched_targets.add(target)
+                events.append({"kind": "TP_TOUCHED", "track": target, "event_ts_ms": close_ts, "price": price})
         for track in trade.tracks.values():
             if track.outcome is not None:
                 continue
+            saw_tp1 = track.tp1_seen
             self._advance_track(trade, track, candle, close_ts)
+            if track.track_type == "TRACK_A_BE" and not saw_tp1 and track.tp1_seen:
+                events.append({"kind": "TP1_PARTIAL", "track": track.track_type, "event_ts_ms": close_ts,
+                               "price": trade.plan.tp1, "details": {"fraction": 0.5, "ambiguous": track.ambiguous}})
+            if track.outcome is not None:
+                outcome = track.outcome
+                events.append({"kind": "TRACK_CLOSED", "track": track.track_type, "event_ts_ms": close_ts,
+                               "price": outcome.exit_price, "reason": outcome.exit_reason,
+                               "details": {"pnl_r": outcome.pnl_r_net, "mfe_r": outcome.mfe_r, "mae_r": outcome.mae_r}})
         if all(track.outcome is not None for track in trade.tracks.values()):
             a = trade.tracks["TRACK_A_BE"].outcome
             b = trade.tracks["TRACK_B_HOLD"].outcome
@@ -323,6 +350,7 @@ class SignalBook:
                     signal_id=signal_id,
                     track_a=a.as_repository_dict(),
                     track_b=b.as_repository_dict(),
+                    events=events,
                     **({"close_signal": True} if close_signal else {}),
                 )
                 receipt = self._vst_receipts.get(signal_id)
@@ -336,6 +364,8 @@ class SignalBook:
             del self._trades[signal_id]
             self._vst_receipts.pop(signal_id, None)
             return result
+        if events and self.repository is not None:
+            await self.repository.record_trade_events(signal_id, events)
         return None
 
     def _update_excursions(self, trade: _Trade, candle: Candle) -> None:

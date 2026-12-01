@@ -190,16 +190,29 @@ class TelegramBot:
             signal = await self.repository.get_signal(signal_id)
             root = signal.get("tg_root_msg_id") if signal else None
         text = self._close_html(text)
+        split = photo is not None and len(text) > 1024
         if photo is None:
             result = await self.send(text, topic=topic, reply_to=root)
-        elif len(text) <= 1024:
-            result = await self.send_card(photo, text, topic=topic, reply_to=root)
         else:
-            result = await self.send_card(photo, "График плана", topic=topic, reply_to=root)
-            await self.send(text, topic=topic, reply_to=result["message_id"])
-        message_id = result.get("message_id")
+            summary, marker, details = text.partition("<b>Факторы курса</b>")
+            compact = split and bool(marker) and len(summary.rstrip()) <= 1024
+            if not split:
+                caption = text
+            elif compact:
+                caption = summary.rstrip()
+                text = marker + details
+            else:
+                caption = self.trim_caption(summary.rstrip())
+            result = await self.send_card(photo, caption, topic=topic, reply_to=root)
+        message_id = result["message_id"]
         if first and self.repository is not None:
-            await self.repository.set_signal_telegram_root(signal_id, self.topic_id(topic), message_id)
+            chat = (result.get("chat") or {}).get("id", self.chat_id)
+            await self.repository.set_signal_telegram_root(
+                signal_id, self.topic_id(topic), message_id, chat_id=str(chat),
+                published_at_ms=time.time_ns() // 1_000_000,
+            )
+        if split:
+            await self.send(text, topic=topic, reply_to=message_id)
         return result
 
     async def handle_command(self, text: str) -> Any:

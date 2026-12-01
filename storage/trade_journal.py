@@ -1,0 +1,124 @@
+"""SQLite schema and transactional projections for the trade lifecycle."""
+
+import json
+
+MODEL = "candle_simulation"
+VST = "bingx_vst"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS working_trades (
+    signal_id TEXT NOT NULL REFERENCES signals(signal_id),
+    source TEXT NOT NULL CHECK(source IN ('candle_simulation','bingx_vst')),
+    state TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    entered_at_ms INTEGER,
+    closed_at_ms INTEGER,
+    reason TEXT,
+    binance_ref_px REAL,
+    entry_fill_px REAL,
+    vst_fill_px REAL,
+    exchange_symbol TEXT,
+    client_order_id TEXT,
+    entry_order_id TEXT,
+    entry_order_status TEXT,
+    position_status TEXT,
+    filled_qty REAL,
+    realized_pnl_usdt REAL,
+    execution_json TEXT,
+    PRIMARY KEY(signal_id, source)
+);
+CREATE TABLE IF NOT EXISTS trade_events (
+    id INTEGER PRIMARY KEY,
+    signal_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    track TEXT NOT NULL DEFAULT '',
+    event_ts_ms INTEGER NOT NULL,
+    price REAL,
+    qty REAL,
+    reason TEXT,
+    details_json TEXT,
+    tg_state TEXT NOT NULL DEFAULT 'PENDING',
+    tg_message_id INTEGER,
+    tg_retry_at_ms INTEGER,
+    UNIQUE(signal_id, source, kind, track),
+    FOREIGN KEY(signal_id, source) REFERENCES working_trades(signal_id, source)
+);
+CREATE INDEX IF NOT EXISTS idx_trade_events_time ON trade_events(event_ts_ms, id);
+CREATE INDEX IF NOT EXISTS idx_trade_events_telegram ON trade_events(tg_state, event_ts_ms, id);
+"""
+
+MODEL_ROW = """
+    SELECT signal_id, 'candle_simulation', state,
+           COALESCE(closed_at_ms,entered_at_ms,
+                    CASE WHEN snapshot_ref LIKE 'as_of_ms:%' THEN CAST(SUBSTR(snapshot_ref,10) AS INTEGER) END,
+                    triggered_at_ms, formed_at_ms),
+           entered_at_ms,closed_at_ms,reject_reason,entry_price,COALESCE(entry_fill_px,
+                       CASE WHEN entered_at_ms IS NOT NULL THEN entry_price END)
+    FROM signals
+"""
+
+MODEL_INSERT = """
+    INSERT INTO working_trades (
+        signal_id,source,state,updated_at_ms,entered_at_ms,closed_at_ms,reason,binance_ref_px,entry_fill_px
+    )
+"""
+
+
+def write_events(db, signal_id, source, events):
+    db.executemany("""
+        INSERT OR IGNORE INTO trade_events
+            (signal_id,source,kind,track,event_ts_ms,price,qty,reason,details_json)
+        VALUES (?,?,?,?,?,?,?,?,?)
+    """, [(signal_id, source, item["kind"], item.get("track", ""), item["event_ts_ms"],
+           item.get("price"), item.get("qty"), item.get("reason"),
+           json.dumps(item["details"], allow_nan=False) if item.get("details") is not None else None)
+          for item in events])
+
+
+def sync_model(db, signal_id, *, state_event=True):
+    db.execute(MODEL_INSERT + MODEL_ROW + """
+        WHERE signal_id=?
+        ON CONFLICT(signal_id,source) DO UPDATE SET
+            state=excluded.state,updated_at_ms=excluded.updated_at_ms,
+            entered_at_ms=excluded.entered_at_ms,closed_at_ms=excluded.closed_at_ms,
+            reason=excluded.reason,entry_fill_px=excluded.entry_fill_px
+    """, (signal_id,))
+    if not state_event:
+        return
+    row = db.execute("SELECT * FROM working_trades WHERE signal_id=? AND source=?", (signal_id, MODEL)).fetchone()
+    kind = {"PENDING": "PLAN_ADMITTED", "IN_TRADE": "ENTRY_FILLED", "MISSED": "MISSED",
+            "EXPIRED": "EXPIRED", "INVALIDATED": "INVALIDATED", "OUTCOME": "POSITION_CLOSED"}.get(row["state"])
+    if kind:
+        price = row["entry_fill_px"] if kind == "ENTRY_FILLED" else row["binance_ref_px"] if kind == "PLAN_ADMITTED" else None
+        write_events(db, signal_id, MODEL, ({"kind": kind, "event_ts_ms": row["updated_at_ms"],
+                                             "price": price, "reason": row["reason"]},))
+
+
+def backfill_model(db):
+    db.execute(MODEL_INSERT.replace("INSERT INTO", "INSERT OR IGNORE INTO") + MODEL_ROW)
+    db.execute("""
+        INSERT OR IGNORE INTO trade_events (signal_id,source,kind,event_ts_ms,price,tg_state)
+        SELECT signal_id,'candle_simulation','PLAN_ADMITTED',
+               MAX(formed_at_ms,COALESCE(triggered_at_ms,0),
+                   COALESCE(CAST(SUBSTR(snapshot_ref,10) AS INTEGER),0)),entry_price,'HISTORICAL'
+        FROM signals
+    """)
+    db.execute("""
+        INSERT OR IGNORE INTO trade_events (signal_id,source,kind,event_ts_ms,price,tg_state)
+        SELECT signal_id,source,'ENTRY_FILLED',entered_at_ms,entry_fill_px,'HISTORICAL'
+        FROM working_trades WHERE source='candle_simulation' AND entered_at_ms IS NOT NULL
+    """)
+    db.execute("""
+        INSERT OR IGNORE INTO trade_events (signal_id,source,kind,event_ts_ms,reason,tg_state)
+        SELECT signal_id,source,CASE state WHEN 'OUTCOME' THEN 'POSITION_CLOSED' ELSE state END,
+               closed_at_ms,reason,'HISTORICAL'
+        FROM working_trades WHERE source='candle_simulation' AND closed_at_ms IS NOT NULL
+    """)
+    db.execute("""
+        INSERT OR IGNORE INTO trade_events
+            (signal_id,source,kind,track,event_ts_ms,price,reason,details_json,tg_state)
+        SELECT signal_id,'candle_simulation','TRACK_CLOSED',track_type,exit_ts_ms,exit_price,exit_reason,
+               json_object('pnl_r',pnl_r_net,'mfe_r',mfe_r,'mae_r',mae_r),'HISTORICAL'
+        FROM trades_outcomes WHERE track_type IN ('TRACK_A_BE','TRACK_B_HOLD')
+    """)

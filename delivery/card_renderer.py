@@ -142,6 +142,11 @@ class CardRenderer:
         saved_zone = _render_bounds(zone_bounds)
         context = (plan.get("setup") or {}).get("context_snapshot") or {}
         geometry = context.get("geometry") or {}
+        boundary = _number(geometry.get("protective_boundary"))
+        rr, risk = _number(plan.get("rr_net")), _number(geometry.get("risk_pct"))
+        if rr is not None and risk is not None:
+            fig.text(.79, .915, f"R:R {rr:.2f}  |  Risk {risk:.2f}%", color=c["amber"],
+                     fontsize=11, ha="right")
         targets = []
         long = plan["direction"] == "LONG"
         target_side = "resistance" if long else "support"
@@ -161,6 +166,8 @@ class CardRenderer:
                 continue
             targets.append((*bounds, f"{'RES' if long else 'SUP'} {target_tf} {key.upper()} (план)"))
         plan_prices = [price for _, price, _ in lines]
+        if boundary is not None:
+            plan_prices.append(boundary)
         low = min(min(bar.low for bar in candles), min(plan_prices, default=math.inf))
         high = max(max(bar.high for bar in candles), max(plan_prices, default=-math.inf))
         span = high - low or max(abs(high) * .001, 1e-12)
@@ -234,6 +241,10 @@ class CardRenderer:
             ax.annotate(f"{label}  {price:.9g}", xy=(1, fraction), xytext=(1.027, position),
                         xycoords="axes fraction", textcoords="axes fraction", color=color,
                         fontsize=10, va="center", arrowprops={"arrowstyle": "-", "color": color})
+        if boundary is not None:
+            ax.axhline(boundary, color=c["muted"], linewidth=.65, linestyle=(0, (2, 4)))
+            ax.text(.02, boundary, f"2T Cancel  {boundary:.9g}", color=c["muted"], fontsize=8,
+                    transform=ax.get_yaxis_transform(), va="bottom")
         ticks = list(range(0, len(candles), max(1, len(candles) // 5)))
         ax.set_xticks(ticks, [datetime.fromtimestamp(candles[i].ts_ms / 1000, timezone.utc).strftime("%d.%m %H:%M")
                              for i in ticks])
