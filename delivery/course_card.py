@@ -9,6 +9,24 @@ from engine.coin_state import merge_liquidity_pools, pool_role
 from strategies.fsm import REJECT_REASONS_RU
 
 
+SETUPS = {"PP_EARLY": "Ранний ПП", "PP_TRUE": "Истинный ПП", "STOP_VOLUME": "Стоповый объём",
+          "FLIP_POC": "Зеркальный POC", "RANGE": "Диапазон", "POC": "POC"}
+SOURCES = {"structure": "структура", "range_boundary": "граница диапазона", "pivot_wick": "тень ПП",
+           "fixed_ohlcv_profile": "профиль", "atr_capped_parent": "база ATR", "local_break_swing": "свинг слома",
+           "zone": "зона", "range": "диапазон", "swing": "свинг", "trend": "тренд"}
+PHASES = {"NEUTRAL": "Нейтральная", "COMPRESSION": "Сжатие", "IGNITION": "Импульс", "EXPANSION": "Разгон",
+          "SHAKEOUT": "Откат", "CLIMAX": "Кульминация", "DUMP": "Слив"}
+SIDES = {"LONG": "Лонг", "SHORT": "Шорт"}
+
+
+def _percent(value, *, signed=False):
+    if value is None or not isfinite(value):
+        return "—"
+    if abs(value) < .005:
+        return "0.00%"
+    return f"{value:+.2f}%" if signed else f"{value:.2f}%"
+
+
 def _price(value):
     return f"{value:.8g}" if value is not None else "—"
 
@@ -34,12 +52,12 @@ def _money(value, *, signed=False):
 def _source(source):
     if not source:
         return "—"
-    return escape(" ".join(str(source[key]) for key in ("kind", "tf") if source.get(key)))
+    return escape(" ".join(str(SOURCES.get(source[key], source[key])) for key in ("kind", "tf") if source.get(key)))
 
 
 def with_market_context(body, ctx, *, include_events=False, anomalies=()):
     oi = ctx.get("oi_chg_15m")
-    oi_text = f"{oi:+.2f}%" if oi is not None else "—"
+    oi_text = _percent(oi, signed=True)
     magnet_levels = tuple(ctx.get(key) or {} for key in ("bottom_magnet", "top_magnet"))
     magnets = " / ".join(_price(level.get("price")) for level in magnet_levels)
     has_hl = any("hyperliquid_fact" in (level.get("layers") or ()) for level in magnet_levels)
@@ -64,7 +82,7 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=()):
         event_line += f"\nАномалии 30 мин: {summary}"
     return (
         f"{body}\n<b>Рыночный фон</b>\n"
-        f"Фаза {escape(str(ctx.get('phase') or '—'))} · ΔOI 15m {oi_text} · Магниты [{magnet_source}] {magnets}\n"
+        f"Фаза {escape(PHASES.get(ctx.get('phase'), '—'))} · ΔOI 15m {oi_text} · Магниты [{magnet_source}] {magnets}\n"
         f"ΔCVD 15m spot/perp: {_money(ctx.get('spot_cvd_15m'), signed=True)} / "
         f"{_money(ctx.get('futures_cvd_15m'), signed=True)}{event_line}"
     )
@@ -74,14 +92,15 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
     setup = row.get("setup") or {}
     ctx = setup.get("context_snapshot") or {}
     geometry = ctx.get("geometry") or {}
-    name = escape(setup.get("setup_kind") or row["strategy_id"])
+    kind = setup.get("setup_kind") or row["strategy_id"]
+    name = escape(SETUPS.get(kind, "Торговый сценарий"))
     tf = escape(setup.get("structure_tf") or "—")
     badge = " [HOT · без WS-стакана/деривативов]" if ctx.get("universe") == "hot_degraded" else ""
     if tf == "5m":
         badge += " [SCALP 5m]"
     fill = row.get("entry_fill_px")
     status = ("🔵 МОДЕЛЬНЫЙ ВХОД УЖЕ ЗАФИКСИРОВАН" if row.get("state") == "IN_TRADE" else
-              "⚡ NEXT OPEN" if setup.get("entry_mode") == "next_open" else "⏳ ПЛАН (Limit)")
+              "⚡ ВХОД НА ОТКРЫТИИ" if setup.get("entry_mode") == "next_open" else "⏳ ЛИМИТНЫЙ ПЛАН")
     fill_line = f" · модельный вход {_price(fill)}" if fill is not None else ""
     rr = geometry.get("rr", row.get("rr_net"))
     target_rr = f"{rr:.2f}" if rr is not None else "—"
@@ -112,13 +131,13 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
     if geometry.get("wick_trap_1d"):
         factors.append("Контекст 1d: внутри дневной свечи (риск ловушки ТФ)")
     contexts = geometry.get("htf_contexts") or ([geometry["htf_context"]] if geometry.get("htf_context") else [])
-    htf = " / ".join(f"{item['tf']} {item['direction'] or '—'}" for item in contexts)
+    htf = " / ".join(f"{item['tf']} {SIDES.get(item['direction'], '—')}" for item in contexts)
     bounds = setup.get("zone_bounds")
     low, high = bounds if isinstance(bounds, (list, tuple)) and len(bounds) == 2 else (
         geometry.get("value_low"), geometry.get("value_high"),
     )
     zone = _price(low) if low == high else f"{_price(low)}–{_price(high)}"
-    protection = escape(str(geometry.get("protection_source") or "—"))
+    protection = escape(SOURCES.get(geometry.get("protection_source"), "—"))
     boundary = geometry.get("protective_boundary")
     liquidity = ctx.get("liquidity") or {}
     signals = []
@@ -127,7 +146,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
     tick_size = liquidity.get("tick_size") or tick_size
     cancellation = f" · Отмена: 2 тела за {_pool_price(boundary, tick_size)}" if boundary is not None else ""
     risk_pct, risk_atr = geometry.get("risk_pct"), geometry.get("risk_atr")
-    risk = f" · Риск {risk_pct:.2f}% / {risk_atr:.2f} ATR" if risk_pct is not None and risk_atr is not None else ""
+    risk = f" · Риск {_percent(risk_pct)} / {risk_atr:.2f} ATR" if risk_pct is not None and risk_atr is not None else ""
     pool_labels = {"squeeze_to_stop": "Риск сквиза к SL", "stop_sweep": "Риск прокола стопа",
                    "near_entry": "Пул у входа"}
     pool_priority = {"stop_sweep": 0, "squeeze_to_stop": 1, "near_entry": 2}
@@ -152,7 +171,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
         signals.append(f"{role}: {wall['side'].upper()} {_money(wall['notional_usd'])} на {_price(wall['price'])}")
     liquidity_line = "\n" + "\n".join(signals) if signals else ""
     body = (
-        f"<b>{escape(row['symbol'])} · {name} · {tf} · {escape(row['direction'])}{badge}</b>\n"
+        f"<b>{escape(row['symbol'])} · {name} · {tf} · {escape(SIDES.get(row['direction'], '—'))}{badge}</b>\n"
         f"<b>{status}</b>{risk}\n"
         f"Вход: {_price(row['entry_price'])}{fill_line} · Зона: {zone}\n"
         f"SL: {_price(row['sl_price'])}{cancellation} · Защита {protection}\n"

@@ -281,13 +281,12 @@ class MarketFeed:
         if (book is None or not book.bids or not book.asks
                 or time.monotonic() - self._last_book.get((BINANCE, symbol), 0) > 30):
             missing.append("orderbook")
-        flow = self.store.latest_archival_flow(symbol, as_of_ms=stamp)
-        if (flow is None or stamp - flow.ts_ms > FLOW_FRESH_MAX_AGE_MS or flow.futures_cvd is None
-                or not self._trade_stream_live(BINANCE, symbol, stamp)):
+        if (not self._trade_stream_live(BINANCE, symbol, stamp)
+                or self.store.latest_cvd(symbol, "futures_cvd", as_of_ms=stamp) is None):
             missing.append("futures_flow")
         if symbol in self.spot_market_symbols and (
-                flow is None or flow.spot_cvd is None
-                or not self._trade_stream_live("binance-spot", symbol, stamp)):
+                not self._trade_stream_live("binance-spot", symbol, stamp)
+                or self.store.latest_cvd(symbol, "spot_cvd", as_of_ms=stamp) is None):
             missing.append("spot_flow")
         anchor = stamp // 300_000 * 300_000
         history = self._binance_oi_qty.get(symbol, {})

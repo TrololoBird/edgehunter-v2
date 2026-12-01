@@ -373,6 +373,9 @@ def create_app(
             raise HTTPException(503, detail="Рыночный feed пока не запущен")
         if not isinstance(snapshot, MarketSnapshot):
             raise HTTPException(503, detail="Нет валидного MarketSnapshot")
+        # Check mutable feed cursors before offloading work on this snapshot.
+        check = getattr(feed_obj, "incomplete_signal_data", None)
+        data_gaps = check(symbol, snapshot.as_of_ms, allow_hot=True) if check else ("feed_unavailable",)
         is_fallback = snapshot.source_venue != "binanceusdm"
         series_key = tuple((len(bars), bars[0].ts_ms, bars[-1].ts_ms) if bars else (0, 0, 0)
                            for bars in (getattr(snapshot, TIMEFRAME_NAMES[tf]) for tf in ("1m", *STRUCTURE_TFS)))
@@ -403,7 +406,8 @@ def create_app(
         phase = {"phase": phase_state.phase, "pump_pct": phase_state.move_pct} if phase_state else None
         market = build_coin_state(snapshot, feed=feed_obj, samples=samples, positions=positions,
                                   phase=phase, trends=selection.structure_trends, zones=zones,
-                                  coin_states=coin_states if not is_fallback and provider is None else None)
+                                  coin_states=coin_states if not is_fallback and provider is None else None,
+                                  data_gaps=data_gaps)
         recent_events = await pool.fetch_all(RECENT_MICROSTRUCTURE, (
             symbol, snapshot.as_of_ms - 3_600_000, snapshot.as_of_ms, snapshot.as_of_ms,
         ))
@@ -717,7 +721,7 @@ def create_app(
 
     @app.get("/api/stats")
     async def stats(
-        logic_version: int | None = None, since_start: bool = False, since_ms: int | None = Query(None, ge=0),
+        logic_version: str | None = None, since_start: bool = False, since_ms: int | None = Query(None, ge=0),
         source: str | None = Query(None, pattern="^(candle_simulation|bingx_vst)$"),
         strategy_id: str | None = None, tf: str | None = None, symbol: str | None = None,
         direction: str | None = Query(None, pattern="^(LONG|SHORT)$"),
@@ -725,7 +729,19 @@ def create_app(
         if tf and tf not in TIMEFRAME_MS:
             raise HTTPException(422, detail="Неизвестный таймфрейм")
         cutoff = max(since_ms or 0, app.state.started_at_ms if since_start else 0) or None
-        version = (SIGNAL_LOGIC_VERSION if app.state.feed is not None else None) if logic_version is None else logic_version
+        if logic_version in (None, ""):
+            version = SIGNAL_LOGIC_VERSION
+        elif logic_version == "all":
+            version = None
+        else:
+            try:
+                version = int(logic_version, 10)
+            except ValueError as exc:
+                raise HTTPException(422, detail="Версия логики должна быть целым числом или all") from exc
+            if str(version) != logic_version.strip() and not logic_version.strip().lstrip("+-").isdecimal():
+                raise HTTPException(422, detail="Версия логики должна быть целым числом или all")
+            if not -(2**63) <= version < 2**63:
+                raise HTTPException(422, detail="Версия логики вне допустимого диапазона")
         where, params = cohort_filter(since_ms=cutoff, logic_version=version, strategy_id=strategy_id,
                                       tf=tf, symbol=_normalize_symbol(symbol) if symbol else None, direction=direction)
         vst_rows = await pool.fetch_all(f"""

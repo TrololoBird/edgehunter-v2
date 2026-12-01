@@ -230,7 +230,7 @@ class CardRenderer:
             selected = sorted(group, key=lambda label: (group[label][0], label))[:2]
             colors = {group[label][1] for label in selected}
             ax.text(.012, price, " · ".join(selected), transform=ax.get_yaxis_transform(),
-                    color=next(iter(colors)) if len(colors) == 1 else c["text"], fontsize=8, va="center",
+                    color=next(iter(colors)) if len(colors) == 1 else c["text"], fontsize=9, va="center",
                     bbox={"facecolor": c["card"], "edgecolor": "none", "alpha": .85, "pad": 1.8})
         last = 0.0
         for index, (label, price, color) in enumerate(sorted(lines, key=lambda item: item[1])):
@@ -240,7 +240,7 @@ class CardRenderer:
             ax.axhline(price, color=color, linewidth=1.25, linestyle="--")
             ax.annotate(f"{label}  {price:.9g}", xy=(1, fraction), xytext=(1.027, position),
                         xycoords="axes fraction", textcoords="axes fraction", color=color,
-                        fontsize=10, va="center", arrowprops={"arrowstyle": "-", "color": color})
+                        fontsize=11, va="center", arrowprops={"arrowstyle": "-", "color": color})
         if boundary is not None:
             ax.axhline(boundary, color=c["muted"], linewidth=.65, linestyle=(0, (2, 4)))
             ax.text(.02, boundary, f"2T Cancel  {boundary:.9g}", color=c["muted"], fontsize=8,
@@ -248,7 +248,7 @@ class CardRenderer:
         ticks = list(range(0, len(candles), max(1, len(candles) // 5)))
         ax.set_xticks(ticks, [datetime.fromtimestamp(candles[i].ts_ms / 1000, timezone.utc).strftime("%d.%m %H:%M")
                              for i in ticks])
-        ax.tick_params(colors=c["muted"], labelsize=9)
+        ax.tick_params(colors=c["muted"], labelsize=10.5)
         for spine in ax.spines.values():
             spine.set_color(c["border"])
 

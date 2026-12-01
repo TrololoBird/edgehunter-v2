@@ -68,3 +68,8 @@
 .timeline-body ol { margin: 0; padding: 0; list-style: none; }
 .timeline-body li { display: grid; grid-template-columns: minmax(5.2rem, 1fr) 2fr; gap: .4rem; padding: .35rem 0; border-top: 1px solid var(--border); }
 .timeline-body time { font-variant-numeric: tabular-nums; color: var(--muted); }
+
+.liq-legend{font-size:.72rem;color:var(--muted)}
+.anomaly-zone{overflow-wrap:anywhere;text-align:right;white-space:normal}
+#pump-dump-phases .table-wrap{max-width:100%}
+@media(max-width:700px){.liq-row{display:grid;width:100%;grid-template-columns:5.4rem minmax(0,1fr) 5rem;gap:.45rem}}

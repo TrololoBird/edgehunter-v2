@@ -24,6 +24,7 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteR
                    *, phase_context=None, admit_course=None, retire_pending=None,
                    coin_states=None) -> dict[str, Any]:
     positions = getattr(external, "hyperliquid_positions", external)
+    data_gaps = feed.incomplete_signal_data(snapshot.symbol, snapshot.as_of_ms)
     selection = await asyncio.to_thread(LevelEngine().build, snapshot, course=True)
     snapshot = replace(snapshot, zones=selection.zones)
     if repo is not None:
@@ -47,7 +48,7 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteR
     strategy_results_by_strategy: dict[str, Counter[str]] = {}
     state = build_coin_state(snapshot, feed=feed, samples=oi_samples, positions=positions,
                              phase=phase_context, trends=selection.structure_trends, zones=selection.zones,
-                             coin_states=coin_states)
+                             coin_states=coin_states, data_gaps=data_gaps)
     if coin_states is not None:
         coin_states.publish(state)
 

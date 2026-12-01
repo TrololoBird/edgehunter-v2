@@ -56,6 +56,22 @@
     }
     return Array.from(byTime.entries()).sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time, value }));
   };
+  const fmtTickPrice = (value, tickSize) => {
+    if (value == null || !Number.isFinite(value) || !Number.isFinite(tickSize) || tickSize <= 0) return fmtPrice(value);
+    const [mantissa, exponent = '0'] = String(tickSize).split('e');
+    const digits = Math.max(0, (mantissa.split('.')[1]?.length ?? 0) - Number(exponent));
+    return (Math.round(value / tickSize) * tickSize).toFixed(Math.min(20, digits));
+  };
+  const stateLabels = {
+    PENDING: 'Ожидает', IN_TRADE: 'В сделке', OUTCOME: 'Закрыта', MISSED: 'Пропущен',
+    EXPIRED: 'Истёк', INVALIDATED: 'Отменён', FLAT: 'Нет позиции', OPEN: 'Открыта',
+    NEW: 'Выставлен', FILLED: 'Исполнен', CANCELLED: 'Отменён', CLOSED: 'Закрыта',
+    ORDER_OPEN: 'Ордер выставлен', NO_FILL_CLOSED: 'Закрыта без входа',
+    PARTIALLYFILLED: 'Частично исполнен', FAILED: 'Ошибка', REJECTED: 'Отклонён',
+    SUBMITTING: 'Отправляется', VERIFY: 'На проверке',
+  };
+  const tradeState = value => stateLabels[value] ?? value;
+  const feedScope = 'Точка показывает общее здоровье фида: зелёная при покрытии от 90% рынка и живом потоке.';
   const zoneVisible = (zone, price) => {
     if (!zone.is_active) return false;
     if (!Number.isFinite(price)) return true;
@@ -220,7 +236,7 @@
       `<span class="tele-pill">Spread <b>${spreadBps}</b></span>`,
       market?.phase ? `<span class="tele-pill">Фаза <b>${esc(market.phase)}</b></span>` : '',
       market?.data_complete === false
-        ? `<span class="tele-pill amber-text" title="${esc(market.data_gaps?.join(', '))}">Неполные потоки</span>` : '',
+        ? `<span class="tele-pill amber-text" title="${esc(feedScope + ' Локальные пропуски: ' + (market.data_gaps || []).join(', '))}">Неполные потоки · эта пара</span>` : '',
       data.has_spot_market === false ? `<span class="tele-pill amber-text">PERP-ONLY</span>` : '',
     ].filter(Boolean).join('');
     drawTimeframeContext(data);
@@ -232,7 +248,7 @@
       spotLeg.innerHTML = `<i style="background:${noSpot ? C.muted : C.green}"></i>${noSpot ? 'Spot CVD (нет на Binance)' : 'Spot CVD'}`;
       spotLeg.classList.toggle('muted', noSpot);
     }
-    drawScenario(data.scenario, data.checklist, data.scenario_direction, data.flow_anchor_issues, data.indicator_context);
+    drawScenario(data.scenario, data.checklist, data.scenario_direction, data.flow_anchor_issues, data.indicator_context, data.tick_size);
     drawLiquidation(data.liquidation, data.coin_state?.liquidation_empty_reason);
     const impulse = data.post_impulse;
     $('post-impulse').textContent = impulse
@@ -266,7 +282,7 @@
       const distPct = Number.isFinite(lastPrice) && lastPrice > 0
         ? (inZone ? 'В ЗОНЕ' : `${fmt(Math.min(Math.abs(lastPrice - zone.low), Math.abs(lastPrice - zone.high)) / lastPrice * 100, 2)}%`)
         : '—';
-      row.innerHTML = `<div><span class="tag ${sideBadge}">${esc(formatZoneLabel(zone))}</span> <span class="price-range">${fmtPrice(zone.low)} – ${fmtPrice(zone.high)}</span><span class="tag">${esc(distPct)}</span><span class="tag">${esc((zone.sources || []).join(', '))}</span><span class="tag">${esc((zone.tags || []).join(' · '))}</span></div><span class="zone-score">${fmt(zone.score, 2)}</span><span class="muted">×${esc(zone.touches)}</span>`;
+      row.innerHTML = `<div><span class="tag ${sideBadge}">${esc(formatZoneLabel(zone))}</span> <span class="price-range">${fmtTickPrice(zone.low, data.tick_size)} – ${fmtTickPrice(zone.high, data.tick_size)}</span><span class="tag">${esc(distPct)}</span><span class="tag">${esc((zone.sources || []).join(', '))}</span><span class="tag">${esc((zone.tags || []).join(' · '))}</span></div><span class="zone-score">${fmt(zone.score, 2)}</span><span class="muted">×${esc(zone.touches)}</span>`;
       return row;
     }));
   }
@@ -285,9 +301,9 @@
     }
     const primary = new Set(focused.values());
     const prices = [];
-    const addLine = (price, color, title, style = 0, label = true) => {
+    const addLine = (price, color, title, style = 0, label = true, scale = false) => {
       if (!Number.isFinite(price)) return;
-      prices.push(price);
+      if (scale) prices.push(price);
       ch.zoneLines.push(ch.main.createPriceLine({
         price, color, title, lineWidth: 1, lineStyle: style, axisLabelVisible: label,
       }));
@@ -307,8 +323,9 @@
     const plan = data.scenario?.plan;
     if (plan) [[plan.entry_fill_px ?? plan.entry, C.blue, plan.entry_fill_px == null ? 'Вход' : 'Вход по свече'],
       [plan.sl, C.red, 'SL'], [plan.tp1, C.green, plan.tp1 === plan.tp2 ? 'TP' : 'TP1'],
-      ...(plan.tp1 === plan.tp2 ? [] : [[plan.tp2, C.green, 'TP2']])].forEach(([price, color, title]) => {
-      addLine(price, color, title);
+      ...(plan.tp1 === plan.tp2 ? [] : [[plan.tp2, C.green, 'TP2']]),
+      [(plan.geometry ?? plan.context_snapshot?.geometry)?.protective_boundary, C.muted, '2T Cancel']].forEach(([price, color, title]) => {
+      addLine(price, color, title, 0, true, true);
     });
     ch.main.applyOptions({ autoscaleInfoProvider: (original) => {
       const info = original();
@@ -320,9 +337,9 @@
     }});
   }
 
-  function drawScenario(scenario, checks, direction, anchorIssues, indicators) {
+  function drawScenario(scenario, checks, direction, anchorIssues, indicators, tickSize) {
     const plan = scenario?.plan;
-    const context = [direction, plan?.setup_kind || plan?.strategy_id, plan?.structure_tf, scenario?.state].filter(Boolean);
+    const context = [direction, plan?.setup_kind || plan?.strategy_id, plan?.structure_tf, tradeState(scenario?.state)].filter(Boolean);
     $('scenario-state').textContent = plan ? context.join(' · ') : 'Нет валидного плана';
     $('scenario-state').className = `badge ${plan ? 'blue' : 'amber'}`;
     if (!plan) {
@@ -333,12 +350,19 @@
       showCourseIndicators(indicators);
       return;
     }
+    const geometry = plan.geometry ?? plan.context_snapshot?.geometry ?? {};
+    const tick = tickSize ?? plan.context_snapshot?.liquidity?.tick_size;
+    const priceText = value => fmtTickPrice(value, tick);
+    const tp1r = geometry.tp1_rr ?? priceRR(plan.entry, plan.sl, plan.tp1);
+    const tp2r = geometry.rr ?? priceRR(plan.entry, plan.sl, plan.tp2);
+    const riskText = geometry.risk_pct == null ? '' : `Риск <b>${percent(geometry.risk_pct)}${geometry.risk_atr == null ? '' : ' / ' + fmt(geometry.risk_atr, 2) + ' ATR'}</b> · `;
+    const cancelText = geometry.protective_boundary == null ? '' : `<div>Отмена: 2 тела за <b>${priceText(geometry.protective_boundary)}</b></div>`;
     const zone = scenario.zone;
-    const linkedZone = zone ? `<div class="muted">Зона сетапа ${fmtPrice(zone.low)}–${fmtPrice(zone.high)}${zone.is_active ? '' : ' · архивная'}</div>` : '';
+    const linkedZone = zone ? `<div class="muted">Зона сетапа ${priceText(zone.low)}–${priceText(zone.high)}${zone.is_active ? '' : ' · архивная'}</div>` : '';
     const entryLabel = plan.entry_fill_px != null ? 'Вход по свече' :
       plan.entry_mode === 'next_open' ? 'Ориентир на открытие' : 'Лимитный вход';
     const fields = [[entryLabel, plan.entry_fill_px ?? plan.entry], ['SL', plan.sl],
-      ...(plan.tp1 === plan.tp2 ? [['TP', plan.tp2]] : [['TP1', plan.tp1], ['TP2', plan.tp2]])];
+      ...(plan.tp1 === plan.tp2 ? [['TP', plan.tp2]] : [[`TP1 · ${fmt(tp1r, 2)}R`, plan.tp1], [`TP2 · ${fmt(tp2r, 2)}R`, plan.tp2]])];
     const observed = plan.context_snapshot;
     const liquidity = observed?.liquidity;
     const poolLabels = {
@@ -367,7 +391,7 @@
         ? `Магниты ${fmtPrice(observed.bottom_magnet?.price)} / ${fmtPrice(observed.top_magnet?.price)}` : null,
       ...(observed.minute_impulses || []).slice(0, 3).map(item => item.kind),
     ].filter(Boolean).map(esc).join(' · ') : '';
-    $('scenario-body').innerHTML = `${linkedZone}${observedLabel ? `<div class="muted">${observedLabel}</div>` : ''}<div class="scenario-grid">${fields.map(([n,v]) => `<div class="scenario-item"><small>${n}</small><b class="price-range">${fmtPrice(v)}</b></div>`).join('')}</div><div>R:R <b class="blue">${fmt(priceRR(plan.entry, plan.sl, plan.tp2), 2)}</b></div>${liquidityText ? `<div class="muted">${liquidityText}</div>` : ''}<div class="muted">${Object.entries(checks || {}).map(([k,v]) => `${esc(k)} ${v ? '✓' : '—'}`).join(' · ')}</div>`;
+    $('scenario-body').innerHTML = `${linkedZone}${observedLabel ? `<div class="muted">${observedLabel}</div>` : ''}<div class="scenario-grid">${fields.map(([n,v]) => `<div class="scenario-item"><small>${n}</small><b class="price-range">${priceText(v)}</b></div>`).join('')}</div><div>${riskText}R:R <b class="blue">${fmt(tp2r, 2)}</b></div>${cancelText}${liquidityText ? `<div class="muted">${liquidityText}</div>` : ''}<div class="muted">${Object.entries(checks || {}).map(([k,v]) => `${esc(k)} ${v ? '✓' : '—'}`).join(' · ')}</div>`;
     showCourseIndicators(indicators);
     if (scenario.signal_id) $('scenario-body').insertAdjacentHTML('beforeend', timelineLink(scenario.signal_id));
   }
@@ -390,10 +414,12 @@
     try {
       const trade = await api(`working-trades/${encodeURIComponent(detail.dataset.tradeId)}`);
       const publication = {before_entry:'до входа', after_entry:'после входа', same_timestamp:'в момент входа'};
+      const published = trade.tg_published_at_ms == null ? '—' : `опубликован ${dateTime(trade.tg_published_at_ms)}`;
+      const timing = publication[trade.publish_vs_entry] ?? (trade.state === 'PENDING' && trade.tg_published_at_ms != null ? 'ожидает входа' : '');
       const metrics = geometry => geometry ? `Риск ${percent(geometry.risk_pct)} · TP1 ${fmt(geometry.tp1_r, 2)}R · TP2 ${fmt(geometry.tp2_r, 2)}R` : '—';
       const columns = Object.entries(trade.sources || {}).map(([key, source]) => {
         const title = key === 'bingx_vst' ? 'BingX VST · демо' : 'Модель · 1m Binance';
-        const status = key === 'bingx_vst' ? [source.entry_order_status, source.position_status].filter(Boolean).join(' / ') : source.state;
+        const status = key === 'bingx_vst' ? [source.entry_order_status, source.position_status].filter(Boolean).map(tradeState).join(' / ') : tradeState(source.state);
         return `<section><h4>${title} <span class="muted">${esc(status)}</span></h4><ol>${source.events.map(e =>
           `<li><time>${dateTime(e.event_ts_ms)}</time><div><b>${esc(eventLabels[e.kind] || e.kind)}</b>
           ${e.track ? ` · ${esc(e.track)}` : ''}${e.price != null ? ` · ${fmtPrice(e.price)}` : ''}
@@ -401,7 +427,7 @@
         ).join('')}</ol></section>`;
       });
       body.innerHTML = `<div class="timeline-meta"><span>План · ${metrics(trade.plan_geometry)}</span>
-        <span>Модель · ${metrics(trade.model_geometry)}</span><span>Telegram · ${esc(publication[trade.publish_vs_entry] || '—')}</span></div>
+        <span>Модель · ${metrics(trade.model_geometry)}</span><span>Telegram · ${esc([published, timing].filter(Boolean).join(' · '))}</span></div>
         ${trade.missed_reason_ru ? `<p class="amber-text">${esc(trade.missed_reason_ru)}</p>` : ''}${columns.join('')}`;
     } catch (error) {
       body.textContent = `Журнал недоступен. ${error.message}`;
@@ -482,7 +508,7 @@
     try {
       const data = await fetchJson(`/api/anomalies?filter=${$('anomaly-filter').value}`);
       if (request !== anomalyRequest) return;
-      $('anomaly-content').innerHTML = table([['Время','ts_ms'],['Символ','symbol_link'],['Событие','kind'],['Z','z_score'],['Уровень','near_zone_label'],['Зона','near_zone_id']], (data.items||[]).map(x => ({...x,symbol_link:symBtn(x.symbol),ts_ms:dateTime(x.ts_ms),z_score:fmt(x.z_score,2),kind:x.legacy?'OI · прежняя методика':x.kind==='oi_qty_5m_z'?'OI Binance · 5m':x.kind})), new Set(['symbol_link']));
+      $('anomaly-content').innerHTML = table([['Время','ts_ms'],['Символ','symbol_link'],['Событие','kind'],['Z','z_score'],['Уровень','near_zone_label'],['Зона','zone_caption']], (data.items||[]).map(x => ({...x,zone_caption:x.near_zone_id ? `<span class="anomaly-zone" title="${esc(x.near_zone_id)}">${esc(x.near_zone_label || x.near_zone_id.slice(0, 24) + '…')}</span>` : '—',symbol_link:symBtn(x.symbol),ts_ms:dateTime(x.ts_ms),z_score:fmt(x.z_score,2),kind:x.legacy?'OI · прежняя методика':x.kind==='oi_qty_5m_z'?'OI Binance · 5m':x.kind})), new Set(['symbol_link','zone_caption']));
     } catch (error) {
       if (request !== anomalyRequest) return;
       $('anomaly-content').innerHTML = `<div class="empty red">Не удалось загрузить аномалии: ${esc(error.message)}</div>`;
@@ -525,13 +551,13 @@
         extreme: fmtPrice(x.evidence.sweep_extreme), close: fmtPrice(x.evidence.price),
       }));
       $('pump-dump-phases').innerHTML = cardsHtml + compHtml + deliverySummary +
-        '<h2>События структурных зон</h2>' +
+        '<h2>События структурных зон</h2><div class="table-wrap">' +
         table([['Время','time'],['Символ','symbol'],['Событие','stage'],['Уровень','level'],
           ['Экстремум прокола','extreme'],['Закрытие','close']],followups,new Set(['symbol'])) +
-        '<h2>Минутные импульсы</h2><p>Свежая минутная база у ' + (minute.ready || 0) +
-        ' из ' + (minute.subscribed || 0) + ' контрактов · CORE_HOT: ' + (minute.hot || 0) + '</p>' +
+        '</div><h2>Минутные импульсы</h2><p>Свежая минутная база у ' + (minute.ready || 0) +
+        ' из ' + (minute.subscribed || 0) + ' контрактов · CORE_HOT: ' + (minute.hot || 0) + '</p><div class="table-wrap">' +
         table([['Время','time'],['Символ','symbol'],['Стадия','stage'],['Цена','price'],['Оборот USDT','vol'],
-          ['RVOL 1м','rvol'],['Дельта','delta'],['До расчёта, с','calculation'],['До Telegram, с','delivery']],fast,new Set(['symbol']));
+          ['RVOL 1м','rvol'],['Дельта','delta'],['До расчёта, с','calculation'],['До Telegram, с','delivery']],fast,new Set(['symbol'])) + '</div>';
       const rows = (data.signals || []).map(x => {
         const tags = {
           TP1_FIRST: 'TP1 первым', SL_FIRST: 'SL первым', AMBIGUOUS_SL_TP1: 'SL и TP1 в одной свече',
@@ -689,7 +715,7 @@
     const runtime = Object.entries(data.runtime_errors || {}).map(([name, count]) => `${name}: ${count}`).join(' · ');
     $('integration-health').innerHTML = table([['Проверка','name'],['Состояние','status']], [
       {name:'Telegram',status:tg.enabled ? `Сопровождение ${tg.trade_followup_enabled ? 'включено' : 'выключено'} · ошибки опроса ${tg.poll_errors ?? 0}` : 'выключен'},
-      {name:'BingX VST',status:vst.authenticated ? `Сверка ${dateTime(vst.last_reconcile_ms)} · позиции ${vst.open_positions ?? '—'}` : vst.enabled ? 'Ожидание авторизации' : 'Ключи VST недоступны или интеграция выключена'},
+      {name:'BingX VST',status:vst.authenticated ? `Сверка ${dateTime(vst.last_reconcile_ms)} · позиции ${vst.open_positions_count ?? vst.open_positions ?? '—'} · открытые ордера ${vst.open_orders_count ?? vst.open_orders ?? '—'}` : vst.enabled ? 'Ожидание авторизации' : 'Ключи VST недоступны или интеграция выключена'},
       {name:'Universe',status:`Course ${data.universe?.course_core_count ?? 0} · Radar ${data.universe?.pump_dump_radar_count ?? 0} · Hot ${data.universe?.hot_tracked_count ?? 0}`},
       {name:'Макро',status:`Недоступно источников: ${(macro.unavailable_metrics || []).length} · ошибок: ${macro.feed_errors ?? 0}`},
       {name:'Hyperliquid',status:hl.public_info_available ? `Ошибки последней пачки кошельков: ${hl.last_batch_failed_wallets ?? 0}` : 'Данные недоступны'},
@@ -785,7 +811,7 @@
       if (marketWs !== ws) return;
       const data=JSON.parse(event.data);
       $('health-dot').style.background=data.market_data_ok ? C.green : C.amber;
-      $('health-dot').title=`Поток: ${data.market_data_ok ? 'OK' : 'DEGRADED'}${data.ws_lag_ms != null ? ` · WS лаг ${Math.round(data.ws_lag_ms)} мс` : ''}`;
+      $('health-dot').title=`${feedScope} Поток: ${data.market_data_ok ? 'OK' : 'DEGRADED'}${data.ws_lag_ms != null ? ` · WS лаг ${Math.round(data.ws_lag_ms)} мс` : ''}`;
       if(data.type==='market_update' && state.charts && state.coin?.symbol === state.symbol && state.coin.source_venue === 'binanceusdm' && state.coin.timeframe === state.tf && data.candles) {
         const quote = (data.prices || []).find(x=>x.symbol===state.symbol);
         if (quote?.price != null && quote.price_ts_ms != null

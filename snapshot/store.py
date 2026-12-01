@@ -571,6 +571,10 @@ class SnapshotStore:
             return snapshot
         return None
 
+    def latest_cvd(self, symbol: str, field: str, *, as_of_ms: int) -> float | None:
+        ring = self._flows.get(symbol)
+        return ring.latest_value(field, as_of_ms) if ring is not None else None
+
     def latest_archival_flow(self, symbol: str, *, as_of_ms: int) -> FlowPoint | None:
         point = self.latest_flow_point(symbol, as_of_ms=as_of_ms)
         if point is None:
