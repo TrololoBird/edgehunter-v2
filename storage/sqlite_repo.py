@@ -1365,8 +1365,8 @@ class SQLiteRepo:
     async def save_zone_watches(self, rows, observed_ms, retired):
         def write():
             with self._connection() as db:
-                db.executemany("""DELETE FROM breakout_zone_watch WHERE symbol=? AND zone_id=? AND status='INTACT'""",
-                               retired)
+                db.executemany("""DELETE FROM breakout_zone_watch
+                                  WHERE symbol=? AND zone_id=? AND status IN ('INTACT','SWEEP_PENDING')""", retired)
                 db.executemany("""
                     INSERT INTO breakout_zone_watch
                         (symbol,zone_id,status,state_json,event_ms,observed_ms,event_json,delivery_reason)
@@ -1385,10 +1385,15 @@ class SQLiteRepo:
                       for state, event in rows])
         await self._run_write(write)
 
-    async def prune_zone_watches(self, cutoff_ms):
+    async def prune_zone_watches(self, cutoff_ms, allowed_tfs):
         def write():
             with self._connection() as db:
                 db.execute("BEGIN IMMEDIATE")
+                db.execute("""
+                    DELETE FROM breakout_zone_watch
+                    WHERE status IN ('INTACT','SWEEP_PENDING')
+                      AND COALESCE(json_extract(state_json, '$.tf'), '') NOT IN (SELECT value FROM json_each(?))
+                """, (json.dumps(sorted(allowed_tfs)),))
                 db.execute("""
                     UPDATE breakout_zone_watch
                     SET status='COMPLETED', delivery_reason='sweep_expired',
@@ -1412,6 +1417,15 @@ class SQLiteRepo:
             SELECT symbol,zone_id,status,event_ms,event_json FROM breakout_zone_watch
             WHERE status IN ('RECLAIMED','DISPLACED') ORDER BY event_ms,symbol,zone_id LIMIT 100
         """)
+
+    async def delivered_zone_levels(self, symbol, tf, after_ms, through_ms):
+        return await asyncio.to_thread(self._read_rows, """
+            SELECT json_extract(event_json, '$.side') AS side,
+                   json_extract(event_json, '$.support') AS boundary
+            FROM breakout_zone_watch
+            WHERE symbol=? AND event_ms>? AND event_ms<=? AND delivered_ms IS NOT NULL
+              AND json_extract(event_json, '$.level_tf')=?
+        """, (symbol, after_ms, through_ms, tf))
 
     async def finish_zone_alert(self, symbol, zone_id, *, delivered_ms=None, reason=None):
         def write():

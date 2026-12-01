@@ -28,13 +28,14 @@ from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFee
 from data.market_feed import MarketFeed, put_drop_oldest
 from delivery.card_renderer import CardRenderer
 from delivery.course_card import render_course_card, with_market_context
-from delivery.minute_card import render_minute_card
+from delivery.minute_card import render_minute_card, render_zone_breakout_card
 from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot
 from engine.coin_state import CoinStates, build_coin_state
 from engine.course_structure import atr14, closed_series
 from engine.liq_map import LiquidationMapEngine, cex_input_from_binance_quantity
 from engine.microstructure import (
     ALERT_PRIORITY,
+    BREAKOUT_WATCH_TFS,
     COURSE_WATCH_KINDS,
     MINUTE,
     OUTCOME_HORIZONS,
@@ -45,15 +46,13 @@ from engine.microstructure import (
     SymbolPumpDumpState,
     ZoneWatch,
     breakout_evidence,
+    breakout_level_key,
     evaluate_outcome_horizon,
     minute_delivery_channel,
     observe_breakout,
     observe_impulse_wave,
     outcome_window,
     quantity_oi_deltas,
-)
-from engine.microstructure import (
-    LABELS as BREAKOUT_LABELS,
 )
 from execution.signal_book import SignalBook, signal_replay_window
 from snapshot.store import TIMEFRAME_MS
@@ -744,7 +743,12 @@ class EdgeHunterApp:
         completed = self._terminal_zones[symbol]
         active = {zone.zone_id: zone for zone in structures
                   if zone.is_active and zone.structure is not None and zone.structure.kind in COURSE_WATCH_KINDS
-                  and zone.side in {"support", "resistance"}}
+                  and zone.structure.timeframe in BREAKOUT_WATCH_TFS and zone.side in {"support", "resistance"}}
+
+        def active_key(zone):
+            boundary = zone.low if zone.side == "support" else zone.high
+            return breakout_level_key(symbol, zone.structure.timeframe, zone.side, boundary, snapshot.tick_size)
+
         latest = minutes[-1].ts_ms + MINUTE
         by_close = {bar.ts_ms + MINUTE: index for index, bar in enumerate(minutes)}
         minute_closes = tuple(by_close)
@@ -756,7 +760,18 @@ class EdgeHunterApp:
         retired = []
         next_watches = {}
         terminal_ids = []
-        for zone_id, initial in watches.items():
+        occupied = {active_key(active[zone_id]) for zone_id in completed if zone_id in active}
+        existing_levels = set()
+        existing = sorted(watches.values(), key=lambda state: (
+            state.status != "SWEEP_PENDING", state.zone_id not in active, state.zone_id,
+        ))
+        for initial in existing:
+            zone_id = initial.zone_id
+            level = breakout_level_key(symbol, initial.tf, initial.side, initial.boundary, snapshot.tick_size)
+            if initial.tf not in BREAKOUT_WATCH_TFS or level in existing_levels or level in occupied:
+                retired.append((symbol, zone_id))
+                continue
+            existing_levels.add(level)
             state = initial
             if state.tf not in frames:
                 bars = closed_series(snapshot, state.tf)
@@ -789,23 +804,27 @@ class EdgeHunterApp:
                     break
             if state.status in TERMINAL_ZONE_STATES:
                 terminal_ids.append(zone_id)
+                occupied.add(level)
             elif zone_id in active or state.status == "SWEEP_PENDING":
                 next_watches[zone_id] = state
+                occupied.add(level)
             else:
                 retired.append((symbol, zone_id))
                 continue
             if state != initial:
                 changes.append((state, terminal))
-        new_ids = [zone_id for zone_id in active if zone_id not in watches and zone_id not in completed]
+        new_ids = sorted(zone_id for zone_id in active if zone_id not in watches and zone_id not in completed)
         archived = await self.repo.archived_zone_ids(symbol, new_ids)
         for zone_id in new_ids:
-            if zone_id in archived:
-                continue
             zone = active[zone_id]
+            level = active_key(zone)
+            if zone_id in archived or level in occupied:
+                continue
             boundary = zone.low if zone.side == "support" else zone.high
             state = ZoneWatch(symbol, zone_id, zone.structure.timeframe, zone.side, boundary, latest, latest)
             next_watches[zone_id] = state
             changes.append((state, None))
+            occupied.add(level)
         if changes or retired:
             observed_ms = time.time_ns() // 1_000_000
             await self.repo.save_zone_watches(changes, observed_ms, retired)
@@ -826,28 +845,37 @@ class EdgeHunterApp:
                         await self.repo.finish_zone_alert(symbol, zone_id, delivered_ms=delivered_ms)
                         self._zone_alert_acks.pop(key, None)
                         continue
-                    if now - row["event_ms"] >= self.minute_alert_config.delivery_ttl_ms:
+                    item = json.loads(row["event_json"])
+                    tf = item["level_tf"]
+                    if tf not in BREAKOUT_WATCH_TFS:
+                        reason = "unsupported_timeframe"
+                    elif now - row["event_ms"] >= self.minute_alert_config.delivery_ttl_ms:
                         reason = "expired"
                     elif self.bot is None:
                         reason = "telegram_unconfigured"
                     else:
-                        item = json.loads(row["event_json"])
-                        side = "поддержки" if item["side"] == "support" else "сопротивления"
-                        caption = f"{BREAKOUT_LABELS[item['kind']]} {side}"
-                        if item["kind"] == "RECLAIMED":
-                            caption += " (SFP)"
-                        body = (f"<b>{escape(symbol)} · {caption}</b> {escape(item['level_tf'])}"
-                                f" {item['support']:.12g} · закрытие {item['price']:.12g}")
-                        if item["sweep_extreme"] is not None:
-                            body += f" · Сквиз до {item['sweep_extreme']:.12g}"
-                        if not await self._deliver_market_event(symbol, body, topic=self.bot.zone_alert_topic()):
-                            continue
-                        delivered_ms = time.time_ns() // 1_000_000
-                        self._zone_alert_acks[key] = delivered_ms
+                        meta = self.feed.store.asset_metadata(symbol)
+                        tick_size = meta.tick_size if meta is not None else None
+                        level = breakout_level_key(symbol, tf, item["side"], item["support"], tick_size)
+                        width = TIMEFRAME_MS[tf]
+                        # A close on the boundary belongs to the candle that just closed.
+                        candle_start = (row["event_ms"] - 1) // width * width
+                        delivered = await self.repo.delivered_zone_levels(symbol, tf, candle_start, candle_start + width)
+                        if any(breakout_level_key(symbol, tf, past["side"], past["boundary"], tick_size) == level
+                               for past in delivered):
+                            reason = "duplicate_level_candle"
+                        else:
+                            body = render_zone_breakout_card(symbol, item, tick_size)
+                            if not await self._deliver_market_event(symbol, body, topic=self.bot.zone_alert_topic()):
+                                continue
+                            delivered_ms = time.time_ns() // 1_000_000
+                            self._zone_alert_acks[key] = delivered_ms
                     await self.repo.finish_zone_alert(symbol, zone_id, delivered_ms=delivered_ms, reason=reason)
                     self._zone_alert_acks.pop(key, None)
                 except Exception as exc:
                     self._record_error("breakout_watch_delivery", exc, symbol=symbol, as_of_ms=now)
+                    if key in self._zone_alert_acks:
+                        break
             await asyncio.sleep(3)
 
     def _phase_oi_updated(self, symbol: str, stamp: int) -> None:
@@ -970,7 +998,8 @@ class EdgeHunterApp:
         while not self._stop.is_set():
             now_ms = time.time_ns() // 1_000_000
             if self._history_ready.is_set() and time.monotonic() >= next_zone_prune:
-                for symbol, zone_id in await self.repo.prune_zone_watches(now_ms - 3 * TIMEFRAME_MS["1d"]):
+                cutoff = now_ms - 3 * TIMEFRAME_MS["1d"]
+                for symbol, zone_id in await self.repo.prune_zone_watches(cutoff, BREAKOUT_WATCH_TFS):
                     completed = self._terminal_zones.get(symbol)
                     if completed is not None:
                         completed.discard(zone_id)

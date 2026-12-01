@@ -160,17 +160,21 @@ class CardRenderer:
                      and (zone.low, zone.high) == bounds for zone in zones):
                 continue
             targets.append((*bounds, f"{'RES' if long else 'SUP'} {target_tf} {key.upper()} (план)"))
-        zone_prices = [price for zone in zones for price in (zone.low, zone.high)]
-        zone_prices.extend(saved_zone or ())
-        zone_prices.extend(price for low, high, _ in targets for price in (low, high))
-        low = min([bar.low for bar in candles] + [price for _, price, _ in lines] + zone_prices)
-        high = max([bar.high for bar in candles] + [price for _, price, _ in lines] + zone_prices)
-        span = max(high - low, high * .001)
+        plan_prices = [price for _, price, _ in lines]
+        low = min(min(bar.low for bar in candles), min(plan_prices, default=math.inf))
+        high = max(max(bar.high for bar in candles), max(plan_prices, default=-math.inf))
+        span = high - low or max(abs(high) * .001, 1e-12)
         bottom, top = low - .08 * span, high + .08 * span
         ax.set(xlim=(-1, len(candles)), ylim=(bottom, top))
         ax.set_axisbelow(True)
         ax.grid(color=c["border"], linewidth=.6)
         zone_labels = []
+
+        def visible(bounds):
+            lower, upper = bounds
+            return (max(lower, bottom), min(upper, top)) if lower <= top and upper >= bottom else None
+
+        saved_zone = visible(saved_zone) if saved_zone is not None else None
         if saved_zone is not None:
             support = plan.get("direction") == "LONG"
             color = c["green"] if support else c["red"]
@@ -179,37 +183,46 @@ class CardRenderer:
                 ax.axhline(zone_low, color=color, linewidth=1.5, alpha=.85, zorder=2.5)
             else:
                 ax.axhspan(zone_low, zone_high, color=color, alpha=.13)
-            zone_labels.append(((zone_low + zone_high) / 2, f"ПЛАН {tf}", color))
+            zone_labels.append(((zone_low + zone_high) / 2, 0, f"ПЛАН {tf}", color))
         for zone in zones:
+            bounds = visible((zone.low, zone.high))
+            if bounds is None:
+                continue
+            lower, upper = bounds
             support = zone.side == "support"
             color = c["green"] if support else c["red"]
-            if zone.low == zone.high:
-                ax.axhline(zone.low, color=color, linewidth=.8, alpha=.65)
+            if lower == upper:
+                ax.axhline(lower, color=color, linewidth=.8, alpha=.65)
             else:
-                ax.axhspan(zone.low, zone.high, color=color, alpha=.09)
-            mid = (zone.low + zone.high) / 2
-            zone_labels.append((mid, f"{'SUP' if support else 'RES'} {zone.structure.timeframe}", color))
+                ax.axhspan(lower, upper, color=color, alpha=.09)
+            mid = (lower + upper) / 2
+            zone_labels.append((mid, 2, f"{'SUP' if support else 'RES'} {zone.structure.timeframe}", color))
         for low, high, label in targets:
+            bounds = visible((low, high))
+            if bounds is None:
+                continue
+            low, high = bounds
             color = c["green"] if target_side == "support" else c["red"]
             if low == high:
                 ax.axhline(low, color=color, linewidth=1.2, linestyle=":", alpha=.8)
             else:
                 ax.axhspan(low, high, color=color, alpha=.12, hatch="//")
-            zone_labels.append(((low + high) / 2, label, color))
+            zone_labels.append(((low + high) / 2, 1, label, color))
         for i, bar in enumerate(candles):
             color = c["green"] if bar.close >= bar.open else c["red"]
             ax.vlines(i, bar.low, bar.high, color=color, linewidth=.8)
             ax.add_patch(Rectangle((i - .31, min(bar.open, bar.close)), .62,
                                    max(abs(bar.open - bar.close), .001 * span), color=color, linewidth=0))
         label_groups = []
-        for price, label, color in sorted(zone_labels):
+        for price, priority, label, color in sorted(zone_labels):
             if label_groups and price - label_groups[-1][0] < .043 * (top - bottom):
-                label_groups[-1][1][label] = color
+                label_groups[-1][1][label] = (priority, color)
             else:
-                label_groups.append((price, {label: color}))
+                label_groups.append((price, {label: (priority, color)}))
         for price, group in label_groups:
-            colors = set(group.values())
-            ax.text(.012, price, " · ".join(group), transform=ax.get_yaxis_transform(),
+            selected = sorted(group, key=lambda label: (group[label][0], label))[:2]
+            colors = {group[label][1] for label in selected}
+            ax.text(.012, price, " · ".join(selected), transform=ax.get_yaxis_transform(),
                     color=next(iter(colors)) if len(colors) == 1 else c["text"], fontsize=8, va="center",
                     bbox={"facecolor": c["card"], "edgecolor": "none", "alpha": .85, "pad": 1.8})
         last = 0.0

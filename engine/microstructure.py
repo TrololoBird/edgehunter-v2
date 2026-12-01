@@ -11,7 +11,7 @@ from typing import Any, Optional, Sequence
 
 import numpy as np
 
-from core.math_utils import modified_zscore
+from core.math_utils import modified_zscore, round_to_tick
 from core.types import Candle, MarketSnapshot, Zone
 from snapshot.store import TIMEFRAME_MS, LiquidationPoint
 from strategies.market_context import sampled_oi
@@ -241,7 +241,14 @@ TERMINAL_ZONE_STATES = frozenset({"RECLAIMED", "DISPLACED", "COMPLETED", "BROKEN
 COURSE_WATCH_KINDS = frozenset({
     "POC", "FLIP_POC", "STOP_VOLUME", "PP_EARLY", "PP_TRUE", "RANGE", "TRIANGLE", "FLAG", "WEDGE",
 })
+BREAKOUT_WATCH_TFS = frozenset({"15m", "1h", "4h"})
 SWEEP_ZONE_BARS = 4
+
+
+def breakout_level_key(symbol: str, tf: str, side: str, boundary: float, tick_size: float | None):
+    if tick_size is not None and math.isfinite(tick_size) and tick_size > 0:
+        boundary = round_to_tick(boundary, tick_size)
+    return symbol, tf, side, boundary
 
 
 def breakout_evidence(bar, history, oi_samples):

@@ -1,6 +1,11 @@
 """Telegram text for Binance minute detector events."""
 
+from decimal import Decimal
 from html import escape
+from math import isfinite
+
+from core.math_utils import round_to_tick
+from engine.microstructure import LABELS as ZONE_LABELS
 
 LABELS = {
     "WATCH": "Всплеск оборота",
@@ -10,6 +15,25 @@ LABELS = {
     "CREEPING_DUMP": "Плавное снижение",
     "CREEPING_PUMP": "Плавный импульсный рост",
 }
+
+
+def _tick_price(value, tick_size):
+    if tick_size is None or not isfinite(tick_size) or tick_size <= 0:
+        return f"{value:.8g}"
+    decimals = max(0, -Decimal(str(tick_size)).normalize().as_tuple().exponent)
+    return f"{round_to_tick(value, tick_size):.{decimals}f}"
+
+
+def render_zone_breakout_card(symbol, item, tick_size):
+    side = "поддержки" if item["side"] == "support" else "сопротивления"
+    title = f"{ZONE_LABELS[item['kind']]} {side}"
+    if item["kind"] == "RECLAIMED":
+        title += " (SFP)"
+    body = (f"<b>{escape(symbol)} · {title}</b> {escape(item['level_tf'])}"
+            f" {_tick_price(item['support'], tick_size)} · закрытие {_tick_price(item['price'], tick_size)}")
+    if item["sweep_extreme"] is not None:
+        body += f" · Сквиз до {_tick_price(item['sweep_extreme'], tick_size)}"
+    return body
 
 
 def oi_regime(dp5, doi5):
