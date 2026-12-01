@@ -24,8 +24,8 @@ class CoinState:
     phase: str
     pump_pct: float | None
     spot_activity: str | None
-    spot_cvd: float | None
-    futures_cvd: float | None
+    spot_cvd_15m: float | None
+    futures_cvd_15m: float | None
     oi_chg_15m: float | None
     liquidation: LiquidationMap
     liquidation_empty_reason: str | None
@@ -40,7 +40,8 @@ class CoinState:
             "symbol": self.symbol, "as_of_ms": self.as_of_ms, "universe": self.universe,
             "data_complete": not self.data_gaps, "data_gaps": self.data_gaps,
             "phase": self.phase, "pump_pct": self.pump_pct, "spot_activity": self.spot_activity,
-            "spot_cvd": self.spot_cvd, "futures_cvd": self.futures_cvd, "oi_chg_15m": self.oi_chg_15m,
+            "spot_cvd_15m": self.spot_cvd_15m, "futures_cvd_15m": self.futures_cvd_15m,
+            "oi_chg_15m": self.oi_chg_15m,
             "top_magnet": asdict(magnets.top_magnet) if magnets.top_magnet else None,
             "bottom_magnet": asdict(magnets.bottom_magnet) if magnets.bottom_magnet else None,
             "liquidation_empty_reason": self.liquidation_empty_reason,
@@ -137,7 +138,7 @@ def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=N
         "core_70" if snapshot.symbol in getattr(feed, "symbols", ()) else "hot_degraded", gaps,
         (phase or {}).get("phase", "NEUTRAL"), (phase or {}).get("pump_pct"),
         activity(snapshot.symbol, snapshot.as_of_ms) if activity else None,
-        snapshot.spot_cvd, snapshot.futures_cvd, quantity_oi_deltas(samples, snapshot.as_of_ms)[1],
+        snapshot.spot_cvd_15m, snapshot.futures_cvd_15m, quantity_oi_deltas(samples, snapshot.as_of_ms)[1],
         liq, empty, walls, dict(trends or {}), tuple(z for z in zones if z.is_active),
     )
 
@@ -196,6 +197,8 @@ def merge_liquidity_pools(pools, distance):
 def pool_role(pool, entry, stop, sign, atr):
     price = pool["price"]
     if pool["kind"] == ("SSL" if sign > 0 else "BSL"):
+        if sign * (price - entry) > 0.15 * atr:
+            return None
         if sign * (price - entry) < 0 < sign * (price - stop):
             return "squeeze_to_stop"
         if 0 <= sign * (stop - price) <= .15 * atr:

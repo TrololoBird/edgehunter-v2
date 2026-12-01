@@ -45,8 +45,17 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=()):
     magnet_source = "HL" if has_hl else "оценка OI"
     event_line = ""
     if include_events:
-        impulses = ", ".join(escape(item["kind"]) for item in ctx.get("minute_impulses", ())[:3])
-        breakouts = ", ".join(escape(item["kind"]) for item in ctx.get("breakout_watch", ())[:3])
+        names = {"RECLAIMED": "SFP", "DISPLACED": "Пробой", "BREAKOUT": "Пробой 1m",
+                 "FOLLOW_THROUGH": "Импульс", "CONTINUATION": "Продолжение",
+                 "CREEPING_PUMP": "Плавный рост", "CREEPING_DUMP": "Плавное снижение"}
+
+        def events(key):
+            distinct = dict.fromkeys(names.get(item["kind"], item["kind"])
+                                     for item in ctx.get(key, ()) if item.get("kind") not in (None, "WATCH"))
+            return ", ".join(escape(label) for label in list(distinct)[:3])
+
+        impulses = events("minute_impulses")
+        breakouts = events("breakout_watch")
         event_line = f"\nПробои: {breakouts or '—'} · Импульсы: {impulses or '—'}"
     labels = {"price_z": "Цена", "oi_qty_5m_z": "OI 5m"}
     if anomalies:
@@ -55,8 +64,8 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=()):
     return (
         f"{body}\n<b>Рыночный фон</b>\n"
         f"Фаза {escape(str(ctx.get('phase') or '—'))} · ΔOI 15m {oi_text} · Магниты [{magnet_source}] {magnets}\n"
-        f"CVD spot/perp: {_money(ctx.get('spot_cvd'), signed=True)} / "
-        f"{_money(ctx.get('futures_cvd'), signed=True)}{event_line}"
+        f"ΔCVD 15m spot/perp: {_money(ctx.get('spot_cvd_15m'), signed=True)} / "
+        f"{_money(ctx.get('futures_cvd_15m'), signed=True)}{event_line}"
     )
 
 

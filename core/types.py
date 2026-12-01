@@ -135,3 +135,8 @@ class MarketSnapshot:
     has_spot_market: Optional[bool] = None
     source_venue: str = "binanceusdm"
     price_ts_ms: Optional[int] = None
+    live_candle_1d: Optional[Candle] = None
+    spot_cvd_15m: Optional[float] = None
+    futures_cvd_15m: Optional[float] = None
+    spot_cvd_1h: Optional[float] = None
+    futures_cvd_1h: Optional[float] = None

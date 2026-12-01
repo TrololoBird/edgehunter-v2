@@ -113,10 +113,11 @@ observations AS (
     WHERE z.symbol=b.symbol AND event_ms BETWEEN b.since_ms AND b.until_ms AND observed_ms<=b.as_of_ms
 ),
 candidates AS (
-    SELECT *, ROW_NUMBER() OVER (PARTITION BY family ORDER BY ts_ms DESC, identity DESC) AS ordinal
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY family, kind ORDER BY ts_ms DESC, identity DESC) AS ordinal
     FROM observations
+    WHERE kind <> 'WATCH'
 )
-SELECT family,kind,ts_ms,direction,zone_id FROM candidates WHERE ordinal<=12 ORDER BY ts_ms DESC
+SELECT family,kind,ts_ms,direction,zone_id FROM candidates WHERE ordinal=1 ORDER BY ts_ms DESC
 """
 
 LEGACY = {

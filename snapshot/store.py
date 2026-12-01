@@ -39,6 +39,7 @@ _FLOW_DTYPE = np.dtype([
     ("spot_valid", "?"), ("futures_valid", "?"), ("oi_valid", "?"),
 ])
 FLOW_FRESH_MAX_AGE_MS = 180_000
+FLOW_VALID = {"spot_cvd": "spot_valid", "futures_cvd": "futures_valid", "oi_usd": "oi_valid"}
 _LIQ_DTYPE = np.dtype([
     ("ts_ms", "<i8"), ("price", "<f8"), ("notional_usd", "<f8"),
     ("side", "i1"), ("layer", "u1"), ("venue", "U24"),
@@ -218,6 +219,7 @@ class _FlowRing:
         self.rows = np.empty(capacity, dtype=_FLOW_DTYPE)
         self.head = 0
         self.count = 0
+        self.latest_values: dict[str, tuple[int, float]] = {}
 
     def append(
         self, ts_ms: int, spot_cvd: Optional[float], futures_cvd: Optional[float],
@@ -225,9 +227,12 @@ class _FlowRing:
     ) -> None:
         vals = [spot_cvd, futures_cvd, oi_usd]
         valid = [value is not None and math.isfinite(value) for value in vals]
-        fields = (("spot_cvd", "spot_valid"), ("futures_cvd", "futures_valid"),
-                  ("oi_usd", "oi_valid"))
-        if self.count:
+        fields = FLOW_VALID.items()
+        for (field, _), value, is_valid in zip(fields, vals, valid):
+            previous = self.latest_values.get(field)
+            if is_valid and value is not None and (previous is None or ts_ms >= previous[0]):
+                self.latest_values[field] = (ts_ms, value)
+        if self.count and ts_ms <= self.rows[(self.head - 1) % self.capacity]["ts_ms"]:
             start = (self.head - self.count) % self.capacity
             ordered = self.rows[(start + np.arange(self.count)) % self.capacity]
             timestamps = ordered["ts_ms"]
@@ -254,14 +259,10 @@ class _FlowRing:
                 self.count = len(merged)
                 self.head = self.count % self.capacity
                 return
-            else:
-                index = self.head
-                self.head = (self.head + 1) % self.capacity
-                self.count = min(self.count + 1, self.capacity)
         else:
             index = self.head
             self.head = (self.head + 1) % self.capacity
-            self.count = 1
+            self.count = min(self.count + 1, self.capacity)
         self.rows[index] = (
             ts_ms,
             float(vals[0]) if valid[0] else np.nan,
@@ -269,6 +270,40 @@ class _FlowRing:
             float(vals[2]) if valid[2] else np.nan,
             *valid,
         )
+
+    def _at_or_before(self, field: str, stamp: int, max_age_ms: int) -> tuple[int, float] | None:
+        if not self.count:
+            return None
+        start = (self.head - self.count) % self.capacity
+        recent = self.latest_values.get(field)
+        if recent and recent[0] <= stamp:
+            return recent if recent[0] >= max(stamp - max_age_ms, int(self.rows[start]["ts_ms"])) else None
+        left, right = 0, self.count
+        while left < right:
+            mid = (left + right) // 2
+            if self.rows[(start + mid) % self.capacity]["ts_ms"] <= stamp:
+                left = mid + 1
+            else:
+                right = mid
+        for offset in range(left - 1, -1, -1):
+            row = self.rows[(start + offset) % self.capacity]
+            ts = int(row["ts_ms"])
+            if stamp - ts > max_age_ms:
+                break
+            if row[FLOW_VALID[field]]:
+                return ts, float(row[field])
+        return None
+
+    def latest_value(self, field: str, as_of_ms: int) -> float | None:
+        sample = self._at_or_before(field, as_of_ms, FLOW_FRESH_MAX_AGE_MS)
+        return sample[1] if sample else None
+
+    def window_delta(self, field: str, as_of_ms: int, window_ms: int) -> float | None:
+        end = self._at_or_before(field, as_of_ms, FLOW_FRESH_MAX_AGE_MS)
+        start = self._at_or_before(field, as_of_ms - window_ms, FLOW_FRESH_MAX_AGE_MS)
+        if start is None or end is None or end[0] <= start[0]:
+            return None
+        return end[1] - start[1]
 
     def snapshot(self, *, as_of_ms: int) -> tuple[FlowPoint, ...]:
         start = (self.head - self.count) % self.capacity
@@ -304,8 +339,8 @@ class SnapshotStore:
         symbols: Sequence[str] = (),
         *,
         candle_capacity: Optional[dict[str, int]] = None,
-        flow_capacity: int = 3600,
-        book_capacity: int = 60,
+        flow_capacity: int = 3900,
+        book_capacity: int = 240,
         liquidation_capacity: int = 400,
     ) -> None:
         capacities = dict(DEFAULT_CANDLE_CAPACITY)
@@ -332,6 +367,7 @@ class SnapshotStore:
         self._metadata: dict[str, AssetMetadata] = {}
         self._derivatives: dict[str, dict] = {}
         self._market_aux_ts: dict[str, int] = {}
+        self._live_minutes: dict[str, tuple[int, Candle]] = {}
         self._last_market: dict[str, tuple[int, Optional[float], Optional[float], Optional[float], Optional[float]]] = {}
         for symbol in symbols:
             self.ensure_symbol(symbol)
@@ -603,18 +639,48 @@ class SnapshotStore:
         """Copy one symbol's rings on their owning thread for worker calculations."""
         result = SnapshotStore()
         for name in ("_candles", "_flows", "_oi_flows", "_books", "_book_heads", "_liquidations",
-                     "_liq_heads", "_liq_counts", "_metadata", "_last_market", "_market_aux_ts"):
+                     "_liq_heads", "_liq_counts", "_metadata", "_last_market", "_market_aux_ts",
+                     "_flow_cvd_live", "_live_minutes"):
             source = getattr(self, name)
             if symbol in source:
                 getattr(result, name)[symbol] = deepcopy(source[symbol])
         return result
+
+    def set_live_minute(self, symbol: str, candle: Candle, *, observed_ms: int) -> None:
+        self._live_minutes[symbol] = observed_ms, candle
+
+    def _live_daily(self, symbol, bars, as_of_ms):
+        minute, hour, day = (TIMEFRAME_MS[tf] for tf in ("1m", "1h", "1d"))
+        start = as_of_ms // day * day
+        hours = [bar for bar in bars["1h"] if bar.ts_ms >= start]
+        if any(bar.ts_ms != start + index * hour for index, bar in enumerate(hours)):
+            return None
+        minute_start = start + len(hours) * hour
+        minutes = [bar for bar in bars["1m"] if bar.ts_ms >= minute_start]
+        live = self._live_minutes.get(symbol)
+        if live and live[0] <= as_of_ms and live[1].ts_ms == as_of_ms // minute * minute:
+            minutes.append(live[1])
+        if any(bar.ts_ms != minute_start + index * minute for index, bar in enumerate(minutes)):
+            return None
+        today = hours + minutes
+        if not today or (minutes[-1].ts_ms + minute if minutes else minute_start) <= as_of_ms - minute:
+            return None
+
+        def total(field):
+            values = [getattr(bar, field) for bar in today]
+            return sum(values) if all(value is not None for value in values) else None
+
+        return Candle(start, today[0].open, max(bar.high for bar in today), min(bar.low for bar in today),
+                      today[-1].close, total("volume"), total("quote_volume"), total("taker_buy_quote"))
 
     def build_snapshot(self, symbol: str, *, as_of_ms: int) -> MarketSnapshot:
         buffers = self._candles.get(symbol)
         if buffers is None:
             return MarketSnapshot(symbol, as_of_ms)
         bars = {
-            timeframe: buffers[timeframe].snapshot(as_of_ms=as_of_ms, interval_ms=interval)
+            timeframe: buffers[timeframe].snapshot(
+                as_of_ms=as_of_ms, interval_ms=interval, require_taker_buy_quote=False,
+            )
             for timeframe, interval in TIMEFRAME_MS.items()
         }
         metadata = self._metadata.get(symbol)
@@ -630,28 +696,16 @@ class SnapshotStore:
             price = closing_bar.close
         meta = metadata
         liq = tuple((row.price, row.notional_usd, row.side) for row in self.liquidation_points(symbol, as_of_ms=as_of_ms))
-        flows = self.flow_points(symbol, as_of_ms=as_of_ms)
-        flow_cutoff = as_of_ms - FLOW_FRESH_MAX_AGE_MS
+        ring = self._flows.get(symbol)
+        spot_live, futures_live = self._flow_cvd_live.get(symbol, (True, True))
 
-        def latest_fresh(field: str):
-            for point in reversed(flows):
-                if point.ts_ms < flow_cutoff:
-                    break
-                value = getattr(point, field)
-                if value is not None:
-                    return value
-            return None
+        def flow(field, live=True):
+            return ring.latest_value(field, as_of_ms) if ring is not None and live else None
 
-        spot_cvd = latest_fresh("spot_cvd")
-        futures_cvd = latest_fresh("futures_cvd")
-        live = self._flow_cvd_live.get(symbol)
-        if live is not None:
-            if not live[0]:
-                spot_cvd = None
-            if not live[1]:
-                futures_cvd = None
-        oi_usd = latest_fresh("oi_usd")
-        book = self.latest_book(symbol, as_of_ms=as_of_ms)
+        def delta(field, window, live):
+            return ring.window_delta(field, as_of_ms, TIMEFRAME_MS[window]) if ring is not None and live else None
+
+        book = self.latest_book(symbol, as_of_ms=as_of_ms, max_age_ms=30_000)
         return MarketSnapshot(
             symbol=symbol,
             as_of_ms=as_of_ms,
@@ -675,9 +729,14 @@ class SnapshotStore:
             funding_rate=aux[2] if aux is not None else None,
             ls_global=aux[3] if aux is not None else None,
             top_ratio=aux[4] if aux is not None else None,
-            spot_cvd=spot_cvd,
-            futures_cvd=futures_cvd,
-            oi_usd=oi_usd,
+            spot_cvd=flow("spot_cvd", spot_live),
+            futures_cvd=flow("futures_cvd", futures_live),
+            oi_usd=flow("oi_usd"),
+            spot_cvd_15m=delta("spot_cvd", "15m", spot_live),
+            futures_cvd_15m=delta("futures_cvd", "15m", futures_live),
+            spot_cvd_1h=delta("spot_cvd", "1h", spot_live),
+            futures_cvd_1h=delta("futures_cvd", "1h", futures_live),
+            live_candle_1d=self._live_daily(symbol, bars, as_of_ms),
             bids=book.bids if book is not None else None,
             asks=book.asks if book is not None else None,
             orderbook_ts_ms=book.ts_ms if book is not None else None,

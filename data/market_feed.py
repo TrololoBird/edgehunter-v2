@@ -1016,9 +1016,8 @@ class MarketFeed:
                 return
             self._live_candles[(symbol, timeframe)] = live
             if timeframe == "1m" and (symbol in self.symbols or symbol in self.hot_symbols):
+                self.store.set_live_minute(symbol, live, observed_ms=now_ms())
                 for tf in ("5m", "15m", "1h", "4h"):
-                    if tf == "15m" and symbol in self.symbols:
-                        continue
                     width = TIMEFRAME_MS[tf]
                     bucket_ts = (live.ts_ms // width) * width
                     prior = tuple(b for b in self.store.candles(
@@ -1033,6 +1032,8 @@ class MarketFeed:
                     )
 
     def live_candle(self, symbol: str, timeframe: str) -> Candle | None:
+        if timeframe == "1d":
+            return self.store.build_snapshot(symbol, as_of_ms=now_ms()).live_candle_1d
         candle = self._live_candles.get((symbol, timeframe))
         if candle is None:
             return None
@@ -1383,12 +1384,9 @@ class MarketFeed:
                 self.received[venue, "liquidation_events"] += 1
 
     async def _poll_derivatives(self, venue, instruments, names):
-        last_ls_bucket = -1
         limit = asyncio.Semaphore(8)
         while not self._stop.is_set():
             cycle_start = time.monotonic()
-            ls_bucket = int(time.time() // 300)
-            poll_ls = (venue == BINANCE and ls_bucket != last_ls_bucket)
             try:
                 rates = await self.transport.rest(venue, "fetch_funding_rates", weight=10)
             except Exception as exc:
@@ -1474,25 +1472,9 @@ class MarketFeed:
                         self._append_binance_oi_qty(name, stamp, amount)
                         if oi is not None:
                             self.store.append_oi(name, stamp, oi)
-                        old = self.store.latest_market(name)
-                        ls_global = old[3] if old else None
-                        top_ratio = old[4] if old else None
-                        if poll_ls:
-                            try:
-                                g, t = await asyncio.gather(*(
-                                    self.transport.rest(BINANCE, method, {
-                                        "symbol": name, "period": "5m", "limit": 1,
-                                    }) for method in ("fapiDataGetGlobalLongShortAccountRatio",
-                                                        "fapiDataGetTopLongShortPositionRatio")
-                                ))
-                                ls_global = number(g[-1].get("longShortRatio")) if g else ls_global
-                                top_ratio = number(t[-1].get("longShortRatio")) if t else top_ratio
-                            except Exception:
-                                self._rest_errors += 1
                         self.store.set_market_values(
-                            name, ts_ms=now_ms(),
-                            price=None, update_last=False,
-                            funding_rate=point.funding_rate, ls_global=ls_global, top_ratio=top_ratio)
+                            name, ts_ms=now_ms(), price=None, update_last=False,
+                            funding_rate=point.funding_rate, ls_global=None, top_ratio=None)
                 except Exception as exc:
                     self._rest_errors += 1
                     logger.warning("CCXT %s OI %s failed: %s", venue, instrument.native_id, str(exc)[:180])
@@ -1505,8 +1487,6 @@ class MarketFeed:
             else:
                 for instrument in instruments:
                     await publish(instrument)
-            if poll_ls:
-                last_ls_bucket = ls_bucket
             for symbol in self.symbols:
                 stamp = now_ms()
                 deriv = self.store.derivatives(symbol, as_of_ms=stamp)
@@ -1661,7 +1641,7 @@ class MarketFeed:
                 if venue == BINANCE:
                     for start_at in range(0, len(symbols), 20):
                         shard = symbols[start_at:start_at + 20]
-                        pairs = [[sym, tf] for sym in shard for tf in ("15m", "1d", "1w")]
+                        pairs = [[sym, tf] for sym in shard for tf in ("1d", "1w")]
                         start(venue, "candles", client.watch_ohlcv_for_symbols, (pairs,), lambda _: None)
                         trade_key = start(venue, "trades", client.watch_trades_for_symbols, (shard,),
                                            lambda rows, n=names: self._trades(BINANCE, rows, n))
