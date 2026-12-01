@@ -105,14 +105,20 @@ def price_admission(snapshot: MarketSnapshot, plan: SignalPlan) -> str | None:
 
 
 def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[str, int], *,
-                     diagnostics: dict | None = None) -> list[tuple[Zone, SignalPlan | None, str | None]]:
+                     diagnostics: dict | None = None, phase_context: dict | None = None
+                     ) -> list[tuple[Zone, SignalPlan | None, str | None]]:
     grouped = {tf: closed_series(snapshot, tf) for tf in TRADE_TFS}
     atrs = {tf: atr14(bars) for tf, bars in grouped.items()}
     tick, price = snapshot.tick_size, snapshot.price
     daily = closed_series(snapshot, "1d", lookback=1)
     decisions = []
+    regime = phase_context or {}
 
     def evaluate(zone):
+        if (regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP"}
+                or abs(regime.get("move_24h_pct") or 0) >= 30
+                or regime.get("funding_hours") == 1 or abs(regime.get("funding_8h") or 0) >= 0.0008):
+            return None, "COURSE_PUMP_DUMP_REGIME"
         meta = zone.structure
         tf = meta.timeframe
         bars, atr = grouped[tf], atrs[tf]

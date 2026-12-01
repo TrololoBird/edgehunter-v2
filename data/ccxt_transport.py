@@ -270,6 +270,22 @@ class MultiExchangeTransport:
     async def __aexit__(self, *_: object) -> None:
         await self.close()
 
+    async def reload_binance_catalog(self) -> None:
+        venue = "binanceusdm"
+        spot = await self.binance_spot()
+        markets, _ = await asyncio.gather(self.rest(venue, "load_markets", True), spot.load_markets(True))
+        instruments = {}
+        by_asset = defaultdict(list)
+        for asset, contracts in self.by_asset.items():
+            by_asset[asset].extend(item for item in contracts if item.venue != venue)
+        for market in markets.values():
+            instrument = InstrumentId.from_market(venue, market)
+            if instrument is not None:
+                instruments[instrument.native_id] = instrument
+                by_asset[instrument.asset].append(instrument)
+        self.instruments[venue] = instruments
+        self.by_asset = by_asset
+
     async def binance_spot(self):
         if self._spot is None:
             adapter = type("BudgetedBinanceSpot", (_BudgetedClient, pro.binance), {})

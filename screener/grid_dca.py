@@ -93,6 +93,10 @@ class ScreenerMetrics:
     bingx_min_qty: Optional[Decimal] = None
     bingx_contract_size: Optional[Decimal] = None
     ema21: Optional[float] = None
+    change_24h_pct: Optional[float] = None
+    funding_hours: Optional[float] = None
+    phase: Optional[str] = None
+    funding_8h: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +218,15 @@ def classify_metrics(
         warnings.append("HIGH_WICK_SPIKE")
     if metrics.range_pos_pct is not None and not 20.0 <= metrics.range_pos_pct <= 80.0:
         warnings.append("NEAR_RANGE_EDGE")
+
+    regime = None
+    if metrics.funding_hours == 1:
+        regime = "FUNDING_1H_CAP"
+    elif (metrics.phase in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP"}
+          or abs(metrics.change_24h_pct or 0) >= 25 or abs(metrics.funding_8h or 0) >= 0.0008):
+        regime = "PUMP_DUMP_REGIME"
+    if regime:
+        return ScreenerResult(metrics.asset_key, metrics.as_of_ms, "SKIP", tuple(warnings), (regime,), None, None)
 
     if metrics.volume_24h_usdt is None or metrics.spread_pct is None:
         return ScreenerResult(
@@ -521,6 +534,11 @@ class GridDcaScreener:
                 ema21=_scaled_price(feature.get("ema21"), price_scale),
                 bingx_min_qty=spec.min_qty if spec else None,
                 bingx_contract_size=spec.contract_size if spec else None,
+                change_24h_pct=(float(ticker.change_24h_pct)
+                                if ticker and ticker.change_24h_pct is not None else None),
+                funding_hours=float(funding.interval_hours) if funding and funding.interval_hours else None,
+                funding_8h=(float(funding.rate * 8 / funding.interval_hours)
+                            if funding and funding.rate is not None and funding.interval_hours else None),
             )
             result = classify_metrics(snapshot_metrics, self.config)
             metrics.append(snapshot_metrics)

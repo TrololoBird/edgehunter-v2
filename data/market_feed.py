@@ -30,6 +30,14 @@ BINANCE = "binanceusdm"
 ALERT_OI_HISTORY_TTL_MS = 420_000
 MINUTE_MS = TIMEFRAME_MS["1m"]
 FLOW_FRESH_MAX_AGE_MS = 180_000
+CORE_ROTATION_SECONDS = 4 * 3600
+HOT_CAPACITY = 30
+MIN_RADAR_TURNOVER = 5_000_000
+NON_STRUCTURAL_BASES = {
+    "USDT", "USDC", "FDUSD", "USDE", "USD1", "USDP", "TUSD", "BUSD", "DAI",
+    "USDS", "USDG", "RLUSD", "USDD", "USDX", "SUSD", "PYUSD", "GUSD",
+    "BTCDOM", "DEFI", "ALL",
+}
 EVENT_QUEUE_MAXSIZE = 5_000
 
 
@@ -133,6 +141,9 @@ class MarketFeed:
         self.structure_closes: asyncio.Queue[str] = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
         self.minute_counts = Counter()
         self._minute_quote_24h = {}
+        self._move_24h: dict[str, float] = {}
+        self._radar_funding: dict[str, tuple[int, float, float | None, int | None]] = {}
+        self._all_spot_markets: dict[str, str] = {}
         self._alert_live_oi = {}
         self._alert_history = {}
         self._alert_oi_locks = {}
@@ -237,14 +248,29 @@ class MarketFeed:
         trade = self._trade_cursors.get(("binance-spot", symbol), (0, None))[0]
         return "quiet" if as_of_ms - trade > FLOW_FRESH_MAX_AGE_MS else "active"
 
-    def incomplete_signal_data(self, symbol: str, stamp: int) -> tuple[str, ...]:
+    def incomplete_signal_data(self, symbol: str, stamp: int, *, allow_hot: bool = False) -> tuple[str, ...]:
+        if allow_hot and self.hot_symbols.get(symbol, 0) > time.monotonic() and symbol not in self.symbols:
+            missing = []
+            if not 0 <= stamp - self._ticker_updates.get(symbol, 0) <= 60_000:
+                missing.append("last_price")
+            for tf in ("1m", "15m"):
+                bars = self.store.candles(symbol, tf, as_of_ms=stamp, max_items=2,
+                                          require_taker_buy_quote=False)
+                width = TIMEFRAME_MS[tf]
+                if (len(bars) != 2 or bars[-1].ts_ms - bars[0].ts_ms != width
+                        or not 0 <= stamp - bars[-1].ts_ms - width < width):
+                    missing.append(tf)
+            if not any(0 <= stamp - t <= 180_000 for t in self._binance_oi_qty.get(symbol, {})):
+                missing.append("binance_oi")
+            return tuple(missing)
         if symbol not in self.symbols:
             return ("outside_core",)
         missing = []
         if not 0 <= stamp - self._ticker_updates.get(symbol, 0) <= 60_000:
             missing.append("last_price")
         book = self.store.latest_book(symbol, as_of_ms=stamp, max_age_ms=30_000)
-        if book is None or not book.bids or not book.asks:
+        if (book is None or not book.bids or not book.asks
+                or time.monotonic() - self._last_book.get((BINANCE, symbol), 0) > 30):
             missing.append("orderbook")
         flow = self.store.latest_archival_flow(symbol, as_of_ms=stamp)
         if (flow is None or stamp - flow.ts_ms > FLOW_FRESH_MAX_AGE_MS or flow.futures_cvd is None
@@ -297,31 +323,118 @@ class MarketFeed:
             await self.transport.close()
 
     async def discover_symbols(self) -> None:
-        rows = await self.transport.rest(BINANCE, "fetch_tickers", weight=40, interactive=True)
+        rows, books, spot = await asyncio.gather(
+            self.transport.rest(BINANCE, "fetch_tickers", weight=40, interactive=True),
+            self.transport.rest(BINANCE, "fapiPublicGetTickerBookTicker", weight=5, interactive=True),
+            self.transport.binance_spot(),
+        )
         instruments = self.transport.instruments[BINANCE]
         client = self.transport.clients[BINANCE]
-        perpetuals = (i for i in instruments.values()
-                      if client.market(i.symbol)["info"].get("contractType") == "PERPETUAL")
-        ranked = sorted(perpetuals,
-                        key=lambda i: number(rows.get(i.symbol, {}).get("quoteVolume")) or 0,
-                        reverse=True)
-        self.minute_symbols = {i.native_id: i.symbol for i in ranked if i.native_id.endswith("USDT")}
-        self._minute_quote_24h.update({
-            name: (now_ms(), number(rows.get(unified, {}).get("quoteVolume")))
-            for name, unified in self.minute_symbols.items()
-        })
-        self.symbols = tuple(i.native_id for i in ranked[:self.top_n])
-        if not self.symbols:
-            raise RuntimeError("Binance USD-M market catalog is empty")
-        spot = await self.transport.binance_spot()
-        self.spot_market_symbols = {
-            i.native_id: f"{spot.safe_currency_code(i.native_id.removesuffix('USDT'))}/USDT"
-            for i in ranked[:self.top_n]
-            if f"{spot.safe_currency_code(i.native_id.removesuffix('USDT'))}/USDT" in spot.markets
-        }
-        self.spot_symbols = tuple(self.spot_market_symbols)
-        for i in ranked[:self.top_n]:
-            self._metadata(i.native_id, number(rows.get(i.symbol, {}).get("quoteVolume")))
+        book_by_symbol = {row["symbol"]: row for row in books}
+        stamp = now_ms()
+        catalog = {}
+        candidates = []
+        spot_markets = {}
+        for name, inst in instruments.items():
+            market = client.market(inst.symbol)
+            info = market["info"]
+            if (not name.endswith("USDT") or market.get("active") is not True
+                    or info.get("status") != "TRADING" or info.get("contractType") != "PERPETUAL"
+                    or name.removesuffix("USDT") in NON_STRUCTURAL_BASES
+                    or number(info.get("deliveryDate")) is not None
+                    and float(info["deliveryDate"]) <= stamp + 4 * 3600_000):
+                continue
+            ticker = rows.get(inst.symbol, {})
+            volume = number(ticker.get("quoteVolume")) or 0.0
+            move = number(ticker.get("percentage"))
+            if move is not None:
+                self._move_24h[name] = move
+            code = f"{spot.safe_currency_code(inst.asset.base)}/USDT"
+            spot_market = spot.markets.get(code)
+            if spot_market and spot_market.get("spot") and spot_market.get("active") is True:
+                spot_markets[name] = code
+            if volume >= MIN_RADAR_TURNOVER:
+                catalog[name] = inst.symbol
+                self._minute_quote_24h[name] = (stamp, volume)
+            book = book_by_symbol.get(name, {})
+            bid, ask = number(book.get("bidPrice")), number(book.get("askPrice"))
+            if (name in spot_markets and volume >= 30_000_000 and move is not None and abs(move) < 40
+                    and bid is not None and ask is not None and 0 < bid <= ask
+                    and (ask - bid) / ((ask + bid) / 2) <= 0.0008):
+                candidates.append((name, volume))
+        candidates.sort(key=lambda item: (-item[1], item[0]))
+        core = tuple(name for name, _ in candidates[:self.top_n])
+        if not core:
+            raise RuntimeError("Binance COURSE_CORE is empty")
+        self.symbols = core
+        self.minute_symbols = catalog
+        self._all_spot_markets = spot_markets
+        self.spot_market_symbols = {name: spot_markets[name] for name in core}
+        self.spot_symbols = core
+        for name, volume in candidates[:self.top_n]:
+            self._metadata(name, volume)
+        for name in tuple(self.hot_symbols):
+            if name not in catalog or name in core:
+                self.hot_symbols.pop(name)
+        logger.info("Universe COURSE_CORE=%d PUMP_DUMP_RADAR=%d HOT_TRACKED=%d",
+                    len(core), len(catalog), len(self.hot_symbols))
+
+    def pump_regime(self, symbol: str) -> dict:
+        stamp = now_ms()
+        funding = self._radar_funding.get(symbol)
+        if funding and stamp - funding[0] <= 16 * 60_000:
+            _, hours, rate, _ = funding
+        else:
+            venue = (self.store.derivatives(symbol, as_of_ms=stamp) or {}).get("venues", {}).get(BINANCE, {})
+            fresh = stamp - (venue.get("funding_observed_at_ms") or 0) <= 300_000
+            hours, rate = (venue.get("funding_hours"), venue.get("funding")) if fresh else (None, None)
+        return {"move_24h_pct": self._move_24h.get(symbol), "funding_hours": hours,
+                "funding_8h": rate * 8 / hours if rate is not None and hours else None}
+
+    async def scan_pump_radar(self) -> list[str]:
+        rates, intervals = await asyncio.gather(
+            self.transport.rest(BINANCE, "fetch_funding_rates", weight=10),
+            self.transport.rest(BINANCE, "fetch_funding_intervals"),
+        )
+        stamp = now_ms()
+        scores = []
+        for name, unified in self.minute_symbols.items():
+            quote_ts, quote = self._minute_quote_24h.get(name, (0, 0))
+            if stamp - quote_ts > 120_000 or (quote or 0) < MIN_RADAR_TURNOVER:
+                continue
+            rate = rates.get(unified, {})
+            hours = funding_hours(intervals.get(unified, {})) or funding_hours(rate) or 8.0
+            raw = number(rate.get("fundingRate"))
+            next_funding = number((rate.get("info") or {}).get("nextFundingTime"))
+            self._radar_funding[name] = (stamp, hours, raw, int(next_funding) if next_funding else None)
+            move = abs(self._move_24h.get(name, 0))
+            normalized = abs(raw or 0) * 8 / hours
+            if move >= 18 or hours == 1 or normalized >= 0.0005:
+                scores.append((max(move / 18, 1.0 if hours == 1 else 0, normalized / 0.0005), name))
+        return [name for _, name in sorted(scores, reverse=True)]
+
+    def phase_derivatives(self, symbol: str, stamp: int) -> dict:
+        data = self.store.derivatives(symbol, as_of_ms=stamp) or {}
+        radar = self._radar_funding.get(symbol)
+        if radar is None or not 0 <= stamp - radar[0] <= 16 * 60_000:
+            return data
+        observed, hours, rate, next_funding = radar
+        venues = dict(data.get("venues", {}))
+        venue = venues.get(BINANCE, {})
+        if observed >= (venue.get("funding_observed_at_ms") or 0):
+            venues[BINANCE] = {**venue, "funding_hours": hours, "funding": rate,
+                               "funding_observed_at_ms": observed, "next_funding_ms": next_funding,
+                               "funding_max_age_ms": 16 * 60_000}
+        return {**data, "venues": venues}
+
+    async def warm_hot_history(self, symbol: str) -> None:
+        _, volume = self._minute_quote_24h.get(symbol, (0, None))
+        self._metadata(symbol, volume, has_spot=symbol in self._all_spot_markets)
+        await asyncio.gather(
+            self._load_one(symbol, "1m", 120), self._load_one(symbol, "15m", 160),
+            self._load_one(symbol, "1h", 120), self._load_oi(symbol),
+        )
+        await self._live_alert_oi(symbol, interactive=False)
 
     def _metadata(self, symbol: str, volume: float | None = None, *, has_spot: bool | None = None) -> None:
         instrument = self.transport.instruments[BINANCE][symbol]
@@ -487,7 +600,8 @@ class MarketFeed:
                     amount = number(row.get("openInterestAmount"))
                 self._append_binance_oi_qty(symbol, stamp, amount)
 
-    async def prime_history(self, *, limit: int = 499) -> None:
+    async def prime_history(self, *, limit: int = 499, symbols: tuple[str, ...] | None = None) -> None:
+        symbols = self.symbols if symbols is None else symbols
         semaphore = asyncio.Semaphore(8)
         stamp = now_ms()
 
@@ -516,7 +630,7 @@ class MarketFeed:
                     self._rest_errors += 1
                     logger.warning("CCXT prime %s %s failed: %s", symbol, tf, exc)
 
-        await asyncio.gather(*(load(s, tf) for tf in (*TIMEFRAME_MS, "oi") for s in self.symbols))
+        await asyncio.gather(*(load(s, tf) for tf in (*TIMEFRAME_MS, "oi") for s in symbols))
         spot_sem = asyncio.Semaphore(6)
 
         async def seed_spot(symbol: str) -> None:
@@ -526,9 +640,9 @@ class MarketFeed:
             async with spot_sem:
                 await self._seed_spot_cvd_from_1m(symbol, spot_code, as_of_ms=now_ms())
 
-        await asyncio.gather(*(seed_spot(s) for s in self.spot_symbols), return_exceptions=True)
+        await asyncio.gather(*(seed_spot(s) for s in symbols), return_exceptions=True)
         end_ms = now_ms()
-        for symbol in self.symbols:
+        for symbol in symbols:
             self._seed_futures_cvd_from_closed_1m(symbol, as_of_ms=end_ms)
             if symbol not in self._minute_baselines:
                 bars = self.store.candles(symbol, "1m", as_of_ms=end_ms, max_items=60,
@@ -841,11 +955,25 @@ class MarketFeed:
             if _pass == 0 and any(s not in self._minute_baselines for s in symbols):
                 await asyncio.sleep(30)
 
-    def promote_hot(self, symbol: str, *, ttl_sec: float = 10_800.0) -> None:
-        now = time.monotonic()
-        self.hot_symbols[symbol] = max(self.hot_symbols.get(symbol, 0.0), now + ttl_sec)
-        for sym in [s for s, exp in self.hot_symbols.items() if exp < now]:
-            del self.hot_symbols[sym]
+    def prune_hot(self) -> None:
+        stamp = time.monotonic()
+        for symbol, expiry in tuple(self.hot_symbols.items()):
+            if expiry <= stamp:
+                del self.hot_symbols[symbol]
+
+    def promote_hot(self, symbol: str, *, ttl_sec: float = CORE_ROTATION_SECONDS) -> bool:
+        self.prune_hot()
+        ticker_ms, turnover = self._minute_quote_24h.get(symbol, (0, None))
+        if (symbol in self.symbols or symbol not in self.minute_symbols
+                or now_ms() - ticker_ms > 120_000 or (turnover or 0) < MIN_RADAR_TURNOVER):
+            return False
+        if symbol in self.hot_symbols:
+            self.hot_symbols[symbol] = time.monotonic() + ttl_sec
+            return False
+        if len(self.hot_symbols) >= HOT_CAPACITY:
+            return False
+        self.hot_symbols[symbol] = time.monotonic() + ttl_sec
+        return True
 
     def minute_status(self):
         cutoff = now_ms() - 75_000
@@ -954,8 +1082,8 @@ class MarketFeed:
                 return
             except asyncio.TimeoutError:
                 pass
-            now = time.monotonic()
-            active = [s for s, exp in list(self.hot_symbols.items()) if exp >= now and s not in self.symbols]
+            self.prune_hot()
+            active = [s for s in self.hot_symbols if s not in self.symbols]
             for symbol in active:
                 if self._stop.is_set():
                     return
@@ -1197,6 +1325,9 @@ class MarketFeed:
             quote = number(row.get("q"))
             if name in self.minute_symbols and quote is not None:
                 self._minute_quote_24h[name] = (stamp, quote)
+                move = number(row.get("P"))
+                if move is not None:
+                    self._move_24h[name] = move
             if not name or (name not in self.symbols and name not in self.hot_symbols):
                 continue
             price = number(row.get("c"))
@@ -1448,7 +1579,53 @@ class MarketFeed:
 
     async def run(self, *, duration_s=None):
         self._started = time.monotonic()
+        deadline = self._started + duration_s if duration_s is not None else math.inf
+        rotate_at = self._started + CORE_ROTATION_SECONDS
+        added = ()
+        while not self._stop.is_set() and time.monotonic() < deadline:
+            current = (self.symbols, frozenset(self.minute_symbols), self.spot_market_symbols.copy())
+            refresh = asyncio.create_task(self._rotate_universe(rotate_at, current))
+            streams = asyncio.create_task(self._run_subscriptions(added))
+            try:
+                done, _ = await asyncio.wait((streams, refresh), return_when=asyncio.FIRST_COMPLETED,
+                                             timeout=max(0, deadline - time.monotonic()) if duration_s is not None else None)
+                if streams in done:
+                    streams.result()
+                if refresh not in done:
+                    return
+                added = refresh.result()
+            finally:
+                for task in (refresh, streams):
+                    task.cancel()
+                await asyncio.gather(refresh, streams, return_exceptions=True)
+            rotate_at = time.monotonic() + CORE_ROTATION_SECONDS
+            clients = (*self.transport.clients.values(), await self.transport.binance_spot())
+            await asyncio.gather(*(client.close_ws_clients() for client in clients))
+            for client in clients:
+                client.orderbooks.clear()
+            self._futures_trade_streams.clear()
+            self._spot_trade_streams.clear()
+            self._stream_updates.clear()
+
+    async def _rotate_universe(self, rotate_at, current):
+        while True:
+            await asyncio.sleep(max(0, rotate_at - time.monotonic()))
+            try:
+                await self.transport.reload_binance_catalog()
+                await self.discover_symbols()
+            except Exception:
+                logger.exception("Universe rotation failed")
+                rotate_at = time.monotonic() + 900
+                continue
+            updated = (self.symbols, frozenset(self.minute_symbols), self.spot_market_symbols)
+            if set(current[0]) != set(updated[0]) or current[1:] != updated[1:]:
+                return tuple(symbol for symbol in self.symbols if symbol not in current[0])
+            rotate_at = time.monotonic() + CORE_ROTATION_SECONDS
+
+    async def _run_subscriptions(self, added):
         jobs = []
+        if added:
+            jobs.append(asyncio.create_task(self.prime_history(symbols=added)))
 
         def start(venue, kind, method, args, consume):
             key = f"{venue}:{kind}:{len(jobs)}"
@@ -1519,12 +1696,7 @@ class MarketFeed:
                             lambda rows: self._trades("binance-spot", rows, spot_names))
                 self._spot_trade_streams.update((spot_names[code], key) for code in shard)
             jobs.append(asyncio.create_task(self._supervise_flow()))
-            if duration_s is None:
-                await self._stop.wait()
-            else:
-                await asyncio.wait_for(self._stop.wait(), duration_s)
-        except asyncio.TimeoutError:
-            pass
+            await self._stop.wait()
         finally:
             for stream in self._direct_streams:
                 stream.stop()

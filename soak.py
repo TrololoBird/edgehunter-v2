@@ -77,8 +77,12 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteR
         }
 
     diagnostics = {}
-    evaluation = await asyncio.to_thread(course_decisions, snapshot, list(selection.structure_levels),
-                                         selection.structure_trends or {}, diagnostics=diagnostics)
+    evaluation = await asyncio.to_thread(
+        course_decisions, snapshot, list(selection.structure_levels),
+        selection.structure_trends or {}, diagnostics=diagnostics, phase_context=phase_context,
+    ) if snapshot.symbol in feed.symbols and snapshot.has_spot_market is True else []
+    if state.data_gaps:
+        evaluation = [(zone, None, reason or "DATA_DEGRADED") for zone, _, reason in evaluation]
     if retire_pending is not None:
         await retire_pending(snapshot, evaluation, selection.structure_levels)
     for zone, plan, reason in evaluation:

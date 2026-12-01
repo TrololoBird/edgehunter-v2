@@ -462,7 +462,7 @@ class PumpDumpConfig:
     cooldown_dump_ms: int = 2 * 3600_000
     standalone_dump_pct: float = 8.0
     min_liquidation_turnover_fraction: float = 0.0001
-    calculation_version: int = 4
+    calculation_version: int = 5
 
     @property
     def config_hash(self) -> str:
@@ -510,6 +510,7 @@ class PumpDumpFeatures:
     piv_high: Optional[float]
     quote_volume_5m: Optional[float] = None
     compression_started_at_ms: Optional[int] = None
+    impulse_24h: tuple[Candle, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -767,7 +768,8 @@ def compute_pump_dump_features(
     oi_coin, oi_15m, oi_1h, oi_4h = quantity_oi_deltas(oi_samples, min(oi_as_of_ms, as_of_ms) if oi_as_of_ms is not None else candle_close_ms)
     venue = (derivatives or {}).get("venues", {}).get("binanceusdm", {})
     funding_ts = venue.get("funding_observed_at_ms")
-    fresh_funding = funding_ts is not None and 0 <= as_of_ms - funding_ts <= 300_000
+    fresh_funding = (funding_ts is not None
+                     and 0 <= as_of_ms - funding_ts <= venue.get("funding_max_age_ms", 300_000))
     interval_h = venue.get("funding_hours") if fresh_funding else None
     f_raw = venue.get("funding") if fresh_funding else None
     f_8h = f_raw * 8 / interval_h if f_raw is not None and interval_h else None
@@ -862,6 +864,7 @@ def compute_pump_dump_features(
         piv_low=piv_low,
         piv_high=piv_high,
         quote_volume_5m=quote_volume_5m,
+        impulse_24h=tuple(bars_15m[-96:]),
     )
 
 
@@ -948,6 +951,26 @@ class PumpDumpEngine:
             broke_up = st.range_high is not None and bar.close > st.range_high
             if not broke_up:
                 self.reset_phase(st)
+
+        if (st.phase == "NEUTRAL" and feat.impulse_24h
+                and (feat.rvol_15m >= 2 or (feat.oi_chg_4h or 0) >= 10)):
+            window = feat.impulse_24h
+            trough_index = min(range(len(window)), key=lambda i: window[i].low)
+            impulse = window[trough_index:]
+            low = impulse[0].low
+            volume = sum(item.volume for item in impulse)
+            notional = sum(_bar_notional(item) for item in impulse)
+            if low > 0 and feat.price_last >= 1.30 * low and volume > 0 and feat.price_last > notional / volume:
+                st.phase = "EXPANSION"
+                st.base_price = low
+                st.impulse_high = max(item.high for item in impulse)
+                st.last_protected_hl = feat.piv_low if feat.piv_low and low < feat.piv_low < bar.close else low
+                st.cum_pv, st.cum_v = notional, volume
+                st.imp_vwap = notional / volume
+                st.poc_bars = [(item.low, item.high, item.volume) for item in impulse]
+                st.imp_poc = _impulse_poc(st.poc_bars)
+                return self._emit(st, feat, "ORGANIC_OR_RESTART_EXPANSION", "LONG", prev_state, 2,
+                                  ("WINDOW_MOVE_30PCT", "ABOVE_IMPULSE_VWAP"))
 
         # 1. NEUTRAL -> COMPRESSION
         if st.phase == "NEUTRAL" and prev_state == "NEUTRAL" and feat.comp_count >= cfg.min_comp_bars and feat.range_high and feat.range_low:

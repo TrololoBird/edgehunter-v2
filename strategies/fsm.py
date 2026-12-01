@@ -31,6 +31,7 @@ class SignalRepository(Protocol):
 
 
 REJECT_REASONS_RU: dict[str, str] = {
+    "COURSE_PUMP_DUMP_REGIME": "Активная фаза пампа/дампа или перегретый фандинг",
     "COURSE_STALE_PRICE": "Нет актуальной цены: расчёт входа приостановлен",
     "COURSE_STALE_STRUCTURE": "Нет последней закрытой свечи исходного ТФ",
     "COURSE_ACTIVE_SYMBOL": "По паре уже есть активный сетап",

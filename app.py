@@ -100,7 +100,6 @@ class EdgeHunterApp:
         self._priority_symbols: dict[str, None] = {}
         self._strategy_pending = asyncio.Event()
         self._hot_warm_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=5_000)
-        self._last_hot_warm: dict[str, float] = {}
         self.server: Any = None
         self._shutdown_complete = False
         self._runtime_errors: dict[str, int] = {}
@@ -199,6 +198,7 @@ class EdgeHunterApp:
             self._start_supervised(self._watch_breakouts, "v2-breakout-watch"),
             self._start_supervised(self.feed.refresh_hot_alert_oi, "v2-hot-alert-oi"),
             self._start_supervised(self._warm_internal_triggers, "v2-internal-trigger-warm"),
+            self._start_supervised(self._pump_radar, "v2-pump-radar"),
             self._start_supervised(self._seed_parquet, "v2-parquet-seed", restart_on_return=False),
             self._start_supervised(self._parquet_compaction_loop, "v2-parquet-compact"),
             self._start_supervised(self._course_closes, "v2-course-closes"),
@@ -272,24 +272,28 @@ class EdgeHunterApp:
         stale_after = self.settings.grid_dca_interval_minutes * 3 * 60
         while not self._stop.is_set():
             started_ms = time.time_ns() // 1_000_000
+            core = self.feed.symbols
             child = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "screener.worker", "--db", str(self.db_path),
-                "--parquet", str(self.parquet_path), *self.feed.symbols,
+                "--parquet", str(self.parquet_path), *core,
             )
             try:
                 logger.info("Grid/DCA worker started, pid=%s", child.pid)
                 async with asyncio.TaskGroup() as tasks:
                     stopping = tasks.create_task(self._stop.wait())
                     exited = tasks.create_task(child.wait())
-                    stale = tasks.create_task(self._wait_for_stale_grid_dca(started_ms, stale_after))
+                    stale = tasks.create_task(self._wait_for_stale_grid_dca(started_ms, stale_after, core))
                     done, pending = await asyncio.wait((stopping, exited, stale), return_when=asyncio.FIRST_COMPLETED)
                     for task in pending:
                         task.cancel()
                 if exited in done and not self._stop.is_set():
                     logger.warning("Grid/DCA worker exited, status=%s", exited.result())
                 elif stale in done and not self._stop.is_set():
-                    logger.warning("Grid/DCA worker pid=%s has no fresh snapshot for %ss; restarting",
-                                   child.pid, stale_after)
+                    if stale.result() == "universe_rotated":
+                        logger.info("Grid/DCA worker refreshing rotated COURSE_CORE")
+                    else:
+                        logger.warning("Grid/DCA worker pid=%s has no fresh snapshot for %ss; restarting",
+                                       child.pid, stale_after)
             finally:
                 if child.returncode is None:
                     try:
@@ -306,9 +310,11 @@ class EdgeHunterApp:
                 except TimeoutError:
                     pass
 
-    async def _wait_for_stale_grid_dca(self, started_ms: int, stale_after: int) -> None:
+    async def _wait_for_stale_grid_dca(self, started_ms: int, stale_after: int, core: tuple[str, ...]) -> str:
         while True:
             await asyncio.sleep(min(30, stale_after))
+            if set(self.feed.symbols) != set(core):
+                return "universe_rotated"
             try:
                 updated_ms = await self.repo.latest_screener_update_ms()
             except (OSError, sqlite3.Error) as exc:
@@ -316,7 +322,7 @@ class EdgeHunterApp:
                 continue
             now_ms = time.time_ns() // 1_000_000
             if now_ms - max(started_ms, updated_ms or 0) >= stale_after * 1000:
-                return
+                return "stale"
 
     async def _parquet_compaction_loop(self) -> None:
         from datetime import datetime, timezone
@@ -581,9 +587,9 @@ class EdgeHunterApp:
                         continue
                     if closed:
                         self.coin_states.note_minute_impulse(symbol, event, evaluated)
-                    if event.kind == "WATCH":
+                    if event.kind in {"WATCH", "BREAKOUT", "CREEPING_PUMP", "CREEPING_DUMP"}:
                         self.promote_to_core_hot(symbol)
-                    elif symbol in self.feed.symbols:
+                    if symbol in self.feed.symbols:
                         self._schedule_strategy(symbol)
                     if channel == "internal_trigger":
                         self.feed.minute_counts["internal_trigger"] += 1
@@ -631,10 +637,11 @@ class EdgeHunterApp:
             except TimeoutError:
                 pass
 
-    async def _deliver_market_event(self, symbol: str, body: str, *, topic: str | None = MINUTE_ALERT_TOPIC) -> bool:
+    async def _deliver_market_event(self, symbol: str, body: str, *,
+                                    topic: str | None = MINUTE_ALERT_TOPIC, allow_hot: bool = False) -> bool:
         assert self.feed is not None and self.bot is not None
         now = time.time_ns() // 1_000_000
-        if self.feed.incomplete_signal_data(symbol, now):
+        if self.feed.incomplete_signal_data(symbol, now, allow_hot=allow_hot):
             return False
         snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now)
         phase = self.pump_dump_engine.get_state(symbol)
@@ -653,30 +660,35 @@ class EdgeHunterApp:
         return True
 
     def promote_to_core_hot(self, symbol):
-        if symbol in self.feed.symbols:
-            return
-        self.feed.promote_hot(symbol)
-        now = time.monotonic()
-        if now - self._last_hot_warm.get(symbol, float("-inf")) >= 900:
-            self._last_hot_warm[symbol] = now
+        if self.feed.promote_hot(symbol):
             put_drop_oldest(self._hot_warm_queue, symbol)
+
+    async def _pump_radar(self) -> None:
+        while not self._stop.is_set():
+            self.feed.prune_hot()
+            for symbol in await self.feed.scan_pump_radar():
+                self.promote_to_core_hot(symbol)
+            await asyncio.sleep(15 * 60)
 
     async def _warm_internal_triggers(self):
         assert self.feed is not None
         while not self._stop.is_set():
             symbol = await self._hot_warm_queue.get()
-            oi, snapshot = await asyncio.gather(
-                self.feed.minute_alert_oi(symbol),
-                self.feed.on_demand_rest(symbol),
-                return_exceptions=True,
-            )
-            if isinstance(oi, Exception):
-                self._record_error("internal_trigger_oi", oi, symbol=symbol)
-            if isinstance(snapshot, Exception):
-                self._record_error("internal_trigger_snapshot", snapshot, symbol=symbol)
-            else:
-                self._schedule_strategy(symbol)
-                put_drop_oldest(self.feed.phase_closes, symbol)
+            if self.feed.hot_symbols.get(symbol, 0) <= time.monotonic():
+                continue
+            try:
+                await self.feed.warm_hot_history(symbol)
+            except Exception as exc:
+                self.feed.hot_symbols.pop(symbol, None)
+                self._record_error("internal_trigger_snapshot", exc, symbol=symbol)
+                continue
+            for _ in range(6):
+                stamp = time.time_ns() // 1_000_000
+                if not self.feed.incomplete_signal_data(symbol, stamp, allow_hot=True):
+                    put_drop_oldest(self.feed.phase_closes, symbol)
+                    self._impulse_pending.set()
+                    break
+                await asyncio.sleep(1)
 
     async def _deliver_impulses(self):
         await self._history_ready.wait()
@@ -698,7 +710,9 @@ class EdgeHunterApp:
                         reason = "expired"
                     elif not self.bot.minute_alerts_enabled():
                         reason = "telegram_topic_required"
-                    elif self.feed.incomplete_signal_data(symbol, now):
+                    elif self.feed.incomplete_signal_data(symbol, now, allow_hot=True):
+                        if symbol in self.feed.hot_symbols:
+                            continue
                         reason = "data_incomplete"
                     else:
                         reason = None
@@ -709,7 +723,7 @@ class EdgeHunterApp:
                         points = sampled_oi(samples, stamp // 300_000 * 300_000, 300_000, 2)
                         oi5 = (points[-1][1] / points[0][1] - 1) * 100 if len(points) == 2 else None
                         row.update(oi5=oi5, oi15=oi15, oi1h=oi1h, send_started_ms=now)
-                        if await self._deliver_market_event(symbol, render_minute_card(row)):
+                        if await self._deliver_market_event(symbol, render_minute_card(row), allow_hot=True):
                             row["delivered_ms"] = time.time_ns() // 1_000_000
                             acknowledged[row["id"]] = row["delivered_ms"]
                             await self.repo.finish_minute_alert(row, delivered_ms=row["delivered_ms"])
@@ -902,6 +916,8 @@ class EdgeHunterApp:
                 self._phase_oi_queued.discard(symbol)
             try:
                 now_ms = time.time_ns() // 1_000_000
+                if symbol not in self.feed.symbols and self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True):
+                    continue
                 state = self.pump_dump_engine.get_state(symbol)
                 width = TIMEFRAME_MS["15m"]
                 if not is_oi_retry and closed_at is not None and state.last_bar_ts_ms >= closed_at - width:
@@ -939,7 +955,7 @@ class EdgeHunterApp:
                     continue
                 rollback = previous if not is_oi_retry else None
                 liqs = self.feed.store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms)
-                derivs = self.feed.store.derivatives(symbol, as_of_ms=now_ms)
+                derivs = self.feed.phase_derivatives(symbol, now_ms)
                 try:
                     pd_sig = self.pump_dump_engine.evaluate(
                         snapshot, self.feed.pump_dump_spot_flow(symbol), liqs, derivatives=derivs, oi_samples=samples,
@@ -968,12 +984,13 @@ class EdgeHunterApp:
                     self._phase_waiting_oi.pop(symbol, None)
                 if (pd_sig is not None and self.bot is not None and self.bot.topic_id(MINUTE_ALERT_TOPIC)
                         and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
-                        and not self.feed.incomplete_signal_data(symbol, now_ms)):
+                        and not self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True)):
                     if self.bot is not None and pd_sig.signal_type == "PRE_PUMP_COMPRESSION":
                         await self._deliver_market_event(
                             symbol,
                             f"<b>{escape(pd_sig.symbol)} · Сжатие</b>\n"
                             f"Наблюдение за диапазоном {state.range_low:.6g}–{state.range_high:.6g}",
+                            allow_hot=True,
                         )
                     elif self.bot is not None:
                         f8 = f"{pd_sig.funding_8h_norm * 100:.3f}%" if pd_sig.funding_8h_norm is not None else "—"
@@ -984,7 +1001,7 @@ class EdgeHunterApp:
                             f"Движение: {pd_sig.pump_pct_from_base:+.1f}% · RVOL: {pd_sig.rvol_15m:.2f} · ΔOI Binance 15m: {oi15} · F8h: {f8}\n"
                             f"Score: {pd_sig.soft_score} · Funding window: {pd_sig.funding_window_tag}"
                         )
-                        await self._deliver_market_event(symbol, msg)
+                        await self._deliver_market_event(symbol, msg, allow_hot=True)
             except Exception as exc:
                 self._record_error("pump_dump_eval", exc, symbol=symbol)
 
@@ -1028,7 +1045,8 @@ class EdgeHunterApp:
                         phase = self.pump_dump_engine.get_state(symbol)
                         result = await _analyze(snapshot, self.feed, self.external_snapshot,
                             self.repo,
-                            phase_context={"phase": phase.phase, "pump_pct": phase.move_pct},
+                            phase_context={"phase": phase.phase, "pump_pct": phase.move_pct,
+                                           **self.feed.pump_regime(symbol)},
                             admit_course=self._admit_course, retire_pending=self._retire_course_pending,
                             coin_states=self.coin_states)
                         strategy_counts = result.get("strategy_results_by_strategy", {})

@@ -28,6 +28,7 @@ class BinanceTicker24h:
     symbol: str
     quote_volume_usdt: Optional[Decimal]
     observed_at_ms: Optional[int]
+    change_24h_pct: Optional[Decimal] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,7 +125,7 @@ class BinancePublicFeed:
                 continue
             _store_unique(result, ambiguous, key, BinanceTicker24h(
                 row["symbol"], _decimal(row.get("quoteVolume")),
-                _int(row.get("closeTime")),
+                _int(row.get("closeTime")), _decimal(row.get("priceChangePercent")),
             ))
         return result
 
