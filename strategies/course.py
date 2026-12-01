@@ -6,19 +6,21 @@ import math
 
 from core.math_utils import round_to_tick
 from core.types import MarketSnapshot, SignalPlan, Zone
-from engine.course_structure import TF_RANK, atr14, closed_series, confirmed_pivots, senior_timeframes, structure_bounds
+from engine.course_structure import TF_RANK, atr14, closed_series, structure_bounds
 from snapshot.store import TIMEFRAME_MS
 
-SIGNAL_LOGIC_VERSION = 9
+SIGNAL_LOGIC_VERSION = 10
 TRADE_TFS = ("15m", "1h", "4h")
 TP2_MAX_FRACTION = {"15m": .15, "1h": .25, "4h": .30}
 TARGET_NET_R = 3.0
+MIN_STOP_ATR = 0.75
+MAX_STOP_ATR = 3.0
+MIN_STOP_PCT = {"15m": 0.005, "1h": 0.008, "4h": 0.012}
+MAX_STOP_PCT = {"15m": 0.035, "1h": 0.055, "4h": 0.080}
+CONTEXT_TFS = {"15m": ("1h", "4h"), "1h": ("4h", "1d"), "4h": ("1d",)}
 STRATEGIES = {
     "POC": "TREND_BREAKOUT",
     "FLIP_POC": "TREND_BREAKOUT",
-    "TRIANGLE": "PATTERN_EXPANSION",
-    "FLAG": "PATTERN_EXPANSION",
-    "WEDGE": "PATTERN_EXPANSION",
     "STOP_VOLUME": "TREND_BREAKOUT",
     "RANGE": "ABSORPTION_BOUNCE",
     "PP_EARLY": "SFP_REVERSAL",
@@ -28,34 +30,30 @@ STRATEGIES = {
 
 def higher_context(zone, levels, trends, market_price=None):
     meta = zone.structure
-    seniors = senior_timeframes(meta.timeframe)
-    if not seniors:
-        return None
-    tf = seniors[0]
     prices = (meta.poc,) if market_price is None else (meta.poc, market_price)
-    enclosing = [z.structure for z in levels if z.is_active and z.structure is not None
-                 and z.structure.timeframe == tf
-                 and z.structure.kind in {"RANGE", "POC", "STOP_VOLUME", "FLIP_POC", "PP_EARLY", "PP_TRUE"}
-                 and any(z.structure.base_low <= price <= z.structure.base_high for price in prices)]
-    opposing = [level for level in enclosing if level.direction != meta.direction]
-    if opposing:
-        latest = max(opposing, key=lambda level: level.breakout_at_ms)
-        return {"tf": tf, "direction": latest.direction, "source": latest.kind}
-    trend = trends.get(tf, 0)
-    if trend and ("LONG" if trend > 0 else "SHORT") != meta.direction:
-        return {"tf": tf, "direction": "LONG" if trend > 0 else "SHORT", "source": "trend"}
-    if enclosing:
-        latest = max(enclosing, key=lambda level: level.breakout_at_ms)
-        return {"tf": tf, "direction": latest.direction, "source": latest.kind}
-    return {"tf": tf, "direction": meta.direction, "source": "trend"} if trend else None
+    context = []
+    for tf in CONTEXT_TFS.get(meta.timeframe, ()):
+        enclosing = [z.structure for z in levels if z.is_active and z.structure is not None
+                     and z.structure.timeframe == tf and z.structure.kind in STRATEGIES
+                     and any(z.structure.base_low <= price <= z.structure.base_high for price in prices)]
+        opposing = [level for level in enclosing if level.direction != meta.direction]
+        trend = trends.get(tf, 0)
+        direction = "LONG" if trend > 0 else "SHORT" if trend < 0 else None
+        source = "trend" if trend else None
+        if opposing or (enclosing and direction in (None, meta.direction)):
+            level = max(opposing or enclosing, key=lambda item: item.breakout_at_ms)
+            direction, source = level.direction, level.kind
+        context.append({"tf": tf, "direction": direction, "source": source, "trend": trend})
+    return context
 
 
-def _targets(zone, levels, bars, entry, sign, *, stop, tick, rounding):
+def _targets(zone, levels, entry, sign):
     meta = zone.structure
     intermediate, main = [], []
     for other in levels:
         t = other.structure
-        if t is None or not other.is_active or t.direction == meta.direction:
+        if (t is None or not other.is_active or t.direction == meta.direction
+                or t.kind not in STRATEGIES):
             continue
         price = other.low if sign > 0 else other.high
         gap = TF_RANK[t.timeframe] - TF_RANK[meta.timeframe]
@@ -69,22 +67,7 @@ def _targets(zone, levels, bars, entry, sign, *, stop, tick, rounding):
         bound = meta.base_high if sign > 0 else meta.base_low
         if sign * (bound - entry) > 0:
             main.append((bound, meta.timeframe, "range"))
-    if not main:
-        for pivot in confirmed_pivots(bars):
-            if pivot.side != sign or sign * (pivot.price - entry) <= 0:
-                continue
-            if any((b.high >= pivot.price if sign > 0 else b.low <= pivot.price) for b in bars[pivot.index+1:]):
-                continue
-            main.append((pivot.price, meta.timeframe, "swing"))
-    main.sort(key=lambda candidate: abs(candidate[0] - entry))
-    risk = sign * (entry - stop)
-    if risk > 0 and entry > 0:
-        for candidate in main:
-            target = round_to_tick(candidate[0], tick, rounding)
-            reward = sign * (target - entry)
-            if target > 0 and reward / entry <= TP2_MAX_FRACTION[meta.timeframe] and reward / risk >= TARGET_NET_R:
-                return intermediate, candidate
-    return intermediate, main[0] if main else None
+    return intermediate, min(main, key=lambda candidate: abs(candidate[0] - entry), default=None)
 
 
 def price_admission(snapshot: MarketSnapshot, plan: SignalPlan) -> str | None:
@@ -110,7 +93,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
     grouped = {tf: closed_series(snapshot, tf) for tf in TRADE_TFS}
     atrs = {tf: atr14(bars) for tf, bars in grouped.items()}
     tick, price = snapshot.tick_size, snapshot.price
-    daily = closed_series(snapshot, "1d", lookback=1)
+    daily = snapshot.live_candle_1d
     decisions = []
     regime = phase_context or {}
 
@@ -131,11 +114,16 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         sign = 1 if meta.direction == "LONG" else -1
         close = bars[-1].ts_ms + TIMEFRAME_MS[tf]
         htf = higher_context(zone, levels, trends, price)
-        if htf and htf["direction"] != meta.direction:
+        if any(item["direction"] not in (None, meta.direction) for item in htf):
+            return None, "COURSE_HTF_CONFLICT"
+        if tf == "15m" and meta.kind == "RANGE" and any(item["trend"] != sign for item in htf):
             return None, "COURSE_HTF_CONFLICT"
         is_pp = meta.kind.startswith("PP_")
-        mode = "next_open" if is_pp and meta.retest_at_ms == close else "limit"
-        if mode == "limit" and zone.touches and (is_pp or meta.kind in {"POC", "FLIP_POC"}):
+        retest_now = is_pp and meta.retest_at_ms == close
+        first_retest = retest_now and zone.touches == 1
+        mode = ("next_open" if retest_now
+                and abs(bars[-1].close - meta.poc) <= 0.35 * atr else "limit")
+        if mode == "limit" and zone.touches and not first_retest:
             return None, "COURSE_USED_LEVEL"
         entry = round_to_tick(bars[-1].close if mode == "next_open" else meta.poc, tick, "nearest")
         metrics["entry_dist_atr"] = abs(price - entry) / atr
@@ -145,7 +133,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 return None, "COURSE_RANGE_TOO_FAR"
             if abs(price - entry) > entry_limit:
                 return None, "COURSE_ENTRY_TOO_FAR"
-            if meta.reacted:
+            if meta.reacted and not first_retest:
                 return None, "COURSE_USED_LEVEL"
             if sign * (price - entry) <= 0:
                 return None, "COURSE_LEVEL_CROSSED"
@@ -164,27 +152,37 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 ((price, source) for price, source in [(boundary, protection_source), *tighter]
                  if 0 < sign * (entry - price)), key=lambda item: sign * item[0], default=(boundary, protection_source))
             low, high = (boundary, high) if sign > 0 else (low, boundary)
-        buffer = .25 * atr
+        buffer = (max(MIN_STOP_ATR * atr, .20 * (meta.base_high - meta.base_low))
+                  if meta.kind == "RANGE" else .25 * atr)
         rounding = "floor" if sign > 0 else "ceil"
         stop = round_to_tick(boundary - sign * buffer, tick, rounding)
-        intermediate, target = _targets(zone, levels, bars, entry, sign, stop=stop, tick=tick, rounding=rounding)
+        risk = sign * (entry - stop)
+        if min(entry, stop) <= 0 or risk <= 0:
+            return None, "COURSE_INVALID_GEOMETRY"
+        metrics.update(risk_pct=100 * risk / entry, risk_atr=risk / atr)
+        if risk < max(MIN_STOP_ATR * atr, MIN_STOP_PCT[tf] * entry):
+            return None, "COURSE_STOP_TOO_TIGHT"
+        if risk > min(MAX_STOP_ATR * atr, MAX_STOP_PCT[tf] * entry):
+            return None, "STOP_TOO_WIDE"
+        intermediate, target = _targets(zone, levels, entry, sign)
         if target is None:
             return None, "COURSE_NO_STRUCTURAL_TARGET"
         target_price, target_tf, target_kind = target
         metrics.update(target_price=target_price, target_source_tf=target_tf, target_kind=target_kind)
         tp2 = round_to_tick(target_price, tick, rounding)
-        if min(entry, stop, tp2) <= 0 or sign * (entry - stop) <= 0:
+        if tp2 <= 0:
             return None, "COURSE_INVALID_GEOMETRY"
         distance_fraction = abs(tp2 - entry) / entry
         if distance_fraction > TP2_MAX_FRACTION[tf]:
             return None, "COURSE_TP2_TOO_FAR"
-        risk = sign * (entry - stop)
-        rr = sign * (tp2 - entry) / risk
+        reward = sign * (tp2 - entry)
+        rr = reward / risk
         metrics["rr_gross"] = rr
         if rr < TARGET_NET_R:
             return None, "COURSE_RR_BELOW_3"
         target1, tf1, kind1 = min(
-            (item for item in intermediate if 0 < sign * (item[0] - entry) < sign * (tp2 - entry)),
+            (item for item in intermediate
+             if risk <= sign * (round_to_tick(item[0], tick, rounding) - entry) <= .70 * reward),
             key=lambda item: abs(item[0] - entry), default=(entry + sign * 1.5 * risk, None, "1.5R"),
         )
         tp1 = round_to_tick(target1, tick, rounding)
@@ -193,27 +191,30 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         target_distance = abs(tp2 - entry) / atr
         metrics["geometry"] = {
             "value_low": zone.low, "value_high": zone.high, "protective_boundary": boundary,
-            "protection_source": protection_source, "stop_buffer_atr": .25, "stop_buffer": buffer,
+            "protection_source": protection_source, "stop_buffer_atr": buffer / atr, "stop_buffer": buffer,
+            "risk_pct": metrics["risk_pct"], "risk_atr": metrics["risk_atr"], "structure_atr": atr,
             "tp1_source": {"kind": kind1, "tf": tf1}, "tp1_rr": abs(tp1-entry) / risk,
             "tp2_source": {"kind": target_kind, "tf": target_tf}, "tp2_dist_atr": target_distance,
             "tp2_dist_pct": 100 * distance_fraction,
             "rr": rr, "swing_extended": tf in {"5m", "15m"} and target_distance > 12,
-            "htf_context": htf, "entry_revision_ms": meta.entry_revision_ms,
+            "htf_context": next((item for item in htf if item["direction"]), None),
+            "htf_contexts": htf, "entry_revision_ms": meta.entry_revision_ms,
         }
         key = f"v{SIGNAL_LOGIC_VERSION}:{zone.zone_id}:{meta.kind}:{meta.entry_revision_ms or (close if mode == 'next_open' else meta.breakout_at_ms)}"
         plan = SignalPlan(key, snapshot.symbol, STRATEGIES[meta.kind], meta.direction, "PENDING",
                           close, close, entry, stop, tp1, tp2, 0.0, rr, zone.zone_id, None,
                           meta.kind, tf, tf, mode, low, high)
-        if tf in {"15m", "1h"} and daily:
-            bar = daily[-1]
-            direction = 1 if plan.direction == "LONG" else -1
-            if bar.low <= plan.entry <= bar.high and direction * (bar.close - bar.open) < 0:
+        if tf in {"15m", "1h"} and daily and sign * (daily.close - daily.open) < 0:
+            in_wick = (daily.low <= entry < min(daily.open, daily.close) if sign > 0
+                       else max(daily.open, daily.close) < entry <= daily.high)
+            if in_wick:
                 metrics["geometry"]["wick_trap_1d"] = True
         reason = price_admission(snapshot, plan)
         return (None, reason) if reason else (plan, None)
 
     for zone in levels:
-        if zone.is_active and zone.structure is not None and zone.structure.timeframe in TRADE_TFS:
+        if (zone.is_active and zone.structure is not None and zone.structure.timeframe in TRADE_TFS
+                and zone.structure.kind in STRATEGIES):
             decisions.append((zone, *evaluate(zone)))
     return sorted(decisions, key=lambda item: (
         item[1] is None, -TF_RANK[item[0].structure.timeframe],

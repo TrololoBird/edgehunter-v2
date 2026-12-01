@@ -52,6 +52,7 @@ from engine.microstructure import (
     observe_impulse_wave,
     outcome_window,
     quantity_oi_deltas,
+    same_breakout_level,
 )
 from execution.signal_book import SignalBook, signal_replay_window
 from snapshot.store import TIMEFRAME_MS
@@ -466,6 +467,8 @@ class EdgeHunterApp:
                     reason = "COURSE_LEVEL_INVALIDATED"
                 elif zone.touches and meta.retest_at_ms is not None and setup["entry_mode"] == "limit":
                     cutoff = meta.retest_at_ms
+                    if cutoff <= old["formed_at_ms"]:
+                        return
                     reason = "COURSE_USED_LEVEL"
                 else:
                     return
@@ -779,13 +782,18 @@ class EdgeHunterApp:
         terminal_ids = []
         occupied = {active_key(active[zone_id]) for zone_id in completed if zone_id in active}
         existing_levels = set()
+        cluster_atrs = {tf: atr14(closed_series(snapshot, tf)) for tf in BREAKOUT_WATCH_TFS}
+
+        def occupied_level(level, levels):
+            return any(same_breakout_level(level, other, cluster_atrs.get(level[1])) for other in levels)
         existing = sorted(watches.values(), key=lambda state: (
             state.status != "SWEEP_PENDING", state.zone_id not in active, state.zone_id,
         ))
         for initial in existing:
             zone_id = initial.zone_id
             level = breakout_level_key(symbol, initial.tf, initial.side, initial.boundary, snapshot.tick_size)
-            if initial.tf not in BREAKOUT_WATCH_TFS or level in existing_levels or level in occupied:
+            if (initial.tf not in BREAKOUT_WATCH_TFS
+                    or occupied_level(level, existing_levels) or occupied_level(level, occupied)):
                 retired.append((symbol, zone_id))
                 continue
             existing_levels.add(level)
@@ -836,7 +844,7 @@ class EdgeHunterApp:
         for zone_id in new_ids:
             zone = active[zone_id]
             level = active_key(zone)
-            if zone_id in archived or level in occupied:
+            if zone_id in archived or occupied_level(level, occupied):
                 continue
             boundary = zone.low if zone.side == "support" else zone.high
             state = ZoneWatch(symbol, zone_id, zone.structure.timeframe, zone.side, boundary, latest, latest,
@@ -877,11 +885,14 @@ class EdgeHunterApp:
                         tick_size = meta.tick_size if meta is not None else None
                         level = breakout_level_key(symbol, tf, item["side"], item["support"], tick_size)
                         width = TIMEFRAME_MS[tf]
-                        # A close on the boundary belongs to the candle that just closed.
-                        candle_start = (row["event_ms"] - 1) // width * width
-                        delivered = await self.repo.delivered_zone_levels(symbol, tf, candle_start, candle_start + width)
-                        if any(breakout_level_key(symbol, tf, past["side"], past["boundary"], tick_size) == level
-                               for past in delivered):
+                        stamp = row["event_ms"]
+                        bars = self.feed.store.candles(symbol, tf, as_of_ms=stamp, max_items=180,
+                                                       require_taker_buy_quote=False)
+                        atr = atr14(bars)
+                        delivered = await self.repo.delivered_zone_levels(symbol, tf, stamp - width, stamp + width)
+                        if any(same_breakout_level(
+                            level, breakout_level_key(symbol, tf, past["side"], past["boundary"], tick_size), atr,
+                        ) for past in delivered):
                             reason = "duplicate_level_candle"
                         else:
                             body = render_zone_breakout_card(symbol, item, tick_size)

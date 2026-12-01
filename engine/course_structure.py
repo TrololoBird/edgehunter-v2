@@ -15,6 +15,8 @@ SENIOR_CHART_TFS = ("4h", "1d", "1w")
 TF_RANK = {tf: index for index, tf in enumerate(STRUCTURE_TFS)}
 LOOKBACK = 180
 PIVOT_RIGHT = 2
+LEVEL_CLUSTER_ATR = 0.35
+LEVEL_PRIORITY = ("POC", "PP_TRUE", "STOP_VOLUME", "FLIP_POC", "PP_EARLY", "RANGE")
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,15 +70,15 @@ def senior_timeframes(tf: str) -> tuple[str, ...]:
     return STRUCTURE_TFS[TF_RANK[tf] + 1:TF_RANK[tf] + 3]
 
 
-def structural_trend(pivots: tuple[Pivot, ...]) -> int:
+def structural_trend(pivots: tuple[Pivot, ...], bars: tuple[Candle, ...] = ()) -> int:
     highs = [p.price for p in pivots if p.side > 0]
     lows = [p.price for p in pivots if p.side < 0]
     if len(highs) < 2 or len(lows) < 2:
         return 0
     if highs[-1] > highs[-2] and lows[-1] > lows[-2]:
-        return 1
+        return 0 if bars and bars[-1].close < lows[-1] else 1
     if highs[-1] < highs[-2] and lows[-1] < lows[-2]:
-        return -1
+        return 0 if bars and bars[-1].close > highs[-1] else -1
     return 0
 
 
@@ -150,7 +152,7 @@ def _zone(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign: int
         hit = bar.low <= meta.value_high and bar.high >= meta.value_low
         touches += int(hit and not contact)
         contact = hit
-        if i and _two_bodies(bars[i-1], bar, outer, -sign):
+        if i and sign * (bars[i-1].close - outer) < 0 and sign * (bar.close - outer) < 0:
             invalidated = True
             invalidated_at = bar.ts_ms + width
             break
@@ -215,6 +217,7 @@ def _poc_zones(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign
 def range_levels(snapshot: MarketSnapshot, tf: str, bars: tuple[Candle, ...],
                  pivots: tuple[Pivot, ...], dominant) -> list[Zone]:
     levels = []
+    ranges: list[Zone] = []
     used = set()
     width = TIMEFRAME_MS[tf]
     for end in range(3, len(pivots)):
@@ -241,23 +244,43 @@ def range_levels(snapshot: MarketSnapshot, tf: str, bars: tuple[Candle, ...],
                                       base[0].ts_ms, bars[ready].ts_ms + width, low, high,
                                       entry, entry, entry, count, 0.0, "range_boundary",
                                       wick_low=wick_low, wick_high=wick_high)
-                levels.append(_zone(snapshot.symbol, meta, bars[ready+1:], sign))
+                atr = atr14(bars[:ready+1]) or 0
+                for index, previous in enumerate(ranges):
+                    prior = previous.structure
+                    prior_low, prior_high = structure_bounds(prior)
+                    intersection = min(wick_high, prior_high) - max(wick_low, prior_low)
+                    span = max(wick_high, prior_high) - min(wick_low, prior_low)
+                    invalidated = prior.invalidated_at_ms
+                    if (prior.direction != meta.direction
+                            or invalidated is not None and invalidated <= meta.breakout_at_ms
+                            or not (intersection > 0.5 * span or abs(prior.poc - entry) <= LEVEL_CLUSTER_ATR * atr)):
+                        continue
+                    first_index = (prior.breakout_at_ms - bars[0].ts_ms) // width
+                    updated = replace(meta, started_at_ms=prior.started_at_ms, breakout_at_ms=prior.breakout_at_ms,
+                                      wick_low=min(wick_low, prior_low), wick_high=max(wick_high, prior_high))
+                    ranges[index] = _zone(snapshot.symbol, updated, bars[first_index:], sign)
+                    break
+                else:
+                    ranges.append(_zone(snapshot.symbol, meta, bars[ready+1:], sign))
             low, high = wick_low, wick_high
             for j in range(ready + 2, min(len(bars), ready + 73)):
                 sign = (1 if _two_bodies(bars[j-1], bars[j], high, 1) else
                         -1 if _two_bodies(bars[j-1], bars[j], low, -1) else 0)
                 if not sign:
                     continue
-                if j not in used and (profile := fixed_profile(base, low, high)):
+                full_base = bars[start : j - 1]
+                full_low = min(bar.low for bar in full_base)
+                full_high = max(bar.high for bar in full_base)
+                if j not in used and (profile := fixed_profile(full_base, full_low, full_high)):
                     used.add(j)
                     poc, val, vah, share = profile
                     meta = StructureLevel(tf, "POC", "LONG" if sign > 0 else "SHORT",
-                                          base[0].ts_ms, bars[j].ts_ms + width, low, high,
+                                          full_base[0].ts_ms, bars[j].ts_ms + width, full_low, full_high,
                                           poc, val, vah, count, share, "fixed_ohlcv_profile")
                     levels.extend(_poc_zones(snapshot.symbol, meta, bars[j+1:], sign, bars[:j+1]))
                 break
             break
-    return levels
+    return levels + ranges
 
 
 def reversal_levels(symbol: str, tf: str, bars: tuple[Candle, ...], pivots: tuple[Pivot, ...]) -> list[Zone]:
@@ -274,14 +297,19 @@ def reversal_levels(symbol: str, tf: str, bars: tuple[Candle, ...], pivots: tupl
         wick = reference.bar
         low, high = (max(wick.open, wick.close), wick.high) if sign > 0 else (wick.low, min(wick.open, wick.close))
         edge = high if sign > 0 else low
-        kind = "PP_TRUE" if i >= 3 and structural_trend(pivots[i-3:i+1]) == -sign else "PP_EARLY"
+        kind = "PP_TRUE" if true_reversal else "PP_EARLY"
         ready = endpoint.index + PIVOT_RIGHT
         for j in range(ready + 1, min(len(bars), ready + 25)):
             if not _two_bodies(bars[j-1], bars[j], edge, sign):
                 continue
+            atr = atr14(bars[:j+1])
+            if atr is None:
+                continue
+            base_low = max(min(low, endpoint.bar.low), edge - 2.5 * atr) if sign > 0 else low
+            base_high = min(max(high, endpoint.bar.high), edge + 2.5 * atr) if sign < 0 else high
             meta = StructureLevel(tf, kind, "LONG" if sign > 0 else "SHORT", wick.ts_ms,
-                                  bars[j].ts_ms + width, min(low, endpoint.bar.low),
-                                  max(high, endpoint.bar.high), edge, low, high, 0, 0.0, "pivot_wick")
+                                  bars[j].ts_ms + width, base_low, base_high,
+                                  edge, max(low, base_low), min(high, base_high), 0, 0.0, "pivot_wick")
             levels.append(_zone(symbol, meta, bars[j+1:], sign))
             break
     return levels
@@ -441,11 +469,12 @@ def stop_volume_levels(symbol: str, tf: str, bars: tuple[Candle, ...],
 def course_levels(snapshot: MarketSnapshot) -> tuple[list[Zone], dict[str, int]]:
     rows = {tf: closed_series(snapshot, tf) for tf in STRUCTURE_TFS}
     pivots = {tf: confirmed_pivots(bars) for tf, bars in rows.items()}
-    trends = {tf: structural_trend(points) for tf, points in pivots.items()}
+    trends = {tf: structural_trend(points, rows[tf]) for tf, points in pivots.items()}
     levels = []
     @lru_cache(maxsize=None)
     def historical_trend(tf, stamp):
-        return structural_trend(confirmed_pivots(closed_series(replace(snapshot, as_of_ms=stamp), tf)))
+        bars = closed_series(replace(snapshot, as_of_ms=stamp), tf)
+        return structural_trend(confirmed_pivots(bars), bars)
 
     for tf in STRUCTURE_TFS:
         def dominant(stamp):
@@ -475,7 +504,22 @@ def course_levels(snapshot: MarketSnapshot) -> tuple[list[Zone], dict[str, int]]
         if superseded_at is not None and (meta.invalidated_at_ms is None or superseded_at < meta.invalidated_at_ms):
             levels[index] = replace(zone, is_active=False, structure=replace(
                 meta, invalidated=True, invalidated_at_ms=superseded_at))
-    return levels, trends
+    rank = {kind: index for index, kind in enumerate(LEVEL_PRIORITY)}
+    atrs = {tf: atr14(bars) or 0 for tf, bars in rows.items()}
+    accepted: dict[tuple[str, str], list[float]] = {}
+    shadowed = set()
+    for zone in sorted(levels, key=lambda item: (
+        rank.get(item.structure.kind, len(rank)), -item.structure.breakout_at_ms, item.zone_id,
+    )):
+        meta = zone.structure
+        if not zone.is_active or meta.kind not in rank:
+            continue
+        prices = accepted.setdefault((meta.timeframe, meta.direction), [])
+        if any(abs(meta.poc - price) <= LEVEL_CLUSTER_ATR * atrs[meta.timeframe] for price in prices):
+            shadowed.add(zone.zone_id)
+        else:
+            prices.append(meta.poc)
+    return [level for level in levels if level.zone_id not in shadowed], trends
 
 
 def senior_display_levels(snapshot: MarketSnapshot, tf: str, side: str) -> list[Zone]:

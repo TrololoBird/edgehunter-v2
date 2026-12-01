@@ -239,7 +239,7 @@ MINUTE = 60_000
 LABELS = {"RECLAIMED": "Ложный пробой", "DISPLACED": "Истинный пробой"}
 TERMINAL_ZONE_STATES = frozenset({"RECLAIMED", "DISPLACED", "COMPLETED", "BROKEN"})
 COURSE_WATCH_KINDS = frozenset({
-    "POC", "FLIP_POC", "STOP_VOLUME", "PP_EARLY", "PP_TRUE", "RANGE", "TRIANGLE", "FLAG", "WEDGE",
+    "POC", "FLIP_POC", "STOP_VOLUME", "PP_EARLY", "PP_TRUE", "RANGE",
 })
 BREAKOUT_WATCH_TFS = frozenset({"15m", "1h", "4h"})
 SWEEP_ZONE_BARS = 4
@@ -249,6 +249,10 @@ def breakout_level_key(symbol: str, tf: str, side: str, boundary: float, tick_si
     if tick_size is not None and math.isfinite(tick_size) and tick_size > 0:
         boundary = round_to_tick(boundary, tick_size)
     return symbol, tf, side, boundary
+
+
+def same_breakout_level(first, second, atr: float | None) -> bool:
+    return first[:3] == second[:3] and abs(first[3] - second[3]) <= 0.35 * (atr or 0)
 
 
 def breakout_evidence(bar, history, oi_samples):
