@@ -54,6 +54,25 @@ CREATE TABLE IF NOT EXISTS minute_alert_candidates (
     delivered_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_minute_alert_delivered ON minute_alert_candidates(delivered_ms);
+CREATE TABLE IF NOT EXISTS minute_impulse_waves (
+    symbol TEXT PRIMARY KEY,
+    state_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS breakout_zone_watch (
+    symbol TEXT NOT NULL,
+    zone_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('INTACT','SWEEP_PENDING','RECLAIMED','DISPLACED','COMPLETED','BROKEN')),
+    state_json TEXT NOT NULL,
+    event_ms INTEGER,
+    observed_ms INTEGER,
+    event_json TEXT,
+    delivered_ms INTEGER,
+    delivery_reason TEXT,
+    PRIMARY KEY(symbol, zone_id)
+);
+CREATE INDEX IF NOT EXISTS idx_zone_watch_events ON breakout_zone_watch(event_ms) WHERE event_ms IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_zone_watch_pending ON breakout_zone_watch(event_ms)
+    WHERE status IN ('RECLAIMED','DISPLACED');
 CREATE TABLE IF NOT EXISTS assets_meta (
     symbol TEXT PRIMARY KEY,
     tick_size REAL,
@@ -1295,172 +1314,80 @@ class SQLiteRepo:
                                (delivered_ms, row["symbol"], row["direction"], row["ts_ms"], row["kind"]))
         await self._run_write(write)
 
-    async def record_minute_event(self, event, received_ms, evaluated_ms, oi15, reason, channel):
-        return await self._run_write(self._record_minute_event, event, received_ms, evaluated_ms, oi15, reason, channel)
+    async def load_minute_waves(self):
+        rows = await asyncio.to_thread(self._read_rows, "SELECT symbol,state_json FROM minute_impulse_waves")
+        return {row["symbol"]: json.loads(row["state_json"]) for row in rows}
 
-    def _record_minute_event(self, event, received_ms, evaluated_ms, oi15, reason, channel):
-        with self._connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            classification = self._classify_minute_impulse(db, event, received_ms, evaluated_ms, oi15) if reason is None else None
-            payload = asdict(event) | {"raw_kind": event.kind, "evaluated_ms": evaluated_ms, "oi15": oi15}
-            if classification is not None:
-                kind, episode = classification
-                payload.update(kind=kind, episode_ms=episode)
-            elif reason is None:
-                reason = "duplicate_or_invalid_episode"
-            db.execute(
-                """INSERT INTO minute_alert_candidates
-                   (symbol,direction,ts_ms,received_ms,payload,reject_reason,delivery_channel)
-                   VALUES (?,?,?,?,?,?,?)""",
-                (event.symbol, event.direction, event.ts_ms, received_ms, json.dumps(payload), reason, channel),
-            )
-        return classification, reason
+    async def save_minute_batch(self, symbol, wave, wave_changed, candidates, received_ms, evaluated_ms, oi15):
+        def write():
+            with self._connection() as db:
+                if wave_changed:
+                    if wave is None:
+                        db.execute("DELETE FROM minute_impulse_waves WHERE symbol=?", (symbol,))
+                    else:
+                        db.execute("""INSERT INTO minute_impulse_waves(symbol,state_json) VALUES (?,?)
+                                      ON CONFLICT(symbol) DO UPDATE SET state_json=excluded.state_json""",
+                                   (symbol, json.dumps(asdict(wave), allow_nan=False)))
+                for event, observed, reason, channel, episode in candidates:
+                    if observed:
+                        cursor = db.execute("""
+                            INSERT OR IGNORE INTO microstructure_events
+                            (family,symbol,direction,ts_ms,kind,episode_ms,price,turnover,rvol,imbalance,
+                             oi15,received_ms,evaluated_ms)
+                            VALUES ('minute',?,?,?,?,?,?,?,?,?,?,?,?)
+                        """, (symbol, event.direction, event.ts_ms, event.kind, episode, event.price,
+                              event.turnover, event.rvol, event.imbalance, oi15, received_ms, evaluated_ms))
+                        if not cursor.rowcount:
+                            continue
+                    payload = asdict(event) | {"raw_kind": event.kind, "evaluated_ms": evaluated_ms,
+                                               "oi15": oi15, "episode_ms": episode, "wave_fsm": True}
+                    db.execute("""
+                        INSERT INTO minute_alert_candidates
+                        (symbol,direction,ts_ms,received_ms,payload,reject_reason,delivery_channel)
+                        VALUES (?,?,?,?,?,?,?)
+                    """, (symbol, event.direction, event.ts_ms, received_ms,
+                          json.dumps(payload, allow_nan=False), reason, channel))
+        await self._run_write(write)
 
-    def _classify_minute_impulse(self, db, event, received_ms, evaluated_ms, oi15):
-        previous = db.execute(
-            """SELECT * FROM minute_impulses WHERE symbol=? AND direction=? AND ts_ms>=?
-               ORDER BY ts_ms DESC, (kind!='WATCH') DESC LIMIT 1""",
-            (event.symbol, event.direction, event.ts_ms - 2_700_000),
-        ).fetchone()
-        kind = event.kind
-        if previous and previous["ts_ms"] > event.ts_ms:
-            return None
-        anchor = db.execute(
-            """SELECT * FROM minute_impulses WHERE symbol=? AND direction=? AND kind='BREAKOUT'
-               AND ts_ms BETWEEN ? AND ? ORDER BY ts_ms DESC LIMIT 1""",
-            (event.symbol, event.direction, event.ts_ms - 2_700_000, event.ts_ms),
-        ).fetchone()
-        if kind == "WATCH" and previous and event.ts_ms - previous["ts_ms"] < 1_800_000:
-            return None
-        if kind in {"FOLLOW_THROUGH", "CONTINUATION"} and (
-            anchor is None or event.ts_ms <= anchor["ts_ms"]
-        ):
-            return None
-        if kind == "BREAKOUT" and anchor:
-            if event.ts_ms <= anchor["ts_ms"] or not event.compact_break:
-                return None
-            kind = "CONTINUATION"
-        if kind in {"FOLLOW_THROUGH", "CONTINUATION"}:
-            episode = anchor["episode_ms"]
-            prior_stage = db.execute(
-                """SELECT price FROM minute_impulses WHERE symbol=? AND direction=? AND episode_ms=? AND kind=?
-                   ORDER BY ts_ms DESC LIMIT 1""", (event.symbol, event.direction, episode, kind),
-            ).fetchone()
-            if prior_stage and (
-                kind == "FOLLOW_THROUGH" or
-                (event.price <= prior_stage["price"] if event.direction == "LONG" else event.price >= prior_stage["price"])
-            ):
-                return None
-        elif kind.startswith("CREEPING_") and previous and previous["kind"] == kind:
-            return None
-        elif kind == "BREAKOUT" and previous and previous["kind"] == "WATCH":
-            episode = previous["episode_ms"]
-        else:
-            episode = event.ts_ms
-        cursor = db.execute(
-            """INSERT OR IGNORE INTO microstructure_events
-               (family,symbol,direction,ts_ms,kind,episode_ms,price,turnover,rvol,imbalance,oi15,received_ms,evaluated_ms)
-               VALUES ('minute',?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (event.symbol, event.direction, event.ts_ms, kind, episode, event.price, event.turnover,
-             event.rvol, event.imbalance, oi15, received_ms, evaluated_ms),
-        )
-        if not cursor.rowcount:
-            return None
-        return kind, episode
+    async def load_zone_watches(self, symbol):
+        return await asyncio.to_thread(self._read_rows,
+            "SELECT zone_id,status,state_json FROM breakout_zone_watch WHERE symbol=?", (symbol,))
 
-    async def recent_breakout_candidates(self, since_ms):
+    async def save_zone_watches(self, rows, observed_ms, retired):
+        def write():
+            with self._connection() as db:
+                db.executemany("""DELETE FROM breakout_zone_watch WHERE symbol=? AND zone_id=? AND status='INTACT'""",
+                               retired)
+                db.executemany("""
+                    INSERT INTO breakout_zone_watch(symbol,zone_id,status,state_json,event_ms,observed_ms,event_json)
+                    VALUES (?,?,?,?,?,?,?)
+                    ON CONFLICT(symbol,zone_id) DO UPDATE SET status=excluded.status,
+                        state_json=excluded.state_json, event_ms=excluded.event_ms,
+                        observed_ms=excluded.observed_ms, event_json=excluded.event_json
+                    WHERE breakout_zone_watch.status IN ('INTACT','SWEEP_PENDING')
+                """, [(state.symbol, state.zone_id, state.status, json.dumps(asdict(state), allow_nan=False),
+                       event.ts_ms if event else None, observed_ms if event else None,
+                       json.dumps(asdict(event), allow_nan=False) if event else None)
+                      for state, event in rows])
+        await self._run_write(write)
+
+    async def pending_zone_alerts(self):
         return await asyncio.to_thread(self._read_rows, """
-            SELECT b.symbol, b.ts_ms, b.direction, (
-                SELECT json_extract(c.payload, '$.level') FROM minute_alert_candidates c
-                WHERE c.symbol=b.symbol AND c.ts_ms=b.ts_ms AND c.direction=b.direction
-                  AND json_extract(c.payload, '$.kind')='BREAKOUT'
-                ORDER BY c.id LIMIT 1
-            ) AS level
-            FROM minute_impulses b WHERE b.kind='BREAKOUT' AND b.ts_ms>=? ORDER BY b.ts_ms
-        """, (since_ms,))
+            SELECT symbol,zone_id,status,event_ms,event_json FROM breakout_zone_watch
+            WHERE status IN ('RECLAIMED','DISPLACED') ORDER BY event_ms,symbol,zone_id LIMIT 100
+        """)
 
-    async def recent_minute_deliveries(self, symbol, since_ms):
-        return await asyncio.to_thread(self._read_rows, """
-            SELECT delivered_ms, direction, json_extract(payload, '$.kind') AS kind,
-                   json_extract(payload, '$.episode_ms') AS episode,
-                   json_extract(payload, '$.level') AS level
-            FROM minute_alert_candidates WHERE symbol=? AND delivered_ms>=?
-            UNION ALL
-            SELECT delivered_ms, json_extract(evidence_json, '$.direction'), kind, breakout_ms,
-                   json_extract(evidence_json, '$.support')
-            FROM breakout_updates WHERE symbol=? AND delivered_ms>=?
-        """, (symbol, since_ms, symbol, since_ms))
-
-    async def save_breakout_update(self, key, detected_ms, evidence, outcomes):
+    async def finish_zone_alert(self, symbol, zone_id, *, delivered_ms=None, reason=None):
         def write():
             with self._connection() as db:
-                db.execute("""INSERT INTO microstructure_events
-                              (family,symbol, breakout_ms, ts_ms, kind, version, detected_ms, evidence_json, outcomes_json)
-                              VALUES('breakout',?,?,?,?,?,?,?,?)
-                              ON CONFLICT(symbol, breakout_ms, ts_ms, kind, version, family)
-                              DO UPDATE SET outcomes_json=excluded.outcomes_json
-                              WHERE outcomes_json<>excluded.outcomes_json""",
-                           (*key, detected_ms, json.dumps(evidence, allow_nan=False),
-                            json.dumps(outcomes, allow_nan=False)))
+                db.execute("""
+                    UPDATE breakout_zone_watch SET
+                        status=CASE status WHEN 'RECLAIMED' THEN 'COMPLETED' ELSE 'BROKEN' END,
+                        delivered_ms=?,delivery_reason=?
+                    WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
+                """, (delivered_ms, reason, symbol, zone_id))
         await self._run_write(write)
 
-    async def breakout_episode_updates(self, symbol, breakout_ms, version):
-        def read():
-            with self._connection() as db:
-                return {(row["ts_ms"], row["kind"]): dict(row) for row in db.execute(
-                    """SELECT ts_ms,kind,detected_ms,delivered_ms,outcomes_json FROM breakout_updates
-                       WHERE symbol=? AND breakout_ms=? AND version=?""",
-                    (symbol, breakout_ms, version),
-                )}
-        return await asyncio.to_thread(read)
-
-    async def enrich_breakout_update(self, key, spot):
-        def write():
-            with self._connection() as db:
-                db.execute("""UPDATE microstructure_events SET evidence_json=json_set(evidence_json, '$.spot', json(?))
-                              WHERE family='breakout' AND symbol=? AND breakout_ms=? AND ts_ms=? AND kind=? AND version=?""",
-                           (json.dumps(spot, allow_nan=False), *key))
-        await self._run_write(write)
-
-    async def pending_breakout_updates(self, since_ms, version):
-        def read():
-            with self._connection() as db:
-                return [dict(row) for row in db.execute(
-                    """SELECT b.* FROM breakout_updates b
-                       WHERE b.ts_ms>=? AND b.version=? AND b.delivered_ms IS NULL
-                         AND b.kind IN ('EXHAUSTION','BREAKDOWN','RECLAIM','RETEST_FAILED','BOUNCE')
-                         AND json_extract(b.evidence_json, '$.telegram_reject_reason') IS NULL
-                         AND NOT EXISTS (
-                             SELECT 1 FROM breakout_updates n WHERE n.symbol=b.symbol
-                             AND n.breakout_ms=b.breakout_ms AND n.version=b.version AND n.ts_ms>b.ts_ms)
-                       ORDER BY b.ts_ms,b.kind LIMIT 20""", (since_ms, version))]
-        return await asyncio.to_thread(read)
-
-    async def mark_breakout_delivered(self, key, now_ms):
-        def write():
-            with self._connection() as db:
-                db.execute("""UPDATE microstructure_events SET delivered_ms=?
-                              WHERE family='breakout' AND symbol=? AND breakout_ms=? AND ts_ms=? AND kind=? AND version=?""",
-                           (now_ms, *key))
-        await self._run_write(write)
-
-    async def suppress_breakout_delivery(self, key, reason):
-        def write():
-            with self._connection() as db:
-                db.execute("""UPDATE microstructure_events
-                              SET evidence_json=json_set(evidence_json, '$.telegram_reject_reason', ?)
-                              WHERE family='breakout' AND symbol=? AND breakout_ms=? AND ts_ms=? AND kind=?
-                                AND version=? AND delivered_ms IS NULL""", (reason, *key))
-        await self._run_write(write)
-
-    async def recent_breakouts(self, since_ms):
-        def read():
-            with self._connection() as db:
-                return [dict(row) for row in db.execute(
-                    """SELECT b.* FROM minute_impulses b WHERE b.kind='BREAKOUT' AND b.ts_ms>=?
-                       AND NOT EXISTS (SELECT 1 FROM minute_impulses n WHERE n.symbol=b.symbol
-                       AND n.direction=b.direction AND n.kind='BREAKOUT' AND n.ts_ms>b.ts_ms)""", (since_ms,))]
-        return await asyncio.to_thread(read)
 
     async def undelivered_impulses(self, since_ms):
         def read():

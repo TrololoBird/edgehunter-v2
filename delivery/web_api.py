@@ -492,6 +492,7 @@ def create_app(
                            "active_zone_ids": [z.zone_id for z in market.active_zones],
                            "orderbook_walls": market.orderbook_walls,
                            "liquidity_pools": liquidity_pools(snapshot, timeframe),
+                           "minute_impulses": [item for item in recent_events if item["family"] == "minute"],
                            "microstructure_events": recent_events},
             "spread_bps": spread_bps,
             "checklist": {"price": snapshot.price is not None, "atr": snapshot.atr_15m is not None,
@@ -642,14 +643,13 @@ def create_app(
         minute_events = await app.state.read_pool.fetch_all(
             "SELECT * FROM minute_impulses ORDER BY ts_ms DESC LIMIT 100")
         breakout_updates = await app.state.read_pool.fetch_all(
-            """SELECT b.* FROM breakout_updates b WHERE NOT EXISTS (
-                   SELECT 1 FROM breakout_updates n WHERE n.symbol=b.symbol
-                   AND n.breakout_ms=b.breakout_ms AND n.version>b.version)
-               ORDER BY b.ts_ms DESC, b.kind LIMIT 100"""
+            """SELECT symbol,zone_id,status,event_ms AS ts_ms,delivered_ms,delivery_reason,
+                      json_extract(event_json, '$.kind') AS kind,event_json AS evidence_json
+               FROM breakout_zone_watch WHERE event_ms IS NOT NULL
+               ORDER BY event_ms DESC,symbol,zone_id LIMIT 100"""
         )
         for row in breakout_updates:
             row["evidence"] = json.loads(row.pop("evidence_json"))
-            row["outcomes"] = json.loads(row.pop("outcomes_json"))
         minute_status = getattr(app.state.feed, "minute_status", lambda: {})()
         delivery = await app.state.read_pool.fetch_all(
             """SELECT COALESCE(SUM(delivery_channel='telegram' AND delivered_ms IS NULL

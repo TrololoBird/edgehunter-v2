@@ -441,23 +441,18 @@
         fmt(delivery.pending, 0) + ' · окно истекло ' + fmt(delivery.expired, 0) +
         ' · доставлено через ≥180 с ' + fmt(delivery.delivered_late, 0) +
         ' · внутренних триггеров ' + fmt(delivery.internal, 0) + '</p>' : '';
-      const breakoutStages = {EXHAUSTION: 'Покупки ослабли', SWEEP: 'Прокол поддержки',
-        RECLAIM: 'Поддержку выкупили', BREAKDOWN: 'Закрытие ниже поддержки',
-        RETEST_FAILED: 'Отскок под поддержкой', NEW_HIGH: 'Максимум обновлён',
-        AMBIGUOUS: 'Максимум и поддержка в одной свече'};
+      const breakoutStages = {RECLAIMED: 'Ложный пробой (SFP)', DISPLACED: 'Истинный пробой'};
       const followups = (data.breakout_updates || []).map(x => ({
         time: new Date(x.ts_ms).toLocaleString('ru-RU'), symbol: symBtn(x.symbol),
-        stage: breakoutStages[x.kind] || x.kind, support: fmtPrice(x.evidence.support),
-        peak: fmtPrice(x.evidence.peak), vwap: fmtPrice(x.evidence.vwap),
-        spot: Object.entries(x.evidence.spot || {}).map(([name, spot]) => name + ' ' + fmtPrice(spot.close)).join(' · ') || '—',
-        outcomes: ['15m', '60m'].map(h => x.outcomes[h]?.status === 'OK'
-          ? percent(x.outcomes[h].short_return_pct, 2)
-          : x.outcomes[h]?.status === 'DATA_GAP' ? 'пробел' : '—').join(' / '),
+        stage: breakoutStages[x.kind] || x.kind,
+        level: (x.evidence.side === 'support' ? 'Поддержка ' : 'Сопротивление ') +
+          x.evidence.level_tf + ' ' + fmtPrice(x.evidence.support),
+        extreme: fmtPrice(x.evidence.sweep_extreme), close: fmtPrice(x.evidence.price),
       }));
       $('pump-dump-phases').innerHTML = cardsHtml + compHtml + deliverySummary +
-        '<h2>После пробоя вверх</h2>' +
-        table([['Время','time'],['Символ','symbol'],['Событие','stage'],['Поддержка','support'],
-          ['Пик','peak'],['VWAP','vwap'],['Спот','spot'],['Движение в пользу шорта 15м / 60м','outcomes']],followups,new Set(['symbol'])) +
+        '<h2>События структурных зон</h2>' +
+        table([['Время','time'],['Символ','symbol'],['Событие','stage'],['Уровень','level'],
+          ['Экстремум прокола','extreme'],['Закрытие','close']],followups,new Set(['symbol'])) +
         '<h2>Минутные импульсы</h2><p>Свежая минутная база у ' + (minute.ready || 0) +
         ' из ' + (minute.subscribed || 0) + ' контрактов · CORE_HOT: ' + (minute.hot || 0) + '</p>' +
         table([['Время','time'],['Символ','symbol'],['Стадия','stage'],['Цена','price'],['Оборот USDT','vol'],

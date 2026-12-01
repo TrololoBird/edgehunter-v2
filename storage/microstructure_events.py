@@ -92,15 +92,26 @@ CREATE INDEX IF NOT EXISTS idx_microstructure_breakout ON microstructure_events(
 """
 
 RECENT = """
-WITH candidates AS (
+WITH bounds(symbol, since_ms, until_ms, as_of_ms) AS (VALUES (?, ?, ?, ?)),
+observations AS (
     SELECT family, COALESCE(kind, signal_type) AS kind, ts_ms,
            COALESCE(direction, json_extract(evidence_json, '$.direction')) AS direction,
-           ROW_NUMBER() OVER (PARTITION BY family ORDER BY ts_ms DESC, rowid DESC) AS ordinal
-    FROM microstructure_events
-    WHERE symbol=? AND ts_ms BETWEEN ? AND ?
-      AND COALESCE(evaluated_ms, detected_ms, json_extract(context_json, '$.evaluated_ms'), ts_ms)<=?
+           CAST(rowid AS TEXT) AS identity, NULL AS zone_id
+    FROM microstructure_events m, bounds b
+    WHERE m.symbol=b.symbol AND ts_ms BETWEEN b.since_ms AND b.until_ms
+      AND COALESCE(evaluated_ms, detected_ms, json_extract(context_json, '$.evaluated_ms'), ts_ms)<=b.as_of_ms
+      AND family<>'breakout'
+    UNION ALL
+    SELECT 'breakout', json_extract(event_json, '$.kind'), event_ms,
+           json_extract(event_json, '$.direction'), z.zone_id, z.zone_id
+    FROM breakout_zone_watch z, bounds b
+    WHERE z.symbol=b.symbol AND event_ms BETWEEN b.since_ms AND b.until_ms AND observed_ms<=b.as_of_ms
+),
+candidates AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY family ORDER BY ts_ms DESC, identity DESC) AS ordinal
+    FROM observations
 )
-SELECT family,kind,ts_ms,direction FROM candidates WHERE ordinal<=12 ORDER BY ts_ms DESC
+SELECT family,kind,ts_ms,direction,zone_id FROM candidates WHERE ordinal<=12 ORDER BY ts_ms DESC
 """
 
 LEGACY = {

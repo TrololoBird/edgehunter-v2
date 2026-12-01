@@ -11,6 +11,7 @@ import signal
 import sqlite3
 import sys
 import time
+from bisect import bisect_right
 from dataclasses import asdict, replace
 from html import escape
 from pathlib import Path
@@ -23,7 +24,6 @@ import aiohttp
 import uvicorn
 
 from config import TOPICS, VST_BASE_URL, load_runtime_config
-from data.breakout_spot import spot_closes
 from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
 from data.market_feed import MarketFeed, put_drop_oldest
 from delivery.card_renderer import CardRenderer
@@ -31,22 +31,23 @@ from delivery.course_card import render_course_card, with_market_context
 from delivery.minute_card import render_minute_card
 from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot
 from engine.coin_state import CoinStates, build_coin_state
+from engine.course_structure import atr14, closed_series
 from engine.liq_map import LiquidationMapEngine, cex_input_from_binance_quantity
 from engine.microstructure import (
-    HISTORY_MINUTES,
+    ALERT_PRIORITY,
     MINUTE,
     OUTCOME_HORIZONS,
-    RULE_VERSION,
-    AlertCooldownManager,
+    TERMINAL_ZONE_STATES,
+    ImpulseWave,
     MinuteAlertConfig,
     PumpDumpEngine,
     SymbolPumpDumpState,
-    breakout_outcomes,
+    ZoneWatch,
+    breakout_evidence,
     evaluate_outcome_horizon,
-    liquidity_rejection,
-    merge_minute_alerts,
     minute_delivery_channel,
     observe_breakout,
+    observe_impulse_wave,
     outcome_window,
     quantity_oi_deltas,
 )
@@ -94,12 +95,9 @@ class EdgeHunterApp:
         self._phase_waiting_oi: dict[str, tuple[int, dict[str, Any], tuple[bool, bool]]] = {}
         self._phase_oi_queued: set[str] = set()
         self._impulse_pending = asyncio.Event()
-        self._breakout_watches: dict[tuple[str, int], int] = {}
-        self._breakout_directions: dict[tuple[str, int], str] = {}
-        self._breakout_levels: dict[tuple[str, int], float] = {}
-        self._minute_send_locks: dict[str, asyncio.Lock] = {}
-        self._last_minute_send: dict[str, float] = {}
-        self._breakout_spot_queue: asyncio.Queue[tuple] = asyncio.Queue(maxsize=64)
+        self._zone_watches: dict[str, dict[str, ZoneWatch]] = {}
+        self._terminal_zones: dict[str, set[str]] = {}
+        self._zone_alert_acks: dict[tuple[str, str], int] = {}
         self._priority_symbols: dict[str, None] = {}
         self._strategy_pending = asyncio.Event()
         self._hot_warm_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=5_000)
@@ -177,12 +175,6 @@ class EdgeHunterApp:
         self.feed.on_recovered_candles = self._archive_recovered_candles
         self.feed.on_binance_oi_update = self._phase_oi_updated
         await self.feed.__aenter__()
-        for row in await self.repo.recent_breakouts(time.time_ns() // 1_000_000 - 2_700_000):
-            self.feed.minute_breakouts[row["symbol"], row["direction"]] = row
-        for symbol, stamp, direction, level in await self.repo.recent_breakout_candidates(
-            time.time_ns() // 1_000_000 - HISTORY_MINUTES * MINUTE,
-        ):
-            self._register_breakout(symbol, stamp, direction, level)
         self.external_feeds.hyperliquid.transport = self.feed.transport
         await self.external_feeds.__aenter__()
         await self._persist_asset_metadata()
@@ -526,18 +518,12 @@ class EdgeHunterApp:
 
     async def _archive_recovered_candles(self, symbol, timeframe, candles) -> None:
         await self.recorder.record_candles(symbol, timeframe, candles)
-        if timeframe == "1m":
-            for key in self._breakout_watches:
-                if key[0] == symbol:
-                    self._breakout_watches[key] = -1
 
     async def _archive_market_updates(self, now_ms: int) -> None:
         assert self.feed is not None
         tracked = set(self.feed.symbols)
-        watched = {symbol for symbol, _ in self._breakout_watches}
-        for symbol in tracked | watched:
-            timeframes = ("1m", "5m", "15m", "1h", "4h", "1d", "1w") if symbol in tracked else ("1m",)
-            for timeframe in timeframes:
+        for symbol in tracked:
+            for timeframe in TIMEFRAME_MS:
                 candle = self.feed.store.latest_candle(symbol, timeframe, as_of_ms=now_ms)
                 if candle is None:
                     continue
@@ -560,32 +546,52 @@ class EdgeHunterApp:
 
     async def _minute_impulses(self):
         assert self.feed is not None
+        waves = {symbol: ImpulseWave(**state) for symbol, state in (await self.repo.load_minute_waves()).items()}
         while not self._stop.is_set():
-            event, received, evaluated = await self.feed.minute_events.get()
+            symbol, bar, closed, candidates, received, evaluated, atr = await self.feed.minute_events.get()
             try:
-                reason = liquidity_rejection(asdict(event), self.minute_alert_config)
-                channel = minute_delivery_channel(event.kind, self.minute_alert_config)
-                _, oi15, _, _ = quantity_oi_deltas(self.feed.pump_dump_oi(event.symbol), event.ts_ms)
-                result, reason = await self.repo.record_minute_event(event, received, evaluated, oi15, reason, channel)
-                if reason:
-                    self.feed.minute_counts[reason] += 1
+                previous = waves.get(symbol)
+                if closed and previous is not None and bar.ts_ms + MINUTE <= previous.last_ms:
                     continue
-                kind, _ = result
-                if kind == "WATCH":
-                    self.promote_to_core_hot(event.symbol)
-                elif kind == "BREAKOUT":
-                    self.feed.minute_breakouts[event.symbol, event.direction] = {
-                        "ts_ms": event.ts_ms, "direction": event.direction, "price": event.price,
-                    }
-                    self._register_breakout(event.symbol, event.ts_ms, event.direction, event.level)
-                if channel == "internal_trigger":
-                    self.feed.minute_counts["internal_trigger"] += 1
+                channels = [(event, reason, minute_delivery_channel(event.kind, self.minute_alert_config)
+                             if closed else "internal_trigger") for event, reason in candidates]
+                eligible = [event for event, reason, channel in channels if reason is None and channel == "telegram"]
+                winner = max(eligible, key=lambda event: (ALERT_PRIORITY[event.kind], event.turnover, event.direction),
+                             default=None)
+                wave, opened = observe_impulse_wave(previous, bar, winner, atr) if closed else (previous, False)
+                rows = []
+                for event, reason, channel in channels:
+                    observed = reason is None
+                    episode = wave.origin_ms if wave and wave.direction == event.direction else event.ts_ms
+                    if observed and channel == "telegram" and not (opened and event is winner):
+                        reason = ("wave_latched" if wave is not None else
+                                  "wave_rearmed" if previous is not None else "wave_atr_unavailable")
+                    rows.append((event, observed, reason, channel, episode))
+                if rows or wave != previous:
+                    stamp = bar.ts_ms + MINUTE if closed else evaluated
+                    _, oi15, _, _ = quantity_oi_deltas(self.feed.pump_dump_oi(symbol), stamp)
+                    await self.repo.save_minute_batch(symbol, wave, wave != previous, rows, received, evaluated, oi15)
+                if wave is None:
+                    waves.pop(symbol, None)
                 else:
+                    waves[symbol] = wave
+                for event, observed, reason, channel, _ in rows:
+                    if reason:
+                        self.feed.minute_counts[reason] += 1
+                    if not observed:
+                        continue
+                    if closed:
+                        self.coin_states.note_minute_impulse(symbol, event, evaluated)
+                    if event.kind == "WATCH":
+                        self.promote_to_core_hot(symbol)
+                    elif symbol in self.feed.symbols:
+                        self._schedule_strategy(symbol)
+                    if channel == "internal_trigger":
+                        self.feed.minute_counts["internal_trigger"] += 1
+                if opened:
                     self._impulse_pending.set()
-                if kind != "WATCH" and event.symbol in self.feed.symbols:
-                    self._schedule_strategy(event.symbol)
             except Exception as exc:
-                self._record_error("minute_impulse", exc, symbol=event.symbol, as_of_ms=event.ts_ms)
+                self._record_error("minute_impulse", exc, symbol=symbol, as_of_ms=evaluated)
 
     async def _deliver_strategy_signals(self) -> None:
         assert self.bot is not None
@@ -647,30 +653,6 @@ class EdgeHunterApp:
                             topic=MINUTE_ALERT_TOPIC)
         return True
 
-    async def _deliver_minute_alert(self, symbol, body, *, direction, kind, level, episode_ms, event_ms):
-        assert self.bot is not None
-        if not self.bot.minute_alerts_enabled():
-            return "telegram_topic_required"
-        lock = self._minute_send_locks.setdefault(symbol, asyncio.Lock())
-        async with lock:
-            now = time.time_ns() // 1_000_000
-            if now - event_ms >= self.minute_alert_config.delivery_ttl_ms:
-                return "expired"
-            if time.monotonic() - self._last_minute_send.get(symbol, float("-inf")) < 900:
-                return "symbol_cooldown"
-            deliveries = await self.repo.recent_minute_deliveries(symbol, now - HISTORY_MINUTES * MINUTE)
-            for previous in deliveries:
-                if now - previous["delivered_ms"] < 900_000:
-                    return "symbol_cooldown"
-                if (previous["kind"] == kind and (previous["direction"] or "LONG") == direction
-                        and (previous["level"] == level if level is not None
-                             else previous["episode"] == episode_ms)):
-                    return "duplicate_level_state"
-            if not await self._deliver_market_event(symbol, body):
-                return "data_incomplete"
-            self._last_minute_send[symbol] = time.monotonic()
-            return None
-
     def promote_to_core_hot(self, symbol):
         if symbol in self.feed.symbols:
             return
@@ -697,77 +679,46 @@ class EdgeHunterApp:
                 self._schedule_strategy(symbol)
                 put_drop_oldest(self.feed.phase_closes, symbol)
 
-    def _minute_delivery_rejection(self, row, cooldown) -> str | None:
-        now = time.time_ns() // 1_000_000
-        if now - row["ts_ms"] >= self.minute_alert_config.delivery_ttl_ms:
-            return "expired"
-        if row.get("episode_ms") is None:
-            return "legacy_pending"
-        level = row.get("level")
-        if level is not None and row["kind"] in {"BREAKOUT", "CONTINUATION", "FOLLOW_THROUGH"}:
-            bar = self.feed.store.latest_candle(row["symbol"], "1m", as_of_ms=now)
-            if bar is not None and bar.ts_ms + MINUTE > row["ts_ms"]:
-                outside = bar.close > level if row["direction"] == "LONG" else bar.close < level
-                if not outside:
-                    return "breakout_invalidated"
-        return cooldown.reject(row, now)
-
     async def _deliver_impulses(self):
-        config = self.minute_alert_config
         await self._history_ready.wait()
-        cooldown = AlertCooldownManager(config)
-        for row in await self.repo.minute_alert_rows(
-            time.time_ns() // 1_000_000 - max(config.cooldown_ms, config.anti_flip_ms), delivered=True,
-        ):
-            cooldown.remember(row)
+        acknowledged = {}
         while not self._stop.is_set():
             self._impulse_pending.clear()
             try:
-                now = time.time_ns() // 1_000_000
-                groups = {}
-                for candidate in await self.repo.minute_alert_rows(0):
-                    if now - candidate["ts_ms"] >= config.delivery_ttl_ms:
-                        await self.repo.finish_minute_alert(candidate, reason="expired")
-                        self.feed.minute_counts["expired"] += 1
+                for row in await self.repo.minute_alert_rows(0):
+                    now = time.time_ns() // 1_000_000
+                    symbol = row["symbol"]
+                    if row["id"] in acknowledged:
+                        row["delivered_ms"] = acknowledged[row["id"]]
+                        await self.repo.finish_minute_alert(row, delivered_ms=row["delivered_ms"])
+                        acknowledged.pop(row["id"], None)
                         continue
-                    candle_slot = (candidate["ts_ms"] - 1) // MINUTE
-                    key = candidate["symbol"], candidate["direction"], candle_slot
-                    groups.setdefault(key, []).append(candidate)
-                batches = sorted(groups.values(), key=lambda batch: (
-                    not any(item["kind"] in {"BREAKOUT", "CONTINUATION"} for item in batch),
-                    batch[0]["ts_ms"],
-                ))
-                for candidates in batches:
-                    row, duplicates = merge_minute_alerts(candidates)
-                    for duplicate in duplicates:
-                        await self.repo.finish_minute_alert(duplicate, reason="merged")
-                        self.feed.minute_counts["merged"] += 1
-                    reason = self._minute_delivery_rejection(row, cooldown)
-                    if reason is None and self.feed.incomplete_signal_data(row["symbol"], now):
+                    if not row.get("wave_fsm"):
+                        reason = "legacy_pending"
+                    elif now - row["ts_ms"] >= self.minute_alert_config.delivery_ttl_ms:
+                        reason = "expired"
+                    elif not self.bot.minute_alerts_enabled():
+                        reason = "telegram_topic_required"
+                    elif self.feed.incomplete_signal_data(symbol, now):
                         reason = "data_incomplete"
-                    if reason:
-                        await self.repo.finish_minute_alert(row, reason=reason)
-                        self.feed.minute_counts[reason] += 1
-                        continue
-                    self.feed.promote_hot(row["symbol"])
-                    samples = self.feed.pump_dump_oi(row["symbol"])
-                    stamp = row["ts_ms"]
-                    _, oi15, oi1h, _ = quantity_oi_deltas(samples, stamp)
-                    points = sampled_oi(samples, stamp // 300_000 * 300_000, 300_000, 2)
-                    oi5 = (points[-1][1] / points[0][1] - 1) * 100 if len(points) == 2 else None
-                    row.update(oi5=oi5, oi15=oi15, oi1h=oi1h)
-                    row["send_started_ms"] = time.time_ns() // 1_000_000
-                    reason = await self._deliver_minute_alert(
-                        row["symbol"], render_minute_card(row), direction=row["direction"], kind=row["kind"],
-                        level=row.get("level"), episode_ms=row["episode_ms"], event_ms=row["ts_ms"],
-                    )
-                    if reason:
-                        await self.repo.finish_minute_alert(row, reason=reason)
-                        self.feed.minute_counts[reason] += 1
-                        continue
-                    row["delivered_ms"] = time.time_ns() // 1_000_000
-                    cooldown.remember(row)
-                    await self.repo.finish_minute_alert(row, delivered_ms=row["delivered_ms"])
+                    else:
+                        reason = None
+                    if reason is None:
+                        samples = self.feed.pump_dump_oi(symbol)
+                        stamp = row["ts_ms"]
+                        _, oi15, oi1h, _ = quantity_oi_deltas(samples, stamp)
+                        points = sampled_oi(samples, stamp // 300_000 * 300_000, 300_000, 2)
+                        oi5 = (points[-1][1] / points[0][1] - 1) * 100 if len(points) == 2 else None
+                        row.update(oi5=oi5, oi15=oi15, oi1h=oi1h, send_started_ms=now)
+                        if await self._deliver_market_event(symbol, render_minute_card(row)):
+                            row["delivered_ms"] = time.time_ns() // 1_000_000
+                            acknowledged[row["id"]] = row["delivered_ms"]
+                            await self.repo.finish_minute_alert(row, delivered_ms=row["delivered_ms"])
+                            acknowledged.pop(row["id"], None)
+                            continue
+                        reason = "data_incomplete"
+                    await self.repo.finish_minute_alert(row, reason=reason)
+                    self.feed.minute_counts[reason] += 1
             except Exception as exc:
                 self._record_error("minute_delivery", exc)
             try:
@@ -775,125 +726,123 @@ class EdgeHunterApp:
             except TimeoutError:
                 pass
 
-    def _register_breakout(self, symbol: str, stamp: int, direction: str = "LONG",
-                           level: float | None = None) -> None:
-        self._breakout_watches.setdefault((symbol, stamp), -1)
-        self._breakout_directions[symbol, stamp] = direction
-        if level is not None:
-            self._breakout_levels[symbol, stamp] = level
-        if self.feed is not None:
-            if symbol not in self.feed.symbols:
-                self.feed.restore_breakout_candle(symbol, stamp)
-                self.feed.promote_hot(symbol)
+    async def _update_zone_watches(self, snapshot, structures) -> None:
+        symbol = snapshot.symbol
+        if symbol not in self.feed.symbols:
+            return
+        minutes = closed_series(snapshot, "1m", lookback=1440)
+        if not minutes:
+            return
+        if symbol not in self._zone_watches:
+            saved = await self.repo.load_zone_watches(symbol)
+            self._zone_watches[symbol] = {row["zone_id"]: ZoneWatch(**json.loads(row["state_json"]))
+                                          for row in saved if row["status"] not in TERMINAL_ZONE_STATES}
+            self._terminal_zones[symbol] = {row["zone_id"] for row in saved
+                                            if row["status"] in TERMINAL_ZONE_STATES}
+        watches = self._zone_watches[symbol]
+        completed = self._terminal_zones[symbol]
+        active = {zone.zone_id: zone for zone in structures
+                  if zone.is_active and zone.structure is not None and zone.side in {"support", "resistance"}}
+        latest = minutes[-1].ts_ms + MINUTE
+        by_close = {bar.ts_ms + MINUTE: index for index, bar in enumerate(minutes)}
+        minute_closes = tuple(by_close)
+        frames = {}
+        atr_values = {}
+        evidence = {}
+        samples = self.feed.pump_dump_oi(symbol)
+        changes = []
+        retired = []
+        next_watches = {}
+        terminal_ids = []
+        for zone_id, initial in watches.items():
+            state = initial
+            if state.tf not in frames:
+                bars = closed_series(snapshot, state.tf)
+                frames[state.tf] = bars, {bar.ts_ms + TIMEFRAME_MS[state.tf]: bar for bar in bars}
+            bars, zone_closes = frames[state.tf]
+            ready_minutes = minute_closes[bisect_right(minute_closes, state.last_ms):]
+            ready_zone_closes = (stamp for stamp in zone_closes if stamp > state.zone_close_ms)
+            terminal = None
+            for stamp in sorted(set(ready_minutes).union(ready_zone_closes)):
+                index = by_close.get(stamp)
+                minute = minutes[index] if index is not None and stamp > state.last_ms else None
+                zone_close = zone_closes.get(stamp) if stamp > state.zone_close_ms else None
+                before_ms = minute.ts_ms if minute is not None else (zone_close.ts_ms if zone_close else stamp)
+                atr_key = state.tf, before_ms
+                if state.sweep_atr is None and atr_key not in atr_values:
+                    atr_values[atr_key] = atr14(tuple(bar for bar in bars
+                                                      if bar.ts_ms + TIMEFRAME_MS[state.tf] <= before_ms))
+                atr = state.sweep_atr or atr_values[atr_key]
+                if minute is None:
+                    volume, oi_outlier, cvd_outlier, oi_change = False, False, False, False
+                else:
+                    if stamp not in evidence:
+                        evidence[stamp] = breakout_evidence(minute, minutes[max(0, index - 60):index], samples)
+                    volume, oi_outlier, cvd_outlier, oi_change = evidence[stamp]
+                state, terminal = observe_breakout(
+                    state, minute, atr=atr, volume_spike=volume, oi_anomaly=oi_outlier, cvd_anomaly=cvd_outlier,
+                    oi_confirmation=oi_change, zone_close=zone_close,
+                )
+                if terminal:
+                    break
+            if terminal:
+                terminal_ids.append(zone_id)
+            elif zone_id in active or state.status == "SWEEP_PENDING":
+                next_watches[zone_id] = state
+            else:
+                retired.append((symbol, zone_id))
+                continue
+            if state != initial:
+                changes.append((state, terminal))
+        for zone_id, zone in active.items():
+            if zone_id in watches or zone_id in completed:
+                continue
+            boundary = zone.low if zone.side == "support" else zone.high
+            state = ZoneWatch(symbol, zone_id, zone.structure.timeframe, zone.side, boundary, latest, latest)
+            next_watches[zone_id] = state
+            changes.append((state, None))
+        if changes or retired:
+            observed_ms = time.time_ns() // 1_000_000
+            await self.repo.save_zone_watches(changes, observed_ms, retired)
+            self._zone_watches[symbol] = next_watches
+            completed.update(terminal_ids)
 
     async def _watch_breakouts(self) -> None:
-        assert self.feed is not None
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2)) as session:
-            worker = asyncio.create_task(self._enrich_breakout_spot(session))
-            try:
-                await self._run_breakout_watch()
-            finally:
-                worker.cancel()
-                await asyncio.gather(worker, return_exceptions=True)
-
-    async def _enrich_breakout_spot(self, session: aiohttp.ClientSession) -> None:
+        await self._history_ready.wait()
         while not self._stop.is_set():
-            key = await self._breakout_spot_queue.get()
-            symbol, _, close_ms, _, _ = key
-            try:
-                spot = await spot_closes(session, symbol, close_ms)
-                if spot:
-                    await self.repo.enrich_breakout_update(key, spot)
-            except Exception as exc:
-                self._record_error("breakout_spot", exc, symbol=symbol, as_of_ms=close_ms)
-
-    async def _run_breakout_watch(self) -> None:
-        assert self.feed is not None
-        while not self._stop.is_set():
-            now = time.time_ns() // 1_000_000
-            for (symbol, stamp), last in tuple(self._breakout_watches.items()):
+            for row in await self.repo.pending_zone_alerts():
+                symbol, zone_id = row["symbol"], row["zone_id"]
+                key = symbol, zone_id
+                now = time.time_ns() // 1_000_000
+                delivered_ms = self._zone_alert_acks.get(key)
+                reason = None
                 try:
-                    bars = self.feed.store.candles(symbol, "1m", as_of_ms=now, max_items=HISTORY_MINUTES + 5)
-                    expired = now >= stamp + HISTORY_MINUTES * MINUTE
-                    if bars and (bars[-1].ts_ms > last or expired):
-                        direction = self._breakout_directions.get((symbol, stamp), "LONG")
-                        updates, indexed = observe_breakout(
-                            bars, stamp, direction, breakout_level=self._breakout_levels.get((symbol, stamp)),
-                        )
-                        saved = await self.repo.breakout_episode_updates(symbol, stamp, RULE_VERSION) if updates else {}
-                        for update in updates:
-                            previous = saved.get((update.ts_ms, update.kind))
-                            detected = previous["detected_ms"] if previous else time.time_ns() // 1_000_000
-                            outcomes = breakout_outcomes(indexed, detected, now, direction)
-                            if previous and previous["delivered_ms"] is not None:
-                                outcomes["telegram"] = breakout_outcomes(indexed, previous["delivered_ms"], now, direction)
-                            if previous and outcomes == json.loads(previous["outcomes_json"]):
-                                continue
-                            key = symbol, stamp, update.ts_ms, update.kind, RULE_VERSION
-                            evidence = asdict(update)
-                            _, oi15, _, _ = quantity_oi_deltas(self.feed.pump_dump_oi(symbol), update.ts_ms)
-                            evidence["oi15_pct"] = oi15
-                            fresh = 0 <= detected - update.ts_ms < self.minute_alert_config.delivery_ttl_ms
-                            if previous is None and fresh:
-                                evidence["mark_index"] = self.feed.breakout_mark_index(symbol, detected)
-                            await self.repo.save_breakout_update(key, detected, evidence, outcomes)
-                            if previous is None and fresh and not self._breakout_spot_queue.full():
-                                self._breakout_spot_queue.put_nowait(key)
-                        self._breakout_watches[symbol, stamp] = bars[-1].ts_ms
-                    if expired:
-                        self._breakout_watches.pop((symbol, stamp), None)
-                        self._breakout_directions.pop((symbol, stamp), None)
-                        self._breakout_levels.pop((symbol, stamp), None)
-                except Exception as exc:
-                    self._record_error("breakout_watch", exc, symbol=symbol, as_of_ms=now)
-            if self.bot is not None and self.bot.minute_alerts_enabled() and self._history_ready.is_set():
-                try:
-                    ttl = self.minute_alert_config.delivery_ttl_ms
-                    since = time.time_ns() // 1_000_000 - ttl
-                    for row in await self.repo.pending_breakout_updates(since, RULE_VERSION):
-                        current_ms = time.time_ns() // 1_000_000
-                        if current_ms - row["ts_ms"] >= ttl or self.feed.incomplete_signal_data(row["symbol"], current_ms):
+                    if delivered_ms is not None:
+                        await self.repo.finish_zone_alert(symbol, zone_id, delivered_ms=delivered_ms)
+                        self._zone_alert_acks.pop(key, None)
+                        continue
+                    if now - row["event_ms"] >= self.minute_alert_config.delivery_ttl_ms:
+                        reason = "expired"
+                    elif self.bot is None or not self.bot.minute_alerts_enabled():
+                        reason = "telegram_topic_required"
+                    else:
+                        item = json.loads(row["event_json"])
+                        side = "поддержки" if item["side"] == "support" else "сопротивления"
+                        caption = f"{BREAKOUT_LABELS[item['kind']]} {side}"
+                        if item["kind"] == "RECLAIMED":
+                            caption += " (SFP)"
+                        body = (f"<b>{escape(symbol)} · {caption}</b> {escape(item['level_tf'])}"
+                                f" {item['support']:.12g} · закрытие {item['price']:.12g}")
+                        if item["sweep_extreme"] is not None:
+                            body += f" · Сквиз до {item['sweep_extreme']:.12g}"
+                        if not await self._deliver_market_event(symbol, body):
                             continue
-                        key = tuple(row[name] for name in ("symbol", "breakout_ms", "ts_ms", "kind", "version"))
-                        item = json.loads(row["evidence_json"])
-                        bar = self.feed.store.latest_candle(
-                            row["symbol"], "1m", as_of_ms=time.time_ns() // 1_000_000,
-                        )
-                        short = item.get("direction") == "SHORT"
-                        sign = -1 if short else 1
-                        if bar is not None and bar.ts_ms + MINUTE > row["ts_ms"]:
-                            distance = sign * (bar.close - item["support"])
-                            if row["kind"] in {"BREAKDOWN", "RETEST_FAILED"} and distance >= 0:
-                                continue
-                            if row["kind"] == "RECLAIM" and distance <= 0:
-                                continue
-                            if row["kind"] == "BOUNCE" and bar.close >= item["support"]:
-                                continue
-                        from engine.microstructure import SHORT_LABELS
-                        labels = SHORT_LABELS if short else BREAKOUT_LABELS
-                        level_label = (("Максимум отката" if short else "Минимум отката")
-                                       if row["kind"] == "EXHAUSTION" else ("Сопротивление" if short else "Поддержка"))
-                        if row["kind"] == "BOUNCE":
-                            level_label = "Поддержка"
-                        peak_label = "дно" if short else "пик"
-                        spot_line = " · ".join(
-                            f"{venue} {quote['close']:.8g}" for venue, quote in (item.get("spot") or {}).items()
-                        )
-                        reason = await self._deliver_minute_alert(
-                            row["symbol"],
-                            f"<b>{escape(row['symbol'])} · {labels[row['kind']]}</b>\n"
-                            f"{level_label} {escape(item['level_tf'])} {item['support']:.12g}"
-                            f" · {peak_label} {item['peak']:.8g} · закрытие {item['price']:.8g}"
-                            + (f"\nСпот: {spot_line}" if spot_line else ""),
-                            direction="SHORT" if short else "LONG", kind=row["kind"], level=item["support"],
-                            episode_ms=row["breakout_ms"], event_ms=row["ts_ms"],
-                        )
-                        if reason is None:
-                            await self.repo.mark_breakout_delivered(key, time.time_ns() // 1_000_000)
-                        elif reason in {"symbol_cooldown", "duplicate_level_state"}:
-                            await self.repo.suppress_breakout_delivery(key, reason)
+                        delivered_ms = time.time_ns() // 1_000_000
+                        self._zone_alert_acks[key] = delivered_ms
+                    await self.repo.finish_zone_alert(symbol, zone_id, delivered_ms=delivered_ms, reason=reason)
+                    self._zone_alert_acks.pop(key, None)
                 except Exception as exc:
-                    self._record_error("breakout_watch_delivery", exc, as_of_ms=now)
+                    self._record_error("breakout_watch_delivery", exc, symbol=symbol, as_of_ms=now)
             await asyncio.sleep(3)
 
     def _phase_oi_updated(self, symbol: str, stamp: int) -> None:
@@ -1044,6 +993,10 @@ class EdgeHunterApp:
                     except Exception as exc:
                         self._record_error("strategy_evaluation", exc, symbol=symbol, as_of_ms=now_ms)
                         continue
+                    try:
+                        await self._update_zone_watches(snapshot, result["structure_levels"])
+                    except Exception as exc:
+                        self._record_error("breakout_watch", exc, symbol=symbol, as_of_ms=now_ms)
                     await asyncio.sleep(0.01)
                 if scheduled:
                     try:
@@ -1224,7 +1177,6 @@ async def _run() -> None:
             min_trades_1m=int(os.getenv("EDGEHUNTER_MINUTE_MIN_TRADES", "80")),
             min_dp1=float(os.getenv("EDGEHUNTER_MINUTE_MIN_DP1", "0.6")),
             min_dp5=float(os.getenv("EDGEHUNTER_MINUTE_MIN_DP5", "1.2")),
-            cooldown_ms=int(os.getenv("EDGEHUNTER_MINUTE_COOLDOWN_MINUTES", "15")) * 60_000,
             send_raw_volume_spike_to_telegram=os.getenv("SEND_RAW_VOLUME_SPIKE_TO_TELEGRAM", "").lower()
             in {"1", "true", "yes"},
         ),

@@ -92,6 +92,7 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteR
         strategy_results_by_strategy.setdefault(strategy, Counter())[code] += 1
     return {
         "zone_count": len(selection.zones),
+        "structure_levels": selection.structure_levels,
         "anomaly_count": len(anomalies),
         "strategy_results": dict(strategy_results),
         "strategy_results_by_strategy": {

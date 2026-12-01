@@ -1,6 +1,6 @@
 """Shared read model for closed structure and live liquidity observations."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from statistics import median
 
 from engine.course_structure import atr14, closed_series, confirmed_pivots
@@ -29,6 +29,7 @@ class CoinState:
     orderbook_walls: tuple[dict, ...]
     structure_trends: dict
     active_zones: tuple
+    minute_impulses: tuple[dict, ...] = ()
 
     def market_context(self) -> dict:
         magnets = self.liquidation
@@ -40,6 +41,7 @@ class CoinState:
             "top_magnet": asdict(magnets.top_magnet) if magnets.top_magnet else None,
             "bottom_magnet": asdict(magnets.bottom_magnet) if magnets.bottom_magnet else None,
             "liquidation_empty_reason": self.liquidation_empty_reason,
+            "minute_impulses": self.minute_impulses,
         }
 
 
@@ -48,8 +50,21 @@ class CoinStates:
 
     def __init__(self):
         self._states = {}
+        self._impulses = {}
+
+    def note_minute_impulse(self, symbol, event, evaluated_ms):
+        if event.kind == "WATCH":
+            return
+        item = {"kind": event.kind, "ts_ms": event.ts_ms, "direction": event.direction}
+        self._impulses[symbol] = ((evaluated_ms, item), *self._impulses.get(symbol, ()))[:12]
+
+    def _with_impulses(self, state, as_of_ms):
+        recent = tuple(item for seen, item in self._impulses.get(state.symbol, ())
+                       if as_of_ms - 3_600_000 <= item["ts_ms"] <= seen <= as_of_ms)
+        return replace(state, minute_impulses=recent) if recent != state.minute_impulses else state
 
     def publish(self, state):
+        state = self._with_impulses(state, state.as_of_ms)
         current = self._states.get(state.symbol)
         if current is None or state.as_of_ms >= current.as_of_ms:
             self._states[state.symbol] = state
@@ -58,7 +73,7 @@ class CoinStates:
     def get(self, symbol, as_of_ms, *, max_age_ms=30_000):
         current = self._states.get(symbol)
         if current is not None and 0 <= as_of_ms - current.as_of_ms <= max_age_ms:
-            return current
+            return self._with_impulses(current, as_of_ms)
         return None
 
 

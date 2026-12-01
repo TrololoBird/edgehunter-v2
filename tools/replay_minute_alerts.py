@@ -60,11 +60,11 @@ def main():
             opposite = row["symbol"], "SHORT" if row["direction"] == "LONG" else "LONG"
             previous = last_delivery.get(key)
             reversal = last_delivery.get(opposite)
-            if previous and row["delivered_ms"] - previous["delivered_ms"] < config.cooldown_ms:
+            if previous and row["delivered_ms"] - previous["delivered_ms"] < 900_000:
                 overlaps["same_side_within_15m"] += 1
             if previous and row["delivered_ms"] - previous["delivered_ms"] <= 120_000:
                 overlaps["same_side_within_2m"] += 1
-            if reversal and row["delivered_ms"] - reversal["delivered_ms"] < config.cooldown_ms:
+            if reversal and row["delivered_ms"] - reversal["delivered_ms"] < 900_000:
                 overlaps["opposite_side_within_15m"] += 1
             last_delivery[key] = row
             if row["symbol"] in LIQUID or (row["symbol"] in MICRO and q is not None and 10_000 <= q <= 35_000):

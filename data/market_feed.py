@@ -9,6 +9,7 @@ import time
 from collections import Counter, deque
 from dataclasses import asdict, dataclass, replace
 
+from core.math_utils import wilder_atr
 from core.types import Candle, MarketSnapshot
 from data.binance_ws import BinanceGlobalStream, BinanceMinuteFirehose
 from data.ccxt_transport import (
@@ -126,7 +127,6 @@ class MarketFeed:
         self.minute_symbols: dict[str, str] = {}
         self._minute_history: dict[str, deque] = {}
         self._minute_baselines: dict[str, MinuteBaseline] = {}
-        self.minute_breakouts: dict[tuple, dict] = {}
         self._minute_seen: dict[tuple, int] = {}
         self.minute_events = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
         self.phase_closes = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
@@ -730,6 +730,9 @@ class MarketFeed:
             return
         opened = int(row["t"])
         closed = row.get("x") is True
+        history = self._minute_history.get(symbol, ())
+        if history and history[-1].ts_ms >= opened:
+            return
         received = now_ms()
         stamp = opened + 60_000 if closed else int(event_ms or received)
         base = self._minute_baselines.get(symbol)
@@ -738,9 +741,9 @@ class MarketFeed:
                            float(row["q"]) < max(10_000, 8 * base.turnover)):
             return
         candle = Candle(opened, *(float(row[k]) for k in ("o", "h", "l", "c", "v", "q", "Q")))
+        candidates = []
         if base and base.end_ms == opened and 0 <= received - stamp < 60_000:
             def enqueue(candidate):
-                history = self._minute_history.get(symbol, ())
                 opens = {bar.ts_ms: bar.open for bar in tuple(history)[-14:]}
                 opens[opened] = candle.open
                 prices = [opens.get(opened - (minutes - 1) * 60_000) for minutes in (1, 5, 15)]
@@ -760,19 +763,10 @@ class MarketFeed:
                     self._minute_seen[key] = opened
                     if closed and candidate.kind == "BREAKOUT" and symbol not in self.symbols:
                         self.store.merge_candles(symbol, "1m", (candle,))
-                    put_drop_oldest(self.minute_events, (candidate, received, now_ms()))
+                    candidates.append((candidate, reason))
 
             event = base.evaluate(symbol, candle, stamp, closed)
             if closed:
-                for direction in ("LONG", "SHORT"):
-                    breakout = self.minute_breakouts.get((symbol, direction))
-                    if breakout and stamp - breakout["ts_ms"] > 2_700_000:
-                        self.minute_breakouts.pop((symbol, direction), None)
-                        continue
-                    if breakout:
-                        follow = base.follow_through(symbol, candle, stamp, breakout, self._minute_history[symbol])
-                        if follow:
-                            enqueue(follow)
                 btc_hist = self._minute_history.get("BTCUSDT")
                 btc_ret15 = None
                 if btc_hist and len(btc_hist) >= 15 and btc_hist[-15].open > 0:
@@ -787,6 +781,9 @@ class MarketFeed:
                     enqueue(creep)
             if event:
                 enqueue(event)
+        if closed or candidates:
+            atr = wilder_atr(tuple(history)) if closed and candidates else None
+            put_drop_oldest(self.minute_events, (symbol, candle, closed, candidates, received, now_ms(), atr))
         if closed:
             history = self._minute_history.setdefault(symbol, deque(maxlen=60))
             if history and history[-1].ts_ms >= opened:

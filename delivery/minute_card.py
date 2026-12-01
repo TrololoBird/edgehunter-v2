@@ -2,8 +2,6 @@
 
 from html import escape
 
-from engine.microstructure import BREAKOUT_LEVEL_TF
-
 LABELS = {
     "WATCH": "Всплеск оборота",
     "BREAKOUT": "Минутный пробой",
@@ -45,7 +43,7 @@ def render_minute_card(row):
     level_line = ""
     if level is not None and row["kind"] == "BREAKOUT":
         side = "Поддержка" if row["direction"] == "SHORT" else "Сопротивление"
-        level_line = f"{side} {BREAKOUT_LEVEL_TF} {level:.12g}\n"
+        level_line = f"{side} 1m {level:.12g}\n"
     return (
         f"<b>{escape(row['symbol'])} · {LABELS[row['kind']]} · {escape(row['direction'])}</b>\n"
         f"Цена: {row['price']:.12g} ({changes})\n"

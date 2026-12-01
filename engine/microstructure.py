@@ -52,8 +52,6 @@ class MinuteAlertConfig:
     min_dp1: float = 0.6
     min_dp5: float = 1.2
     min_creeping_dp15: float = 1.2
-    cooldown_ms: int = 900_000
-    anti_flip_ms: int = 900_000
     delivery_ttl_ms: int = 120_000
     send_raw_volume_spike_to_telegram: bool = SEND_RAW_VOLUME_SPIKE_TO_TELEGRAM
 
@@ -68,12 +66,6 @@ ALERT_PRIORITY = {
     "WATCH": 0, "CREEPING_PUMP": 1, "CREEPING_DUMP": 1,
     "FOLLOW_THROUGH": 2, "BREAKOUT": 3, "CONTINUATION": 4,
 }
-
-
-def merge_minute_alerts(candidates, deadline=None):
-    ready = candidates if deadline is None else [row for row in candidates if row["received_ms"] <= deadline]
-    winner = max(ready, key=lambda row: (ALERT_PRIORITY[row["kind"]], row["quote_1m"]))
-    return winner, [row for row in ready if row["id"] != winner["id"]]
 
 
 def liquidity_rejection(event, config: MinuteAlertConfig) -> str | None:
@@ -108,35 +100,6 @@ def liquidity_rejection(event, config: MinuteAlertConfig) -> str | None:
         return None
     return "missing_price_history" if dp1 is None or dp5 is None else "flat_price"
 
-
-class AlertCooldownManager:
-    def __init__(self, config: MinuteAlertConfig):
-        self.config = config
-        self.delivered = {}
-
-    def remember(self, row):
-        self.delivered[row["symbol"], row["direction"]] = row
-
-    def reject(self, row, now):
-        symbol, side = row["symbol"], row["direction"]
-        same = self.delivered.get((symbol, side))
-        opposite = self.delivered.get((symbol, "SHORT" if side == "LONG" else "LONG"))
-        if same and now - same["ts_ms"] < self.config.cooldown_ms:
-            sign = 1 if side == "LONG" else -1
-            progressed = sign * (row["price"] - same["price"]) > 0
-            new_stage = ALERT_PRIORITY[row["kind"]] > ALERT_PRIORITY[same["kind"]]
-            confirmed_upgrade = row["kind"] == "BREAKOUT" and same["kind"] == "WATCH"
-            if not (confirmed_upgrade or (progressed and new_stage)):
-                return "cooldown_same_dir"
-        if opposite and now - opposite["ts_ms"] < self.config.anti_flip_ms:
-            extreme = opposite["high"] if side == "LONG" else opposite["low"]
-            breaks = extreme is not None and (row["price"] > extreme if side == "LONG" else row["price"] < extreme)
-            if (not breaks or row["quote_1m"] < 2 * opposite["quote_1m"]
-                    or row["dp1"] is None or abs(row["dp1"]) < 1.2):
-                return "anti_flip"
-        return None
-
-
 @dataclass(frozen=True, slots=True)
 class MinuteBaseline:
     turnover: float
@@ -162,42 +125,6 @@ class MinuteBaseline:
         recent = bars[-3:]
         return cls(base, max(b.high for b in bars), min(b.low for b in bars),
                    max(b.high for b in recent), min(b.low for b in recent), bars[-1].ts_ms + 60_000)
-
-    def follow_through(self, symbol, bar, stamp, breakout, history):
-        age = stamp - breakout["ts_ms"]
-        if bar.ts_ms != self.end_ms or not 60_000 <= age <= 2_700_000 or len(history) < 2:
-            return None
-        if (history[-1].ts_ms != bar.ts_ms - 60_000
-                or history[-2].ts_ms != bar.ts_ms - 120_000):
-            return None
-        direction = breakout["direction"]
-        sign = 1 if direction == "LONG" else -1
-        anchor = breakout["price"]
-        q, buy = bar.quote_volume, bar.taker_buy_quote
-        if q is None or buy is None or not 0 <= buy <= q or q <= 0:
-            return None
-        delta = 2 * buy / q - 1
-        # Three consecutive closes must hold the breakout; require fresh directional participation.
-        if (age <= 900_000
-                and all(sign * (c.close - anchor) > 0 for c in (history[-2], history[-1], bar))
-                and q >= max(50_000, 2 * self.turnover)
-                and sign * (bar.close / anchor - 1) >= 0.02 and sign * delta > 0):
-            return MinuteImpulse(symbol, stamp, direction, "FOLLOW_THROUGH", bar.close, q,
-                                 q / self.turnover, delta, False, level=anchor)
-        # Require a compact range before the fresh breakout.
-        boundary = self.high if sign == 1 else self.low
-        recent = (history[-3], history[-2], history[-1]) if len(history) >= 3 else ()
-        consolidated = bool(recent) and recent[0].ts_ms == bar.ts_ms - 180_000 and (
-            min(c.low for c in recent) > 0
-        ) and (
-            max(c.high for c in recent) / min(c.low for c in recent) <= 1.03
-        )
-        if (consolidated and sign * (bar.close - boundary) > 0
-                and sign * (bar.close / anchor - 1) >= 0.015
-                and q >= max(50_000, 3 * self.turnover) and sign * delta >= 0.12):
-            return MinuteImpulse(symbol, stamp, direction, "CONTINUATION", bar.close, q,
-                                 q / self.turnover, delta, False, level=boundary)
-        return None
 
     def evaluate(self, symbol: str, bar: Candle, stamp: int, closed: bool):
         q, buy = bar.quote_volume, bar.taker_buy_quote
@@ -306,34 +233,51 @@ def detect_creeping_impulse(
     return None
 
 
-# One-minute post-breakout continuation.
+# Closed-candle market-event state machines.
 
 MINUTE = 60_000
-WATCH_MINUTES = 60
-OUTCOME_MINUTES = (15, 60)
-HISTORY_MINUTES = WATCH_MINUTES + max(OUTCOME_MINUTES) + 5
-RULE_VERSION = 5
-BREAKOUT_LEVEL_TF = "1m"
-
-LABELS = {
-    "EXHAUSTION": "Покупки ослабли",
-    "SWEEP": "Прокол поддержки",
-    "RECLAIM": "Поддержку выкупили",
-    "BREAKDOWN": "Закрытие ниже поддержки",
-    "RETEST_FAILED": "Отскок под поддержкой",
-    "NEW_HIGH": "Максимум обновлён",
-    "AMBIGUOUS": "Максимум и поддержка в одной свече",
-}
+LABELS = {"RECLAIMED": "Ложный пробой", "DISPLACED": "Истинный пробой"}
+TERMINAL_ZONE_STATES = frozenset({"RECLAIMED", "DISPLACED", "COMPLETED", "BROKEN"})
 
 
-SHORT_LABELS = {
-    "BOUNCE": "Отскок под поддержкой",
-    "EXHAUSTION": "Продажи ослабли", "SWEEP": "Прокол сопротивления",
-    "RECLAIM": "Цена вернулась под сопротивление",
-    "BREAKDOWN": "Закрытие выше сопротивления",
-    "RETEST_FAILED": "Не удалось вернуться под сопротивление",
-    "NEW_LOW": "Минимум обновлён", "AMBIGUOUS": "Минимум и сопротивление в одной свече",
-}
+def breakout_evidence(bar, history, oi_samples):
+    """Use closed-minute volume/CVD and causal, distinct Binance OI samples."""
+    volumes = [item.quote_volume for item in history if item.quote_volume and item.quote_volume > 0]
+    volume_spike = len(volumes) >= 20 and (bar.quote_volume or 0) >= 2 * median(volumes)
+
+    def cvd_delta(item):
+        quote, buy = item.quote_volume, item.taker_buy_quote
+        return 2 * buy - quote if quote and buy is not None and 0 <= buy <= quote else None
+
+    deltas = [value for item in history if (value := cvd_delta(item)) is not None]
+    cvd_anomaly = abs(modified_zscore(cvd_delta(bar), deltas) or 0) >= 3.5
+    step = TIMEFRAME_MS["5m"]
+    # Attribute an OI observation to the minute in which it becomes causal.
+    stamp = bar.ts_ms + MINUTE
+    observed = tuple((ts, qty) for ts, qty in oi_samples if ts <= stamp and math.isfinite(qty) and qty > 0)
+    oi_anomaly = oi_confirmation = False
+    if observed and bar.ts_ms < observed[-1][0] <= stamp:
+        points = sampled_oi(observed, observed[-1][0], step, 48)
+        changes = [b / a - 1 for (_, a), (_, b) in zip(points, points[1:])]
+        if changes:
+            oi_confirmation = abs(changes[-1]) >= .003
+            oi_anomaly = abs(modified_zscore(changes[-1], changes[:-1]) or 0) >= 3.5
+    return volume_spike, oi_anomaly, cvd_anomaly, oi_confirmation
+
+
+@dataclass(frozen=True, slots=True)
+class ZoneWatch:
+    symbol: str
+    zone_id: str
+    tf: str
+    side: str
+    boundary: float
+    last_ms: int
+    zone_close_ms: int
+    status: str = "INTACT"
+    sweep_extreme: float | None = None
+    sweep_atr: float | None = None
+    confirmed_sweep: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -341,148 +285,101 @@ class BreakoutUpdate:
     kind: str
     ts_ms: int
     price: float
-    peak: float
     support: float
-    delta: float | None
-    vwap: float | None
-    direction: str = "LONG"
-    level_tf: str = BREAKOUT_LEVEL_TF
+    level_tf: str
+    side: str
+    direction: str
+    zone_id: str
+    sweep_extreme: float | None
+    atr: float | None
 
 
 def observe_breakout(
-    candles: tuple[Candle, ...], breakout_ms: int, direction: str = "LONG",
-    *, breakout_level: float | None = None,
-) -> tuple[list[BreakoutUpdate], dict[int, Candle]]:
-    start = breakout_ms // MINUTE * MINUTE - MINUTE
-    bars = {bar.ts_ms: bar for bar in candles if bar.ts_ms >= start}
-    updates = []
-    if direction not in {"LONG", "SHORT"}:
-        raise ValueError("Unknown breakout direction")
-    signed = bars
-    sign = 1 if direction == "LONG" else -1
-    if sign < 0:
-        signed = {ts: replace(bar, open=-bar.open, high=-bar.low, low=-bar.high, close=-bar.close)
-                  for ts, bar in bars.items()}
-    peak_bar = signed.get(start)
-    if peak_bar is None:
-        return updates, bars
-    peak = peak_bar.high
-    volume = turnover = 0.0
-    trough = None
-    support = None
-    below = False
-    awaiting_retest = False
-    exhausted = broken = retested = swept = reclaimed = False
-    previous = peak_bar
-    bounced = False
-    for offset in range(WATCH_MINUTES + 1):
-        bar = signed.get(start + offset * MINUTE)
-        if bar is None:
-            break
-        if bar.quote_volume is not None and bar.volume > 0:
-            volume += bar.volume
-            turnover += bar.quote_volume
-        delta = (
-            (2.0 * bar.taker_buy_quote - bar.quote_volume) / bar.quote_volume
-            if bar.quote_volume and bar.taker_buy_quote is not None else None
-        )
-        delta = sign * delta if delta is not None else None
-        kind = None
-        if support is None:
-            if bar.high > peak:
-                peak = bar.high
-                trough = None
-                exhausted = False
-            elif offset:
-                if trough is None or bar.low < trough.low:
-                    trough = bar
-                if trough.low <= peak - .02 * abs(peak):
-                    if bar.ts_ms > trough.ts_ms and bar.close > trough.high:
-                        support = trough.low
-                    elif not exhausted and bar.close <= peak - .02 * abs(peak) and delta is not None and delta < 0:
-                        kind = "EXHAUSTION"
-                        exhausted = True
-        elif bar.high > peak:
-            kind = "AMBIGUOUS" if bar.low < support else "NEW_HIGH"
-        elif bar.close < support:
-            if not broken:
-                kind = "BREAKDOWN"
-                broken = True
-                awaiting_retest = True
-            elif (awaiting_retest and bar.open <= support <= bar.high and not retested
-                  and (sign > 0 or bar.close < previous.close)):
-                kind = "RETEST_FAILED"
-                retested = True
-            below = True
-        elif bar.close == support:
-            if below:
-                awaiting_retest = True
-        elif bar.close > support:
-            if below:
-                if not reclaimed:
-                    kind = "RECLAIM"
-                    reclaimed = True
-                below = False
-                broken = retested = reclaimed = swept = awaiting_retest = False
-            elif bar.low < support and not swept:
-                kind = "SWEEP"
-                swept = True
-
-        if kind is not None:
-            level = support if support is not None else trough.low
-            output_kind = "NEW_LOW" if sign < 0 and kind == "NEW_HIGH" else kind
-            updates.append(BreakoutUpdate(output_kind, bar.ts_ms + MINUTE, sign * bar.close,
-                                          sign * peak, sign * level, sign * delta if delta is not None else None,
-                                          turnover / volume if volume else None, direction))
-        # Signed SHORT prices fall on an actual upward bounce. The low must
-        # already exist before this candle, and the close must move toward support.
-        if (sign < 0 and offset and not bounced and breakout_level is not None
-                and peak_bar.close > -breakout_level and bar.high <= peak
-                and -breakout_level < bar.close < min(previous.close, bar.open)
-                and bar.close < peak):
-            updates.append(BreakoutUpdate("BOUNCE", bar.ts_ms + MINUTE, -bar.close,
-                                          -peak, breakout_level, -delta if delta is not None else None,
-                                          turnover / volume if volume else None, direction))
-            bounced = True
-        if kind in {"NEW_HIGH", "AMBIGUOUS"}:
-            # A fresh high invalidates these levels and starts the next swing.
-            peak = bar.high
-            support = trough = None
-            below = awaiting_retest = False
-            exhausted = broken = retested = swept = reclaimed = False
-        previous = bar
-    return updates, bars
+    state: ZoneWatch, bar: Candle | None, *, atr: float | None,
+    volume_spike: bool = False, oi_anomaly: bool = False, cvd_anomaly: bool = False,
+    oi_confirmation: bool = False, zone_close: Candle | None = None,
+) -> tuple[ZoneWatch, BreakoutUpdate | None]:
+    """Consume one closed minute or one delayed close of the zone timeframe."""
+    if state.status in TERMINAL_ZONE_STATES:
+        return state, None
+    sign = 1 if state.side == "support" else -1
+    width = TIMEFRAME_MS[state.tf]
+    bar_close_ms = bar.ts_ms + MINUTE if bar else 0
+    close_ms = zone_close.ts_ms + width if zone_close else 0
+    zone_broken = (zone_close is not None and close_ms > state.zone_close_ms
+                   and sign * (zone_close.close - state.boundary) < 0)
+    if close_ms > state.zone_close_ms:
+        state = replace(state, zone_close_ms=close_ms)
+    kind = None
+    price = None
+    stamp = 0
+    if bar is not None and bar_close_ms > state.last_ms:
+        if bar.ts_ms > state.last_ms and state.status == "SWEEP_PENDING":
+            # A gap can hide a reclaim or displacement. Do not combine evidence across it.
+            state = replace(state, status="INTACT", sweep_extreme=None,
+                            sweep_atr=None, confirmed_sweep=False)
+        state = replace(state, last_ms=bar_close_ms)
+        atr = state.sweep_atr or atr
+        extreme = bar.low if sign > 0 else bar.high
+        signed_boundary = sign * state.boundary
+        signed_close = sign * bar.close
+        if atr and state.status == "INTACT" and sign * extreme < signed_boundary - .15 * atr:
+            state = replace(state, status="SWEEP_PENDING", sweep_extreme=extreme, sweep_atr=atr)
+        if state.status == "SWEEP_PENDING":
+            extreme = min(state.sweep_extreme, extreme) if sign > 0 else max(state.sweep_extreme, extreme)
+            state = replace(state, sweep_extreme=extreme,
+                            confirmed_sweep=state.confirmed_sweep or volume_spike or oi_anomaly or cvd_anomaly)
+        recovered = (state.status == "SWEEP_PENDING"
+                     and signed_close >= signed_boundary + .10 * state.sweep_atr)
+        if atr and signed_close <= signed_boundary - .40 * atr and (volume_spike or oi_confirmation):
+            kind = "DISPLACED"
+        elif recovered and state.confirmed_sweep:
+            kind = "RECLAIMED"
+        elif recovered:
+            state = replace(state, status="INTACT", sweep_extreme=None, sweep_atr=None, confirmed_sweep=False)
+        if kind:
+            price, stamp = bar.close, bar_close_ms
+    if zone_broken:
+        kind, price, stamp = "DISPLACED", zone_close.close, close_ms
+    if kind is None:
+        return state, None
+    direction = ("LONG" if sign > 0 else "SHORT") if kind == "RECLAIMED" else ("SHORT" if sign > 0 else "LONG")
+    return replace(state, status=kind), BreakoutUpdate(
+        kind, stamp, price, state.boundary, state.tf, state.side, direction,
+        state.zone_id, state.sweep_extreme, state.sweep_atr or atr,
+    )
 
 
-def breakout_outcomes(
-    bars: dict[int, Candle], available_ms: int, as_of_ms: int, direction: str = "LONG",
-) -> dict[str, dict]:
-    reference = (available_ms + MINUTE - 1) // MINUTE * MINUTE
-    outcomes = {}
-    for minutes in OUTCOME_MINUTES:
-        end = reference + minutes * MINUTE
-        if as_of_ms < end:
-            continue
-        window = [bars.get(t) for t in range(reference, end, MINUTE)]
-        if any(bar is None for bar in window):
-            outcomes[f"{minutes}m"] = {"status": "DATA_GAP"}
-            continue
-        entry = window[0].open
-        if entry <= 0:
-            continue
-        side = "short" if direction == "LONG" else "long"
-        sign = -1 if side == "short" else 1
-        best = min(bar.low for bar in window) if sign < 0 else max(bar.high for bar in window)
-        worst = max(bar.high for bar in window) if sign < 0 else min(bar.low for bar in window)
-        outcomes[f"{minutes}m"] = {
-            "status": "OK",
-            "entry_ts_ms": reference,
-            "entry": entry,
-            f"{side}_return_pct": 100 * sign * (window[-1].close / entry - 1),
-            f"{side}_mfe_pct": max(0.0, 100 * sign * (best / entry - 1)),
-            f"{side}_mae_pct": min(0.0, 100 * sign * (worst / entry - 1)),
-        }
-    return outcomes
+@dataclass(frozen=True, slots=True)
+class ImpulseWave:
+    direction: str
+    origin_ms: int
+    extreme: float
+    atr: float
+    last_ms: int
+
+
+def observe_impulse_wave(
+    state: ImpulseWave | None, bar: Candle, event: MinuteImpulse | None, atr: float | None,
+) -> tuple[ImpulseWave | None, bool]:
+    """Latch on a qualified close and rearm after an observed ATR retracement or reversal."""
+    stamp = bar.ts_ms + MINUTE
+    if state is not None:
+        if stamp <= state.last_ms:
+            return state, False
+        sign = 1 if state.direction == "LONG" else -1
+        retraced = sign * bar.close <= sign * state.extreme - .5 * state.atr
+        reversed_impulse = event is not None and event.direction != state.direction
+        if not retraced and not reversed_impulse:
+            extreme = max(state.extreme, bar.high) if sign > 0 else min(state.extreme, bar.low)
+            return replace(state, extreme=extreme, last_ms=stamp), False
+        state = None
+        if not reversed_impulse:
+            return None, False
+    if event is None or not atr:
+        return state, False
+    extreme = bar.high if event.direction == "LONG" else bar.low
+    return ImpulseWave(event.direction, stamp, extreme, atr, stamp), True
 
 
 # Fifteen-minute phase transitions.
