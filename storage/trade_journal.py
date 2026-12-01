@@ -4,6 +4,10 @@ import json
 
 MODEL = "candle_simulation"
 VST = "bingx_vst"
+TELEGRAM_EVENT_KINDS = frozenset({
+    "ENTRY_FILLED", "TP1_PARTIAL", "TP_FILLED", "TRACK_CLOSED", "PAIR_CLOSED", "POSITION_CLOSED",
+    "NO_FILL_CLOSED", "ORDER_CANCELLED",
+})
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS service_state (
@@ -96,15 +100,16 @@ MODEL_INSERT = """
 def write_events(db, signal_id, source, events):
     db.executemany("""
         INSERT OR IGNORE INTO trade_events
-            (signal_id,source,kind,track,event_ts_ms,price,qty,reason,details_json)
-        VALUES (?,?,?,?,?,?,?,?,?)
+            (signal_id,source,kind,track,event_ts_ms,price,qty,reason,details_json,tg_state)
+        VALUES (?,?,?,?,?,?,?,?,?,?)
     """, [(signal_id, source, item["kind"], item.get("track", ""), item["event_ts_ms"],
            item.get("price"), item.get("qty"), item.get("reason"),
-           json.dumps(item["details"], allow_nan=False) if item.get("details") is not None else None)
+           json.dumps(item["details"], allow_nan=False) if item.get("details") is not None else None,
+           "PENDING" if item["kind"] in TELEGRAM_EVENT_KINDS else "SKIPPED_INFO")
           for item in events])
 
 
-def sync_model(db, signal_id, *, state_event=True):
+def sync_model(db, signal_id, *, state_event=True, details=None):
     db.execute(MODEL_INSERT + MODEL_ROW + """
         WHERE signal_id=?
         ON CONFLICT(signal_id,source) DO UPDATE SET
@@ -121,7 +126,7 @@ def sync_model(db, signal_id, *, state_event=True):
     if kind:
         price = row["entry_fill_px"] if kind == "ENTRY_FILLED" else row["binance_ref_px"] if kind == "PLAN_ADMITTED" else None
         write_events(db, signal_id, MODEL, ({"kind": kind, "event_ts_ms": row["updated_at_ms"],
-                                             "price": price, "reason": row["reason"]},))
+                                             "price": price, "reason": row["reason"], "details": details},))
 
 
 def backfill_model(db):

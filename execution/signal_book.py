@@ -170,6 +170,8 @@ class SignalBook:
         fill = row.get("entry_fill_px") or plan.entry
         cursor = start
         long_side = plan.direction == "LONG"
+        sign = 1 if long_side else -1
+        min_gap = None
         try:
             for candle in candles:
                 if candle.ts_ms < cursor:
@@ -183,7 +185,6 @@ class SignalBook:
                     hit_entry = candle.low <= plan.entry <= candle.high
                     hit_stop = candle.low <= plan.sl if long_side else candle.high >= plan.sl
                     hit_target = candle.high >= plan.tp1 if long_side else candle.low <= plan.tp1
-                    sign = 1 if long_side else -1
                     at_open = plan.setup_kind is not None and (
                         plan.entry_mode == "next_open" or sign * (candle.open - plan.entry) <= 0
                     )
@@ -197,22 +198,32 @@ class SignalBook:
                             reason = "MISSED_SL_BEFORE_ENTRY"
                         elif hit_target:
                             reason = "MISSED_TP1_BEFORE_ENTRY"
-                    if reason:
-                        await self.repository.update_signal_state(
-                            plan.signal_id, "MISSED", closed_at_ms=close, reject_reason=reason,
-                        )
-                        return
-                    if at_open:
+                    if at_open and reason is None:
                         if candle.open <= 0:
                             return
                         risk = sign * (candle.open - plan.sl) / candle.open + plan.cost_pct
                         reward = sign * (plan.tp2 - candle.open) / candle.open - plan.cost_pct
                         if risk <= 0 or reward / risk < TARGET_NET_R:
-                            await self.repository.update_signal_state(
-                                plan.signal_id, "MISSED", closed_at_ms=close, reject_reason="MISSED_OPEN_RR_BELOW_3",
-                            )
-                            return
-                        hit_entry, fill = True, candle.open
+                            reason = "MISSED_OPEN_RR_BELOW_3"
+                        else:
+                            hit_entry, fill = True, candle.open
+                    if plan.entry_mode == "limit":
+                        closest = candle.open if reason and reason.startswith("MISSED_OPEN_") else (
+                            candle.low if long_side else candle.high
+                        )
+                        gap = sign * (closest - plan.entry)
+                        min_gap = gap if min_gap is None else min(min_gap, gap)
+                    if reason:
+                        details = None
+                        if min_gap is not None:
+                            details = {
+                                "min_gap_to_entry_pct": 100 * min_gap / plan.entry if plan.entry > 0 else None,
+                                "min_gap_to_entry_atr": min_gap / plan.structure_atr if plan.structure_atr else None,
+                            }
+                        await self.repository.update_signal_state(
+                            plan.signal_id, "MISSED", closed_at_ms=close, reject_reason=reason, event_details=details,
+                        )
+                        return
                     if hit_entry:
                         self._open_replayed_trade(plan, close, fill, ttl)
                         kwargs = {"entry_fill_px": fill} if plan.setup_kind else {}

@@ -370,15 +370,17 @@ class MarketFeed:
                 self._minute_quote_24h[name] = (stamp, volume)
             book = book_by_symbol.get(name, {})
             bid, ask = number(book.get("bidPrice")), number(book.get("askPrice"))
-            if (name in spot_markets and volume >= MIN_CORE_TURNOVER and move is not None and abs(move) < 40
+            if (name in spot_markets and name in catalog and move is not None and abs(move) < 40
                     and bid is not None and ask is not None and 0 < bid <= ask
                     and (ask - bid) / ((ask + bid) / 2) <= MAX_CORE_SPREAD_FRACTION):
                 candidates.append((name, volume))
         candidates.sort(key=lambda item: (-item[1], item[0]))
+        # Rank by turnover so the radar range supplies only places left by standard core candidates.
         # A spot market can seed only one core contract's trade flow.
         core_list = []
         used_spot = set()
-        for name, _ in candidates:
+        radar_reserve = 0
+        for name, volume in candidates:
             if len(core_list) >= self.top_n:
                 break
             code = spot_markets[name]
@@ -386,6 +388,7 @@ class MarketFeed:
                 continue
             used_spot.add(code)
             core_list.append(name)
+            radar_reserve += volume < MIN_CORE_TURNOVER
         core = tuple(core_list)
         if not core:
             raise RuntimeError("Binance COURSE_CORE is empty")
@@ -402,8 +405,8 @@ class MarketFeed:
         for name in tuple(self.hot_symbols):
             if name not in catalog or name in core:
                 self.hot_symbols.pop(name)
-        logger.info("Universe COURSE_CORE=%d PUMP_DUMP_RADAR=%d HOT_TRACKED=%d",
-                    len(core), len(catalog), len(self.hot_symbols))
+        logger.info("Universe COURSE_CORE=%d PUMP_DUMP_RADAR=%d HOT_TRACKED=%d CORE_RADAR_RESERVE=%d",
+                    len(core), len(catalog), len(self.hot_symbols), radar_reserve)
 
     def pump_regime(self, symbol: str) -> dict:
         stamp = now_ms()

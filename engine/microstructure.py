@@ -236,6 +236,41 @@ def detect_creeping_impulse(
 # Closed-candle market-event state machines.
 
 MINUTE = 60_000
+MAJOR_MOVE_THRESHOLDS = {"BTCUSDT": (1.0, 1.5), "ETHUSDT": (1.5, 2.0), "SOLUSDT": (2.0, 3.0)}
+
+
+@dataclass(frozen=True, slots=True)
+class MajorMove:
+    minutes: int
+    change_pct: float
+    start_price: float
+    price: float
+    closes_at_ms: int
+
+    @property
+    def direction(self) -> str:
+        return "LONG" if self.change_pct > 0 else "SHORT"
+
+
+def detect_major_moves(symbol: str, bars: Sequence[Candle]) -> tuple[MajorMove, ...]:
+    thresholds = MAJOR_MOVE_THRESHOLDS.get(symbol)
+    if thresholds is None or not bars or not math.isfinite(bars[-1].close) or bars[-1].close <= 0:
+        return ()
+    latest = bars[-1]
+    matches = []
+    for minutes, threshold in zip((15, 30), thresholds, strict=True):
+        window = bars[-minutes:]
+        first = window[0]
+        if (len(window) != minutes or not math.isfinite(first.open) or first.open <= 0
+                or any(bar.ts_ms != latest.ts_ms - (minutes - 1 - i) * MINUTE for i, bar in enumerate(window))):
+            continue
+        change = 100 * (latest.close - first.open) / first.open
+        if abs(change) >= threshold or math.isclose(abs(change), threshold, rel_tol=1e-12):
+            matches.append((abs(change) / threshold, MajorMove(minutes, change, first.open, latest.close,
+                                                                 latest.ts_ms + MINUTE)))
+    return tuple(move for _, move in sorted(matches, key=lambda item: item[0], reverse=True))
+
+
 LABELS = {"RECLAIMED": "Ложный пробой", "DISPLACED": "Истинный пробой"}
 TERMINAL_ZONE_STATES = frozenset({"RECLAIMED", "DISPLACED", "COMPLETED", "BROKEN"})
 COURSE_WATCH_KINDS = frozenset({
@@ -270,14 +305,13 @@ def breakout_evidence(bar, history, oi_samples):
     # Attribute an OI observation to the minute in which it becomes causal.
     stamp = bar.ts_ms + MINUTE
     observed = tuple((ts, qty) for ts, qty in oi_samples if ts <= stamp and math.isfinite(qty) and qty > 0)
-    oi_anomaly = oi_confirmation = False
+    oi_anomaly = False
     if observed and bar.ts_ms < observed[-1][0] <= stamp:
         points = sampled_oi(observed, observed[-1][0], step, 48)
         changes = [b / a - 1 for (_, a), (_, b) in zip(points, points[1:])]
         if changes:
-            oi_confirmation = abs(changes[-1]) >= .003
             oi_anomaly = abs(modified_zscore(changes[-1], changes[:-1]) or 0) >= 3.5
-    return volume_spike, oi_anomaly, cvd_anomaly, oi_confirmation
+    return volume_spike, oi_anomaly, cvd_anomaly
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,7 +360,7 @@ class BreakoutUpdate:
 def observe_breakout(
     state: ZoneWatch, bar: Candle | None, *, atr: float | None,
     volume_spike: bool = False, oi_anomaly: bool = False, cvd_anomaly: bool = False,
-    oi_confirmation: bool = False, zone_close: Candle | None = None,
+    zone_close: Candle | None = None,
 ) -> tuple[ZoneWatch, BreakoutUpdate | None]:
     """Consume one closed minute or one delayed close of the zone timeframe."""
     if state.status in TERMINAL_ZONE_STATES:
@@ -342,8 +376,11 @@ def observe_breakout(
         # A legacy pending state has no verifiable sweep start.
         return _expire_sweep(state, state.sweep_deadline_ms or state.last_ms), None
     invalidation = state.outer_boundary if state.outer_boundary is not None else state.boundary
-    zone_broken = (zone_close is not None and close_ms > state.zone_close_ms
-                   and sign * (zone_close.close - invalidation) < 0)
+    displacement_atr = atr or state.sweep_atr
+    distance = sign * (invalidation - zone_close.close) if zone_close is not None else 0.0
+    minimum = .25 * displacement_atr if displacement_atr else 0.0
+    zone_broken = (zone_close is not None and close_ms > state.zone_close_ms and minimum > 0
+                   and (distance >= minimum or math.isclose(distance, minimum, rel_tol=1e-12)))
     if close_ms > state.zone_close_ms:
         state = replace(state, zone_close_ms=close_ms)
     kind = None
@@ -368,9 +405,7 @@ def observe_breakout(
                             confirmed_sweep=state.confirmed_sweep or confirming_sweep)
         recovered = (state.status == "SWEEP_PENDING"
                      and signed_close >= signed_boundary + .10 * state.sweep_atr)
-        if atr and signed_close <= sign * invalidation - .40 * atr and (volume_spike or oi_confirmation):
-            kind = "DISPLACED"
-        elif recovered and state.confirmed_sweep:
+        if recovered and state.confirmed_sweep:
             kind = "RECLAIMED"
         if kind:
             price, stamp = bar.close, bar_close_ms
@@ -385,7 +420,7 @@ def observe_breakout(
     direction = ("LONG" if sign > 0 else "SHORT") if kind == "RECLAIMED" else ("SHORT" if sign > 0 else "LONG")
     return replace(state, status=kind), BreakoutUpdate(
         kind, stamp, price, state.boundary, state.tf, state.side, direction,
-        state.zone_id, state.sweep_extreme, state.sweep_atr or atr,
+        state.zone_id, state.sweep_extreme, displacement_atr if zone_broken else state.sweep_atr or atr,
     )
 
 

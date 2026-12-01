@@ -14,9 +14,37 @@ SETUPS = {"PP_EARLY": "Ранний ПП", "PP_TRUE": "Истинный ПП", "
 SOURCES = {"structure": "структура", "range_boundary": "граница диапазона", "pivot_wick": "тень ПП",
            "fixed_ohlcv_profile": "профиль", "atr_capped_parent": "база ATR", "local_break_swing": "свинг слома",
            "zone": "зона", "range": "диапазон", "swing": "свинг", "trend": "тренд"}
-PHASES = {"NEUTRAL": "Нейтральная", "COMPRESSION": "Сжатие", "IGNITION": "Импульс", "EXPANSION": "Разгон",
+PHASES = {"COMPRESSION": "Сжатие", "IGNITION": "Импульс", "EXPANSION": "Разгон",
           "SHAKEOUT": "Откат", "CLIMAX": "Кульминация", "DUMP": "Слив"}
 SIDES = {"LONG": "Лонг", "SHORT": "Шорт"}
+VST_REASONS = {
+    "VST_CONTRACT_UNAVAILABLE": "Контракт отсутствует на демо-счёте",
+    "VST_CONTRACT_OPEN_RESTRICTED": "Открытие по контракту ограничено",
+    "VST_SYMBOL_BUSY": "По инструменту уже есть демо-позиция или ордер",
+    "VST_GEOMETRY_OR_SIZE": "Цена или объём не соответствуют требованиям контракта",
+    "VST_GEOMETRY_REJECTED": "Уровни сделки не соответствуют требованиям контракта",
+    "VST_SIZE_BELOW_MINIMUM": "Объём ниже биржевого минимума",
+    "VST_ENTRY_WINDOW_EXPIRED": "Срок выставления ордера истёк",
+    "VST_ENTRY_STATUS_UNKNOWN": "Биржа вернула неизвестный статус входного ордера",
+    "VST_ENTRY_NOT_OBSERVED": "Входной ордер не найден на бирже",
+    "VST_ENTRY_UNCONFIRMED": "Выставление входного ордера не подтверждено",
+    "VST_ENTRY_CANCELLED": "Лимитный ордер отменён",
+    "VST_ENTRY_EXPIRED": "Срок лимитного ордера истёк",
+    "VST_ENTRY_REJECTED": "Биржа отклонила входной ордер",
+    "VST_ENTRY_FAILED": "Входной ордер не исполнен из-за ошибки",
+    "VST_LEVERAGE_REJECTED": "Биржа отклонила настройку плеча",
+    "VST_EXIT_EXECUTED": "Выход исполнен",
+    "VST_EXIT_ORDER_UNCONFIRMED": "Биржа не подтвердила ордер на выход",
+    "VST_EXIT_UNCONFIRMED": "Выход не подтверждён",
+    "VST_POSITION_FLAT_UNATTRIBUTED": "Позиция закрыта, исполнения выхода не сверены",
+    "VST_POSITION_ID_MISSING": "Биржа не вернула идентификатор позиции",
+    "VST_POSITION_QTY_MISMATCH": "Объём позиции расходится с исполнениями",
+    "VST_STOP_CROSSED": "Цена прошла уровень стопа",
+    "VST_STOP_PENDING_CONFIRMATION": "Стоп ожидает подтверждения биржи",
+    "VST_TP_PENDING_CONFIRMATION": "Цели ожидают подтверждения биржи",
+    "VST_ENTRY_CANCELLING_FOR_EXIT": "Остаток входного ордера отменяется перед выходом",
+    "VST_PROTECTION_UNCONFIRMED": "Защитные ордера ожидают подтверждения биржи",
+}
 
 
 def _percent(value, *, signed=False):
@@ -32,7 +60,7 @@ def _price(value):
 
 
 def _pool_price(value, tick_size):
-    if tick_size is None or not isfinite(tick_size) or tick_size <= 0:
+    if value is None or tick_size is None or not isfinite(tick_size) or tick_size <= 0:
         return _price(value)
     decimals = max(0, -Decimal(str(tick_size)).normalize().as_tuple().exponent)
     return f"{round_to_tick(value, tick_size):.{decimals}f}"
@@ -57,11 +85,17 @@ def _source(source):
 
 def with_market_context(body, ctx, *, include_events=False, anomalies=()):
     oi = ctx.get("oi_chg_15m")
-    oi_text = _percent(oi, signed=True)
+    parts = []
+    phase = PHASES.get(ctx.get("phase"))
+    if phase:
+        parts.append(f"Фаза {phase}")
+    parts.append(f"ΔOI 15m {_percent(oi, signed=True)}")
     magnet_levels = tuple(ctx.get(key) or {} for key in ("bottom_magnet", "top_magnet"))
-    magnets = " / ".join(_price(level.get("price")) for level in magnet_levels)
-    has_hl = any("hyperliquid_fact" in (level.get("layers") or ()) for level in magnet_levels)
-    magnet_source = "HL" if has_hl else "оценка OI"
+    if any(level.get("price") is not None for level in magnet_levels):
+        magnets = " / ".join(_price(level.get("price")) for level in magnet_levels)
+        has_hl = any("hyperliquid_fact" in (level.get("layers") or ()) for level in magnet_levels)
+        magnet_source = "HL" if has_hl else "оценка OI"
+        parts.append(f"Магниты [{magnet_source}] {magnets}")
     event_line = ""
     if include_events:
         names = {"RECLAIMED": "SFP", "DISPLACED": "Пробой", "BREAKOUT": "Пробой 1m",
@@ -82,7 +116,7 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=()):
         event_line += f"\nАномалии 30 мин: {summary}"
     return (
         f"{body}\n<b>Рыночный фон</b>\n"
-        f"Фаза {escape(PHASES.get(ctx.get('phase'), '—'))} · ΔOI 15m {oi_text} · Магниты [{magnet_source}] {magnets}\n"
+        f"{' · '.join(parts)}\n"
         f"ΔCVD 15m spot/perp: {_money(ctx.get('spot_cvd_15m'), signed=True)} / "
         f"{_money(ctx.get('futures_cvd_15m'), signed=True)}{event_line}"
     )
@@ -105,7 +139,11 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
     rr = geometry.get("rr", row.get("rr_net"))
     target_rr = f"{rr:.2f}" if rr is not None else "—"
     tp1_rr = geometry.get("tp1_rr")
-    rr1 = f", {tp1_rr:.2f}R" if tp1_rr is not None else ""
+    tp1_source = geometry.get("tp1_source") or {}
+    if tp1_source.get("kind") == "1.5R":
+        tp1_label = f"базовый {tp1_rr:.2f}R" if tp1_rr is not None else "базовый 1.5R"
+    else:
+        tp1_label = _source(tp1_source) + (f", {tp1_rr:.2f}R" if tp1_rr is not None else "")
     extended = ""
     if geometry.get("swing_extended"):
         distance = geometry.get("tp2_dist_atr")
@@ -136,7 +174,6 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
     low, high = bounds if isinstance(bounds, (list, tuple)) and len(bounds) == 2 else (
         geometry.get("value_low"), geometry.get("value_high"),
     )
-    zone = _price(low) if low == high else f"{_price(low)}–{_price(high)}"
     protection = escape(SOURCES.get(geometry.get("protection_source"), "—"))
     boundary = geometry.get("protective_boundary")
     liquidity = ctx.get("liquidity") or {}
@@ -144,6 +181,8 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
     sign = 1 if row["direction"] == "LONG" else -1
     atr = (geometry.get("stop_buffer") or 0) / (geometry.get("stop_buffer_atr") or .25)
     tick_size = liquidity.get("tick_size") or tick_size
+    low_text, high_text = _pool_price(low, tick_size), _pool_price(high, tick_size)
+    zone = low_text if low_text == high_text else f"{low_text}–{high_text}"
     cancellation = f" · Отмена: 2 тела за {_pool_price(boundary, tick_size)}" if boundary is not None else ""
     risk_pct, risk_atr = geometry.get("risk_pct"), geometry.get("risk_atr")
     risk = f" · Риск {_percent(risk_pct)} / {risk_atr:.2f} ATR" if risk_pct is not None and risk_atr is not None else ""
@@ -175,7 +214,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
         f"<b>{status}</b>{risk}\n"
         f"Вход: {_price(row['entry_price'])}{fill_line} · Зона: {zone}\n"
         f"SL: {_price(row['sl_price'])}{cancellation} · Защита {protection}\n"
-        f"TP1: {_price(row['tp1_price'])} ({_source(geometry.get('tp1_source'))}{rr1}) · "
+        f"TP1: {_price(row['tp1_price'])} ({tp1_label}) · "
         f"TP2: {_price(row['tp2_price'])} ({_source(geometry.get('tp2_source'))}, R:R {target_rr}){extended}\n"
         f"HTF: {escape(htf or '—')}"
     )
@@ -189,7 +228,7 @@ def render_trade_event_reply(event):
         "ENTRY_FILLED": "Вход исполнен", "ENTRY_PARTIAL": "Вход исполнен частично",
         "TP_TOUCHED": "Цена коснулась цели",
         "TP1_PARTIAL": "TP1 · частичная фиксация 50%", "TP_FILLED": "Цель исполнена",
-        "TRACK_CLOSED": "Трек закрыт", "POSITION_CLOSED": "Позиция закрыта",
+        "TRACK_CLOSED": "Трек закрыт", "PAIR_CLOSED": "Оба трека закрыты", "POSITION_CLOSED": "Позиция закрыта",
         "ORDER_CANCELLED": "Ордер отменён", "MISSED": "Вход пропущен", "EXPIRED": "Срок входа истёк",
         "INVALIDATED": "План отменён", "NO_FILL_CLOSED": "План закрыт без входа",
         "ORDER_OPEN": "Лимитный ордер выставлен",
@@ -198,11 +237,19 @@ def render_trade_event_reply(event):
     tracks = {"TRACK_A_BE": "A · TP1 + безубыток", "TRACK_B_HOLD": "B · удержание"}
     kind = labels.get(event["kind"], event["kind"])
     track = event["track"]
-    text = f"<b>{escape(event['symbol'])} · {escape(event['direction'])} · {source}</b>\n{escape(kind)}"
+    direction = SIDES.get(event["direction"], "—")
+    text = f"<b>{escape(event['symbol'])} · {direction} · {source}</b>\n{escape(kind)}"
     if track:
         text += f" · {escape(tracks.get(track, track))}"
     if event.get("price") is not None:
         text += f" · {_price(event['price'])}"
-    if event.get("reason"):
-        text += f"\n{escape(REJECT_REASONS_RU.get(event['reason'], event['reason']))}"
+    if reason := event.get("reason"):
+        translated = VST_REASONS.get(reason, REJECT_REASONS_RU.get(reason))
+        if translated is None:
+            api_prefix = "BingX VST API code "
+            if reason.startswith(api_prefix):
+                translated = f"Демо-биржа отклонила запрос (код {reason.removeprefix(api_prefix)})"
+            else:
+                translated = "Ошибка сверки с демо-биржей" if reason.startswith("VST_") else reason
+        text += f"\n{escape(translated)}"
     return text

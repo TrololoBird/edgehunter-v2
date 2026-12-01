@@ -140,6 +140,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         low, high = structure_bounds(meta)
         boundary = low if sign > 0 else high
         protection_source = meta.setup_origin or "structure"
+        rounding = "floor" if sign > 0 else "ceil"
+        if meta.kind == "RANGE" and sign * (entry - round_to_tick(boundary, tick, "nearest")) <= 0:
+            boundary = round_to_tick(entry - sign * 0.50 * atr, tick, rounding)
+            low, high = (boundary, high) if sign > 0 else (low, boundary)
         if is_pp:
             bases = [other.structure for other in levels if other.is_active and other.structure is not None
                      and other.structure.kind in {"STOP_VOLUME", "RANGE"}
@@ -154,7 +158,6 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             low, high = (boundary, high) if sign > 0 else (low, boundary)
         buffer = (max(MIN_STOP_ATR * atr, .20 * (meta.base_high - meta.base_low))
                   if meta.kind == "RANGE" else .25 * atr)
-        rounding = "floor" if sign > 0 else "ceil"
         stop = round_to_tick(boundary - sign * buffer, tick, rounding)
         risk = sign * (entry - stop)
         if min(entry, stop) <= 0 or risk <= 0:

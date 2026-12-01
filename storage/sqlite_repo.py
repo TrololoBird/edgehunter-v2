@@ -75,6 +75,8 @@ CREATE TABLE IF NOT EXISTS breakout_zone_watch (
 CREATE INDEX IF NOT EXISTS idx_zone_watch_events ON breakout_zone_watch(event_ms) WHERE event_ms IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_zone_watch_pending ON breakout_zone_watch(event_ms)
     WHERE status IN ('RECLAIMED','DISPLACED');
+CREATE INDEX IF NOT EXISTS idx_zone_watch_delivered ON breakout_zone_watch(delivered_ms,symbol)
+    WHERE delivered_ms IS NOT NULL;
 CREATE TABLE IF NOT EXISTS assets_meta (
     symbol TEXT PRIMARY KEY,
     tick_size REAL,
@@ -202,7 +204,8 @@ CREATE TABLE IF NOT EXISTS macro_events (
     forecast TEXT,
     previous TEXT,
     actual TEXT,
-    tg_msg_id INTEGER
+    tg_msg_id INTEGER,
+    notified_at_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_macro_events_ts ON macro_events(ts_ms);
 CREATE TABLE IF NOT EXISTS screener_grid_dca_latest (
@@ -316,6 +319,65 @@ class SQLiteRepo:
         async with self._write_lock:
             return await asyncio.to_thread(operation, *args)
 
+    async def sync_macro_events(self, events: list[dict], now_ms: int) -> None:
+        rows = []
+        for event in events:
+            stamp, name = event.get("ts_ms"), event.get("event_name")
+            impact = {"high": "High", "medium": "Medium"}.get(str(event.get("impact")).casefold())
+            if (event.get("currency") != "USD" or impact is None or not isinstance(stamp, int)
+                    or stamp < now_ms or not isinstance(name, str) or not name.strip()):
+                continue
+            name = name.strip()
+            event_id = f"USD:{stamp}:{name.casefold()}"
+            rows.append((event_id, stamp, "USD", name, impact, event.get("forecast"),
+                         event.get("previous"), event.get("actual")))
+
+        def write():
+            with self._connection() as db:
+                db.execute("""
+                    DELETE FROM macro_events WHERE event_id GLOB 'USD:*' AND ts_ms>=?
+                      AND notified_at_ms IS NULL
+                      AND event_id NOT IN (SELECT value FROM json_each(?))
+                """, (now_ms, json.dumps([row[0] for row in rows])))
+                db.executemany("""
+                    INSERT INTO macro_events (event_id,ts_ms,currency,event_name,impact,forecast,previous,actual)
+                    VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO UPDATE SET
+                        event_name=excluded.event_name,impact=excluded.impact,forecast=excluded.forecast,
+                        previous=excluded.previous,actual=excluded.actual
+                """, rows)
+        if events:
+            await self._run_write(write)
+
+    async def due_macro_events(self, start_ms: int, end_ms: int) -> list[dict]:
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT * FROM macro_events WHERE ts_ms BETWEEN ? AND ?
+              AND notified_at_ms IS NULL AND tg_msg_id IS NULL ORDER BY ts_ms,event_id
+        """, (start_ms, end_ms))
+        return [dict(row) for row in rows]
+
+    async def mark_macro_notified(self, event_id: str, stamp: int, message_id: int) -> None:
+        def write():
+            with self._connection() as db:
+                db.execute("UPDATE macro_events SET notified_at_ms=?,tg_msg_id=? WHERE event_id=?",
+                           (stamp, message_id, event_id))
+        await self._run_write(write)
+
+    async def major_move_cooldowns(self) -> dict[tuple[str, str], int]:
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT key,value FROM service_state WHERE key GLOB 'major_move:*'
+        """)
+        return {(symbol, direction): int(value) for key, value in rows
+                for _, symbol, direction in (key.split(":"),)}
+
+    async def mark_major_move_delivered(self, symbol: str, direction: str, stamp: int) -> None:
+        def write():
+            with self._connection() as db:
+                db.execute("""
+                    INSERT INTO service_state (key,value) VALUES (?,?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """, (f"major_move:{symbol}:{direction}", str(stamp)))
+        await self._run_write(write)
+
     async def latest_screener_update_ms(self) -> int | None:
         rows = await asyncio.to_thread(self._read_rows, "SELECT MAX(updated_at_ms) FROM screener_grid_dca_latest")
         return rows[0][0]
@@ -344,6 +406,9 @@ class SQLiteRepo:
         with self._connection() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript(_SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
+            macro_columns = {row["name"] for row in connection.execute("PRAGMA table_info(macro_events)")}
+            if "notified_at_ms" not in macro_columns:
+                connection.execute("ALTER TABLE macro_events ADD COLUMN notified_at_ms INTEGER")
             minute_columns = {row["name"] for row in connection.execute("PRAGMA table_info(minute_alert_candidates)")}
             if "delivery_channel" not in minute_columns:
                 connection.execute(
@@ -390,6 +455,26 @@ class SQLiteRepo:
             self._migrate_grid_screener(connection)
             trade_journal.backfill_model(connection)
             trade_journal.backfill_vst(connection)
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_vst_demo_order_id ON vst_demo_orders(order_id)")
+            connection.execute("""CREATE INDEX IF NOT EXISTS idx_vst_fill_trigger
+                ON vst_fills(CAST(json_extract(raw_json,'$.triggerOrderId') AS TEXT))""")
+            working_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(working_trades)")}
+            for name, column in (
+                ("vst_fee_usdt", "REAL"), ("vst_slippage_bps", "REAL"),
+                ("vst_qty", "REAL GENERATED ALWAYS AS (filled_qty) VIRTUAL"),
+                ("vst_position_state", "TEXT GENERATED ALWAYS AS (position_status) VIRTUAL"),
+                ("vst_pnl_usdt", "REAL GENERATED ALWAYS AS (realized_pnl_usdt) VIRTUAL"),
+            ):
+                if name not in working_columns:
+                    connection.execute(f"ALTER TABLE working_trades ADD COLUMN {name} {column}")
+            connection.execute("""
+                UPDATE vst_fills AS f SET signal_id=(
+                    SELECT d.signal_id FROM vst_demo_orders d WHERE d.order_id=f.order_id
+                        AND d.exchange_symbol=f.exchange_symbol
+                ) WHERE f.signal_id IS NULL AND EXISTS (
+                    SELECT 1 FROM vst_demo_orders d WHERE d.order_id=f.order_id AND d.exchange_symbol=f.exchange_symbol
+                )
+            """)
             connection.commit()
             migrate_microstructure(connection)
 
@@ -687,6 +772,11 @@ class SQLiteRepo:
                 connection.execute("""
                     INSERT OR IGNORE INTO service_state (key,value) VALUES ('trade_followup_watermark_ms',?)
                 """, (str(now_ms),))
+                connection.execute("""
+                    UPDATE trade_events SET tg_state='SKIPPED_INFO',tg_retry_at_ms=NULL
+                    WHERE kind NOT IN (SELECT value FROM json_each(?))
+                      AND tg_state IN ('PENDING','RETRY','SENDING','AMBIGUOUS_VERIFY','ROOT_UNAVAILABLE')
+                """, (json.dumps(sorted(trade_journal.TELEGRAM_EVENT_KINDS)),))
                 connection.execute("UPDATE trade_events SET tg_state='AMBIGUOUS_VERIFY' WHERE tg_state='SENDING'")
                 row = connection.execute("""
                     SELECT value FROM service_state WHERE key='trade_followup_watermark_ms'
@@ -698,7 +788,7 @@ class SQLiteRepo:
         rows = await asyncio.to_thread(self._read_rows, """
             SELECT e.*,s.symbol,s.direction,s.tg_chat_id,s.tg_topic_id,s.tg_root_msg_id
             FROM trade_events e JOIN signals s ON s.signal_id=e.signal_id
-            WHERE e.event_ts_ms>=? AND e.kind<>'PLAN_ADMITTED'
+            WHERE e.event_ts_ms>=? AND e.kind IN (SELECT value FROM json_each(?))
               AND e.tg_state IN ('PENDING','RETRY')
               AND COALESCE(e.tg_retry_at_ms,0)<=?
               AND s.tg_root_msg_id IS NOT NULL AND s.tg_chat_id IS NOT NULL
@@ -709,11 +799,12 @@ class SQLiteRepo:
               AND NOT EXISTS (
                   SELECT 1 FROM trade_events prior
                   WHERE prior.signal_id=e.signal_id AND prior.event_ts_ms>=?
-                    AND prior.kind<>'PLAN_ADMITTED' AND prior.tg_state IN ('PENDING','RETRY')
+                    AND prior.tg_state IN ('PENDING','RETRY')
                     AND (prior.event_ts_ms,prior.id)<(e.event_ts_ms,e.id)
               )
             ORDER BY e.event_ts_ms ASC,e.id ASC LIMIT ?
-        """, (watermark_ms, time.time_ns() // 1_000_000, watermark_ms, limit))
+        """, (watermark_ms, json.dumps(sorted(trade_journal.TELEGRAM_EVENT_KINDS)),
+              time.time_ns() // 1_000_000, watermark_ms, limit))
         return [dict(row) for row in rows]
 
     async def claim_trade_followup(self, event_id: int) -> bool:
@@ -756,6 +847,7 @@ class SQLiteRepo:
         closed_at_ms: Optional[int] = None,
         entry_fill_px: Optional[float] = None,
         reject_reason: str | None = None,
+        event_details: dict[str, Any] | None = None,
     ) -> None:
         if new_state not in SIGNAL_STATES:
             raise ValueError(f"Неизвестное состояние сигнала: {new_state}")
@@ -768,10 +860,12 @@ class SQLiteRepo:
             closed_at_ms,
             entry_fill_px,
             reject_reason,
+            event_details,
         )
 
     def _update_signal_state_sync(self, signal_id: str, new_state: str, triggered: Optional[int], entered: Optional[int], closed: Optional[int],
-                                  entry_fill_px: Optional[float] = None, reject_reason: str | None = None) -> None:
+                                  entry_fill_px: Optional[float] = None, reject_reason: str | None = None,
+                                  event_details: dict[str, Any] | None = None) -> None:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("SELECT state FROM signals WHERE signal_id=?", (signal_id,)).fetchone()
@@ -801,7 +895,7 @@ class SQLiteRepo:
                       AND (s.setup_json IS NOT NULL OR s.strategy_id IN ('SFP_REVERSAL','TREND_BREAKOUT'))
                 """, (signal_id,))
 
-            trade_journal.sync_model(connection, signal_id, state_event=new_state != old_state)
+            trade_journal.sync_model(connection, signal_id, state_event=new_state != old_state, details=event_details)
 
     async def active_signals(self) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._active_signals_sync)
@@ -1021,9 +1115,19 @@ class SQLiteRepo:
     async def get_or_init_vst_watermark(self, now_ms: int) -> int:
         def write():
             with self._connection() as db:
+                db.execute("""
+                    INSERT OR IGNORE INTO service_state (key,value)
+                    SELECT 'vst_fill_floor_ms',? WHERE NOT EXISTS (SELECT 1 FROM vst_demo_orders)
+                      AND NOT EXISTS (SELECT 1 FROM vst_fills)
+                      AND NOT EXISTS (SELECT 1 FROM service_state WHERE key='vst_watermark_ms')
+                """, (str(now_ms),))
                 db.execute("INSERT OR IGNORE INTO service_state VALUES ('vst_watermark_ms',?)", (str(now_ms),))
                 return int(db.execute("SELECT value FROM service_state WHERE key='vst_watermark_ms'").fetchone()[0])
         return await self._run_write(write)
+
+    async def vst_fill_floor(self) -> int:
+        rows = await asyncio.to_thread(self._read_rows, "SELECT value FROM service_state WHERE key='vst_fill_floor_ms'")
+        return int(rows[0][0]) if rows else 0
 
     async def vst_candidates(self, since_ms: int) -> list[dict[str, Any]]:
         rows = await asyncio.to_thread(self._read_rows, """
@@ -1076,16 +1180,103 @@ class SQLiteRepo:
                 return True
         return await self._run_write(write)
 
-    async def skip_vst_trade(self, signal_id: str, stamp: int, reason: str) -> None:
+    async def skip_vst_trade(
+        self, signal_id: str, stamp: int, reason: str, *, client_id: str, symbol: str,
+    ) -> None:
         def write():
             with self._connection() as db:
-                db.execute("""
+                changed = db.execute("""
                     INSERT INTO working_trades
-                        (signal_id,source,state,updated_at_ms,closed_at_ms,reason,binance_ref_px,position_status)
-                    SELECT signal_id,'bingx_vst','REJECTED',?,?,?,entry_price,'FLAT' FROM signals WHERE signal_id=?
+                        (signal_id,source,state,updated_at_ms,closed_at_ms,reason,binance_ref_px,
+                         position_status,entry_order_status,client_order_id,exchange_symbol)
+                    SELECT signal_id,'bingx_vst','REJECTED',?,?,?,entry_price,'FLAT','REJECTED',?,?
+                    FROM signals WHERE signal_id=?
                     ON CONFLICT(signal_id,source) DO NOTHING
-                """, (stamp, stamp, reason, signal_id))
+                """, (stamp, stamp, reason, client_id, symbol, signal_id))
+                if changed.rowcount:
+                    state = "EXPIRED" if reason == "VST_ENTRY_WINDOW_EXPIRED" else "FAILED"
+                    db.execute("""
+                        INSERT INTO vst_demo_orders (signal_id,client_order_id,exchange_symbol,state,completion_json)
+                        VALUES (?,?,?,?,?) ON CONFLICT(signal_id) DO NOTHING
+                    """, (signal_id, client_id, symbol, state, json.dumps({"reason": reason})))
+                    trade_journal.write_events(db, signal_id, trade_journal.VST, (
+                        {"kind": "NO_FILL_CLOSED", "event_ts_ms": stamp, "reason": reason},
+                    ))
         await self._run_write(write)
+
+    @staticmethod
+    def _vst_fill_owner(db, fill):
+        return db.execute("""
+            SELECT signal_id,is_entry FROM (
+                SELECT d.signal_id,1 AS is_entry,0 AS priority FROM vst_demo_orders d
+                    WHERE d.client_order_id=:client_id AND d.exchange_symbol=:symbol
+                      AND (d.order_id=:order_id OR d.order_id IS NULL)
+                UNION ALL
+                SELECT w.signal_id,1,1 FROM working_trades w
+                    WHERE w.source='bingx_vst' AND w.client_order_id=:client_id AND w.exchange_symbol=:symbol
+                      AND (w.entry_order_id=:order_id OR w.entry_order_id IS NULL)
+                UNION ALL
+                SELECT d.signal_id,1,2 FROM vst_demo_orders d
+                    WHERE d.order_id=:order_id AND d.exchange_symbol=:symbol
+                UNION ALL
+                SELECT w.signal_id,1,3 FROM working_trades w
+                    WHERE w.source='bingx_vst' AND w.entry_order_id=:order_id AND w.exchange_symbol=:symbol
+                UNION ALL
+                SELECT w.signal_id,0,4 FROM working_trades w, json_each(w.execution_json,'$.legs') leg
+                    WHERE w.source='bingx_vst' AND w.exchange_symbol=:symbol
+                      AND (json_extract(leg.value,'$.order_id') IN (:order_id,:trigger_id)
+                           OR json_extract(leg.value,'$.client_id')=:client_id
+                           OR EXISTS (SELECT 1 FROM json_each(leg.value,'$.prior_ids')
+                                      WHERE value IN (:order_id,:trigger_id)))
+            ) ORDER BY priority LIMIT 1
+        """, {"client_id": fill.get("client_order_id"), "order_id": fill["order_id"],
+              "trigger_id": fill.get("trigger_order_id"), "symbol": fill["symbol"]}).fetchone()
+
+    @staticmethod
+    def _record_vst_entry_fill(db, signal_id: str, order_id: str, stamp: int) -> None:
+        trade = db.execute("""
+            SELECT w.*,s.direction FROM working_trades w JOIN signals s USING(signal_id)
+            WHERE w.signal_id=? AND w.source='bingx_vst' AND w.execution_json IS NOT NULL
+              AND w.state NOT IN ('EXIT_CLEANUP','CLOSED','NO_FILL_CLOSED','REJECTED')
+        """, (signal_id,)).fetchone()
+        if trade is None:
+            return
+        fill = db.execute("""
+            SELECT SUM(quantity) AS qty,SUM(price*quantity)/SUM(quantity) AS avg_px,SUM(fee_usdt) AS fee,
+                   MIN(fill_ts_ms) AS first_at,MAX(fill_ts_ms) AS last_at
+            FROM vst_fills WHERE signal_id=? AND order_id=?
+        """, (signal_id, order_id)).fetchone()
+        execution = json.loads(trade["execution_json"])
+        request = execution["request"]
+        expected = _positive_number(request.get("quantity"))
+        filled = expected is not None and fill["qty"] >= expected * (1 - 1e-9)
+        status = "FILLED" if filled else "PARTIALLYFILLED"
+        state = "FILLED" if filled else "OPEN"
+        ref_px = _positive_number(execution.get("reference_price") or request.get("price"))
+        sign = 1 if trade["direction"] == "LONG" else -1
+        slippage = sign * (fill["avg_px"] / ref_px - 1) * 10_000 if ref_px else None
+        db.execute("""
+            UPDATE working_trades SET state='OPEN',position_status='OPEN',updated_at_ms=?,
+                entered_at_ms=MIN(COALESCE(entered_at_ms,?),?),entry_order_id=?,vst_fee_usdt=?,
+                vst_fill_px=CASE WHEN COALESCE(filled_qty,0)<=? THEN ? ELSE vst_fill_px END,
+                vst_slippage_bps=CASE WHEN COALESCE(filled_qty,0)<=? THEN ? ELSE vst_slippage_bps END,
+                filled_qty=MAX(COALESCE(filled_qty,0),?),
+                entry_order_status=CASE WHEN entry_order_status IN ('FILLED','CANCELLED','EXPIRED','FAILED','REJECTED')
+                                   THEN entry_order_status ELSE ? END
+            WHERE signal_id=? AND source='bingx_vst'
+        """, (stamp, fill["first_at"], fill["first_at"], order_id, fill["fee"], fill["qty"], fill["avg_px"],
+              fill["qty"], slippage, fill["qty"], status, signal_id))
+        db.execute("""
+            UPDATE vst_demo_orders SET order_id=COALESCE(order_id,?),state=CASE
+                WHEN state IN ('FILLED','CANCELLED','EXPIRED','FAILED') THEN state ELSE ? END,
+                fill_price=CASE WHEN COALESCE(filled_qty,0)<=? THEN ? ELSE fill_price END,
+                filled_qty=MAX(COALESCE(filled_qty,0),?) WHERE signal_id=?
+        """, (order_id, state, fill["qty"], fill["avg_px"], fill["qty"], signal_id))
+        trade_journal.write_events(db, signal_id, trade_journal.VST, ({
+            "kind": "ENTRY_FILLED" if filled else "ENTRY_PARTIAL",
+            "event_ts_ms": fill["last_at"] if filled else fill["first_at"],
+            "price": fill["avg_px"], "qty": fill["qty"], "details": {"fee_usdt": fill["fee"], "slippage_bps": slippage},
+        },))
 
     async def save_vst_snapshot(self, stamp: int, positions, open_orders, orders_count: int, fills) -> None:
         def write():
@@ -1095,18 +1286,29 @@ class SQLiteRepo:
                         (observed_at_ms,positions_json,open_orders_json,orders_count,fills_count)
                     VALUES (?,?,?,?,?)
                 """, (stamp, json.dumps(positions), json.dumps(open_orders), orders_count, len(fills)))
-                db.executemany("""
-                    INSERT OR IGNORE INTO vst_fills
-                        (fill_id,exchange_symbol,order_id,side,fill_ts_ms,price,quantity,realized_pnl_usdt,fee_usdt,raw_json)
-                    VALUES (?,?,?,?,?,?,?,?,?,?)
-                """, [(fill["fill_id"], fill["symbol"], fill["order_id"], fill["side"], fill["ts_ms"],
-                       fill["price"], fill["qty"], fill["pnl"], fill["fee"], json.dumps(fill["raw"]))
-                      for fill in fills])
+                entries = set()
+                for fill in fills:
+                    owner = self._vst_fill_owner(db, fill)
+                    signal_id = owner["signal_id"] if owner else None
+                    db.execute("""
+                        INSERT INTO vst_fills (fill_id,signal_id,exchange_symbol,order_id,side,
+                            fill_ts_ms,price,quantity,realized_pnl_usdt,fee_usdt,raw_json)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(fill_id) DO UPDATE SET
+                            signal_id=COALESCE(vst_fills.signal_id,excluded.signal_id),
+                            realized_pnl_usdt=COALESCE(excluded.realized_pnl_usdt,vst_fills.realized_pnl_usdt),
+                            fee_usdt=COALESCE(excluded.fee_usdt,vst_fills.fee_usdt)
+                    """, (fill["fill_id"], signal_id, fill["symbol"], fill["order_id"], fill["side"], fill["ts_ms"],
+                          fill["price"], fill["qty"], fill["pnl"], fill["fee"], json.dumps(fill["raw"])))
+                    if owner and owner["is_entry"]:
+                        entries.add((signal_id, fill["order_id"]))
+                for signal_id, order_id in sorted(entries):
+                    self._record_vst_entry_fill(db, signal_id, order_id, stamp)
         await self._run_write(write)
 
     async def save_vst_trade(self, signal_id: str, stamp: int, changes: dict, events=(), order_ids=()) -> None:
         fields = ("state", "entered_at_ms", "closed_at_ms", "reason", "vst_fill_px", "entry_order_id",
-                  "entry_order_status", "position_status", "filled_qty", "realized_pnl_usdt", "execution_json")
+                  "entry_order_status", "position_status", "filled_qty", "realized_pnl_usdt", "execution_json",
+                  "vst_fee_usdt", "vst_slippage_bps")
         def write():
             with self._connection() as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -1119,8 +1321,12 @@ class SQLiteRepo:
                     "WHERE signal_id=? AND source='bingx_vst'", (stamp, *updates.values(), signal_id),
                 )
                 for order_id in order_ids:
-                    db.execute("UPDATE vst_fills SET signal_id=? WHERE order_id=? AND signal_id IS NULL",
-                               (signal_id, order_id))
+                    db.execute("""
+                        UPDATE vst_fills SET signal_id=? WHERE signal_id IS NULL
+                          AND (order_id=? OR CAST(json_extract(raw_json,'$.triggerOrderId') AS TEXT)=?)
+                          AND exchange_symbol=(SELECT exchange_symbol FROM working_trades
+                                               WHERE signal_id=? AND source='bingx_vst')
+                    """, (signal_id, order_id, order_id, signal_id))
                 trade_journal.write_events(db, signal_id, trade_journal.VST, events)
                 if "entry_order_status" in updates:
                     state = {"FILLED": "FILLED", "CANCELLED": "CANCELLED",
@@ -1133,12 +1339,16 @@ class SQLiteRepo:
                             completion_json=COALESCE(?,completion_json)
                         WHERE signal_id=?
                     """, (state, updates.get("entry_order_id"), updates.get("vst_fill_px"), updates.get("filled_qty"),
+                          json.dumps({"reason": updates["reason"]}) if updates.get("reason") else
                           updates.get("execution_json"), signal_id))
         await self._run_write(write)
 
     async def vst_fills_for_orders(self, order_ids: tuple[str, ...]) -> list[dict[str, Any]]:
         rows = await asyncio.to_thread(self._read_rows, """
-            SELECT * FROM vst_fills WHERE order_id IN (SELECT value FROM json_each(?))
+            WITH ids AS (SELECT value FROM json_each(?))
+            SELECT *, CASE WHEN order_id IN ids THEN order_id
+                       ELSE CAST(json_extract(raw_json,'$.triggerOrderId') AS TEXT) END AS matched_order_id
+            FROM vst_fills WHERE order_id IN ids OR CAST(json_extract(raw_json,'$.triggerOrderId') AS TEXT) IN ids
             ORDER BY fill_ts_ms,fill_id
         """, (json.dumps(order_ids),))
         return [dict(row) for row in rows]
@@ -1651,28 +1861,26 @@ class SQLiteRepo:
 
     async def pending_zone_alerts(self):
         return await asyncio.to_thread(self._read_rows, """
-            SELECT symbol,zone_id,status,event_ms,event_json FROM breakout_zone_watch
-            WHERE status IN ('RECLAIMED','DISPLACED') ORDER BY event_ms,symbol,zone_id LIMIT 100
+            SELECT symbol,zone_id,event_ms,COALESCE(observed_ms,event_ms) AS observed_ms,event_json
+            FROM breakout_zone_watch WHERE status IN ('RECLAIMED','DISPLACED')
+            ORDER BY COALESCE(observed_ms,event_ms),event_ms,symbol,zone_id
         """)
 
-    async def delivered_zone_levels(self, symbol, tf, after_ms, through_ms):
-        return await asyncio.to_thread(self._read_rows, """
-            SELECT json_extract(event_json, '$.side') AS side,
-                   json_extract(event_json, '$.support') AS boundary
-            FROM breakout_zone_watch
-            WHERE symbol=? AND event_ms>? AND event_ms<=? AND delivered_ms IS NOT NULL
-              AND json_extract(event_json, '$.level_tf')=?
-        """, (symbol, after_ms, through_ms, tf))
+    async def recently_delivered_zone_symbols(self, since_ms):
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT DISTINCT symbol FROM breakout_zone_watch WHERE delivered_ms>?
+        """, (since_ms,))
+        return {row["symbol"] for row in rows}
 
-    async def finish_zone_alert(self, symbol, zone_id, *, delivered_ms=None, reason=None):
+    async def finish_zone_alerts(self, outcomes):
         def write():
             with self._connection() as db:
-                db.execute("""
+                db.executemany("""
                     UPDATE breakout_zone_watch SET
                         status=CASE status WHEN 'RECLAIMED' THEN 'COMPLETED' ELSE 'BROKEN' END,
                         delivered_ms=?,delivery_reason=?
                     WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
-                """, (delivered_ms, reason, symbol, zone_id))
+                """, [(delivered, reason, symbol, zone_id) for (symbol, zone_id), delivered, reason in outcomes])
         await self._run_write(write)
 
 

@@ -275,6 +275,7 @@ def create_app(
         store = getattr(app.state.feed, "store", None)
         reference = store.build_snapshot("BTCUSDT", as_of_ms=now_ms) if store is not None else None
         coin = coin_states.get("BTCUSDT", now_ms, max_age_ms=180_000)
+        universe = getattr(app.state.feed, "universe_status", lambda: {})()
         return _safe({
             "reference_symbol": "BTCUSDT" if reference is not None else None,
             "spot_cvd_15m": reference.spot_cvd_15m if reference is not None else None,
@@ -288,7 +289,8 @@ def create_app(
             "data_quality_ok": quality,
             "minute_integrity_ok": minute_integrity_ok,
             "market_coverage": coverage,
-            "universe": getattr(app.state.feed, "universe_status", lambda: {})(),
+            "universe": universe,
+            "course_core_count": universe.get("course_core_count"),
             "started_at_ms": app.state.started_at_ms,
             "rss_bytes": resources["rss_bytes"],
             "uptime_sec": round(time.monotonic() - app.state.started_monotonic, 3),
@@ -753,7 +755,7 @@ def create_app(
         if source == "bingx_vst":
             return _safe({"source": source, "logic_version": version, "since_ms": cutoff,
                           "cohort_summary": vst, "bingx_vst": vst})
-        plans, all_outcomes, hit_rows = await asyncio.gather(
+        plans, all_outcomes, hit_rows, missed_gaps = await asyncio.gather(
             pool.fetch_all(SIGNALS + f" WHERE {where}", params),
             pool.fetch_all(f"""
                 SELECT o.*,s.strategy_id,s.direction,s.logic_version
@@ -768,6 +770,13 @@ def create_app(
                 WHERE e.source='candle_simulation' AND e.kind IN ('TP1_PARTIAL','TP_TOUCHED') AND {where}
                 GROUP BY e.signal_id
             """, params),
+            pool.fetch_all(f"""
+                SELECT COUNT(json_extract(e.details_json,'$.min_gap_to_entry_pct')) AS missed_gap_count,
+                       AVG(json_extract(e.details_json,'$.min_gap_to_entry_pct')) AS min_gap_to_entry_pct,
+                       AVG(json_extract(e.details_json,'$.min_gap_to_entry_atr')) AS min_gap_to_entry_atr
+                FROM trade_events e JOIN signals s USING(signal_id)
+                WHERE e.source='candle_simulation' AND e.kind='MISSED' AND s.state='MISSED' AND {where}
+            """, params),
         )
         def unambiguous(row):
             return not any((row.get(key) or "").startswith("AMBIGUOUS_")
@@ -775,7 +784,7 @@ def create_app(
 
         clean = outcomes = [row for row in all_outcomes if unambiguous(row)]
         excluded_ambiguous = len(all_outcomes) - len(outcomes)
-        summary = model_summary(plans, outcomes, {row["signal_id"]: row for row in hit_rows})
+        summary = {**model_summary(plans, outcomes, {row["signal_id"]: row for row in hit_rows}), **missed_gaps[0]}
         by_strategy: dict[str, list[dict[str, Any]]] = {strategy: [] for strategy in STRATEGIES}
         equity = []
         running = 0.0
