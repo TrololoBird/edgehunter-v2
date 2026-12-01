@@ -43,11 +43,6 @@ PY
 
 CUR=$(.venv/bin/python -c "import ccxt;print(ccxt.__version__)")
 NEW=$(.venv/bin/python -m pip index versions ccxt 2>/dev/null | head -1 | grep -oP "\(\K[^)]+" || true)
-set -a
-. /etc/edgehunter.env
-set +a
-GROUP=$(grep -oP '^group_chat_id = "\K[^" ]+' config.local.toml)
-TOPIC=$(grep -oP '^topic_service = \K[0-9]+' config.local.toml)
 MSG="🛠 Зависимости: ccxt $CUR (последняя ${NEW:-неизвестно})"
 if [ -n "$NEW" ] && [ "$CUR" != "$NEW" ]; then
   MSG="$MSG — требуется обновление ccxt"
@@ -58,8 +53,39 @@ if [ -n "$OUT" ]; then
 $OUT"
 else
   MSG="$MSG
-Нет безопасных обновлений в пределах текущих constraints.txt/requirements.txt; pip check clean."
+Нет обновлений в пределах текущих constraints.txt/requirements.txt."
 fi
-curl -s -m 15 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-  --data-urlencode "chat_id=$GROUP" --data-urlencode "message_thread_id=$TOPIC" \
-  --data-urlencode "text=$MSG" >/dev/null
+.venv/bin/python -m pip check
+printf '%s\n' "$MSG"
+[ "${1:-}" != "--check-only" ] || exit 0
+set -a
+. /etc/edgehunter.env
+set +a
+.venv/bin/python - "$MSG" <<'PYCODE'
+import json
+import sys
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from config import load_runtime_config
+
+settings = load_runtime_config()
+if not settings.telegram_token or not settings.telegram_chat_id:
+    sys.exit(0)
+
+payload = {"chat_id": settings.telegram_chat_id, "text": sys.argv[1]}
+topic = settings.telegram_topic_ids.get("Демо / Сервис")
+if topic is not None:
+    payload["message_thread_id"] = topic
+request = Request(
+    f"https://api.telegram.org/bot{settings.telegram_token}/sendMessage",
+    data=urlencode(payload).encode(),
+)
+try:
+    with urlopen(request, timeout=15) as response:
+        sent = json.load(response).get("ok") is True
+except (OSError, ValueError):
+    sent = False
+if not sent:
+    raise SystemExit("Telegram не подтвердил отправку отчёта о зависимостях")
+PYCODE

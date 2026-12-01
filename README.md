@@ -1,39 +1,25 @@
-# Edgehunter
+# EdgeHunter
 
-Edgehunter is a market analysis bot with a web dashboard, durable trade journal,
-risk controls, and an optional BingX demo executor. The market data, scanner,
-position lifecycle, journal, and UI remain in the live application.
+EdgeHunter is a signal analytics bot for manual trade selection. The
+`edgehunter-v2.service` unit starts `python -m app`. The app ingests market
+data, evaluates Course signals, tracks model outcomes and serves the web
+dashboard and Telegram alerts. The Grid/DCA screener runs as a child process
+and publishes classifications and presets. The runtime has no order submission.
 
-The legacy strategy registry is empty; the bot currently has no admitted trade
-strategy. Restored waiting cards from older logic are expired and journaled;
-already-entered positions retain their saved exit management. Demo execution
-remains disabled. Do not enable it without a separate review of reconciliation,
-in-flight risk limits, order identity, and restart behavior.
+## Python and verification
 
-Machine-learning inference, training, serialized ML models, and ML-only
-dependencies have been removed. This checkout is intended to start with empty
-runtime history: do not copy old candle caches, signal journals, demo-trade
-databases, or scanner state into a fresh installation. The v2 runtime creates
-new files under `data/` as it runs. Tracked market-analysis defaults in `models/`
-are application inputs, not historical runtime databases.
-
-## Development
-
-The project targets Python 3.14. Install runtime dependencies from
-`requirements.txt`; install development tools from `requirements-dev.txt`.
+The service uses Python 3.14. Install runtime dependencies and verify a checkout
+before restarting the service.
 
 ```bash
 python -m pip install -r requirements.txt -c constraints.txt
-python -m pip install -r requirements-dev.txt
 python -m compileall -q .
-pytest -q
+EDGEHUNTER_PYTHON=python ./deploy/precheck.sh
 ```
 
-Run the application with `python main.py` or `python main.py --no-web`. Keep
-credentials in environment variables and local-only settings in the ignored
-`config.local.toml` file.
+Keep credentials in environment variables and local settings in the ignored
+`config.local.toml`. The live journal is `data/edgehunter_v2_clean.db` and
+market history is stored under `data/parquet/`.
 
-## Data and demo safety
-
-The journal and statistics describe newly collected observations; they do not
-prove profitability. The demo executor is not a production exchange connector.
+See [deployment instructions](deploy/README.md) for the systemd workflow and
+read-only `tools/live_smoke.py` check.

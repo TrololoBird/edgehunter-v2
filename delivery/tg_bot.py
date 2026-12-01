@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import html
 import io
+import json
 import logging
 import os
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Optional
@@ -17,6 +19,8 @@ TOPICS = ("Коллы дня", "Скальп", "BTC: план и уровни", 
           "Новости и макро / Календарь", "Демо / Сервис")
 COMMAND_TOPICS = {"coin4h": 2, "liq": 2}
 logger = logging.getLogger(__name__)
+_HTML_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9]*)(?:\s[^>]*)?>")
+_HTML_VOID_TAGS = {"br", "hr", "img", "meta", "input", "source", "area", "base", "embed", "link", "param", "track", "wbr"}
 
 
 class TelegramBot:
@@ -45,10 +49,34 @@ class TelegramBot:
         return html.escape(text, quote=False)
 
     @staticmethod
-    def trim_caption(caption: str, limit: int = 1024) -> str:
+    def _open_html_tags(text: str) -> list[str]:
+        stack: list[str] = []
+        for match in _HTML_TAG_RE.finditer(text):
+            name = match.group(2).lower()
+            if match.group(1):
+                if name in stack:
+                    stack = stack[:len(stack) - 1 - stack[::-1].index(name)]
+            elif name not in _HTML_VOID_TAGS and not match.group(0).rstrip().endswith("/>"):
+                stack.append(name)
+        return stack
+
+    @classmethod
+    def trim_caption(cls, caption: str, limit: int = 1024) -> str:
         if limit < 1:
             return ""
-        return caption if len(caption) <= limit else caption[:limit - 1] + "…"
+        if len(caption) <= limit:
+            return caption
+        prefix = caption[:max(0, limit - 1)]
+        while True:
+            # Do not leave a partial HTML tag at the cut point.
+            if prefix.rfind("<") > prefix.rfind(">"):
+                prefix = prefix[:prefix.rfind("<")]
+            suffix = "".join(f"</{name}>" for name in reversed(cls._open_html_tags(prefix)))
+            if len(prefix) + 1 + len(suffix) <= limit:
+                return prefix + "…" + suffix
+            if not prefix:
+                return "…"[:limit]
+            prefix = prefix[:-1]
 
     @staticmethod
     def reply_parameters(message_id: int) -> dict[str, Any]:
@@ -88,16 +116,23 @@ class TelegramBot:
         url = f"https://api.telegram.org/bot{self.token}/{method}"
         for attempt in range(4):
             await self._throttle()
-            if photo is None:
-                async with self._session.post(url, json=payload) as response:
-                    data = await response.json()
-            else:
-                form = aiohttp.FormData()
-                for key, value in payload.items():
-                    form.add_field(key, str(value))
-                form.add_field("photo", io.BytesIO(photo), filename="card.png", content_type="image/png")
-                async with self._session.post(url, data=form) as response:
-                    data = await response.json()
+            try:
+                if photo is None:
+                    async with self._session.post(url, json=payload) as response:
+                        data = await response.json()
+                else:
+                    form = aiohttp.FormData()
+                    for key, value in payload.items():
+                        form.add_field(key, json.dumps(value) if isinstance(value, dict) else str(value))
+                    form.add_field("photo", io.BytesIO(photo), filename="card.png", content_type="image/png")
+                    async with self._session.post(url, data=form) as response:
+                        data = await response.json()
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                if attempt >= 3:
+                    raise
+                await asyncio.sleep((1.0, 2.0, 2.0)[attempt])
+                logger.warning("Telegram %s network retry %d/3 (%s)", method, attempt + 1, type(exc).__name__)
+                continue
             if data.get("ok"):
                 return data["result"]
             if data.get("error_code") == 429 and attempt < 3:
@@ -129,32 +164,21 @@ class TelegramBot:
         return await self._post("sendPhoto", payload, photo=photo)
 
     async def publish_trade_event(self, signal_id: str, text: str, *, topic: str = "Коллы дня",
-                                  first: bool = False) -> dict[str, Any]:
+                                  first: bool = False, photo: bytes | None = None) -> dict[str, Any]:
         root = None
         if not first and self.repository is not None:
             signal = await self.repository.get_signal(signal_id)
             root = signal.get("tg_root_msg_id") if signal else None
-        result = await self.send(text, topic=topic, reply_to=root)
+        fits_caption = len(text.encode("utf-16-le")) // 2 <= 1024
+        if photo is not None and fits_caption:
+            result = await self.send_card(photo, text, topic=topic, reply_to=root)
+        else:
+            result = await self.send(text, topic=topic, reply_to=root)
+        message_id = result.get("message_id")
         if first and self.repository is not None:
-            message_id = result.get("message_id")
             await self.repository.set_signal_telegram_root(signal_id, self.topic_id(topic), message_id)
-        return result
-
-    async def publish_macro_event(self, event: Mapping[str, Any], text: str, *, first: bool = False) -> dict[str, Any]:
-        """Publish warning/fact/reaction updates in the original calendar thread."""
-        event_id = str(event["event_id"])
-        root = None
-        if not first and self.repository is not None:
-            previous = await self.repository.get_macro_event(event_id)
-            root = previous.get("tg_msg_id") if previous else None
-        result = await self.send(text, topic="Новости и макро / Календарь", reply_to=root)
-        if self.repository is not None:
-            await self.repository.write_macro_event(
-                event_id=event_id, ts_ms=int(event["ts_ms"]), currency=str(event["currency"]),
-                event_name=str(event["event_name"]), impact=event.get("impact"),
-                forecast=event.get("forecast"), previous=event.get("previous"),
-                actual=event.get("actual"), tg_msg_id=(root or result.get("message_id")),
-            )
+        if photo is not None and not fits_caption:
+            await self.send_card(photo, "График плана", topic=topic, reply_to=message_id)
         return result
 
     async def handle_command(self, text: str) -> Any:
@@ -185,10 +209,10 @@ class TelegramBot:
             payload = await response.json()
         if not payload.get("ok"):
             raise RuntimeError(f"Telegram getUpdates error {payload.get('error_code')}")
-        self.last_success_ms = time.time_ns() // 1_000_000
         updates = payload.get("result", [])
+        next_offset = self._update_offset
         for update in updates:
-            self._update_offset = max(self._update_offset, int(update.get("update_id", 0)) + 1)
+            next_offset = max(next_offset, int(update.get("update_id", 0)) + 1)
             message = update.get("message", {})
             text = message.get("text", "")
             if not text.startswith(("/coin4h", "/liq")):
@@ -204,6 +228,8 @@ class TelegramBot:
                 await self.send_card(result.png, f"{result.template}", topic=topic, reply_to=reply_to)
             else:
                 await self.send(self.escape(str(result)), topic=topic, reply_to=reply_to)
+        self._update_offset = next_offset
+        self.last_success_ms = time.time_ns() // 1_000_000
         return len(updates)
 
     async def run(self) -> None:

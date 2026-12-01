@@ -9,6 +9,7 @@ from typing import Optional, Sequence
 import numpy as np
 
 from core.types import Candle, MarketSnapshot, Zone
+from engine.course_structure import SENIOR_CHART_TFS, TF_RANK, course_levels, on_active_side, senior_display_levels
 
 
 _TIMEFRAME_MS = {"1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000, "1w": 604_800_000}
@@ -81,6 +82,8 @@ class LevelSelection:
     is_narrow_corridor: bool
     corridor: CorridorDiagnostic
     score_breakdown: tuple[tuple[str, tuple[tuple[str, float], ...]], ...]
+    structure_levels: tuple[Zone, ...] = ()
+    structure_trends: Optional[dict[str, int]] = None
 
 
 class LevelEngine:
@@ -94,7 +97,7 @@ class LevelEngine:
         max_per_side: int = 3,
         cluster_atr_multiple: float = 0.25,
         tag_atr_multiple: float = 0.5,
-        max_distance_atr: Optional[float] = 6.0,
+        max_distance_atr: Optional[float] = 10.0,
         swing_left: int = 2,
         swing_right: int = 2,
     ) -> None:
@@ -119,11 +122,14 @@ class LevelEngine:
         levels: Optional[Sequence[LevelCandidate]] = None,
         tags: Optional[Sequence[TagObservation]] = None,
         *,
+        course: bool = False,
         stop_atr: float = 1.0,
         min_rr: float = 2.0,
         cost_pct: Optional[float] = None,
     ) -> LevelSelection:
         """Filter future observations, cluster nearby candidates, and rank useful zones."""
+        if course:
+            return self._course_selection(snapshot, stop_atr, min_rr, cost_pct)
         candidates = list(levels) if levels is not None else self._derive_candidates(snapshot)
         tag_rows = list(tags) if tags is not None else self._derive_tags(snapshot, candidates)
         raw_count = len(candidates)
@@ -193,6 +199,50 @@ class LevelEngine:
             corridor=corridor,
             score_breakdown=breakdown,
         )
+
+    def _course_selection(self, snapshot: MarketSnapshot, stop_atr: float, min_rr: float,
+                       cost_pct: Optional[float]) -> LevelSelection:
+        structures, trends = course_levels(snapshot)
+        nearby = sorted(structures, key=lambda zone: (
+            max(zone.low - snapshot.price, snapshot.price - zone.high, 0.0) if snapshot.price else 0.0,
+            -TF_RANK[zone.structure.timeframe],
+            -zone.structure.breakout_at_ms,
+        ))
+        display: list[Zone] = []
+        for zone in nearby:
+            if not on_active_side(zone, snapshot.price):
+                continue
+            if sum(existing.side == zone.side for existing in display) >= self.max_per_side:
+                continue
+            if any(existing.side == zone.side and zone.low <= existing.high
+                   and existing.low <= zone.high for existing in display):
+                continue
+            display.append(zone)
+            if len(display) == self.max_zones:
+                break
+        zones = tuple(display)
+        corridor = self._corridor(snapshot, zones, self._atr(snapshot), stop_atr, min_rr, cost_pct)
+        return LevelSelection(zones, len(structures), len(structures), 0, len(zones) >= self.min_zones,
+                              corridor.is_narrow_corridor, corridor, (), tuple(structures), trends)
+
+    @staticmethod
+    def course_chart_zones(snapshot: MarketSnapshot, structures: Sequence[Zone], timeframe: str) -> tuple[Zone, ...]:
+        minimum = TF_RANK["4h"] if timeframe == "1d" else TF_RANK.get(timeframe, 0)
+        price = snapshot.price or 0.0
+        visible = [zone for zone in structures if zone.structure is not None
+                   and TF_RANK[zone.structure.timeframe] >= minimum and on_active_side(zone, snapshot.price)]
+        zones = []
+        for tf in reversed(tuple(TF_RANK)):
+            if TF_RANK[tf] < minimum:
+                continue
+            for side in ("support", "resistance"):
+                active = [zone for zone in visible if zone.structure.timeframe == tf and zone.side == side]
+                if not active and tf in SENIOR_CHART_TFS:
+                    active = senior_display_levels(snapshot, tf, side)
+                zones.extend(sorted(active, key=lambda zone: (
+                    max(zone.low - price, price - zone.high, 0.0), -zone.confirmed_at,
+                ))[:2 if tf in SENIOR_CHART_TFS else 1])
+        return tuple(zones)
 
     def _atr(self, snapshot: MarketSnapshot) -> Optional[float]:
         for value in (snapshot.atr_1h, snapshot.atr_4h, snapshot.atr_15m):
@@ -485,25 +535,22 @@ class LevelEngine:
         poc = max(bins, key=bins.get)
         total = sum(bins.values())
         target = total * 0.70
-        included = {poc}
         accumulated = bins[poc]
-        left, right = poc - 1, poc + 1
-        while accumulated < target and (left in bins or right in bins):
-            left_volume = bins.get(left, -1.0)
-            right_volume = bins.get(right, -1.0)
-            chosen = left if left_volume >= right_volume else right
-            if bins.get(chosen, -1.0) < 0:
-                chosen = right if chosen == left else left
-            if chosen not in bins:
-                break
-            included.add(chosen)
-            accumulated += bins[chosen]
-            if chosen == left:
-                left -= 1
+        low_bin = high_bin = poc
+        remaining_left = sorted(index for index in bins if index < poc)
+        remaining_right = sorted((index for index in bins if index > poc), reverse=True)
+        while accumulated < target and (remaining_left or remaining_right):
+            left = remaining_left[-1] if remaining_left else None
+            right = remaining_right[-1] if remaining_right else None
+            left_gap = low_bin - left if left is not None else math.inf
+            right_gap = right - high_bin if right is not None else math.inf
+            if left_gap < right_gap or (left_gap == right_gap and bins[left] >= bins[right]):
+                low_bin = remaining_left.pop()
+                accumulated += bins[low_bin]
             else:
-                right += 1
+                high_bin = remaining_right.pop()
+                accumulated += bins[high_bin]
         end_ms = rows[-1].ts_ms + _TIMEFRAME_MS["1h"]
-        low_bin, high_bin = min(included), max(included)
         values = (
             ("profile_poc", poc * width + width / 2, volume_peaks[poc][1]),
             ("profile_val", low_bin * width, volume_peaks[low_bin][1]),
@@ -635,15 +682,35 @@ class LevelEngine:
                         continue
                 attached.add(tag.tag)
         touches = max((row.touches for row in cluster), default=0)
-        base = min(8.0, sum(_SOURCE_WEIGHTS.get(source, 1.0) for source in sources))
-        confluence = min(2.0, 0.45 * max(0, len(sources) - 1))
-        tag_bonus = min(1.5, 0.35 * len(attached))
-        touch_penalty = min(3.0, 0.45 * touches)
-        score = min(10.0, max(0.0, base + confluence + tag_bonus - touch_penalty))
         extreme = max((int(row.extreme_ts) for row in cluster if row.extreme_ts is not None), default=None)
         confirmed = max((int(row.confirmed_at) for row in cluster if row.confirmed_at is not None), default=None)
         if extreme is None or confirmed is None:
             return None
+        saw_count = 0
+        bars_1h = self._closed(snapshot.candles_1h, 3_600_000, snapshot.as_of_ms)
+        for bar in bars_1h:
+            if bar.ts_ms < confirmed:
+                continue
+            body_lo, body_hi = min(bar.open, bar.close), max(bar.open, bar.close)
+            if body_lo < low and body_hi > high:
+                saw_count += 1
+        origin_sides = {row.side for row in cluster if row.side in {"support", "resistance"}}
+        is_flip = (
+            (side == "support" and "resistance" in origin_sides and "support" not in origin_sides)
+            or (side == "resistance" and "support" in origin_sides and "resistance" not in origin_sides)
+        ) and saw_count <= 2
+        if is_flip:
+            attached.add("SR_FLIP")
+        base = min(8.0, sum(_SOURCE_WEIGHTS.get(source, 1.0) for source in sources))
+        confluence = min(2.0, 0.45 * max(0, len(sources) - 1))
+        tag_bonus = min(1.5, 0.35 * len(attached))
+        touch_penalty = min(3.0, 0.45 * touches)
+        raw_score = max(0.0, base + confluence + tag_bonus - touch_penalty)
+        if saw_count >= 3:
+            raw_score *= 0.5 ** min(saw_count - 2, 4)
+        if is_flip:
+            raw_score *= 1.15
+        score = min(10.0, raw_score)
         identity = f"{snapshot.symbol}|{round(low, 12)}|{round(high, 12)}|{','.join(sources)}"
         zone_id = "lz-" + hashlib.sha1(identity.encode()).hexdigest()[:16]
         structure_stamp = max(

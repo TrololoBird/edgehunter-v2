@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from core.types import Candle, MarketSnapshot
@@ -17,6 +18,27 @@ class FlowConfirmation:
     futures_cvd_direction: int | None = None
     delta_flip_direction: int | None = None
     anchor_issues: tuple[str, ...] = ()
+    spot_cvd_change: float | None = None
+    futures_cvd_change: float | None = None
+    spot_quality: float = 0.0
+    futures_quality: float = 0.0
+
+
+def sampled_oi(
+    samples: tuple[tuple[int, float], ...], end_ms: int, step_ms: int, count: int,
+) -> tuple[tuple[int, float], ...]:
+    """Use distinct, causal Binance quantity samples on a fixed time grid."""
+    values = []
+    points = iter(reversed(samples))
+    point = next(points, None)
+    for target in range(end_ms, end_ms - step_ms * count, -step_ms):
+        while point is not None and point[0] > target:
+            point = next(points, None)
+        if point is None or target - point[0] > 240_000 or point[1] <= 0:
+            break
+        values.append((target, point[1]))
+        point = next(points, None)
+    return tuple(reversed(values))
 
 
 def _sign(value: float) -> int:
@@ -26,6 +48,8 @@ def _sign(value: float) -> int:
 def flow_confirmation(
     snapshot: MarketSnapshot, flows: tuple[FlowPoint, ...], *,
     oi_history: tuple[FlowPoint, ...] | None = None,
+    oi_qty_samples: tuple[tuple[int, float], ...] | None = None,
+    tolerance_ms: int = 5000,
 ) -> FlowConfirmation:
     width = TIMEFRAME_MS["15m"]
     bars = tuple(c for c in (snapshot.candles_15m or ()) if c.ts_ms + width <= snapshot.as_of_ms)
@@ -36,11 +60,16 @@ def flow_confirmation(
 
     issues = []
 
+    def _decay(age_ms: int) -> float:
+        if age_ms < 0 or age_ms > tolerance_ms:
+            return 0.0
+        return math.exp(-math.log(2.0) * age_ms / 45_000.0)
+
     def anchors(
-        field: str, tolerance_ms: int, points: tuple[FlowPoint, ...] = flows, *,
+        field: str, max_age_ms: int, points: tuple[FlowPoint, ...] = flows, *,
         edges: tuple[tuple[str, int], ...] = (("start", start), ("end", end)),
         diagnostic: bool = True,
-    ) -> tuple[float | None, ...]:
+    ) -> tuple[tuple[float | None, ...], float]:
         nearest: list[FlowPoint | None] = [None] * len(edges)
         for point in reversed(points):
             if getattr(point, field) is None:
@@ -51,25 +80,52 @@ def flow_confirmation(
             if all(point is not None for point in nearest):
                 break
         values = []
+        qualities = []
         for (label, stamp), point in zip(edges, nearest):
-            issue = "no_sample" if point is None else "stale" if stamp - point.ts_ms > tolerance_ms else None
+            issue = "no_sample" if point is None else "stale" if stamp - point.ts_ms > max_age_ms else None
             if issue is not None:
                 if diagnostic:
                     issues.append(f"{field}.{label}.{issue}")
                 values.append(None)
+                qualities.append(0.0)
             else:
                 values.append(getattr(point, field))
-        return tuple(values)
+                qualities.append(_decay(stamp - point.ts_ms))
+        return tuple(values), (min(qualities) if qualities else 0.0)
 
     if snapshot.has_spot_market is False:
         issues.append("spot_cvd.no_spot_market")
-    spot_start, spot_end = anchors("spot_cvd", 5000, diagnostic=snapshot.has_spot_market is not False)
-    futures_start, futures_mid, futures_end = anchors("futures_cvd", 5000,
-        edges=(("start", start), ("mid", mid), ("end", end)))
-    # The Binance 5m history has its own retention and a consistent USD basis.
-    oi_points = flows if oi_history is None else oi_history
-    oi_start, oi_end = anchors("oi_usd", 300_000, oi_points)
-    oi = (oi_end - oi_start) / oi_start if oi_start and oi_end is not None else None
+    (spot_start, spot_end), spot_q = anchors("spot_cvd", tolerance_ms, diagnostic=snapshot.has_spot_market is not False)
+    (futures_start, futures_mid, futures_end), fut_q = anchors(
+        "futures_cvd", tolerance_ms, edges=(("start", start), ("mid", mid), ("end", end)))
+    if futures_start is None or futures_end is None:
+        minute = TIMEFRAME_MS["1m"]
+        closed = {bar.ts_ms: bar for bar in snapshot.candles_1m or ()
+                  if start <= bar.ts_ms < end and bar.ts_ms + minute <= snapshot.as_of_ms}
+        deltas = []
+        for stamp in range(start, end, minute):
+            bar = closed.get(stamp)
+            if bar is None or bar.quote_volume is None or bar.taker_buy_quote is None:
+                break
+            delta = 2 * bar.taker_buy_quote - bar.quote_volume
+            if not math.isfinite(delta):
+                break
+            deltas.append(delta)
+        if len(deltas) == width // minute:
+            futures_start = 0.0
+            futures_mid = sum(deltas[:len(deltas) // 2])
+            futures_end = sum(deltas)
+            fut_q = 1.0
+            issues.append("futures_cvd.closed_1m_fallback")
+    if oi_qty_samples is not None:
+        oi_points = sampled_oi(oi_qty_samples, end, 300_000, 4)
+        oi = oi_points[-1][1] / oi_points[0][1] - 1 if len(oi_points) == 4 else None
+        if oi is None:
+            issues.append("oi_qty.window_unavailable")
+    else:
+        oi_points = flows if oi_history is None else oi_history
+        (oi_start, oi_end), _ = anchors("oi_usd", 300_000, oi_points)
+        oi = (oi_end - oi_start) / oi_start if oi_start and oi_end is not None else None
     if futures_start is not None and futures_mid is not None and futures_end is not None:
         first = _sign(futures_mid - futures_start)
         second = _sign(futures_end - futures_mid)
@@ -87,6 +143,10 @@ def flow_confirmation(
         _sign(spot_end - spot_start) if spot_start is not None and spot_end is not None else None,
         _sign(futures_end - futures_start) if futures_start is not None and futures_end is not None else None,
         flip, tuple(issues),
+        spot_end - spot_start if spot_start is not None and spot_end is not None else None,
+        futures_end - futures_start if futures_start is not None and futures_end is not None else None,
+        spot_q,
+        fut_q,
     )
 
 

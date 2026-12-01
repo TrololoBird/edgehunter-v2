@@ -205,6 +205,8 @@ class MacroFeed(_SessionOwner):
         self.error_count = 0
         self.errors_by_source: Counter[str] = Counter()
         self.last_error_by_source: dict[str, str] = {}
+        self._cache: dict[str, tuple[float, Any]] = {}
+        self._cooldown_until: dict[str, float] = {}
 
     def _record_error(self, key: str, reason: str) -> None:
         self.error_count += 1
@@ -216,18 +218,30 @@ class MacroFeed(_SessionOwner):
         if not self.endpoints:
             return result
         timeout = aiohttp.ClientTimeout(total=self.timeout_s)
+        now = time.monotonic()
+        ttl_by_key = {"macro_calendar": 4 * 3600.0, "ETF_flows": 1800.0}
         async with self.session(timeout=timeout, headers={"User-Agent": "Mozilla/5.0 EdgeHunterV2/2.0"}) as session:
             async def request(key: str, url: str) -> tuple[str, Optional[Any]]:
+                cached = self._cache.get(key)
+                if cached is not None and now - cached[0] < ttl_by_key.get(key, 0.0):
+                    return key, cached[1]
+                if now < self._cooldown_until.get(key, 0.0):
+                    return key, cached[1] if cached is not None else None
                 try:
                     async with session.get(url) as response:
                         if response.status != 200:
+                            if response.status == 429:
+                                self._cooldown_until[key] = now + 1800.0
                             self._record_error(key, f"http_{response.status}")
                             await response.read()
-                            return key, None
+                            return key, cached[1] if cached is not None else None
                         body = await response.read()
                     value = _parse_macro_payload(key, url, body)
                     if value is None:
                         self._record_error(key, "unrecognized_or_empty_payload")
+                        return key, cached[1] if cached is not None else None
+                    if key in ttl_by_key:
+                        self._cache[key] = (now, value)
                     return key, value
                 except asyncio.TimeoutError:
                     self._record_error(key, "timeout")

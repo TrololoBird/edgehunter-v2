@@ -1,0 +1,50 @@
+"""Telegram text for Binance minute detector events."""
+
+from html import escape
+
+LABELS = {
+    "WATCH": "Всплеск оборота",
+    "BREAKOUT": "Минутный пробой",
+    "FOLLOW_THROUGH": "Продолжение минутного импульса",
+    "CONTINUATION": "Повторный пробой после консолидации",
+    "CREEPING_DUMP": "Плавное снижение",
+    "CREEPING_PUMP": "Плавный импульсный рост",
+}
+
+
+def oi_regime(dp5, doi5):
+    if abs(doi5) <= 0.3:
+        return "Нейтральный OI"
+    if dp5 is None:
+        return "Режим OI не определён без ΔP 5м"
+    if dp5 == 0:
+        return "Режим OI не определён при ΔP 5м = 0"
+    if dp5 > 0:
+        return "Новые лонги" if doi5 > 0 else "Шорт-сквиз"
+    return "Новые шорты" if doi5 > 0 else "Лонг-сквиз"
+
+
+def render_minute_card(row):
+    changes = " · ".join(
+        f"{window}м {row[field]:+.2f}%" if row[field] is not None else f"{window}м нет свечи"
+        for window, field in ((1, "dp1"), (5, "dp5"), (15, "dp15"))
+    )
+    window = "15м" if row["kind"].startswith("CREEPING_") else "1м"
+    if row.get("oi_error"):
+        oi = escape(row["oi_error"])
+    else:
+        values = [f"{label} {value:+.2f}%" for name, label in (("oi5", "5м"), ("oi15", "15м"), ("oi1h", "1ч"))
+                  if (value := row.get(name)) is not None]
+        if row.get("oi5") is not None:
+            values.append(oi_regime(row["dp5"], row["oi5"]))
+        oi = " · ".join(values) or "нет свежих данных"
+    trades = row["trades"] if row["trades"] is not None else "нет данных"
+    return (
+        f"<b>{escape(row['symbol'])} · {LABELS[row['kind']]} · {escape(row['direction'])}</b>\n"
+        f"Цена: {row['price']:.12g} ({changes})\n"
+        f"Оборот ({window}): {row['turnover']:,.0f} USDT ({row['rvol']:.1f}×)"
+        f" · Дельта ({window}): {row['imbalance']:+.1%} · Сделок (1м): {trades}\n"
+        f"ΔOI: {oi}\n"
+        "Наблюдение за движением · до запроса Telegram "
+        f"{max(0, row.get('send_started_ms', 0) - row.get('received_ms', 0)) / 1000:.1f} с"
+    )

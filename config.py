@@ -16,6 +16,7 @@ except ImportError:  # pragma: no cover - Python 3.10 system interpreter
         tomllib = None  # type: ignore[assignment]
 
 
+VST_BASE_URL = "https://open-api-vst.bingx.com"
 TOPICS = ("Коллы дня", "Скальп", "BTC: план и уровни", "Паттерны", "Альты",
           "Новости и макро / Календарь", "Демо / Сервис")
 _TOPIC_CONFIG_KEYS = {
@@ -31,6 +32,7 @@ class RuntimeConfig:
     telegram_token: Optional[str] = field(default=None, repr=False)
     telegram_chat_id: Optional[str] = None
     telegram_topic_ids: Mapping[str, int] = field(default_factory=dict)
+    telegram_course_5m: bool = False
     bingx_api_key: Optional[str] = field(default=None, repr=False)
     bingx_api_secret: Optional[str] = field(default=None, repr=False)
     bingx_dry_run: bool = True
@@ -143,6 +145,7 @@ def load_runtime_config(
         screener_write_token = _string(grid_dca.get("write_token")) or ""
     return RuntimeConfig(
         telegram_token=token, telegram_chat_id=chat_id, telegram_topic_ids=topic_ids,
+        telegram_course_5m=_boolean(env.get("EDGEHUNTER_TG_COURSE_5M"), False),
         bingx_api_key=key, bingx_api_secret=secret, bingx_dry_run=dry_run,
         macro_endpoints=endpoints, grid_dca_enabled=enabled,
         grid_dca_interval_minutes=interval, grid_dca_min_volume_usdt=min_volume,

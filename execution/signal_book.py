@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import random
 import statistics
@@ -12,6 +13,7 @@ from statistics import NormalDist
 
 from core.types import Candle, SignalPlan
 from snapshot.store import TIMEFRAME_MS
+from strategies.course import TARGET_NET_R
 from strategies.fsm import pending_deadline_ms
 
 MINUTE_MS = TIMEFRAME_MS["1m"]
@@ -26,17 +28,34 @@ def _activation_ms(row: dict[str, Any]) -> int:
     return max(stamp, int(raw)) if ref.startswith("as_of_ms:") and raw.isdecimal() else stamp
 
 
+def _setup(row: dict[str, Any]) -> dict[str, Any]:
+    return json.loads(row.get("setup_json") or "{}")
+
+
+def _replay_limits(row: dict[str, Any]) -> tuple[int, int]:
+    meta = _setup(row)
+    if not meta:
+        return pending_deadline_ms(_activation_ms(row), timeframe_ms=PLAN_TIMEFRAME_MS), TRADE_TTL_MS
+    active_from = (_activation_ms(row) + MINUTE_MS - 1) // MINUTE_MS * MINUTE_MS
+    tf = TIMEFRAME_MS[meta["structure_tf"]]
+    if meta["entry_mode"] == "next_open":
+        expiry = active_from + MINUTE_MS
+    else:
+        expiry = active_from + min(4 * tf, 12 * TIMEFRAME_MS["1h"])
+    return expiry, min(12 * tf, TIMEFRAME_MS["1d"])
+
+
 def signal_replay_window(row: dict[str, Any], as_of_ms: int) -> tuple[int, int]:
     """Return the bounded interval of minute opens needed to reconstruct this signal."""
+    expiry, trade_ttl = _replay_limits(row)
     if row["state"] == "IN_TRADE":
         entered = row["entered_at_ms"]
         start = entered - MINUTE_MS
-        deadline = entered + TRADE_TTL_MS
+        deadline = entered + trade_ttl
     else:
         activated = _activation_ms(row)
         start = (activated + MINUTE_MS - 1) // MINUTE_MS * MINUTE_MS
-        expiry = pending_deadline_ms(activated, timeframe_ms=PLAN_TIMEFRAME_MS)
-        deadline = expiry + TRADE_TTL_MS
+        deadline = expiry + trade_ttl
     return start, min(as_of_ms, deadline) // MINUTE_MS * MINUTE_MS
 
 
@@ -95,6 +114,7 @@ class _Track:
     track_type: str
     remaining: float = 1.0
     tp1_seen: bool = False
+    ambiguous: bool = False
     realized_pnl_pct: float = 0.0
     realized_r: float = 0.0
     exit_price_weighted: float = 0.0
@@ -116,6 +136,9 @@ class _Trade:
     mfe_r: float = 0.0
     mae_r: float = 0.0
     last_bar_end_ms: int = 0
+    origin_open: float | None = None
+    adverse_bodies: int = 0
+    invalidated_at_ms: int | None = None
 
 
 class SignalBook:
@@ -134,15 +157,16 @@ class SignalBook:
             row["signal_id"], row["symbol"], row["strategy_id"], row["direction"], row["state"],
             row["formed_at_ms"], row["triggered_at_ms"], row["entry_price"], row["sl_price"],
             row["tp1_price"], row["tp2_price"], row["cost_pct"], row["rr_net"],
-            row["zone_id"], row["reject_reason"],
+            row["zone_id"], row["reject_reason"], **_setup(row),
         )
         if plan.entry is None or plan.sl is None or plan.tp1 is None:
             raise ValueError(f"Неполный план: {plan.signal_id}")
         start, end = signal_replay_window(row, as_of_ms)
         if end <= start:
             return
-        expires = pending_deadline_ms(_activation_ms(row), timeframe_ms=PLAN_TIMEFRAME_MS)
+        expires, ttl = _replay_limits(row)
         entered = row["entered_at_ms"]
+        fill = row.get("entry_fill_px") or plan.entry
         cursor = start
         long_side = plan.direction == "LONG"
         try:
@@ -161,23 +185,44 @@ class SignalBook:
                     opened_past_exit = (candle.open <= plan.sl or candle.open >= plan.tp1) if long_side else (
                         candle.open >= plan.sl or candle.open <= plan.tp1
                     )
-                    if opened_past_exit or (not hit_entry and (hit_stop or hit_target)):
+                    sign = 1 if long_side else -1
+                    at_open = plan.setup_kind is not None and (
+                        plan.entry_mode == "next_open" or sign * (candle.open - plan.entry) <= 0
+                    )
+                    if opened_past_exit or (not at_open and not hit_entry and (hit_stop or hit_target)):
                         await self.repository.update_signal_state(plan.signal_id, "MISSED", closed_at_ms=close)
                         return
+                    if at_open:
+                        if candle.open <= 0:
+                            return
+                        risk = sign * (candle.open - plan.sl) / candle.open + plan.cost_pct
+                        reward = sign * (plan.tp2 - candle.open) / candle.open - plan.cost_pct
+                        if risk <= 0 or reward / risk < TARGET_NET_R:
+                            await self.repository.update_signal_state(plan.signal_id, "MISSED", closed_at_ms=close)
+                            return
+                        hit_entry, fill = True, candle.open
                     if hit_entry:
-                        self._open_replayed_trade(plan, close)
-                        await self.repository.update_signal_state(plan.signal_id, "IN_TRADE", entered_at_ms=close)
+                        self._open_replayed_trade(plan, close, fill, ttl)
+                        kwargs = {"entry_fill_px": fill} if plan.setup_kind else {}
+                        await self.repository.update_signal_state(plan.signal_id, "IN_TRADE", entered_at_ms=close, **kwargs)
                         entered = close
                 elif plan.signal_id not in self._trades:
-                    self._open_replayed_trade(plan, entered)
+                    self._open_replayed_trade(plan, entered, fill, ttl)
                 if entered is not None:
-                    if close == entered:
-                        # A favorable excursion could have happened before the fill.
-                        # A stop crossed from the valid side must pass the limit first.
+                    if close == entered and (not plan.setup_kind or (
+                        plan.entry_mode == "limit" and (
+                            candle.open > plan.entry if long_side else candle.open < plan.entry
+                        )
+                    )):
+                        # A favorable excursion could have occurred before an intrabar limit fill.
+                        favorable_hit = candle.high >= plan.tp1 if long_side else candle.low <= plan.tp1
+                        if plan.setup_kind and favorable_hit:
+                            for track in self._trades[plan.signal_id].tracks.values():
+                                track.ambiguous = True
                         candle = replace(
-                            candle, open=plan.entry, close=plan.entry,
-                            high=plan.entry if long_side else candle.high,
-                            low=candle.low if long_side else plan.entry,
+                            candle, open=fill, close=fill,
+                            high=fill if long_side else candle.high,
+                            low=candle.low if long_side else fill,
                         )
                     outcome = await self.on_closed_candle(
                         plan.signal_id, candle, as_of_ms=as_of_ms, close_signal=True,
@@ -191,10 +236,10 @@ class SignalBook:
         finally:
             self._trades.pop(plan.signal_id, None)
 
-    def _open_replayed_trade(self, plan: SignalPlan, entered: int) -> None:
+    def _open_replayed_trade(self, plan: SignalPlan, entered: int, fill: float, ttl: int) -> None:
         self.open_trade(
             replace(plan, state="IN_TRADE"), entry_ms=entered,
-            deadline_ms=entered + TRADE_TTL_MS, timeframe_ms=MINUTE_MS,
+            entry_price=fill, deadline_ms=entered + ttl, timeframe_ms=MINUTE_MS,
         )
 
     def attach_vst_receipt(self, signal_id: str, receipt: DemoReceipt) -> None:
@@ -256,6 +301,8 @@ class SignalBook:
             raise ValueError("Свечи должны поступать строго по времени после входа")
         trade.last_bar_end_ms = close_ts
         self._update_excursions(trade, candle)
+        if trade.plan.setup_kind:
+            self._update_structure(trade, candle, close_ts)
         for track in trade.tracks.values():
             if track.outcome is not None:
                 continue
@@ -303,6 +350,24 @@ class SignalBook:
         trade.mfe_r = max(trade.mfe_r, favorable / trade.entry / trade.risk_pct)
         trade.mae_r = min(trade.mae_r, -adverse / trade.entry / trade.risk_pct)
 
+    @staticmethod
+    def _update_structure(trade: _Trade, candle: Candle, close_ts: int) -> None:
+        if trade.invalidated_at_ms is not None:
+            return
+        plan, sign = trade.plan, trade.direction_sign
+        width = TIMEFRAME_MS[plan.structure_tf]
+        if candle.ts_ms % width == 0 and candle.ts_ms >= trade.entry_ms:
+            trade.origin_open = candle.open
+        if close_ts % width == 0 and trade.origin_open is not None:
+            boundary = plan.invalidation_low if sign > 0 else plan.invalidation_high
+            outside = max(trade.origin_open, candle.close) < boundary if sign > 0 else (
+                min(trade.origin_open, candle.close) > boundary
+            )
+            trade.adverse_bodies = trade.adverse_bodies + 1 if outside else 0
+            trade.origin_open = None
+            if trade.adverse_bodies >= 2:
+                trade.invalidated_at_ms = close_ts
+
     def _advance_track(self, trade: _Trade, track: _Track, candle: Candle, ts_ms: int) -> None:
         plan, sign = trade.plan, trade.direction_sign
         sl, tp1, tp2 = plan.sl, plan.tp1, plan.tp2
@@ -311,17 +376,42 @@ class SignalBook:
         tp1_touched = candle.high >= tp1 if sign > 0 else candle.low <= tp1
         tp2_touched = candle.high >= tp2 if sign > 0 else candle.low <= tp2
 
+        if plan.setup_kind:
+            active_stop = trade.be_price if track.track_type == "TRACK_A_BE" and track.tp1_seen else sl
+            target = tp1 if track.track_type == "TRACK_A_BE" and not track.tp1_seen else tp2
+            if sign * (candle.open - active_stop) <= 0:
+                reason = "BE" if active_stop == trade.be_price else "SL"
+                self._finish_leg(trade, track, track.remaining, candle.open, reason, ts_ms)
+                return
+            open_through_target = sign * (candle.open - target) >= 0
+            if sign * ((candle.low if sign > 0 else candle.high) - active_stop) <= 0 and (
+                sign * ((candle.high if sign > 0 else candle.low) - target) >= 0
+            ) and not open_through_target:
+                track.ambiguous = True
+            if open_through_target and target == tp2:
+                self._finish_leg(trade, track, track.remaining, tp2, "TP2", ts_ms)
+                return
+            if trade.invalidated_at_ms is not None and trade.invalidated_at_ms < ts_ms:
+                if not stop_touched and candle.low <= trade.be_price <= candle.high and not tp1_touched:
+                    self._finish_leg(trade, track, track.remaining, trade.be_price, "STRUCTURE_BE", ts_ms)
+                    return
+
         if not track.tp1_seen:
-            if stop_touched:
+            if stop_touched and not (plan.setup_kind and track.track_type == "TRACK_A_BE" and open_through_target):
                 self._finish_leg(trade, track, 1.0, sl, "SL", ts_ms)
                 return
             if tp1_touched:
+                if plan.setup_kind and tp1 == tp2:
+                    self._finish_leg(trade, track, 1.0, tp2, "TP2", ts_ms)
+                    return
                 track.tp1_seen = True
                 if track.track_type == "TRACK_A_BE":
                     self._finish_leg(trade, track, 0.5, tp1, "TP1", ts_ms, terminal=False)
                     track.remaining = 0.5
                     be_touched = candle.low <= trade.be_price if sign > 0 else candle.high >= trade.be_price
                     if be_touched:
+                        if plan.setup_kind and not open_through_target:
+                            track.ambiguous = True
                         self._finish_leg(trade, track, track.remaining, trade.be_price, "BE", ts_ms)
                         return
                     if tp2_touched:
@@ -373,7 +463,7 @@ class SignalBook:
                 track.track_type,
                 ts_ms,
                 track.exit_price_weighted / (1.0 - track.remaining),
-                reason,
+                f"AMBIGUOUS_{reason}" if track.ambiguous else reason,
                 track.realized_pnl_pct,
                 track.realized_r,
                 trade.mfe_r,

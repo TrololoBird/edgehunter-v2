@@ -3,81 +3,117 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
 import signal
+import sqlite3
+import sys
 import time
+from dataclasses import asdict, replace
+from html import escape
 from pathlib import Path
 from typing import Any, Optional
-from decimal import Decimal
 
 os.environ.setdefault("POLARS_MAX_THREADS", "2")
 os.environ.setdefault("_RJEM_MALLOC_CONF", "dirty_decay_ms:500,muzzy_decay_ms:0")
 
+import aiohttp
 import uvicorn
 
-from data.market_feed import MarketFeed
+from config import TOPICS, VST_BASE_URL, load_runtime_config
+from data.breakout_spot import spot_closes
 from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
-from config import TOPICS, load_runtime_config
-from core.types import SignalPlan
+from data.market_feed import MarketFeed, put_drop_oldest
 from delivery.card_renderer import CardRenderer
+from delivery.course_card import render_course_card, with_market_context
+from delivery.minute_card import render_minute_card
 from delivery.tg_bot import TelegramBot
-from engine.liq_map import LiquidationMapEngine, cex_input_from_oi_history
-from engine.pump_dump import PumpDumpEngine, evaluate_outcome_horizon
-from execution.bingx_vst import BingXVSTDemoExecutor, VST_BASE_URL, VSTCancelError
+from engine.coin_state import CoinStates, build_coin_state
+from engine.liq_map import LiquidationMapEngine, cex_input_from_binance_quantity
+from engine.microstructure import (
+    HISTORY_MINUTES,
+    MINUTE,
+    OUTCOME_HORIZONS,
+    RULE_VERSION,
+    AlertCooldownManager,
+    MinuteAlertConfig,
+    PumpDumpEngine,
+    SymbolPumpDumpState,
+    breakout_outcomes,
+    evaluate_outcome_horizon,
+    liquidity_rejection,
+    merge_minute_alerts,
+    minute_delivery_channel,
+    observe_breakout,
+    outcome_window,
+    quantity_oi_deltas,
+)
+from engine.microstructure import (
+    LABELS as BREAKOUT_LABELS,
+)
 from execution.signal_book import SignalBook, signal_replay_window
+from snapshot.store import TIMEFRAME_MS
 from soak import _analyze
-from storage.parquet_recorder import ParquetRecorder
+from storage.parquet_recorder import ParquetRecorder, read_closed_candles
 from storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
 from strategies.diagnostics import StrategyRejectDiagnostics
-from screener.grid_dca import GridDcaScreener, ScreenerConfig
+from strategies.market_context import sampled_oi
 
 logger = logging.getLogger(__name__)
 
 
 class EdgeHunterApp:
     def __init__(self, *, db_path: str | Path = DEFAULT_DB_PATH, parquet_path: str | Path = "data/parquet",
-                 host: str = "127.0.0.1", port: int = 8765, top_n: int = 70) -> None:
+                 host: str = "127.0.0.1", port: int = 8765, top_n: int = 70,
+                 minute_alert_config: MinuteAlertConfig | None = None) -> None:
+        self.minute_alert_config = minute_alert_config or MinuteAlertConfig()
         self.db_path, self.parquet_path = Path(db_path), Path(parquet_path)
         self.host, self.port, self.top_n = host, port, top_n
         self.settings = load_runtime_config()
         self.repo = SQLiteRepo(self.db_path)
+        self.coin_states = CoinStates()
         self.recorder = ParquetRecorder(self.parquet_path, batch_size=35_000, queue_size=60_000, flush_interval=900.0)
         self.external_feeds = ExternalFeeds(macro=MacroFeed(self.settings.macro_endpoints or None))
         self.external_snapshot: Any = None
         self.reject_diagnostics = StrategyRejectDiagnostics()
         self.feed: Optional[MarketFeed] = None
         self.bot: Optional[TelegramBot] = None
-        self.demo_executor = BingXVSTDemoExecutor(
-            base_url=VST_BASE_URL,
-            api_key=self.settings.bingx_api_key,
-            secret=self.settings.bingx_api_secret,
-            dry_run=self.settings.bingx_dry_run,
-            repository=self.repo,
-        )
-        self._bingx_authenticated = False
         self.integrations: dict[str, Any] = {}
         self.renderer = CardRenderer(workers=2)
         self.web_app: Any = None
         self._stop = asyncio.Event()
+        self._signal_lock = asyncio.Lock()
+        self._signal_book = SignalBook(self.repo)
         self._tasks: list[asyncio.Task[Any]] = []
         self._last_candle: dict[tuple[str, str], int] = {}
         self._last_flow: dict[str, int] = {}
         self._last_analyzed = 0.0
+        self._last_pump_archive_check = None
+        self._phase_waiting_oi: dict[str, tuple[int, dict[str, Any], tuple[bool, bool]]] = {}
+        self._phase_oi_queued: set[str] = set()
+        self._impulse_pending = asyncio.Event()
+        self._breakout_watches: dict[tuple[str, int], int] = {}
+        self._breakout_directions: dict[tuple[str, int], str] = {}
+        self._breakout_spot_queue: asyncio.Queue[tuple] = asyncio.Queue(maxsize=64)
+        self._priority_symbols: dict[str, None] = {}
+        self._strategy_pending = asyncio.Event()
+        self._hot_warm_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=5_000)
+        self._last_hot_warm: dict[str, float] = {}
         self.server: Any = None
         self._shutdown_complete = False
         self._runtime_errors: dict[str, int] = {}
+        self._fatal_error: Exception | None = None
         self._history_ready = asyncio.Event()
-        self._archive_writer_failed = False
-        self.grid_dca_screener: Optional[GridDcaScreener] = None
-        self.pump_dump_engine = PumpDumpEngine()
+        self._external_first_refresh = asyncio.Event()
+        self.pump_dump_engine = PumpDumpEngine(observation_only=True)
 
     def _record_error(self, source: str, exc: Exception, *, symbol: str = "—",
                       as_of_ms: int | None = None, signal_id: str = "—") -> None:
         self._runtime_errors[source] = self._runtime_errors.get(source, 0) + 1
         message = str(exc)
-        for secret in (self.demo_executor.api_key, self.demo_executor.secret,
+        for secret in (self.settings.bingx_api_key, self.settings.bingx_api_secret,
                        self.settings.screener_write_token, self.settings.telegram_token):
             if secret:
                 message = message.replace(secret, "<redacted>")
@@ -86,12 +122,64 @@ class EdgeHunterApp:
         logger.error("v2 stage=%s symbol=%s as_of_ms=%s signal=%s %s: %s", source, symbol,
                      as_of_ms, signal_id, type(exc).__name__, " ".join(message.split())[:500])
 
+    async def _supervise_task(self, factory, name: str, *, fatal: bool = False,
+                              restart_on_return: bool = True) -> None:
+        """Keep a live loop alive and surface unrecoverable feed failures to systemd."""
+        while not self._stop.is_set():
+            try:
+                await factory()
+                if self._stop.is_set():
+                    return
+                if not restart_on_return:
+                    return
+                error = RuntimeError(f"{name} завершился неожиданно")
+                self._record_error(name, error)
+                if fatal:
+                    self._fatal_error = error
+                    self.request_stop()
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._record_error(name, exc)
+                if fatal:
+                    self._fatal_error = exc
+                    self.request_stop()
+                    return
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=5.0)
+            except TimeoutError:
+                pass
+
+    def _start_supervised(self, factory, name: str, *, fatal: bool = False,
+                          restart_on_return: bool = True) -> asyncio.Task[Any]:
+        return asyncio.create_task(
+            self._supervise_task(factory, name, fatal=fatal, restart_on_return=restart_on_return),
+            name=name,
+        )
+
     async def run(self) -> None:
         await self.repo.initialize()
+        states, cooldowns = await self.repo.load_pump_dump_state(
+            self.pump_dump_engine.config.config_hash, time.time_ns() // 1_000_000 - 4 * 3_600_000,
+        )
+        for state in states:
+            self.pump_dump_engine.states[state["symbol"]] = SymbolPumpDumpState(**state)
+        for row in cooldowns:
+            state = self.pump_dump_engine.get_state(row["symbol"])
+            key = row["signal_type"]
+            state.cooldowns[key] = max(row["ts_ms"], state.cooldowns.get(key, 0))
         await self.recorder.start()
-        await self._prepare_bingx()
-        self.feed = MarketFeed(top_n=self.top_n)
+        self.feed = MarketFeed(top_n=self.top_n, minute_alert_config=self.minute_alert_config)
+        self.feed.on_recovered_candles = self._archive_recovered_candles
+        self.feed.on_binance_oi_update = self._phase_oi_updated
         await self.feed.__aenter__()
+        for row in await self.repo.recent_breakouts(time.time_ns() // 1_000_000 - 2_700_000):
+            self.feed.minute_breakouts[row["symbol"], row["direction"]] = row
+        for symbol, stamp, direction in await self.repo.recent_breakout_candidates(
+            time.time_ns() // 1_000_000 - HISTORY_MINUTES * MINUTE,
+        ):
+            self._register_breakout(symbol, stamp, direction)
         self.external_feeds.hyperliquid.transport = self.feed.transport
         await self.external_feeds.__aenter__()
         await self._persist_asset_metadata()
@@ -103,44 +191,38 @@ class EdgeHunterApp:
                          runtime_errors=self._runtime_errors, integrations=self.integrations,
                          screener_write_token=self.settings.screener_write_token,
                          screener_snapshot_max_age_ms=2 * self.settings.grid_dca_interval_minutes * 60_000,
-                         pump_dump_engine=self.pump_dump_engine)
+                         pump_dump_engine=self.pump_dump_engine, archive_status=self.recorder.status,
+                         coin_states=self.coin_states)
         self.web_app = web
         config = uvicorn.Config(web, host=self.host, port=self.port, log_level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
         self.server = uvicorn.Server(config)
-        prime_task = asyncio.create_task(self._prime_history(), name="v2-history-prime")
         self._tasks = [
-            asyncio.create_task(self.server.serve(), name="v2-web"),
-            asyncio.create_task(self.feed.run(), name="v2-binance-streams"),
-            prime_task,
-            asyncio.create_task(self._seed_parquet(), name="v2-parquet-seed"),
-            asyncio.create_task(self._data_pipeline(), name="v2-data-pipeline"),
-            asyncio.create_task(self._signal_lifecycle_loop(), name="v2-signal-lifecycle"),
-            asyncio.create_task(self._reconcile_vst_orders(), name="v2-vst-reconciliation"),
-            asyncio.create_task(self._external_refresh_loop(), name="v2-external-feeds"),
+            self._start_supervised(self.server.serve, "v2-web", fatal=True),
+            self._start_supervised(self.feed.run, "v2-binance-streams", fatal=True),
+            self._start_supervised(self._prime_history, "v2-history-prime", restart_on_return=False),
+            self._start_supervised(self._phase_closes, "v2-phase-closes"),
+            self._start_supervised(self._minute_impulses, "v2-minute-impulses"),
+            self._start_supervised(self._watch_breakouts, "v2-breakout-watch"),
+            self._start_supervised(self.feed.refresh_hot_alert_oi, "v2-hot-alert-oi"),
+            self._start_supervised(self._warm_internal_triggers, "v2-internal-trigger-warm"),
+            self._start_supervised(self._seed_parquet, "v2-parquet-seed", restart_on_return=False),
+            self._start_supervised(self._parquet_compaction_loop, "v2-parquet-compact"),
+            self._start_supervised(self._course_closes, "v2-course-closes"),
+            self._start_supervised(self._data_pipeline, "v2-data-pipeline"),
+            self._start_supervised(self._archive_loop, "v2-parquet-archive"),
+            self._start_supervised(self._signal_lifecycle_loop, "v2-signal-lifecycle"),
+            self._start_supervised(self._external_refresh_loop, "v2-external-feeds"),
         ]
         if self.bot is not None:
-            self._tasks.append(asyncio.create_task(self.bot.run(), name="v2-telegram"))
+            self._tasks.append(self._start_supervised(self._deliver_impulses, "v2-impulse-delivery"))
+            self._tasks.append(self._start_supervised(self.bot.run, "v2-telegram"))
+            self._tasks.append(self._start_supervised(self._deliver_strategy_signals, "v2-signal-delivery"))
         if self.settings.grid_dca_enabled:
-            self.grid_dca_screener = GridDcaScreener(
-                config=ScreenerConfig(
-                    min_volume_24h_usdt=Decimal(str(self.settings.grid_dca_min_volume_usdt)),
-                    max_spread_pct=Decimal(str(self.settings.grid_dca_max_spread_pct)),
-                    history_hours=self.settings.grid_dca_history_hours,
-                    max_symbols_per_cycle=self.settings.grid_dca_max_symbols_per_cycle,
-                    http_concurrency=self.settings.grid_dca_http_concurrency,
-                    requests_per_minute_binance=self.settings.grid_dca_requests_per_minute_binance,
-                    requests_per_minute_bingx=self.settings.grid_dca_requests_per_minute_bingx,
-                    dca_base_order_usdt=Decimal(str(self.settings.grid_dca_base_order_usdt)),
-                ),
-                interval_minutes=self.settings.grid_dca_interval_minutes,
-                feed=self.feed, repository=self.repo, telegram_bot=self.bot,
-                on_error=self._record_error,
-            )
-            self._tasks.append(asyncio.create_task(
-                self._grid_dca_after_history(), name="v2-grid-dca-screener",
-            ))
+            self._tasks.append(self._start_supervised(self._grid_dca_after_history, "v2-grid-dca-worker"))
         await self._stop.wait()
         await self.shutdown()
+        if self._fatal_error is not None:
+            raise RuntimeError("Критическая фоновая задача остановила сервис") from self._fatal_error
 
     def request_stop(self) -> None:
         self._stop.set()
@@ -154,8 +236,6 @@ class EdgeHunterApp:
         self._stop.set()
         if self.server is not None:
             self.server.should_exit = True
-        if self.grid_dca_screener is not None:
-            self.grid_dca_screener.stop()
         if self.feed is not None:
             await self.feed.stop()
         if self.bot is not None:
@@ -193,13 +273,82 @@ class EdgeHunterApp:
         await self.renderer.close()
 
     async def _grid_dca_after_history(self) -> None:
-        if self.grid_dca_screener is None:
+        assert self.feed is not None
+        await self._history_ready.wait()
+        stale_after = self.settings.grid_dca_interval_minutes * 3 * 60
+        while not self._stop.is_set():
+            started_ms = time.time_ns() // 1_000_000
+            child = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "screener.worker", "--db", str(self.db_path),
+                "--parquet", str(self.parquet_path), *self.feed.symbols,
+            )
+            try:
+                logger.info("Grid/DCA worker started, pid=%s", child.pid)
+                async with asyncio.TaskGroup() as tasks:
+                    stopping = tasks.create_task(self._stop.wait())
+                    exited = tasks.create_task(child.wait())
+                    stale = tasks.create_task(self._wait_for_stale_grid_dca(started_ms, stale_after))
+                    done, pending = await asyncio.wait((stopping, exited, stale), return_when=asyncio.FIRST_COMPLETED)
+                    for task in pending:
+                        task.cancel()
+                if exited in done and not self._stop.is_set():
+                    logger.warning("Grid/DCA worker exited, status=%s", exited.result())
+                elif stale in done and not self._stop.is_set():
+                    logger.warning("Grid/DCA worker pid=%s has no fresh snapshot for %ss; restarting",
+                                   child.pid, stale_after)
+            finally:
+                if child.returncode is None:
+                    try:
+                        child.terminate()
+                        await asyncio.wait_for(child.wait(), timeout=2.0)
+                    except ProcessLookupError:
+                        pass
+                    except TimeoutError:
+                        child.kill()
+                        await child.wait()
+            if not self._stop.is_set():
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=15)
+                except TimeoutError:
+                    pass
+
+    async def _wait_for_stale_grid_dca(self, started_ms: int, stale_after: int) -> None:
+        while True:
+            await asyncio.sleep(min(30, stale_after))
+            try:
+                updated_ms = await self.repo.latest_screener_update_ms()
+            except (OSError, sqlite3.Error) as exc:
+                self._record_error("grid_dca_watchdog", exc)
+                continue
+            now_ms = time.time_ns() // 1_000_000
+            if now_ms - max(started_ms, updated_ms or 0) >= stale_after * 1000:
+                return
+
+    async def _parquet_compaction_loop(self) -> None:
+        from datetime import datetime, timezone
+
+        from storage.parquet_compact import compact
+
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=60.0)
             return
-        await asyncio.sleep(12)
-        if self._stop.is_set():
-            return
-        logger.info("Grid/DCA screener starting first cycle after 12-second startup delay")
-        await self.grid_dca_screener.run()
+        except TimeoutError:
+            pass
+        while not self._stop.is_set():
+            try:
+                now = datetime.now(timezone.utc)
+                cutoff = now.replace(hour=0, minute=0, second=0, microsecond=0)
+                partitions, removed, _, _ = await asyncio.to_thread(
+                    compact, Path(self.parquet_path), before_ms=int(cutoff.timestamp() * 1000),
+                )
+                if partitions or removed:
+                    logger.info("Parquet compaction: partitions=%d files_removed=%d", partitions, removed)
+            except Exception as exc:
+                self._record_error("parquet_compact", exc)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=6 * 3600.0)
+            except TimeoutError:
+                pass
 
     async def _seed_parquet(self) -> None:
         assert self.feed is not None
@@ -214,8 +363,43 @@ class EdgeHunterApp:
             if flows:
                 await self.recorder.record_flow_points(symbol, flows)
 
+    async def _hydrate_from_parquet(self) -> int:
+        assert self.feed is not None
+        root = Path(self.recorder.root)
+        if not root.is_dir():
+            return 0
+        cutoff_ms = time.time_ns() // 1_000_000
+        from snapshot.store import DEFAULT_CANDLE_CAPACITY
+
+        loaded = 0
+        for symbol in tuple(self.feed.symbols):
+            for timeframe, width in TIMEFRAME_MS.items():
+                cap = DEFAULT_CANDLE_CAPACITY.get(timeframe, 500)
+                try:
+                    rows = await asyncio.to_thread(
+                        read_closed_candles, root, symbol, timeframe,
+                        cutoff_ms - (cap + 1) * width, cutoff_ms,
+                    )
+                except Exception as exc:
+                    logger.warning("Parquet hydrate skipped %s/%s: %s", symbol, timeframe, exc)
+                    continue
+                live = {bar.ts_ms for bar in self.feed.store.candles(
+                    symbol, timeframe, as_of_ms=time.time_ns() // 1_000_000,
+                    require_taker_buy_quote=False,
+                )}
+                loaded += self.feed.store.merge_candles(
+                    symbol, timeframe, [candle for candle in rows[-cap:] if candle.ts_ms not in live],
+                )
+        return loaded
+
     async def _prime_history(self) -> None:
         assert self.feed is not None
+        try:
+            hydrated = await self._hydrate_from_parquet()
+            if hydrated:
+                logger.info("Hydrated %d closed candles from Parquet before REST prime", hydrated)
+        except Exception as exc:
+            self._record_error("parquet_hydrate", exc)
         while not self._stop.is_set():
             try:
                 await self.feed.prime_history()
@@ -223,27 +407,22 @@ class EdgeHunterApp:
                 self._record_error("history_prime", exc)
                 await asyncio.sleep(15)
             else:
+                await self._external_first_refresh.wait()
                 self._history_ready.set()
                 logger.info("Initial market history ready; strategy evaluations enabled")
                 return
 
     async def _signal_lifecycle_loop(self) -> None:
         assert self.feed is not None
-        book = SignalBook(self.repo)
         while not self._stop.is_set():
             try:
                 now_ms = time.time_ns() // 1_000_000
                 for row in await self.repo.active_signals():
                     try:
-                        start, end = signal_replay_window(row, now_ms)
-                        window = await self.feed.signal_candles(row["symbol"], start_ms=start, end_ms=end)
-                        if window.recovered:
-                            try:
-                                await self.recorder.record_candles(row["symbol"], "1m", window.recovered)
-                            except Exception as exc:
-                                self._record_error("signal_backfill_archive", exc, symbol=row["symbol"],
-                                                   as_of_ms=now_ms, signal_id=row["signal_id"])
-                        await book.replay_active(row, window.candles, as_of_ms=now_ms)
+                        async with self._signal_lock:
+                            current = await self.repo.get_signal(row["signal_id"])
+                            if current and current["state"] in {"PENDING", "IN_TRADE"}:
+                                await self._replay_signal(current, now_ms)
                     except Exception as exc:
                         self._record_error("signal_lifecycle", exc, symbol=row["symbol"],
                                            as_of_ms=now_ms, signal_id=row["signal_id"])
@@ -254,34 +433,121 @@ class EdgeHunterApp:
             except TimeoutError:
                 pass
 
-    async def _reconcile_vst_orders(self) -> None:
-        if self.demo_executor.dry_run:
-            return
-        while not self._stop.is_set():
+    async def _replay_signal(self, row, now_ms):
+        start, end = signal_replay_window(row, now_ms)
+        window = await self.feed.signal_candles(row["symbol"], start_ms=start, end_ms=end)
+        if window.recovered:
             try:
-                for row in await self.repo.claim_vst_checks(now_ms=time.time_ns() // 1_000_000):
-                    try:
-                        await self.demo_executor.reconcile_order(row)
-                    except Exception as exc:
-                        source = "vst_cancel" if isinstance(exc, VSTCancelError) else "vst_reconcile"
-                        self._record_error(source, exc, symbol=row["exchange_symbol"], signal_id=row["signal_id"])
+                await self.recorder.record_candles(row["symbol"], "1m", window.recovered)
             except Exception as exc:
-                self._record_error("vst_reconcile_scan", exc)
+                self._record_error("signal_backfill_archive", exc, symbol=row["symbol"],
+                                   as_of_ms=now_ms, signal_id=row["signal_id"])
+        setup = json.loads(row.get("setup_json") or "{}")
+        setup.pop("context_snapshot", None)
+        setup.pop("zone_bounds", None)
+        replay_row = {**row, "setup_json": json.dumps(setup)}
+        await self._signal_book.replay_active(replay_row, window.candles, as_of_ms=now_ms)
+        return tuple(bar.ts_ms for bar in window.candles) == tuple(range(start, end, MINUTE))
+
+    async def _retire_course_pending(self, snapshot, decisions, levels):
+        async with self._signal_lock:
+            old = await self.repo.pending_course_signal(snapshot.symbol)
+            if not old:
+                return
+            setup = json.loads(old["setup_json"] or "{}")
+            kind = setup["setup_kind"]
+            zone = next((item for item in levels if item.zone_id == old["zone_id"]), None)
+            if kind != "TRIANGLE":
+                if zone is None:
+                    return
+                meta = zone.structure
+                if meta.invalidated_at_ms is not None:
+                    cutoff = meta.invalidated_at_ms
+                    reason = "COURSE_LEVEL_INVALIDATED"
+                elif zone.touches and meta.retest_at_ms is not None and setup["entry_mode"] == "limit":
+                    cutoff = meta.retest_at_ms
+                    reason = "COURSE_USED_LEVEL"
+                else:
+                    return
+                start = old["triggered_at_ms"] or old["formed_at_ms"]
+                if cutoff > start and not await self._replay_signal(old, cutoff):
+                    return
+                await self.repo.invalidate_pending_course(old["signal_id"], cutoff=max(start, cutoff), reason=reason)
+                return
+            geometry = (setup.get("context_snapshot") or {}).get("geometry") or {}
+            revision = geometry.get("entry_revision_ms")
+            tf = setup["structure_tf"]
+            from engine.course_structure import closed_series
+            bars = closed_series(snapshot, tf)
+            if (not revision or not bars or len(bars) < 15
+                    or bars[-1].ts_ms + TIMEFRAME_MS[tf] <= revision):
+                return
+            if any(zone.zone_id == old["zone_id"] and (
+                    plan is not None or reason in {"DATA_DEGRADED", "COURSE_STALE_PRICE"})
+                   for zone, plan, reason in decisions):
+                return
+            if await self._replay_signal(old, snapshot.as_of_ms):
+                await self.repo.invalidate_pending_triangle(old["signal_id"], snapshot.as_of_ms)
+
+    async def _admit_course(self, zone, plan, as_of_ms, context):
+        if zone.structure.entry_revision_ms is None:
+            return await self.repo.admit_signal(zone, plan, as_of_ms, context)
+        async with self._signal_lock:
+            old = await self.repo.pending_triangle(plan.symbol)
+            replace_pending = None
+            if old and old["zone_id"] == zone.zone_id and old["signal_id"] != plan.signal_id:
+                old_setup = json.loads(old["setup_json"] or "{}")
+                geometry = (old_setup.get("context_snapshot") or {}).get("geometry") or {}
+                if ((geometry.get("entry_revision_ms") or 0) >= zone.structure.entry_revision_ms
+                        or (old["entry_price"], old["sl_price"], old["tp1_price"], old["tp2_price"])
+                           == (plan.entry, plan.sl, plan.tp1, plan.tp2)):
+                    return "SIGNAL_ALREADY_EXISTS"
+                if not await self._replay_signal(old, as_of_ms):
+                    return "TRIANGLE_DATA_GAP"
+                current = await self.repo.get_signal(old["signal_id"])
+                if current and current["state"] == "PENDING":
+                    replace_pending = old["signal_id"]
+            return await self.repo.admit_signal(zone, plan, as_of_ms, context, replace_pending=replace_pending)
+
+    async def _archive_loop(self) -> None:
+        while not self._stop.is_set():
+            now_ms = time.time_ns() // 1_000_000
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=15.0)
+                await self._archive_market_updates(now_ms)
+            except Exception as exc:
+                self._record_error("parquet_writer", exc, as_of_ms=now_ms)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=2.0)
             except TimeoutError:
                 pass
 
+    async def _archive_recovered_candles(self, symbol, timeframe, candles) -> None:
+        await self.recorder.record_candles(symbol, timeframe, candles)
+        if timeframe == "1m":
+            for key in self._breakout_watches:
+                if key[0] == symbol:
+                    self._breakout_watches[key] = -1
+
     async def _archive_market_updates(self, now_ms: int) -> None:
         assert self.feed is not None
-        for symbol in self.feed.symbols:
-            for timeframe in ("1m", "5m", "15m", "1h", "4h", "1d", "1w"):
+        tracked = set(self.feed.symbols)
+        watched = {symbol for symbol, _ in self._breakout_watches}
+        for symbol in tracked | watched:
+            timeframes = ("1m", "5m", "15m", "1h", "4h", "1d", "1w") if symbol in tracked else ("1m",)
+            for timeframe in timeframes:
                 candle = self.feed.store.latest_candle(symbol, timeframe, as_of_ms=now_ms)
                 if candle is None:
                     continue
                 key = (symbol, timeframe)
                 last = self._last_candle.get(key, -1)
                 if candle.ts_ms > last:
+                    width = TIMEFRAME_MS[timeframe]
+                    if last >= 0 and candle.ts_ms - last > width:
+                        rows = self.feed.store.candles(symbol, timeframe, as_of_ms=now_ms)
+                        for missing in rows:
+                            if last < missing.ts_ms < candle.ts_ms:
+                                await self.recorder.record_candle(symbol, timeframe, missing)
+                                self._last_candle[key] = missing.ts_ms
                     await self.recorder.record_candle(symbol, timeframe, candle)
                     self._last_candle[key] = candle.ts_ms
             latest = self.feed.store.latest_archival_flow(symbol, as_of_ms=now_ms)
@@ -289,33 +555,437 @@ class EdgeHunterApp:
                 await self.recorder.record_flow(symbol, latest)
                 self._last_flow[symbol] = latest.ts_ms
 
+    async def _minute_impulses(self):
+        assert self.feed is not None
+        while not self._stop.is_set():
+            event, received, evaluated = await self.feed.minute_events.get()
+            try:
+                reason = liquidity_rejection(asdict(event), self.minute_alert_config)
+                channel = minute_delivery_channel(event.kind, self.minute_alert_config)
+                _, oi15, _, _ = quantity_oi_deltas(self.feed.pump_dump_oi(event.symbol), event.ts_ms)
+                result, reason = await self.repo.record_minute_event(event, received, evaluated, oi15, reason, channel)
+                if reason:
+                    self.feed.minute_counts[reason] += 1
+                    continue
+                kind, _ = result
+                if kind == "WATCH":
+                    self.promote_to_core_hot(event.symbol)
+                elif kind == "BREAKOUT":
+                    self.feed.minute_breakouts[event.symbol, event.direction] = {
+                        "ts_ms": event.ts_ms, "direction": event.direction, "price": event.price,
+                    }
+                    self._register_breakout(event.symbol, event.ts_ms, event.direction)
+                if channel == "internal_trigger":
+                    self.feed.minute_counts["internal_trigger"] += 1
+                else:
+                    self._impulse_pending.set()
+                if kind != "WATCH" and event.symbol in self.feed.symbols:
+                    self._schedule_strategy(event.symbol)
+            except Exception as exc:
+                self._record_error("minute_impulse", exc, symbol=event.symbol, as_of_ms=event.ts_ms)
+
+    async def _deliver_strategy_signals(self) -> None:
+        assert self.bot is not None
+        assert self.feed is not None
+        await self._history_ready.wait()
+        while not self._stop.is_set():
+            try:
+                since = time.time_ns() // 1_000_000 - 10 * 60_000
+                stamp = since + 10 * 60_000
+                eligible = tuple(symbol for symbol in self.feed.symbols
+                                 if not self.feed.incomplete_signal_data(symbol, stamp))
+                for row in await self.repo.unpublished_pending_signals(since, eligible_symbols=eligible):
+                    anomalies = await self.repo.recent_card_anomalies(row["symbol"], stamp)
+                    photo = None
+                    try:
+                        snapshot = self.feed.store.build_snapshot(row["symbol"], as_of_ms=time.time_ns() // 1_000_000)
+                        setup = row.get("setup") or {}
+                        zone_bounds = setup.get("zone_bounds")
+                        if not isinstance(zone_bounds, (list, tuple)) or len(zone_bounds) < 2:
+                            geometry = (setup.get("context_snapshot") or {}).get("geometry") or {}
+                            zone_bounds = (geometry.get("value_low"), geometry.get("value_high"))
+                        chart = await self.renderer.render(
+                            "course_plan", {"snapshot": snapshot, "plan": row, "zone_bounds": zone_bounds},
+                        )
+                        photo = chart.png
+                    except Exception as exc:
+                        self._record_error("course_card_render", exc, symbol=row["symbol"], signal_id=row["signal_id"])
+                    await self.bot.publish_trade_event(
+                        row["signal_id"], render_course_card(row, anomalies=anomalies), first=True, photo=photo,
+                    )
+            except Exception as exc:
+                self._record_error("signal_delivery", exc)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=5)
+            except TimeoutError:
+                pass
+
+    async def _deliver_market_event(self, symbol: str, body: str) -> bool:
+        assert self.feed is not None and self.bot is not None
+        now = time.time_ns() // 1_000_000
+        if self.feed.incomplete_signal_data(symbol, now):
+            return False
+        snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now)
+        phase = self.pump_dump_engine.get_state(symbol)
+        previous = self.coin_states.get(symbol, now, max_age_ms=180_000)
+        market = build_coin_state(
+            snapshot, feed=self.feed, samples=self.feed.pump_dump_oi(symbol),
+            positions=getattr(self.external_snapshot, "hyperliquid_positions", None),
+            phase={"phase": phase.phase, "pump_pct": phase.move_pct},
+            trends=previous.structure_trends if previous else None,
+            zones=previous.active_zones if previous else (),
+        )
+        self.coin_states.publish(market)
+        anomalies = await self.repo.recent_card_anomalies(symbol, now)
+        await self.bot.send(with_market_context(body, market.market_context(), anomalies=anomalies), topic="Паттерны")
+        return True
+
+    def promote_to_core_hot(self, symbol):
+        if symbol in self.feed.symbols:
+            return
+        self.feed.promote_hot(symbol)
+        now = time.monotonic()
+        if now - self._last_hot_warm.get(symbol, float("-inf")) >= 900:
+            self._last_hot_warm[symbol] = now
+            put_drop_oldest(self._hot_warm_queue, symbol)
+
+    async def _warm_internal_triggers(self):
+        assert self.feed is not None
+        while not self._stop.is_set():
+            symbol = await self._hot_warm_queue.get()
+            oi, snapshot = await asyncio.gather(
+                self.feed.minute_alert_oi(symbol),
+                self.feed.on_demand_rest(symbol),
+                return_exceptions=True,
+            )
+            if isinstance(oi, Exception):
+                self._record_error("internal_trigger_oi", oi, symbol=symbol)
+            if isinstance(snapshot, Exception):
+                self._record_error("internal_trigger_snapshot", snapshot, symbol=symbol)
+            else:
+                self._schedule_strategy(symbol)
+                put_drop_oldest(self.feed.phase_closes, symbol)
+
+    def _minute_delivery_rejection(self, row, cooldown) -> str | None:
+        now = time.time_ns() // 1_000_000
+        if now - row["ts_ms"] >= self.minute_alert_config.delivery_ttl_ms:
+            return "expired"
+        if row.get("episode_ms") is None:
+            return "legacy_pending"
+        level = row.get("level")
+        if level is not None and row["kind"] in {"BREAKOUT", "CONTINUATION", "FOLLOW_THROUGH"}:
+            bar = self.feed.store.latest_candle(row["symbol"], "1m", as_of_ms=now)
+            if bar is not None and bar.ts_ms + MINUTE > row["ts_ms"]:
+                outside = bar.close > level if row["direction"] == "LONG" else bar.close < level
+                if not outside:
+                    return "breakout_invalidated"
+        return cooldown.reject(row, now)
+
+    async def _deliver_impulses(self):
+        config = self.minute_alert_config
+        await self._history_ready.wait()
+        cooldown = AlertCooldownManager(config)
+        for row in await self.repo.minute_alert_rows(
+            time.time_ns() // 1_000_000 - max(config.cooldown_ms, config.anti_flip_ms), delivered=True,
+        ):
+            cooldown.remember(row)
+        while not self._stop.is_set():
+            self._impulse_pending.clear()
+            try:
+                now = time.time_ns() // 1_000_000
+                groups = {}
+                for candidate in await self.repo.minute_alert_rows(0):
+                    if now - candidate["ts_ms"] >= config.delivery_ttl_ms:
+                        await self.repo.finish_minute_alert(candidate, reason="expired")
+                        self.feed.minute_counts["expired"] += 1
+                        continue
+                    candle_slot = (candidate["ts_ms"] - 1) // MINUTE
+                    key = candidate["symbol"], candidate["direction"], candle_slot
+                    groups.setdefault(key, []).append(candidate)
+                batches = sorted(groups.values(), key=lambda batch: (
+                    not any(item["kind"] in {"BREAKOUT", "CONTINUATION"} for item in batch),
+                    batch[0]["ts_ms"],
+                ))
+                for candidates in batches:
+                    row, duplicates = merge_minute_alerts(candidates)
+                    for duplicate in duplicates:
+                        await self.repo.finish_minute_alert(duplicate, reason="merged")
+                        self.feed.minute_counts["merged"] += 1
+                    reason = self._minute_delivery_rejection(row, cooldown)
+                    if reason is None and self.feed.incomplete_signal_data(row["symbol"], now):
+                        reason = "data_incomplete"
+                    if reason:
+                        await self.repo.finish_minute_alert(row, reason=reason)
+                        self.feed.minute_counts[reason] += 1
+                        continue
+                    self.feed.promote_hot(row["symbol"])
+                    samples = self.feed.pump_dump_oi(row["symbol"])
+                    stamp = row["ts_ms"]
+                    _, oi15, oi1h, _ = quantity_oi_deltas(samples, stamp)
+                    points = sampled_oi(samples, stamp // 300_000 * 300_000, 300_000, 2)
+                    oi5 = (points[-1][1] / points[0][1] - 1) * 100 if len(points) == 2 else None
+                    row.update(oi5=oi5, oi15=oi15, oi1h=oi1h)
+                    row["send_started_ms"] = time.time_ns() // 1_000_000
+                    if not await self._deliver_market_event(row["symbol"], render_minute_card(row)):
+                        await self.repo.finish_minute_alert(row, reason="data_incomplete")
+                        self.feed.minute_counts["data_incomplete"] += 1
+                        continue
+                    row["delivered_ms"] = time.time_ns() // 1_000_000
+                    cooldown.remember(row)
+                    await self.repo.finish_minute_alert(row, delivered_ms=row["delivered_ms"])
+            except Exception as exc:
+                self._record_error("minute_delivery", exc)
+            try:
+                await asyncio.wait_for(self._impulse_pending.wait(), timeout=5)
+            except TimeoutError:
+                pass
+
+    def _register_breakout(self, symbol: str, stamp: int, direction: str = "LONG") -> None:
+        self._breakout_watches.setdefault((symbol, stamp), -1)
+        self._breakout_directions[symbol, stamp] = direction
+        if self.feed is not None:
+            if symbol not in self.feed.symbols:
+                self.feed.restore_breakout_candle(symbol, stamp)
+                self.feed.promote_hot(symbol)
+
+    async def _watch_breakouts(self) -> None:
+        assert self.feed is not None
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2)) as session:
+            worker = asyncio.create_task(self._enrich_breakout_spot(session))
+            try:
+                await self._run_breakout_watch()
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    async def _enrich_breakout_spot(self, session: aiohttp.ClientSession) -> None:
+        while not self._stop.is_set():
+            key = await self._breakout_spot_queue.get()
+            symbol, _, close_ms, _, _ = key
+            try:
+                spot = await spot_closes(session, symbol, close_ms)
+                if spot:
+                    await self.repo.enrich_breakout_update(key, spot)
+            except Exception as exc:
+                self._record_error("breakout_spot", exc, symbol=symbol, as_of_ms=close_ms)
+
+    async def _run_breakout_watch(self) -> None:
+        assert self.feed is not None
+        while not self._stop.is_set():
+            now = time.time_ns() // 1_000_000
+            for (symbol, stamp), last in tuple(self._breakout_watches.items()):
+                try:
+                    bars = self.feed.store.candles(symbol, "1m", as_of_ms=now, max_items=HISTORY_MINUTES + 5)
+                    expired = now >= stamp + HISTORY_MINUTES * MINUTE
+                    if bars and (bars[-1].ts_ms > last or expired):
+                        direction = self._breakout_directions.get((symbol, stamp), "LONG")
+                        updates, indexed = observe_breakout(bars, stamp, direction)
+                        saved = await self.repo.breakout_episode_updates(symbol, stamp, RULE_VERSION) if updates else {}
+                        for update in updates:
+                            previous = saved.get((update.ts_ms, update.kind))
+                            detected = previous["detected_ms"] if previous else time.time_ns() // 1_000_000
+                            outcomes = breakout_outcomes(indexed, detected, now, direction)
+                            if previous and previous["delivered_ms"] is not None:
+                                outcomes["telegram"] = breakout_outcomes(indexed, previous["delivered_ms"], now, direction)
+                            if previous and outcomes == json.loads(previous["outcomes_json"]):
+                                continue
+                            key = symbol, stamp, update.ts_ms, update.kind, RULE_VERSION
+                            evidence = asdict(update)
+                            _, oi15, _, _ = quantity_oi_deltas(self.feed.pump_dump_oi(symbol), update.ts_ms)
+                            evidence["oi15_pct"] = oi15
+                            fresh = 0 <= detected - update.ts_ms < self.minute_alert_config.delivery_ttl_ms
+                            if previous is None and fresh:
+                                evidence["mark_index"] = self.feed.breakout_mark_index(symbol, detected)
+                            await self.repo.save_breakout_update(key, detected, evidence, outcomes)
+                            if previous is None and fresh and not self._breakout_spot_queue.full():
+                                self._breakout_spot_queue.put_nowait(key)
+                        self._breakout_watches[symbol, stamp] = bars[-1].ts_ms
+                    if expired:
+                        self._breakout_watches.pop((symbol, stamp), None)
+                        self._breakout_directions.pop((symbol, stamp), None)
+                except Exception as exc:
+                    self._record_error("breakout_watch", exc, symbol=symbol, as_of_ms=now)
+            if self.bot is not None and self._history_ready.is_set():
+                try:
+                    ttl = self.minute_alert_config.delivery_ttl_ms
+                    since = time.time_ns() // 1_000_000 - ttl
+                    for row in await self.repo.pending_breakout_updates(since, RULE_VERSION):
+                        current_ms = time.time_ns() // 1_000_000
+                        if current_ms - row["ts_ms"] >= ttl or self.feed.incomplete_signal_data(row["symbol"], current_ms):
+                            continue
+                        key = tuple(row[name] for name in ("symbol", "breakout_ms", "ts_ms", "kind", "version"))
+                        item = json.loads(row["evidence_json"])
+                        bar = self.feed.store.latest_candle(
+                            row["symbol"], "1m", as_of_ms=time.time_ns() // 1_000_000,
+                        )
+                        short = item.get("direction") == "SHORT"
+                        sign = -1 if short else 1
+                        if bar is not None and bar.ts_ms + MINUTE > row["ts_ms"]:
+                            distance = sign * (bar.close - item["support"])
+                            if row["kind"] in {"BREAKDOWN", "RETEST_FAILED"} and distance >= 0:
+                                continue
+                            if row["kind"] == "RECLAIM" and distance <= 0:
+                                continue
+                        from engine.microstructure import SHORT_LABELS
+                        labels = SHORT_LABELS if short else BREAKOUT_LABELS
+                        level_label = (("Максимум отката" if short else "Минимум отката")
+                                       if row["kind"] == "EXHAUSTION" else ("Сопротивление" if short else "Поддержка"))
+                        peak_label = "дно" if short else "пик"
+                        spot_line = " · ".join(
+                            f"{venue} {quote['close']:.8g}" for venue, quote in (item.get("spot") or {}).items()
+                        )
+                        delivered = await self._deliver_market_event(
+                            row["symbol"],
+                            f"<b>{escape(row['symbol'])} · {labels[row['kind']]}</b>\n"
+                            f"{level_label} {item['support']:.8g} · {peak_label} {item['peak']:.8g} · закрытие {item['price']:.8g}"
+                            + (f"\nСпот: {spot_line}" if spot_line else ""),
+                        )
+                        if delivered:
+                            await self.repo.mark_breakout_delivered(key, time.time_ns() // 1_000_000)
+                except Exception as exc:
+                    self._record_error("breakout_watch_delivery", exc, as_of_ms=now)
+            await asyncio.sleep(3)
+
+    def _phase_oi_updated(self, symbol: str, stamp: int) -> None:
+        pending = self._phase_waiting_oi.get(symbol)
+        if pending is not None and symbol not in self._phase_oi_queued and pending[0] - 14_700_000 <= stamp < pending[0] + TIMEFRAME_MS["15m"]:
+            self._phase_oi_queued.add(symbol)
+            put_drop_oldest(self.feed.phase_closes, (symbol, pending[0], True))
+
+    async def _phase_closes(self):
+        assert self.feed is not None
+        await self._history_ready.wait()
+        for symbol in self.feed.symbols:
+            put_drop_oldest(self.feed.phase_closes, symbol)
+        while not self._stop.is_set():
+            item = await self.feed.phase_closes.get()
+            symbol, closed_at = item[:2] if isinstance(item, tuple) else (item, None)
+            is_oi_retry = isinstance(item, tuple) and len(item) == 3
+            if is_oi_retry:
+                self._phase_oi_queued.discard(symbol)
+            try:
+                now_ms = time.time_ns() // 1_000_000
+                state = self.pump_dump_engine.get_state(symbol)
+                width = TIMEFRAME_MS["15m"]
+                if not is_oi_retry and closed_at is not None and state.last_bar_ts_ms >= closed_at - width:
+                    continue
+                snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=closed_at or now_ms)
+                bars = snapshot.candles_15m or ()
+                if closed_at is not None:
+                    if not bars or bars[-1].ts_ms + width != closed_at:
+                        continue
+                    snapshot = replace(snapshot, price=bars[-1].close, price_ts_ms=closed_at)
+                anchor = bars[-1].ts_ms + width if bars else None
+                samples = self.feed.pump_dump_oi(symbol)
+                oi_as_of = now_ms if is_oi_retry else anchor
+                _, oi_15, _, oi_4h = quantity_oi_deltas(samples, oi_as_of) if anchor is not None else (
+                    None, None, None, None
+                )
+                coverage = oi_15 is not None, oi_4h is not None
+                original = state
+                previous = asdict(state)
+                oi_pending = self._phase_waiting_oi.get(symbol)
+                if is_oi_retry:
+                    if (oi_pending is None or oi_pending[0] != anchor or state.last_bar_ts_ms != anchor - width
+                            or now_ms >= anchor + width or not any(a and not b for a, b in zip(coverage, oi_pending[2]))):
+                        continue
+                    current = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
+                    if current.price is None or current.price_ts_ms is None:
+                        continue
+                    snapshot = replace(snapshot, price=current.price, price_ts_ms=current.price_ts_ms, as_of_ms=now_ms)
+                    previous = oi_pending[1]
+                    state = SymbolPumpDumpState(**previous)
+                    # The engine mutates its working state in place.
+                    state = SymbolPumpDumpState(**asdict(state))
+                    self.pump_dump_engine.states[symbol] = state
+                elif anchor is not None and state.last_bar_ts_ms >= anchor - width:
+                    continue
+                rollback = previous if not is_oi_retry else None
+                liqs = self.feed.store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms)
+                derivs = self.feed.store.derivatives(symbol, as_of_ms=now_ms)
+                try:
+                    pd_sig = self.pump_dump_engine.evaluate(
+                        snapshot, self.feed.pump_dump_spot_flow(symbol), liqs, derivatives=derivs, oi_samples=samples,
+                        oi_as_of_ms=oi_as_of,
+                    )
+                    if is_oi_retry and pd_sig is not None:
+                        signal_id = f"{symbol}:{pd_sig.signal_type}:{now_ms}"
+                        if state.last_dump_signal_id == pd_sig.signal_id:
+                            state.last_dump_signal_id = signal_id
+                        state.cooldowns[pd_sig.signal_type] = now_ms
+                        pd_sig = replace(pd_sig, signal_id=signal_id, ts_ms=now_ms,
+                                         rules_matched=(*pd_sig.rules_matched, "LATE_BINANCE_OI"))
+                    if pd_sig is not None or (state.phase, state.last_bar_ts_ms) != (
+                        previous["phase"], previous["last_bar_ts_ms"],
+                    ) or is_oi_retry:
+                        await self.repo.save_pump_dump_state(
+                            pd_sig, asdict(state), self.pump_dump_engine.config.config_hash,
+                        )
+                except Exception:
+                    self.pump_dump_engine.states[symbol] = SymbolPumpDumpState(**rollback) if rollback else original
+                    raise
+                if (pd_sig is None and anchor is not None and state.last_bar_ts_ms == anchor - width
+                        and now_ms < anchor + width and not all(coverage)):
+                    self._phase_waiting_oi[symbol] = (anchor, previous, coverage)
+                else:
+                    self._phase_waiting_oi.pop(symbol, None)
+                if (pd_sig is not None and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
+                        and not self.feed.incomplete_signal_data(symbol, now_ms)):
+                    if self.bot is not None and pd_sig.signal_type == "PRE_PUMP_COMPRESSION":
+                        await self._deliver_market_event(
+                            symbol,
+                            f"<b>{escape(pd_sig.symbol)} · Сжатие</b>\n"
+                            f"Наблюдение за диапазоном {state.range_low:.6g}–{state.range_high:.6g}",
+                        )
+                    elif self.bot is not None:
+                        f8 = f"{pd_sig.funding_8h_norm * 100:.3f}%" if pd_sig.funding_8h_norm is not None else "—"
+                        oi15 = f"{pd_sig.oi_chg_15m:+.2f}%" if pd_sig.oi_chg_15m is not None else "—"
+                        msg = (
+                            f"<b>{pd_sig.symbol} · {pd_sig.signal_type}</b> ({pd_sig.direction})\n"
+                            f"Наблюдение · цена {pd_sig.price_last:.6g}\n"
+                            f"Движение: {pd_sig.pump_pct_from_base:+.1f}% · RVOL: {pd_sig.rvol_15m:.2f} · ΔOI Binance 15m: {oi15} · F8h: {f8}\n"
+                            f"Score: {pd_sig.soft_score} · Funding window: {pd_sig.funding_window_tag}"
+                        )
+                        await self._deliver_market_event(symbol, msg)
+            except Exception as exc:
+                self._record_error("pump_dump_eval", exc, symbol=symbol)
+
+    def _schedule_strategy(self, symbol: str) -> None:
+        self._priority_symbols[symbol] = None
+        self._strategy_pending.set()
+
+    async def _course_closes(self) -> None:
+        assert self.feed is not None
+        while not self._stop.is_set():
+            self._schedule_strategy(await self.feed.structure_closes.get())
+
     async def _data_pipeline(self) -> None:
         assert self.feed is not None
-        executor = self.demo_executor
-        signal_book = SignalBook(self.repo)
         while not self._stop.is_set():
             now_ms = time.time_ns() // 1_000_000
-            if not self._archive_writer_failed:
-                try:
-                    await self._archive_market_updates(now_ms)
-                except Exception as exc:
-                    self._archive_writer_failed = True
-                    self._record_error("parquet_writer", exc, as_of_ms=now_ms)
-            if self._history_ready.is_set() and time.monotonic() - self._last_analyzed >= 60:
-                self._last_analyzed = time.monotonic()
-                for symbol in self.feed.symbols:
-                    demo_plans: list[SignalPlan] = []
+            self._strategy_pending.clear()
+            scheduled = time.monotonic() - self._last_analyzed >= 60
+            if self._history_ready.is_set() and (scheduled or self._priority_symbols):
+                pending = dict.fromkeys(self.feed.symbols if scheduled else ())
+                if scheduled:
+                    self._last_analyzed = time.monotonic()
+                while pending or self._priority_symbols:
+                    if self._priority_symbols:
+                        symbol = next(iter(self._priority_symbols))
+                        del self._priority_symbols[symbol]
+                    else:
+                        symbol = next(iter(pending))
+                    pending.pop(symbol, None)
+                    now_ms = time.time_ns() // 1_000_000
                     try:
                         snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
+                        phase = self.pump_dump_engine.get_state(symbol)
                         result = await _analyze(snapshot, self.feed, self.external_snapshot,
-                            signal_book, None, self.repo, summary_only=True, demo_plans=demo_plans)
+                            self.repo,
+                            phase_context={"phase": phase.phase, "pump_pct": phase.move_pct},
+                            admit_course=self._admit_course, retire_pending=self._retire_course_pending,
+                            coin_states=self.coin_states)
                         strategy_counts = result.get("strategy_results_by_strategy", {})
-                        if not strategy_counts:
-                            strategy_counts = {
-                                strategy: {"NO_ZONES": 1}
-                                for strategy in ("SFP_REVERSAL", "TREND_BREAKOUT",
-                                                 "ABSORPTION_BOUNCE", "PATTERN_EXPANSION")
-                            }
                         self.reject_diagnostics.record(
                             snapshot.as_of_ms, strategy_counts,
                             result.get("degraded_fields_by_strategy", {}),
@@ -323,38 +993,14 @@ class EdgeHunterApp:
                     except Exception as exc:
                         self._record_error("strategy_evaluation", exc, symbol=symbol, as_of_ms=now_ms)
                         continue
-                    for plan in demo_plans:
-                        try:
-                            await executor.execute(plan)
-                        except Exception as exc:
-                            self._record_error("vst_submit", exc, symbol=symbol, as_of_ms=now_ms,
-                                               signal_id=plan.signal_id)
-                    try:
-                        flows = self.feed.store.flow_points(symbol, as_of_ms=now_ms)
-                        liqs = self.feed.store.liquidation_points(symbol, as_of_ms=now_ms)
-                        derivs = self.feed.store.derivatives(symbol, as_of_ms=now_ms)
-                        pd_sig = self.pump_dump_engine.evaluate(snapshot, flows, liqs, derivatives=derivs)
-                        if pd_sig is not None:
-                            await self.repo.record_pump_dump_signal(pd_sig)
-                            if self.bot is not None:
-                                f8 = f"{pd_sig.funding_8h_norm * 100:.3f}%" if pd_sig.funding_8h_norm is not None else "—"
-                                oi15 = f"{pd_sig.oi_chg_15m:+.2f}%" if pd_sig.oi_chg_15m is not None else "—"
-                                msg = (
-                                    f"<b>{pd_sig.symbol} · {pd_sig.signal_type}</b> ({pd_sig.direction})\n"
-                                    f"Entry: {pd_sig.entry_price:.6g} · SL: {pd_sig.sl_price:.6g} · TP1: {pd_sig.tp1_price:.6g} · TP2: {pd_sig.tp2_price:.6g} (R:R {pd_sig.rr_net:.2f})\n"
-                                    f"Памп: {pd_sig.pump_pct_from_base:+.1f}% · RVOL: {pd_sig.rvol_15m:.2f} · ΔOI 15m: {oi15} · F8h: {f8}\n"
-                                    f"Score: {pd_sig.soft_score} · Win: {pd_sig.funding_window_tag}"
-                                )
-                                await self.bot.send(msg, topic="Паттерны")
-                    except Exception as exc:
-                        self._record_error("pump_dump_eval", exc)
                     await asyncio.sleep(0.01)
-                try:
-                    await self._evaluate_pump_dump_outcomes(now_ms)
-                except Exception as exc:
-                    self._record_error("pump_dump_outcomes", exc)
+                if scheduled:
+                    try:
+                        await self._evaluate_pump_dump_outcomes(now_ms)
+                    except Exception as exc:
+                        self._record_error("pump_dump_outcomes", exc)
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=2.0)
+                await asyncio.wait_for(self._strategy_pending.wait(), timeout=2.0)
             except TimeoutError:
                 pass
 
@@ -366,36 +1012,6 @@ class EdgeHunterApp:
         if self.web_app is not None:
             self.web_app.state.external_snapshot = self.external_snapshot
         self._refresh_integration_status()
-
-    async def _evaluate_pump_dump_outcomes(self, now_ms: int) -> None:
-        assert self.feed is not None
-        horizons = (("15m", 15 * 60_000), ("1h", 3600_000), ("4h", 4 * 3600_000), ("24h", 24 * 3600_000))
-        pending = await self.repo.pending_pump_dump_signals(since_ms=now_ms - 26 * 3600_000)
-        for row in pending:
-            done = set((row.get("done_horizons") or "").split(","))
-            ts_ms = int(row["ts_ms"])
-            candles_1m = self.feed.store.candles(row["symbol"], "1m", as_of_ms=now_ms)
-            if not candles_1m:
-                continue
-            for label, h_ms in horizons:
-                if label in done or now_ms < ts_ms + h_ms + 120_000:
-                    continue
-                outcome = evaluate_outcome_horizon(
-                    direction=row["direction"],
-                    entry_price=float(row["price_last"]),
-                    candles_1m=candles_1m,
-                    ts_ms=ts_ms,
-                    horizon_ms=h_ms,
-                    spread_bps=row.get("spread_bps"),
-                    lvi_bid=row.get("lvi_bid"),
-                    funding_window_tag=row.get("funding_window_tag") or "NORMAL",
-                )
-                if outcome is None:
-                    continue
-                mfe, mae, ret, tag = outcome
-                await self.repo.record_pump_dump_outcome(
-                    row["signal_id"], label, now_ms, float(row["price_last"]), mfe, mae, ret, tag,
-                )
 
     async def _persist_asset_metadata(self) -> None:
         assert self.feed is not None
@@ -410,46 +1026,48 @@ class EdgeHunterApp:
                 has_spot_market=metadata.has_spot_market,
             )
 
-    async def _prepare_bingx(self) -> None:
-        if not self.demo_executor.dry_run:
-            try:
-                self._bingx_authenticated = await self.demo_executor.verify_account()
-                if not self._bingx_authenticated:
-                    raise RuntimeError("VST balance verification unavailable")
-            except Exception as exc:
-                self.demo_executor.dry_run = True
-                self._record_error("bingx_vst_auth", exc)
-        self._refresh_integration_status()
-
     async def _evaluate_pump_dump_outcomes(self, now_ms: int) -> None:
         assert self.feed is not None
-        horizons = (("15m", 15 * 60_000), ("1h", 3600_000), ("4h", 4 * 3600_000), ("24h", 24 * 3600_000))
-        pending = await self.repo.pending_pump_dump_signals(since_ms=now_ms - 26 * 3600_000)
+        recent_ms = now_ms - 26 * 3_600_000
+        check_archive = self._last_pump_archive_check is None or now_ms - self._last_pump_archive_check >= 3_600_000
+        if check_archive:
+            self._last_pump_archive_check = now_ms
+        since_ms = now_ms - 7 * 24 * 3_600_000 if check_archive else recent_ms
+        pending = await self.repo.pending_pump_dump_signals(since_ms=since_ms)
+        archive_rows = {}
         for row in pending:
-            done = set((row.get("done_horizons") or "").split(","))
-            ts_ms = int(row["ts_ms"])
-            candles_1m = self.feed.store.candles(row["symbol"], "1m", as_of_ms=now_ms)
-            if not candles_1m:
+            if row["direction"] not in {"LONG", "SHORT"}:
                 continue
-            for label, h_ms in horizons:
-                if label in done or now_ms < ts_ms + h_ms + 120_000:
+            done = set((row.get("done_horizons") or "").split(","))
+            ts_ms = row["ts_ms"]
+            legacy = row["config_hash"] != self.pump_dump_engine.config.config_hash
+            for label, h_ms in OUTCOME_HORIZONS.items():
+                start, end = outcome_window(ts_ms, h_ms, legacy=legacy)
+                if label in done or now_ms < end:
+                    continue
+                try:
+                    symbol = row["symbol"]
+                    if ts_ms >= recent_ms:
+                        window = await self.feed.signal_candles(symbol, start_ms=start, end_ms=end)
+                        candles = window.candles
+                    else:
+                        if symbol not in archive_rows:
+                            archive_rows[symbol] = await asyncio.to_thread(
+                                read_closed_candles, Path(self.parquet_path), symbol, "1m", since_ms, now_ms,
+                            )
+                        candles = archive_rows[symbol]
+                except Exception as exc:
+                    self._record_error("pump_dump_outcome_candles", exc, symbol=row["symbol"])
                     continue
                 outcome = evaluate_outcome_horizon(
-                    direction=row["direction"],
-                    entry_price=float(row["price_last"]),
-                    candles_1m=candles_1m,
-                    ts_ms=ts_ms,
-                    horizon_ms=h_ms,
-                    spread_bps=row.get("spread_bps"),
-                    lvi_bid=row.get("lvi_bid"),
-                    funding_window_tag=row.get("funding_window_tag") or "NORMAL",
+                    direction=row["direction"], entry_price=row["entry_price"],
+                    candles_1m=candles, ts_ms=ts_ms, horizon_ms=h_ms,
+                    sl_price=row["sl_price"], tp1_price=row["tp1_price"], legacy_window=legacy,
                 )
-                if outcome is None:
-                    continue
-                mfe, mae, ret, tag = outcome
-                await self.repo.record_pump_dump_outcome(
-                    row["signal_id"], label, now_ms, float(row["price_last"]), mfe, mae, ret, tag,
-                )
+                if outcome is not None:
+                    await self.repo.record_pump_dump_outcome(
+                        row["signal_id"], label, now_ms, row["entry_price"], *outcome,
+                    )
 
     def _refresh_integration_status(self) -> None:
         macro = getattr(self.external_snapshot, "macro", {}) or {}
@@ -470,11 +1088,14 @@ class EdgeHunterApp:
                 "last_success_ms": self.bot.last_success_ms if self.bot is not None else None,
             },
             "bingx_vst": {
-                "enabled": not self.demo_executor.dry_run,
-                "dry_run": self.demo_executor.dry_run,
+                "enabled": False,
+                "dry_run": True,
+                "frozen": True,
                 "endpoint": VST_BASE_URL,
                 "credentials_present": bool(self.settings.bingx_api_key and self.settings.bingx_api_secret),
-                "authenticated": self._bingx_authenticated,
+                "authenticated": False,
+                "submission_enabled": False,
+                "open_positions_at_start": None,
             },
             "macro": {
                 "configured_sources": list(DEFAULT_MACRO_ENDPOINTS),
@@ -498,6 +1119,7 @@ class EdgeHunterApp:
     async def _external_refresh_loop(self) -> None:
         while not self._stop.is_set():
             await self._refresh_external()
+            self._external_first_refresh.set()
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=300)
             except TimeoutError:
@@ -519,11 +1141,7 @@ class EdgeHunterApp:
 
         async def liq(symbol: str) -> dict[str, Any]:
             snap = await self.feed.on_demand_rest(symbol)
-            flows = self.feed.store.flow_points(symbol, as_of_ms=snap.as_of_ms)
-            cex = cex_input_from_oi_history(
-                flows, reference_price=snap.price, as_of_ms=snap.as_of_ms,
-                price_history=snap.candles_1m or (), price_bar_ms=60_000,
-            )
+            cex = cex_input_from_binance_quantity(snap, self.feed.pump_dump_oi(snap.symbol))
             result = LiquidationMapEngine().build(as_of_ms=snap.as_of_ms, reference_price=snap.price,
                 hyperliquid_positions=getattr(self.external_snapshot, "hyperliquid_positions", None),
                 cex=cex, tick_size=snap.tick_size, atr_1h=snap.atr_1h, symbol=snap.symbol)
@@ -542,6 +1160,17 @@ async def _run() -> None:
         parquet_path=os.getenv("EDGEHUNTER_PARQUET_DIR", "data/parquet"),
         host="127.0.0.1", port=int(os.getenv("EDGEHUNTER_V2_PORT", "8765")),
         top_n=int(os.getenv("EDGEHUNTER_V2_TOP_N", "70")),
+        minute_alert_config=MinuteAlertConfig(
+            min_quote_vol_1m_usdt=float(os.getenv("EDGEHUNTER_MINUTE_MIN_QUOTE_1M", "150000")),
+            min_quote_vol_1m_spike_usdt=float(os.getenv("EDGEHUNTER_MINUTE_MIN_SPIKE_QUOTE_1M", "250000")),
+            min_quote_vol_24h_usdt=float(os.getenv("EDGEHUNTER_MINUTE_MIN_QUOTE_24H", "10000000")),
+            min_trades_1m=int(os.getenv("EDGEHUNTER_MINUTE_MIN_TRADES", "80")),
+            min_dp1=float(os.getenv("EDGEHUNTER_MINUTE_MIN_DP1", "0.6")),
+            min_dp5=float(os.getenv("EDGEHUNTER_MINUTE_MIN_DP5", "1.2")),
+            cooldown_ms=int(os.getenv("EDGEHUNTER_MINUTE_COOLDOWN_MINUTES", "15")) * 60_000,
+            send_raw_volume_spike_to_telegram=os.getenv("SEND_RAW_VOLUME_SPIKE_TO_TELEGRAM", "").lower()
+            in {"1", "true", "yes"},
+        ),
     )
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

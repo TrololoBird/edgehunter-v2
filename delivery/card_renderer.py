@@ -6,19 +6,25 @@ import asyncio
 import ctypes
 import gc
 import io
+import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
 
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from matplotlib.patches import Rectangle
 from PIL import Image
+
+from engine.course_structure import closed_series
+from engine.levels import LevelEngine
 
 PALETTE = {"background": "#0B111B", "card": "#131B29", "border": "#1E293B",
            "text": "#E6EDF7", "muted": "#8A99B2", "green": "#10B981",
            "red": "#EF4444", "amber": "#F59E0B", "blue": "#3B82F6"}
-TEMPLATES = ("call_day", "scalp_3in1", "coin4h", "liq", "btc_3levels", "macro_radar")
+TEMPLATES = ("call_day", "scalp_3in1", "coin4h", "liq", "btc_3levels", "macro_radar", "course_plan")
 _RENDER_LOCK = threading.Lock()
 
 
@@ -48,6 +54,15 @@ class CardRenderer:
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     def _render_sync(self, template: str, data: Mapping[str, Any]) -> RenderedCard:
+        if template == "course_plan":
+            snapshot = data["snapshot"]
+            plan = data["plan"]
+            tf = plan["setup"]["structure_tf"]
+            candles = closed_series(snapshot, tf, lookback=100)
+            if not candles:
+                raise ValueError(f"Нет закрытых свечей {snapshot.symbol} {tf}")
+            selection = LevelEngine().build(snapshot, course=True)
+            zones = LevelEngine.course_chart_zones(snapshot, selection.structure_levels, tf)
         # Matplotlib global font/cache state is not thread-safe; pool stays bounded at 2.
         with _RENDER_LOCK:
             width, height = (1200, 900) if template in {"coin4h", "btc_3levels", "macro_radar"} else (1200, 675)
@@ -65,10 +80,13 @@ class CardRenderer:
             output = io.BytesIO()
             image = None
             try:
-                ax = fig.add_axes((0.045, 0.07, 0.91, 0.86))
-                ax.set_facecolor(PALETTE["card"])
-                ax.set_xlim(0, 100); ax.set_ylim(0, 100); ax.axis("off")
-                self._draw(ax, template, data)
+                if template == "course_plan":
+                    self._draw_course(fig, snapshot.symbol, tf, candles, zones, plan, data.get("zone_bounds"))
+                else:
+                    ax = fig.add_axes((0.045, 0.07, 0.91, 0.86))
+                    ax.set_facecolor(PALETTE["card"])
+                    ax.set_xlim(0, 100); ax.set_ylim(0, 100); ax.axis("off")
+                    self._draw(ax, template, data)
                 canvas.draw()
                 pixels = canvas.buffer_rgba()
                 image = Image.frombytes("RGBA", canvas.get_width_height(), pixels).convert("RGB")
@@ -90,6 +108,83 @@ class CardRenderer:
                         ctypes.CDLL("libc.so.6").malloc_trim(0)
                     except (OSError, AttributeError):
                         pass
+
+    @staticmethod
+    def _draw_course(fig, symbol, tf, candles, zones, plan, zone_bounds=None):
+        c = PALETTE
+        ax = fig.add_axes((.07, .13, .73, .72), facecolor=c["card"])
+        fig.text(.07, .91, f"{symbol} · {tf} · {plan['direction']}", color=c["text"], fontsize=20, weight="bold")
+        fig.text(.07, .045, "Закрытые свечи (UTC)     •     SUP — поддержка     •     RES — сопротивление",
+                 color=c["muted"], fontsize=10)
+        lines = [(label, plan[key], c[color]) for label, key, color in (
+            ("Entry", "entry_price", "blue"), ("SL", "sl_price", "red"),
+            ("TP1", "tp1_price", "green"), ("TP2", "tp2_price", "amber"),
+        ) if plan.get(key) is not None]
+        saved_zone = None
+        if isinstance(zone_bounds, (list, tuple)) and len(zone_bounds) >= 2:
+            try:
+                candidate = (float(zone_bounds[0]), float(zone_bounds[1]))
+                if all(math.isfinite(value) for value in candidate) and candidate[0] <= candidate[1]:
+                    saved_zone = candidate
+            except (TypeError, ValueError):
+                saved_zone = None
+        zone_prices = list(saved_zone or ())
+        low = min([bar.low for bar in candles] + [price for _, price, _ in lines] + zone_prices)
+        high = max([bar.high for bar in candles] + [price for _, price, _ in lines] + zone_prices)
+        span = max(high - low, high * .001)
+        bottom, top = low - .08 * span, high + .08 * span
+        ax.set(xlim=(-1, len(candles)), ylim=(bottom, top))
+        ax.set_axisbelow(True)
+        ax.grid(color=c["border"], linewidth=.6)
+        zone_labels = []
+        if saved_zone is not None:
+            support = plan.get("direction") == "LONG"
+            color = c["green"] if support else c["red"]
+            zone_low, zone_high = saved_zone
+            if zone_low == zone_high:
+                ax.axhline(zone_low, color=color, linewidth=1.5, alpha=.85, zorder=2.5)
+            else:
+                ax.axhspan(zone_low, zone_high, color=color, alpha=.13)
+            zone_labels.append(((zone_low + zone_high) / 2, f"ПЛАН {tf}", color))
+        for zone in zones:
+            if zone.low >= top or zone.high <= bottom:
+                continue
+            support = zone.side == "support"
+            color = c["green"] if support else c["red"]
+            ax.axhspan(zone.low, zone.high, color=color, alpha=.09)
+            mid = (max(bottom, zone.low) + min(top, zone.high)) / 2
+            zone_labels.append((mid, f"{'SUP' if support else 'RES'} {zone.structure.timeframe}", color))
+        for i, bar in enumerate(candles):
+            color = c["green"] if bar.close >= bar.open else c["red"]
+            ax.vlines(i, bar.low, bar.high, color=color, linewidth=.8)
+            ax.add_patch(Rectangle((i - .31, min(bar.open, bar.close)), .62,
+                                   max(abs(bar.open - bar.close), .001 * span), color=color, linewidth=0))
+        label_groups = []
+        for price, label, color in sorted(zone_labels):
+            if label_groups and price - label_groups[-1][0] < .043 * (top - bottom):
+                label_groups[-1][1][label] = color
+            else:
+                label_groups.append((price, {label: color}))
+        for price, group in label_groups:
+            colors = set(group.values())
+            ax.text(.012, price, " · ".join(group), transform=ax.get_yaxis_transform(),
+                    color=next(iter(colors)) if len(colors) == 1 else c["text"], fontsize=8, va="center",
+                    bbox={"facecolor": c["card"], "edgecolor": "none", "alpha": .85, "pad": 1.8})
+        last = 0.0
+        for index, (label, price, color) in enumerate(sorted(lines, key=lambda item: item[1])):
+            fraction = (price - bottom) / (top - bottom)
+            position = min(max(fraction, last + .065), .98 - .065 * (len(lines) - index - 1))
+            last = position
+            ax.axhline(price, color=color, linewidth=1.25, linestyle="--")
+            ax.annotate(f"{label}  {price:.9g}", xy=(1, fraction), xytext=(1.027, position),
+                        xycoords="axes fraction", textcoords="axes fraction", color=color,
+                        fontsize=10, va="center", arrowprops={"arrowstyle": "-", "color": color})
+        ticks = list(range(0, len(candles), max(1, len(candles) // 5)))
+        ax.set_xticks(ticks, [datetime.fromtimestamp(candles[i].ts_ms / 1000, timezone.utc).strftime("%d.%m %H:%M")
+                             for i in ticks])
+        ax.tick_params(colors=c["muted"], labelsize=9)
+        for spine in ax.spines.values():
+            spine.set_color(c["border"])
 
     def _draw(self, ax: Any, template: str, data: Mapping[str, Any]) -> None:
         c = PALETTE

@@ -4,27 +4,19 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Iterable
 
 
 _USDT_SUFFIX = re.compile(r"USDT$", re.IGNORECASE)
+_MULTIPLIER_PREFIXES = (("1000000", Decimal("1000000")), ("1000", Decimal("1000")))
 
 
-def canonical_asset_key(symbol: str) -> str:
-    """Return a stable base-asset key for common Binance/BingX/CCXT symbols.
-
-    Examples: ``BTCUSDT``, ``BTC-USDT`` and ``BTC/USDT:USDT`` all map to
-    ``BTC``. Only USDT-quoted perpetual symbols are accepted.
-    """
+def _raw_base(symbol: str) -> str:
     value = symbol.strip().upper()
     if not value:
         raise ValueError("symbol must not be empty")
-
-    # CCXT derivative notation puts the settlement asset after ':'; the quote
-    # pair remains before it (for example BTC/USDT:USDT).
-    value = value.split(":", 1)[0]
-    value = value.removesuffix(".P")
-    value = value.replace("/", "-")
+    value = value.split(":", 1)[0].removesuffix(".P").replace("/", "-")
     if "-" in value:
         base, quote = value.rsplit("-", 1)
         if quote != "USDT":
@@ -39,11 +31,43 @@ def canonical_asset_key(symbol: str) -> str:
     return base
 
 
+def _normalise_base(base: str) -> tuple[str, Decimal]:
+    for prefix, multiplier in _MULTIPLIER_PREFIXES:
+        if base.startswith(prefix) and len(base) > len(prefix):
+            return base[len(prefix):], multiplier
+    return base, Decimal("1")
+
+
+def canonical_asset_key(symbol: str) -> str:
+    """Return a stable base-asset key for common Binance/BingX/CCXT symbols.
+
+    Examples: ``BTCUSDT``, ``BTC-USDT`` and ``BTC/USDT:USDT`` all map to
+    ``BTC``. Only USDT-quoted perpetual symbols are accepted.
+    """
+    base, _ = _normalise_base(_raw_base(symbol))
+    return base
+
+
+def symbol_multiplier(symbol: str) -> Decimal:
+    """Return the quote-price multiplier encoded by a venue's 1000x alias."""
+    _, multiplier = _normalise_base(_raw_base(symbol))
+    return multiplier
+
+
 @dataclass(frozen=True, slots=True)
 class PerpetualSymbolPair:
     asset_key: str
     binance_symbol: str
     bingx_symbol: str
+    binance_multiplier: Decimal = Decimal("1")
+    bingx_multiplier: Decimal = Decimal("1")
+
+    @property
+    def price_scale_to_bingx(self) -> Decimal:
+        """Scale Binance alias prices into the BingX contract's quote units."""
+        if self.binance_multiplier == 0:
+            return Decimal("1")
+        return self.bingx_multiplier / self.binance_multiplier
 
 
 def intersect_perpetual_symbols(
@@ -57,7 +81,10 @@ def intersect_perpetual_symbols(
     binance_by_asset = _unique_by_asset(binance_symbols)
     bingx_by_asset = _unique_by_asset(bingx_symbols)
     return tuple(
-        PerpetualSymbolPair(asset, binance_by_asset[asset], bingx_by_asset[asset])
+        PerpetualSymbolPair(
+            asset, binance_by_asset[asset], bingx_by_asset[asset],
+            symbol_multiplier(binance_by_asset[asset]), symbol_multiplier(bingx_by_asset[asset]),
+        )
         for asset in sorted(binance_by_asset.keys() & bingx_by_asset.keys())
     )
 

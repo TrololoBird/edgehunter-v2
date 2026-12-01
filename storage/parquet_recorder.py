@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from concurrent.futures import ThreadPoolExecutor
 import re
 import time
@@ -13,8 +14,45 @@ from typing import Any, Optional, Sequence
 import polars as pl
 
 from core.types import Candle
-from snapshot.store import FlowPoint
-from storage.parquet_compact import ROW_KEY, partition_lock, partition_segments, publish_parquet
+from snapshot.store import FlowPoint, TIMEFRAME_MS
+from storage.parquet_compact import ROW_KEY, SEGMENT, partition_lock, partition_segments, publish_parquet
+
+
+def read_closed_candles(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms: int) -> tuple[Candle, ...]:
+    width = TIMEFRAME_MS[timeframe]
+    first_month = time.strftime("%Y-%m", time.gmtime(start_ms / 1000))
+    last_month = time.strftime("%Y-%m", time.gmtime(end_ms / 1000))
+    folder = root / symbol / timeframe
+    for attempt in range(2):
+        files = []
+        for path in sorted(folder.glob("*.parquet"), key=lambda path: (path.name[:7], len(path.stem) != 7, path.name)):
+            if not first_month <= path.name[:7] <= last_month:
+                continue
+            segment = SEGMENT.fullmatch(path.name)
+            if segment and (int(segment[3]) < start_ms or int(segment[2]) > end_ms - width):
+                continue
+            files.append(path)
+        if not files:
+            return ()
+        try:
+            frame = (
+                pl.scan_parquet(files, missing_columns="insert")
+                .filter(pl.col("ts_ms").is_between(start_ms, end_ms - width))
+                .select("ts_ms", "open", "high", "low", "close", "volume", "quote_volume", "taker_buy_quote")
+                .unique(subset=["ts_ms"], keep="last").sort("ts_ms").collect()
+            )
+        except FileNotFoundError:
+            if attempt == 0:
+                continue
+            raise
+        candles = []
+        for row in frame.iter_rows():
+            try:
+                candles.append(Candle(*row))
+            except (TypeError, ValueError):
+                continue
+        return tuple(candles)
+    return ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +86,14 @@ class ParquetRecorder:
         self._worker: Optional[asyncio.Task[None]] = None
         self._write_lock = asyncio.Lock()
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-parquet")
+        self.last_write_ms: int | None = None
+        self.write_failures = 0
+        self.retrying = False
+
+    def status(self) -> dict:
+        return {"worker_running": self._worker is not None and not self._worker.done(),
+                "queue_depth": self.queue.qsize(), "last_write_ms": self.last_write_ms,
+                "write_failures": self.write_failures, "retrying": self.retrying}
 
     async def start(self) -> None:
         if self._worker is None:
@@ -154,7 +200,19 @@ class ParquetRecorder:
                 if len(batch) < self.batch_size:
                     continue
             if batch:
-                await self._write(batch)
+                delay = 1
+                while True:
+                    try:
+                        await self._write(batch)
+                    except Exception as exc:
+                        self.write_failures += 1
+                        self.retrying = True
+                        logging.getLogger(__name__).error("Parquet write failed, retry in %ss: %s", delay, exc)
+                        await asyncio.sleep(delay)
+                        delay = min(60, delay * 2)
+                    else:
+                        self.retrying = False
+                        break
                 for _ in batch:
                     self.queue.task_done()
                 batch = []
@@ -170,6 +228,7 @@ class ParquetRecorder:
         async with self._write_lock:
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(self._pool, self._write_sync, batch)
+            self.last_write_ms = time.time_ns() // 1_000_000
 
     def _write_sync(self, batch: list[ParquetRecord]) -> None:
         groups: dict[Path, list[dict[str, Any]]] = {}

@@ -19,55 +19,42 @@ git clone <ваш репозиторий> /opt/edgehunter-v2-live        # ил�
 bash /opt/edgehunter-v2-live/deploy/install.sh
 ```
 
-Скрипт ставит пакеты, синхронизацию времени (chrony — подписанные запросы к BingX требуют точных часов), swap 2 ГБ,
+Скрипт ставит пакеты, синхронизацию времени (chrony), swap 2 ГБ,
 Python 3.14 через uv, venv с зависимостями, фаервол (открыт только SSH) и службу systemd.
 
-Для чистого старта не переносите старые журналы, свечи, состояние Scanner,
+Для чистого старта не переносите старые журналы, свечи, состояние старого сканера,
 выгрузки рекордера или каталоги runtime-кэша. Установленные в репозитории
 файлы `models/` содержат входные параметры аналитики и остаются частью кода.
 При необходимости перенесите только локальные настройки без секретов:
 
 ```bash
-scp config.local.toml root@SERVER:/opt/edgehunter-v2-live/  # локальные настройки; добавьте [web] open_browser = false
+scp config.local.toml root@SERVER:/opt/edgehunter-v2-live/  # локальные настройки
 chown -R edgehunter:edgehunter /opt/edgehunter-v2-live
-systemctl start edgehunter-bot
+systemctl start edgehunter-v2
 ```
 
-Ключи BingX задаются только в `/etc/edgehunter.env`, не в TOML.
-Текущий runtime создаёт новые файлы `data/signals_v2.db`,
-`data/demo_trades_v2.db` и `data/scanner_state_v2.json` по мере работы. Не
-переименовывайте старые файлы в эти пути и не копируйте в новый запуск
-исторические свечи или сигналы.
+Секреты интеграций задаются в `/etc/edgehunter.env`. Сервис создаёт журнал
+`data/edgehunter_v2_clean.db` и рыночный архив `data/parquet/`.
 
 ## Работа
 
 | Что | Команда |
 |---|---|
-| статус | `systemctl status edgehunter-bot` |
-| лог в реальном времени | `journalctl -u edgehunter-bot -f` (и `/opt/edgehunter-v2-live/scanner.log`) |
-| перезапуск (корректный, с сохранением) | `systemctl restart edgehunter-bot` |
-| обновление кода | `cd /opt/edgehunter-v2-live && sudo -u edgehunter git pull && systemctl restart edgehunter-bot` |
+| статус | `systemctl status edgehunter-v2` |
+| лог в реальном времени | `journalctl -u edgehunter-v2 -f` |
+| перезапуск (корректный, с сохранением) | `systemctl restart edgehunter-v2` |
+| обновление кода | `cd /opt/edgehunter-v2-live && sudo -u edgehunter git pull && systemctl restart edgehunter-v2` |
 | дашборд с ноутбука | `ssh -L 8765:127.0.0.1:8765 root@SERVER`, затем открыть http://127.0.0.1:8765 |
-| статистика | `cd /opt/edgehunter-v2-live && sudo -u edgehunter .venv/bin/python stats.py --days 7` |
+| read-only проверка после перезапуска | `cd /opt/edgehunter-v2-live && .venv/bin/python tools/live_smoke.py` |
 
-Всё после install.sh одной командой: `bash /opt/edgehunter-v2-live/deploy/setup_server.sh` (свежий код, версии ключевых пакетов из constraints.txt — polars 2.0.0, ccxt 4.5.92 и др., конфиг,
-публичный дашборд, запуск). Бот слушает только 127.0.0.1; Caddy открывает дашборд без логина по HTTPS на
-`https://<ip>.sslip.io` (`deploy/web_access.sh`). Публичные `/api/history` и `/api/demo` показывают журнал сигналов,
-цены и результаты демосделок, включая PnL в USD. Размещайте дашборд публично только если эта информация может быть
-доступна любому посетителю. `/api/coin` может запрашивать дополнительные биржевые свечи для тикера вне текущего
-списка; неограниченные повторные запросы способны расходовать общий REST-бюджет Scanner. Отправка в Telegram
-(`/api/briefing?send=1`) и `/api/debug` отвечают только локальным запросам (`webui._local`).
+`deploy/setup_server.sh` обновляет код и зависимости, настраивает Caddy и
+перезапускает сервис. Сам сервис слушает только `127.0.0.1:8765`.
+Статистика доступна в `/api/stats`. Запрос `/api/coin` для тикера вне
+основного списка может запросить дополнительные биржевые данные.
 
 ## Резервные копии
 
 Резервное копирование выполняет `edgehunter-backup.timer` (03:30 UTC), зависимости проверяет `edgehunter-deps.timer` (понедельник 06:00 UTC), ETF-потоки и биржевой календарь обновляет `edgehunter-farside.timer` (07:30 и 13:30 UTC). Не добавляйте параллельный cron для тех же файлов.
-
-## Статус стратегий и демо
-
-ML training/retraining and the legacy strategy research runners are not part of
-the current runtime workflow. Keep the demo executor disabled until the open
-execution safety has been separately reviewed, including reconciliation,
-in-flight risk limits, order identity, failure handling, and restart behavior.
 
 ## Компакция Parquet EdgeHunter v2
 

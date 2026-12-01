@@ -12,7 +12,7 @@
 <body>
   <header class="topbar">
     <a class="brand" href="/">EDGE<span>HUNTER</span><small>v2.0</small></a>
-    <div class="market-select"><select id="symbol-list" aria-label="Ликвидные пары"></select><input id="symbol-input" value="BTCUSDT" aria-label="Символ Binance Futures"><button id="load-symbol">Открыть</button></div>
+    <div class="market-select"><select id="symbol-list" aria-label="Ликвидные пары"></select><input id="symbol-input" value="BTCUSDT" placeholder="Монета (BTC, SOL, PEPE…)" aria-label="Символ Binance Futures"><button id="load-symbol">Открыть</button></div>
     <div id="macro-line" class="macro-line">Макро: загрузка…</div>
     <div id="health-dot" class="health-dot" title="Состояние"></div>
   </header>
@@ -41,8 +41,8 @@
         <div id="screener-content" class="table-wrap"><div class="empty">Загрузка…</div></div>
       </div>
     </section>
-    <section id="view-stats" class="view"><div class="panel"><h1>Парная статистика A/B</h1><div id="stats-content" class="table-wrap"></div><h3>Накопленный результат B, R</h3><div id="equity-empty" class="empty" hidden>Пока нет завершённых исходов B</div><div id="equity-chart" hidden></div></div></section>
-    <section id="view-health" class="view"><div class="panel"><h1>Состояние процесса</h1><div id="health-content" class="health-grid"></div><h3>Биржи</h3><div id="venues-content" class="table-wrap"></div></div></section>
+    <section id="view-stats" class="view"><div class="panel"><h1>Парная статистика A/B</h1><div id="stats-content" class="table-wrap"></div><h3>Накопленный результат B, R</h3><div id="equity-empty" class="empty" hidden>Пока нет завершённых исходов B</div><div id="equity-chart" hidden></div><h3>BingX VST</h3><div id="vst-stats" class="table-wrap"></div></div></section>
+    <section id="view-health" class="view"><div class="panel"><h1>Состояние процесса</h1><div id="health-content" class="health-grid"></div><h3>Биржи</h3><div id="venues-content" class="table-wrap"></div><h3>Интеграции</h3><div id="integration-health" class="table-wrap"></div></div></section>
   </main>
   <footer>EdgeHunter v2.0 · Аналитика детерминирована · <span>Lightweight Charts™ by TradingView</span></footer>
 </body>

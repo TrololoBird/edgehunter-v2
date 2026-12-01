@@ -40,3 +40,7 @@
   #screener-content details{text-align:right}
 }
 .sub-label-row{flex-wrap:wrap;row-gap:4px}
+
+#funnel-content {grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr))}
+#funnel-content .stage {min-width:0}
+#funnel-content .price-range {white-space:normal;overflow-wrap:anywhere}

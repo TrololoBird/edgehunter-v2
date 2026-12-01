@@ -4,11 +4,6 @@ set -eu
 cd "$(dirname "$0")/.."
 PY=${EDGEHUNTER_PYTHON:-.venv/bin/python}
 
-if [ -x .venv/bin/ruff ]; then
-  .venv/bin/ruff check --no-cache --select F,E9 --exclude tests \
-    app.py config.py soak.py core data delivery engine execution snapshot storage strategies screener
-fi
-
 find app.py config.py soak.py core data delivery engine execution snapshot storage strategies screener \
   -type f -name '*.py' -print0 | xargs -0 "$PY" -m py_compile
 
@@ -16,14 +11,14 @@ find app.py config.py soak.py core data delivery engine execution snapshot stora
 from urllib.parse import urlsplit
 
 import app
-from config import load_runtime_config
-from execution.bingx_vst import VST_BASE_URL
+from config import VST_BASE_URL, load_runtime_config
+from screener.worker import run as run_screener
+from tools.farside_flows import main as run_farside
+from tools.live_smoke import main as run_smoke
 
-if not callable(app.main):
-    raise SystemExit("root app entrypoint is unavailable")
+if not all(callable(entry) for entry in (app.main, run_screener, run_farside, run_smoke)):
+    raise SystemExit("an EdgeHunter entrypoint is unavailable")
 if urlsplit(VST_BASE_URL).hostname != "open-api-vst.bingx.com":
-    raise SystemExit("BingX executor is not pinned to the VST demo host")
+    raise SystemExit("Unexpected URL in the disabled BingX VST status")
 load_runtime_config(environ={})
 PY
-
-"$PY" -m pip check

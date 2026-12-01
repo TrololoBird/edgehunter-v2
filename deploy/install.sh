@@ -41,20 +41,18 @@ ufw allow OpenSSH
 ufw --force enable
 
 # 6. the service
-cp "$APP/deploy/edgehunter-bot.service" /etc/systemd/system/edgehunter-bot.service
+cp "$APP/deploy/edgehunter-v2.service" /etc/systemd/system/edgehunter-v2.service
 install -o root -g root -m 755 "$APP/deploy/edgehunter-deps-check.sh" /usr/local/bin/edgehunter-deps-check.sh
 install -o root -g root -m 755 "$APP/deploy/edgehunter-backup.sh" /usr/local/bin/edgehunter-backup.sh
 install -o root -g root -m 755 "$APP/deploy/unit-alert.sh" /usr/local/bin/unit-alert.sh
 for unit in edgehunter-farside.service edgehunter-farside.timer edgehunter-backup.service \
-            edgehunter-backup.timer edgehunter-deps.service edgehunter-deps.timer; do
+            edgehunter-backup.timer edgehunter-deps.service edgehunter-deps.timer \
+            edgehunter-v2-parquet-compact.service edgehunter-v2-parquet-compact.timer; do
   install -o root -g root -m 644 "$APP/deploy/$unit" "/etc/systemd/system/$unit"
 done
-install -d -o root -g root -m 755 /etc/systemd/system/edgehunter-bot.service.d
-install -o root -g root -m 644 "$APP/deploy/edgehunter-bot-v2-logging.conf" \
-  /etc/systemd/system/edgehunter-bot.service.d/99-v2-log-level.conf
 systemctl daemon-reload
-systemctl enable edgehunter-bot
-systemctl enable edgehunter-farside.timer edgehunter-backup.timer edgehunter-deps.timer
+systemctl enable edgehunter-v2
+systemctl enable edgehunter-farside.timer edgehunter-backup.timer edgehunter-deps.timer edgehunter-v2-parquet-compact.timer
 echo
-echo "Done. Put config.local.toml (the BingX demo keys, [web] open_browser = false) into $APP, then:"
-echo "  systemctl start edgehunter-bot && journalctl -u edgehunter-bot -f"
+echo "Done. Configure the required integrations in /etc/edgehunter.env, then:"
+echo "  systemctl start edgehunter-v2 && journalctl -u edgehunter-v2 -f"

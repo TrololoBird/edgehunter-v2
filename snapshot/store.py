@@ -38,6 +38,7 @@ _FLOW_DTYPE = np.dtype([
     ("spot_cvd", "<f8"), ("futures_cvd", "<f8"), ("oi_usd", "<f8"),
     ("spot_valid", "?"), ("futures_valid", "?"), ("oi_valid", "?"),
 ])
+FLOW_FRESH_MAX_AGE_MS = 180_000
 _LIQ_DTYPE = np.dtype([
     ("ts_ms", "<i8"), ("price", "<f8"), ("notional_usd", "<f8"),
     ("side", "i1"), ("layer", "u1"), ("venue", "U24"),
@@ -120,6 +121,42 @@ class CandleRingBuffer:
             quote_valid, taker_valid,
         )
         return True
+
+    def merge(self, candles: Sequence[Candle]) -> int:
+        """Merge historical candles (including older bars) in ascending ts_ms order."""
+        if not candles:
+            return 0
+        if self._count == 0:
+            added = 0
+            for candle in sorted(candles, key=lambda c: c.ts_ms):
+                if self.append(candle):
+                    added += 1
+            return added
+        start = (self._head - self._count) % self.capacity
+        indices = (start + np.arange(self._count)) % self.capacity
+        by_ts: dict[int, Candle] = {}
+        for row in self._rows[indices]:
+            ts = int(row["ts_ms"])
+            qv = float(row["quote_volume"]) if bool(row["quote_valid"]) else None
+            tv = float(row["taker_buy_quote"]) if bool(row["taker_valid"]) else None
+            by_ts[ts] = Candle(
+                ts, float(row["open"]), float(row["high"]), float(row["low"]),
+                float(row["close"]), float(row["volume"]), qv, tv,
+            )
+        before = len(by_ts)
+        for candle in candles:
+            values = (candle.open, candle.high, candle.low, candle.close, candle.volume)
+            if not all(math.isfinite(v) for v in values):
+                continue
+            if candle.ts_ms < 0 or candle.high < max(candle.open, candle.close, candle.low) or candle.low > min(candle.open, candle.close):
+                continue
+            by_ts[candle.ts_ms] = candle
+        merged = [by_ts[ts] for ts in sorted(by_ts)[-self.capacity:]]
+        self._head = 0
+        self._count = 0
+        for candle in merged:
+            self.append(candle)
+        return max(0, len(by_ts) - before)
 
     def snapshot(
         self,
@@ -285,6 +322,7 @@ class SnapshotStore:
             raise ValueError("Вместимость потоковых колец должна быть положительной")
         self._candles: dict[str, dict[str, CandleRingBuffer]] = {}
         self._flows: dict[str, _FlowRing] = {}
+        self._flow_cvd_live: dict[str, tuple[bool, bool]] = {}
         self._oi_flows: dict[str, _FlowRing] = {}
         self._books: dict[str, list[Optional[BookPoint]]] = {}
         self._book_heads: dict[str, int] = {}
@@ -293,6 +331,7 @@ class SnapshotStore:
         self._liq_counts: dict[str, int] = {}
         self._metadata: dict[str, AssetMetadata] = {}
         self._derivatives: dict[str, dict] = {}
+        self._market_aux_ts: dict[str, int] = {}
         self._last_market: dict[str, tuple[int, Optional[float], Optional[float], Optional[float], Optional[float]]] = {}
         for symbol in symbols:
             self.ensure_symbol(symbol)
@@ -330,6 +369,57 @@ class SnapshotStore:
         self.ensure_symbol(symbol)
         return self._candles[symbol][timeframe].append(candle)
 
+    def merge_candles(self, symbol: str, timeframe: str, candles: Sequence[Candle]) -> int:
+        if timeframe not in TIMEFRAME_MS:
+            raise ValueError(f"Неизвестный таймфрейм: {timeframe}")
+        self.ensure_symbol(symbol)
+        return self._candles[symbol][timeframe].merge(candles)
+
+    def _rollup_closed_bucket(self, symbol: str, timeframe: str, end_ms: int) -> Candle | None:
+        minute = TIMEFRAME_MS["1m"]
+        expected = TIMEFRAME_MS[timeframe] // minute
+        bars = self.candles(symbol, "1m", as_of_ms=end_ms, max_items=expected, require_taker_buy_quote=False)
+        start = end_ms - expected * minute
+        if len(bars) != expected or any(bar.ts_ms != start + i * minute for i, bar in enumerate(bars)):
+            return None
+        quote = [bar.quote_volume for bar in bars]
+        taker = [bar.taker_buy_quote for bar in bars]
+        return Candle(
+            start, bars[0].open, max(b.high for b in bars), min(b.low for b in bars),
+            bars[-1].close, sum(b.volume for b in bars),
+            sum(v for v in quote if v is not None) if all(v is not None for v in quote) else None,
+            sum(v for v in taker if v is not None) if all(v is not None for v in taker) else None,
+        )
+
+    def rollup_from_1m(self, symbol: str, candle_1m: Candle) -> list[str]:
+        """Aggregate closed higher-timeframe bars when a minute bucket completes."""
+        completed = []
+        end_ms = candle_1m.ts_ms + TIMEFRAME_MS["1m"]
+        for tf in ("5m", "15m", "1h", "4h"):
+            if end_ms % TIMEFRAME_MS[tf]:
+                continue
+            aggregate = self._rollup_closed_bucket(symbol, tf, end_ms)
+            if aggregate is not None and self.append_candle(symbol, tf, aggregate):
+                completed.append(tf)
+        return completed
+
+    def repair_rollups_from_1m(self, symbol: str, restored: Sequence[Candle], *, as_of_ms: int) -> dict[str, tuple[Candle, ...]]:
+        """Fill unavailable closed higher-timeframe buckets touched by the restored minutes."""
+        result = {}
+        for tf in ("5m", "15m", "1h", "4h"):
+            width = TIMEFRAME_MS[tf]
+            existing = {bar.ts_ms for bar in self.candles(symbol, tf, as_of_ms=as_of_ms,
+                                                         require_taker_buy_quote=False)}
+            starts = sorted({bar.ts_ms // width * width for bar in restored} - existing)
+            recovered = tuple(
+                aggregate for start in starts if start + width <= as_of_ms
+                if (aggregate := self._rollup_closed_bucket(symbol, tf, start + width)) is not None
+            )
+            if recovered:
+                self.merge_candles(symbol, tf, recovered)
+                result[tf] = recovered
+        return result
+
     def append_flow(
         self,
         symbol: str,
@@ -341,6 +431,11 @@ class SnapshotStore:
     ) -> None:
         self.ensure_symbol(symbol)
         self._flows[symbol].append(ts_ms, spot_cvd, futures_cvd, oi_usd)
+
+    def set_flow_cvd_freshness(self, symbol: str, *, spot_live: bool, futures_live: bool) -> None:
+        """Record WS liveness separately from the last trade timestamp."""
+        self.ensure_symbol(symbol)
+        self._flow_cvd_live[symbol] = (bool(spot_live), bool(futures_live))
 
     def append_book(
         self, symbol: str, ts_ms: int,
@@ -384,6 +479,7 @@ class SnapshotStore:
         funding_rate: Optional[float],
         ls_global: Optional[float],
         top_ratio: Optional[float],
+        update_last: bool = True,
     ) -> None:
         self.ensure_symbol(symbol)
         if ts_ms < 0:
@@ -392,7 +488,12 @@ class SnapshotStore:
         for value in values:
             if value is not None and not math.isfinite(value):
                 raise ValueError("Рыночные значения должны быть конечными или None")
-        self._last_market[symbol] = (ts_ms, *values)
+        old = self._last_market.get(symbol, (0, None, None, None, None))
+        if not update_last or symbol not in self._market_aux_ts:
+            self._market_aux_ts[symbol] = ts_ms
+        if not update_last or ts_ms < old[0] or price is None:
+            ts_ms, price = old[:2]
+        self._last_market[symbol] = (ts_ms, price, funding_rate, ls_global, top_ratio)
 
     def candles(
         self, symbol: str, timeframe: str, *, as_of_ms: int, max_items: Optional[int] = None,
@@ -432,8 +533,26 @@ class SnapshotStore:
             return None
         derivatives = self.derivatives(symbol, as_of_ms=as_of_ms)
         oi = derivatives.get("oi_usd") if derivatives else None
-        return FlowPoint(point.ts_ms, point.spot_cvd, point.futures_cvd,
-                         oi if oi is not None else point.oi_usd)
+        ring = self._flows[symbol]
+        spot, futures = point.spot_cvd, point.futures_cvd
+        for offset in range(1, ring.count + 1):
+            if spot is not None and futures is not None:
+                break
+            row = ring.rows[(ring.head - offset) % ring.capacity]
+            age_ms = point.ts_ms - int(row["ts_ms"])
+            if age_ms > 2_000:
+                break
+            if spot is None and row["spot_valid"]:
+                spot = float(row["spot_cvd"])
+            if futures is None and row["futures_valid"]:
+                futures = float(row["futures_cvd"])
+        live = self._flow_cvd_live.get(symbol)
+        if live is not None:
+            if not live[0]:
+                spot = None
+            if not live[1]:
+                futures = None
+        return FlowPoint(point.ts_ms, spot, futures, oi if oi is not None else point.oi_usd)
 
     def latest_market(self, symbol: str) -> Optional[tuple[int, Optional[float], Optional[float], Optional[float], Optional[float]]]:
         return self._last_market.get(symbol)
@@ -476,7 +595,7 @@ class SnapshotStore:
         """Copy one symbol's rings on their owning thread for worker calculations."""
         result = SnapshotStore()
         for name in ("_candles", "_flows", "_oi_flows", "_books", "_book_heads", "_liquidations",
-                     "_liq_heads", "_liq_counts", "_metadata", "_last_market"):
+                     "_liq_heads", "_liq_counts", "_metadata", "_last_market", "_market_aux_ts"):
             source = getattr(self, name)
             if symbol in source:
                 getattr(result, name)[symbol] = deepcopy(source[symbol])
@@ -492,21 +611,44 @@ class SnapshotStore:
         }
         metadata = self._metadata.get(symbol)
         market = self._last_market.get(symbol)
+        aux_ts = self._market_aux_ts.get(symbol)
+        aux = market if aux_ts is not None and 0 <= as_of_ms - aux_ts <= 300_000 else None
         fresh = market if market is not None and market[0] <= as_of_ms and as_of_ms - market[0] <= 60_000 else None
-        price = fresh[1] if fresh is not None and fresh[1] is not None else (
-            bars["1m"][-1].close if bars["1m"] else None
-        )
+        price, price_ts = None, None
+        if fresh is not None and fresh[1] is not None:
+            price_ts, price = fresh[:2]
+        elif bars["1m"]:
+            closing_bar = bars["1m"][-1]
+            price = closing_bar.close
         meta = metadata
         liq = tuple((row.price, row.notional_usd, row.side) for row in self.liquidation_points(symbol, as_of_ms=as_of_ms))
         flows = self.flow_points(symbol, as_of_ms=as_of_ms)
-        spot_cvd = next((point.spot_cvd for point in reversed(flows) if point.spot_cvd is not None), None)
-        futures_cvd = next((point.futures_cvd for point in reversed(flows) if point.futures_cvd is not None), None)
-        oi_usd = next((point.oi_usd for point in reversed(flows) if point.oi_usd is not None), None)
+        flow_cutoff = as_of_ms - FLOW_FRESH_MAX_AGE_MS
+
+        def latest_fresh(field: str):
+            for point in reversed(flows):
+                if point.ts_ms < flow_cutoff:
+                    break
+                value = getattr(point, field)
+                if value is not None:
+                    return value
+            return None
+
+        spot_cvd = latest_fresh("spot_cvd")
+        futures_cvd = latest_fresh("futures_cvd")
+        live = self._flow_cvd_live.get(symbol)
+        if live is not None:
+            if not live[0]:
+                spot_cvd = None
+            if not live[1]:
+                futures_cvd = None
+        oi_usd = latest_fresh("oi_usd")
         book = self.latest_book(symbol, as_of_ms=as_of_ms)
         return MarketSnapshot(
             symbol=symbol,
             as_of_ms=as_of_ms,
             price=price,
+            price_ts_ms=price_ts,
             tick_size=meta.tick_size if meta else None,
             adv_24h=meta.adv_24h if meta else None,
             atr_15m=wilder_atr(bars["15m"]) if bars["15m"] else None,
@@ -522,9 +664,9 @@ class SnapshotStore:
             zones=None,
             anomalies=None,
             liq_levels=liq or None,
-            funding_rate=fresh[2] if fresh is not None else None,
-            ls_global=fresh[3] if fresh is not None else None,
-            top_ratio=fresh[4] if fresh is not None else None,
+            funding_rate=aux[2] if aux is not None else None,
+            ls_global=aux[3] if aux is not None else None,
+            top_ratio=aux[4] if aux is not None else None,
             spot_cvd=spot_cvd,
             futures_cvd=futures_cvd,
             oi_usd=oi_usd,

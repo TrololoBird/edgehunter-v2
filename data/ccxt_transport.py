@@ -33,8 +33,10 @@ _BAN_UNTIL = re.compile(r"banned until (\d{12,})")
 class VenueBudget:
     """Local reserve for interactive traffic with shared exchange cooldown."""
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, *, window_sec: float = 60.0, reserve_p0: int = 0) -> None:
         self.limit = limit
+        self.window_sec = window_sec
+        self.reserve_p0 = reserve_p0
         self.used = 0
         self.minute = -1
         self.resume_at = 0.0
@@ -42,17 +44,21 @@ class VenueBudget:
         self.http_429 = 0
 
     def roll(self, now: float) -> None:
-        minute = int(now // 60)
-        if self.minute != minute:
-            self.minute, self.used = minute, 0
+        bucket = int(now // self.window_sec)
+        if self.minute != bucket:
+            self.minute, self.used = bucket, 0
 
     async def acquire(self, *, interactive: bool, weight: int) -> None:
-        ceiling = self.limit if interactive else int(self.limit * 0.75)
+        ceiling = self.limit if interactive else (
+            self.limit - self.reserve_p0 if self.reserve_p0 > 0 else int(self.limit * 0.75)
+        )
         if not 0 < weight <= ceiling:
             raise ValueError("REST weight exceeds request budget")
         while True:
             blocked = self.resume_at - time.monotonic()
             if blocked > 0:
+                if interactive and blocked > 10.0:
+                    raise RuntimeError(f"REST cooldown active ({int(blocked)}s)")
                 await asyncio.sleep(blocked)
                 continue
             now = time.time()
@@ -60,15 +66,16 @@ class VenueBudget:
             if self.used + weight <= ceiling:
                 self.used += weight
                 return
-            await asyncio.sleep(60 - now % 60 + 0.05)
+            await asyncio.sleep(min(1.0, self.window_sec - now % self.window_sec + 0.05))
 
-    def observe(self, status: int, headers: Any, body: str) -> None:
+    def observe(self, status: int, headers: Any, body: str, *, url: str = "") -> None:
         self.roll(time.time())
         headers = {k.lower(): v for k, v in (headers or {}).items()}
-        try:
-            self.used = max(self.used, int(headers.get("x-mbx-used-weight-1m", 0)))
-        except (TypeError, ValueError):
-            pass
+        if "bookticker" not in url.lower() and "/futures/data/" not in url.lower():
+            try:
+                self.used = max(self.used, int(headers.get("x-mbx-used-weight-1m", 0)))
+            except (TypeError, ValueError):
+                pass
         if status not in (418, 429):
             if 200 <= status < 300:
                 self.backoff = 1.0
@@ -92,18 +99,28 @@ class VenueBudget:
 
 
 class _BudgetedClient:
-    def __init__(self, config: dict[str, Any], budget: VenueBudget) -> None:
+    def __init__(self, config: dict[str, Any], budget: VenueBudget,
+                 extra_budgets: dict[str, VenueBudget] | None = None) -> None:
         self.budget = budget
+        self.extra_budgets = extra_budgets or {}
         super().__init__(config)
+
+    def _pool_for_url(self, url: str) -> VenueBudget:
+        low = str(url).lower()
+        if "/futures/data/" in low and "fapiData" in self.extra_budgets:
+            return self.extra_budgets["fapiData"]
+        if ("/fapi/v1/fundingrate" in low or "/fapi/v1/fundinginfo" in low) and "fapiFunding" in self.extra_budgets:
+            return self.extra_budgets["fapiFunding"]
+        return self.budget
 
     async def fetch(self, url, method="GET", headers=None, body=None):
         interactive, weight = _priority.get()
-        await self.budget.acquire(interactive=interactive, weight=weight)
+        await self._pool_for_url(url).acquire(interactive=interactive, weight=weight)
         return await super().fetch(url, method, headers, body)
 
     def on_rest_response(self, status_code, status_text, url, method,
                          response_headers, response_body, request_headers, request_body):
-        self.budget.observe(status_code, response_headers, response_body)
+        self._pool_for_url(url).observe(status_code, response_headers, response_body, url=str(url))
         return super().on_rest_response(status_code, status_text, url, method,
                                         response_headers, response_body, request_headers, request_body)
 
@@ -114,6 +131,8 @@ class DerivativePoint:
     oi_usd: float | None
     funding_rate: float | None = None
     funding_hours: float | None = None
+    funding_observed_at_ms: int | None = None
+    next_funding_ms: int | None = None
 
 
 def aggregate_derivatives(
@@ -174,32 +193,56 @@ class _BingXSwapOnly:
 
 class _BinanceClosedCandles:
     on_closed_candle = None
+    on_live_candle = None
+    on_minute_update = None
 
     def handle_ohlcv(self, client, message):
         super().handle_ohlcv(client, message)
         row = message.get("k") or {}
         if row.get("x") is True and self.on_closed_candle is not None:
             self.on_closed_candle(row)
+        elif row.get("x") is False and self.on_live_candle is not None:
+            self.on_live_candle(row)
+        if row.get("i") == "1m" and self.on_minute_update is not None:
+            self.on_minute_update(row, message.get("E"))
 
 
 class MultiExchangeTransport:
-    def __init__(self) -> None:
+    def __init__(self, venues=VENUES) -> None:
         self.clients: dict[str, Any] = {}
         self.instruments: dict[str, dict[str, InstrumentId]] = {}
         self.by_asset: dict[AssetId, list[InstrumentId]] = defaultdict(list)
         self.oi_samples: dict[InstrumentId, deque[DerivativePoint]] = {}
         self._spot = None
         self._liquidations_seen: dict[tuple, float] = {}
-        for venue in VENUES:
+        for venue in venues:
             mixin = {"bingx": (_BingXSwapOnly,), "binanceusdm": (_BinanceClosedCandles,)}.get(venue, ())
             adapter = type(f"Budgeted{venue}", (_BudgetedClient, *mixin, getattr(pro, venue)), {})
+            opts: dict[str, Any] = {
+                "defaultType": "swap",
+                "fetchMarkets": {"types": _MARKET_OPTIONS[venue]},
+                "tradesLimit": 200,
+                "OHLCVLimit": 10,
+                "ordersLimit": 100,
+                "liquidationsLimit": 256,
+            }
+            if venue == "binanceusdm":
+                opts["streamLimits"] = {"linear": 180}
+                opts["watchMarkPrices"] = {"use1sFreq": True}
+                budget = VenueBudget(1800, window_sec=60.0, reserve_p0=300)
+                extra = {
+                    "fapiData": VenueBudget(750, window_sec=300.0, reserve_p0=150),
+                    "fapiFunding": VenueBudget(350, window_sec=300.0, reserve_p0=50),
+                }
+            else:
+                budget = VenueBudget(1200)
+                extra = None
             self.clients[venue] = adapter({
                 "enableRateLimit": True,
                 "timeout": 12000,
                 "newUpdates": True,
-                "options": {"defaultType": "swap", "fetchMarkets": {"types": _MARKET_OPTIONS[venue]},
-                            "tradesLimit": 256, "OHLCVLimit": 64, "liquidationsLimit": 256},
-            }, VenueBudget(1800 if venue == "binanceusdm" else 1200))
+                "options": opts,
+            }, budget, extra)
 
     async def __aenter__(self) -> MultiExchangeTransport:
         async def load(venue: str) -> None:
@@ -217,7 +260,7 @@ class MultiExchangeTransport:
 
         try:
             async with asyncio.TaskGroup() as tasks:
-                for venue in VENUES:
+                for venue in self.clients:
                     tasks.create_task(load(venue), name=f"ccxt-markets-{venue}")
         except BaseException:
             await self.close()
@@ -232,8 +275,9 @@ class MultiExchangeTransport:
             adapter = type("BudgetedBinanceSpot", (_BudgetedClient, pro.binance), {})
             self._spot = adapter({
                 "enableRateLimit": True, "timeout": 12000, "newUpdates": True,
-                "options": {"defaultType": "spot", "fetchMarkets": {"types": ["spot"]}, "tradesLimit": 256},
-            }, VenueBudget(1800))
+                "options": {"defaultType": "spot", "fetchMarkets": {"types": ["spot"]},
+                            "tradesLimit": 200, "OHLCVLimit": 10},
+            }, VenueBudget(4500, window_sec=60.0, reserve_p0=500))
             await self._spot.load_markets()
         return self._spot
 
@@ -268,11 +312,12 @@ class MultiExchangeTransport:
         return await self.rest("hyperliquid", "fetch_positions", None, {"user": address}, weight=2)
 
     async def open_interest_history(self, instrument: InstrumentId, timeframe: str,
-                                    limit: int) -> list[dict[str, Any]]:
+                                    limit: int, *, interactive: bool = False) -> list[dict[str, Any]]:
         exchange = self.clients[instrument.venue]
         if exchange.has.get("fetchOpenInterestHistory"):
             return await self.rest(instrument.venue, "fetch_open_interest_history",
-                                   instrument.symbol, timeframe, None, limit)
+                                   instrument.symbol, timeframe, None, limit,
+                                   interactive=interactive)
         samples = list(self.oi_samples.get(instrument, ()))
         return [{"timestamp": p.ts_ms, "openInterestValue": p.oi_usd} for p in samples[-limit:]]
 

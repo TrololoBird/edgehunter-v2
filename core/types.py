@@ -19,6 +19,33 @@ class Candle:
 
 
 @dataclass(frozen=True, slots=True)
+class StructureLevel:
+    timeframe: str
+    kind: str
+    direction: str
+    started_at_ms: int
+    breakout_at_ms: int
+    base_low: float
+    base_high: float
+    poc: float
+    value_low: float
+    value_high: float
+    contacts: int
+    volume_share: float
+    profile_method: str
+    reacted: bool = False
+    invalidated: bool = False
+    retest_at_ms: Optional[int] = None
+    wick_low: Optional[float] = None
+    wick_high: Optional[float] = None
+    invalidated_at_ms: Optional[int] = None
+    flipped_from: Optional[str] = None
+    entry_revision_ms: Optional[int] = None
+    parent_zone_id: Optional[str] = None
+    setup_origin: Optional[str] = None
+
+
+@dataclass(frozen=True, slots=True)
 class Zone:
     zone_id: str
     symbol: str
@@ -33,6 +60,7 @@ class Zone:
     confirmed_at: Optional[int]
     is_active: bool
     structure_confirmed_at: Optional[int] = None
+    structure: Optional[StructureLevel] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +75,7 @@ class AnomalyEvent:
     near_zone_label: Optional[str]
     in_zone: Optional[bool] = None
     zone_distance_atr: Optional[float] = None
+    context: Optional[dict] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +95,12 @@ class SignalPlan:
     rr_net: Optional[float]
     zone_id: Optional[str]
     reject_reason: Optional[str]
+    setup_kind: Optional[str] = None
+    structure_tf: Optional[str] = None
+    trigger_tf: Optional[str] = None
+    entry_mode: str = "limit"
+    invalidation_low: Optional[float] = None
+    invalidation_high: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,3 +133,5 @@ class MarketSnapshot:
     asks: Optional[tuple[tuple[float, float], ...]] = None
     orderbook_ts_ms: Optional[int] = None
     has_spot_market: Optional[bool] = None
+    source_venue: str = "binanceusdm"
+    price_ts_ms: Optional[int] = None

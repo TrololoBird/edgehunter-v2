@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
-from screener.symbols import canonical_asset_key
+from screener.symbols import canonical_asset_key, symbol_multiplier
 
 class PublicFeedError(RuntimeError):
     """A public market-data request failed or returned an invalid payload."""
@@ -20,6 +20,7 @@ class BinancePerpetual:
     tick_size: Optional[Decimal]
     step_size: Optional[Decimal]
     min_notional_usdt: Optional[Decimal]
+    price_multiplier: Decimal = Decimal("1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +44,7 @@ class BinanceOpenInterestPoint:
     symbol: str
     timestamp_ms: Optional[int]
     open_interest_value_usdt: Optional[Decimal]
+    open_interest_quantity: Optional[Decimal] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +57,7 @@ class BingXContractSpec:
     cached_at_ms: int
     min_qty: Optional[Decimal] = None
     contract_size: Optional[Decimal] = None
+    price_multiplier: Decimal = Decimal("1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +81,7 @@ class BinancePublicFeed:
         if not isinstance(payload, dict) or not isinstance(payload.get("symbols"), list):
             raise PublicFeedError("Binance exchangeInfo: ожидался объект symbols[]")
         result: dict[str, BinancePerpetual] = {}
+        ambiguous: set[str] = set()
         for row in payload["symbols"]:
             if not isinstance(row, dict):
                 continue
@@ -96,11 +100,13 @@ class BinancePublicFeed:
             price_filter = filters.get("PRICE_FILTER", {})
             lot_filter = filters.get("LOT_SIZE", {})
             min_filter = filters.get("MIN_NOTIONAL", {})
-            result[asset_key] = BinancePerpetual(
+            item = BinancePerpetual(
                 str(symbol), asset_key, _decimal(price_filter.get("tickSize")),
                 _decimal(lot_filter.get("stepSize")),
                 _decimal(min_filter.get("notional", min_filter.get("minNotional"))),
+                price_multiplier=symbol_multiplier(str(symbol)),
             )
+            _store_unique(result, ambiguous, asset_key, item)
         return result
 
     async def tickers_24h(self) -> dict[str, BinanceTicker24h]:
@@ -108,6 +114,7 @@ class BinancePublicFeed:
         if not isinstance(payload, list):
             raise PublicFeedError("Binance ticker/24hr: ожидался список")
         result: dict[str, BinanceTicker24h] = {}
+        ambiguous: set[str] = set()
         for row in payload:
             if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
                 continue
@@ -115,10 +122,10 @@ class BinancePublicFeed:
                 key = canonical_asset_key(row["symbol"])
             except ValueError:
                 continue
-            result[key] = BinanceTicker24h(
+            _store_unique(result, ambiguous, key, BinanceTicker24h(
                 row["symbol"], _decimal(row.get("quoteVolume")),
                 _int(row.get("closeTime")),
-            )
+            ))
         return result
 
     async def book_tickers(self) -> dict[str, BinanceBookTicker]:
@@ -126,6 +133,7 @@ class BinancePublicFeed:
         if not isinstance(payload, list):
             raise PublicFeedError("Binance bookTicker: ожидался список")
         result: dict[str, BinanceBookTicker] = {}
+        ambiguous: set[str] = set()
         for row in payload:
             if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
                 continue
@@ -137,9 +145,9 @@ class BinancePublicFeed:
             spread = None
             if bid is not None and ask is not None and bid > 0 and ask >= bid:
                 spread = (ask - bid) * Decimal(100) / ((ask + bid) / Decimal(2))
-            result[key] = BinanceBookTicker(
+            _store_unique(result, ambiguous, key, BinanceBookTicker(
                 row["symbol"], bid, ask, spread, _int(row.get("time")),
-            )
+            ))
         return result
 
     async def klines_4h(self, symbol: str, *, limit: int = 60) -> list[list[Any]]:
@@ -172,7 +180,7 @@ class BinancePublicFeed:
                 continue
             result.append(BinanceOpenInterestPoint(
                 str(row.get("symbol", symbol)), _int(row.get("timestamp")),
-                _decimal(row.get("sumOpenInterestValue")),
+                _decimal(row.get("sumOpenInterestValue")), _decimal(row.get("sumOpenInterest")),
             ))
         return result
 
@@ -187,6 +195,7 @@ class BingXPublicFeed:
         swap_markets = [market for market in markets.values() if market.get("swap")]
         fetched_at_ms = _now_ms()
         result: dict[str, BingXContractSpec] = {}
+        ambiguous: set[str] = set()
         for market in swap_markets:
             row = market.get("info")
             if not isinstance(row, dict) or row.get("status") not in (1, "1"):
@@ -209,11 +218,13 @@ class BingXPublicFeed:
             ]
             min_qty = _decimal((limits.get("amount") or {}).get("min")) or _decimal(row.get("tradeMinQuantity"))
             contract_size = _decimal(market.get("contractSize"))
-            result[asset_key] = BingXContractSpec(
+            item = BingXContractSpec(
                 str(symbol), asset_key, tick_size, _decimal(row.get("tradeMinUSDT")),
                 min(max_values) if max_values else None, fetched_at_ms,
                 min_qty=min_qty, contract_size=contract_size,
+                price_multiplier=symbol_multiplier(str(symbol)),
             )
+            _store_unique(result, ambiguous, asset_key, item)
         return result
 
     async def funding_rates(self) -> dict[str, BingXFundingRate]:
@@ -221,6 +232,7 @@ class BingXPublicFeed:
         payload = await self.transport.rest("bingx", "swapV2PublicGetQuotePremiumIndex")
         rows = _bingx_data_list(payload, "premiumIndex")
         result: dict[str, BingXFundingRate] = {}
+        ambiguous: set[str] = set()
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
                 continue
@@ -228,11 +240,11 @@ class BingXPublicFeed:
                 asset_key = canonical_asset_key(row["symbol"])
             except ValueError:
                 continue
-            result[asset_key] = BingXFundingRate(
+            _store_unique(result, ambiguous, asset_key, BingXFundingRate(
                 row["symbol"], asset_key, _decimal(row.get("lastFundingRate")),
                 _int(row.get("updateTime")), _int(row.get("nextFundingTime")),
                 _decimal(row.get("fundingIntervalHours")),
-            )
+            ))
         return result
 
 
@@ -248,6 +260,18 @@ def _bingx_data_list(payload: Any, endpoint: str) -> list[Any]:
     if isinstance(data, list):
         return data
     raise PublicFeedError(f"BingX {endpoint}: отсутствует ожидаемый data")
+
+
+def _store_unique(result: dict[str, Any], ambiguous: set[str], key: str, value: Any) -> None:
+    """Keep venue aliases deterministic; never overwrite a conflicting duplicate."""
+    if key in ambiguous:
+        return
+    previous = result.get(key)
+    if previous is not None and getattr(previous, "symbol", None) != getattr(value, "symbol", None):
+        result.pop(key, None)
+        ambiguous.add(key)
+        return
+    result[key] = value
 
 
 def _decimal(value: object) -> Optional[Decimal]:

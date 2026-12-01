@@ -1,0 +1,108 @@
+"""Passive indicators computed on the admit-time closed structure timeframe."""
+
+from statistics import pstdev
+
+from core.types import MarketSnapshot, SignalPlan, StructureLevel
+from engine.course_structure import PIVOT_RIGHT, atr14, closed_series, confirmed_pivots
+from snapshot.store import TIMEFRAME_MS
+
+MA_CONFLUENCE_ATR = .5
+
+
+def _rsi14(closes: list[float]) -> list[float | None]:
+    result: list[float | None] = [None] * len(closes)
+    if len(closes) < 15:
+        return result
+    moves = [b - a for a, b in zip(closes, closes[1:])]
+    gain = sum(max(0., d) for d in moves[:14]) / 14
+    loss = sum(max(0., -d) for d in moves[:14]) / 14
+    for i in range(14, len(closes)):
+        if i > 14:
+            delta = moves[i - 1]
+            gain += (max(0., delta) - gain) / 14
+            loss += (max(0., -delta) - loss) / 14
+        result[i] = 100 * gain / (gain + loss) if gain + loss else 50.
+    return result
+
+
+def _ema(values, length):
+    result = [None] * len(values)
+    if len(values) < length:
+        return result
+    ema = sum(values[:length]) / length
+    result[length - 1] = ema
+    for i in range(length, len(values)):
+        ema += (values[i] - ema) * 2 / (length + 1)
+        result[i] = ema
+    return result
+
+
+def _macd(prices):
+    fast, slow = _ema(prices, 12), _ema(prices, 26)
+    line = [a - b for a, b in zip(fast[25:], slow[25:])]
+    signal = _ema(line, 9)
+    return [None] * min(25, len(prices)) + line, (
+        [None] * min(25, len(prices)) + [None if value is None else a - value for a, value in zip(line, signal)]
+    )
+
+
+def _divergence(pivots, values, side):
+    if len(pivots) < 2:
+        return None
+    a, b = pivots[-2:]
+    if values[a.index] is None or values[b.index] is None:
+        return None
+    price_move = side * (b.price - a.price)
+    indicator_move = side * (values[b.index] - values[a.index])
+    label = "bullish" if side < 0 else "bearish"
+    if price_move > 0 and indicator_move < 0:
+        return label
+    if price_move < 0 and indicator_move > 0:
+        return "hidden_" + label
+    return None
+
+
+def indicator_context(snapshot: MarketSnapshot, plan: SignalPlan, structure: StructureLevel) -> dict:
+    return _indicator_context(snapshot, structure.timeframe, plan.direction, plan.entry, plan.tp1, plan.tp2, structure)
+
+
+def market_indicator_context(snapshot: MarketSnapshot, timeframe: str, direction: str) -> dict:
+    return _indicator_context(snapshot, timeframe, direction, snapshot.price)
+
+
+def _indicator_context(snapshot, tf, direction, entry, tp1=None, tp2=None, structure=None):
+    bars = closed_series(snapshot, tf, lookback=512)
+    prices = [bar.close for bar in bars]
+    rsi = _rsi14(prices)
+    macd, histogram = _macd(prices)
+    side = -1 if direction == "LONG" else 1
+    width = TIMEFRAME_MS[tf]
+    pivots = [p for p in confirmed_pivots(bars) if p.side == side and
+              (structure is None or (p.bar.ts_ms < structure.started_at_ms
+               and p.bar.ts_ms + (PIVOT_RIGHT + 1) * width <= structure.breakout_at_ms))]
+    squeezes = percentile = None
+    if len(prices) >= 119:
+        widths = [4 * pstdev(prices[i-19:i+1]) / (sum(prices[i-19:i+1]) / 20)
+                  for i in range(len(prices) - 100, len(prices))]
+        ranked = sorted(widths)
+        threshold = ranked[24] + .75 * (ranked[25] - ranked[24])
+        squeezes = widths[-1] <= threshold
+        percentile = sum(value <= widths[-1] for value in widths)
+    anchors = (("entry", entry), ("tp1", tp1), ("tp2", tp2))
+    distances = {f"{name}200_{anchor}_atr": None for name in ("ema", "sma") for anchor, _ in anchors}
+    atr = atr14(closed_series(snapshot, tf))
+    if len(prices) >= 200 and atr:
+        for name, average in (("ema", _ema(prices, 200)[-1]), ("sma", sum(prices[-200:]) / 200)):
+            for anchor, price in anchors:
+                if price is not None:
+                    distances[f"{name}200_{anchor}_atr"] = abs(price - average) / atr
+    return {
+        "rsi14": rsi[-1] if rsi else None, "rsi_divergence": _divergence(pivots, rsi, side),
+        "macd_line_divergence": _divergence(pivots, macd, side),
+        "macd_hist_divergence": _divergence(pivots, histogram, side),
+        "bb_squeeze": squeezes, "bb_width_percentile": percentile,
+        **distances,
+        "ma200_confluence": [key for key, value in distances.items()
+                               if value is not None and value <= MA_CONFLUENCE_ATR],
+        "ema200_dist_atr": distances["ema200_entry_atr"], "sma200_dist_atr": distances["sma200_entry_atr"],
+    }

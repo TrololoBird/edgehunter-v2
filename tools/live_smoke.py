@@ -66,12 +66,17 @@ def database_report() -> dict[str, Any]:
         tables = {row[0] for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
         )}
+        views = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='view'"
+        )}
         counts: dict[str, int] = {}
-        for table in ("assets_meta", "zones", "anomalies", "signals", "trades_outcomes", "macro_events"):
-            if table in tables:
+        relations = tables | views
+        for table in ("assets_meta", "zones", "microstructure_events", "anomalies", "signals",
+                      "trades_outcomes", "macro_events"):
+            if table in relations:
                 counts[table] = int(connection.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0])
         anomaly_groups = None
-        if "anomalies" in tables:
+        if "anomalies" in relations:
             columns = {row[1] for row in connection.execute("PRAGMA table_info(anomalies)")}
             if "in_zone" in columns:
                 anomaly_groups = dict(connection.execute(
@@ -90,8 +95,15 @@ def database_report() -> dict[str, Any]:
 
 def parquet_report() -> dict[str, Any]:
     files = [path for path in PARQUET.rglob("*.parquet") if path.is_file()] if PARQUET.exists() else []
-    return {"path": str(PARQUET), "files": len(files),
-            "bytes": sum(path.stat().st_size for path in files)}
+    total_bytes = 0
+    existing = 0
+    for path in files:
+        try:
+            total_bytes += path.stat().st_size
+            existing += 1
+        except FileNotFoundError:
+            continue
+    return {"path": str(PARQUET), "files": existing, "bytes": total_bytes}
 
 
 def main() -> None:

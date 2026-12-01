@@ -49,3 +49,5 @@ smallcap_coins.json
 data/official_calendar.json
 graphify-out/
 .serena/
+
+exports/

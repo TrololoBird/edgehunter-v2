@@ -24,6 +24,16 @@ from screener.watchlist import process_watchlist_cycle, run_periodic
 
 logger = logging.getLogger(__name__)
 
+
+def _scaled_price(value: object, scale: Decimal) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        result = float(value) * float(scale)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if math.isfinite(result) else None
+
 @dataclass(frozen=True, slots=True)
 class ScreenerConfig:
     min_volume_24h_usdt: Decimal = Decimal("30000000")
@@ -162,13 +172,13 @@ def calculate_oi_change_24h(
     max_age_ms: int = 8 * 60 * 60 * 1000,
     baseline_tolerance_ms: int = 8 * 60 * 60 * 1000,
 ) -> OIChange:
-    """Compare causal OI notionals near now and 24 hours earlier."""
+    """Compare causal OI quantities near now and 24 hours earlier."""
     usable = sorted(
         (point for point in points
          if point.timestamp_ms is not None and point.timestamp_ms <= as_of_ms
-         and point.open_interest_value_usdt is not None
-         and point.open_interest_value_usdt.is_finite()
-         and point.open_interest_value_usdt > 0),
+         and point.open_interest_quantity is not None
+         and point.open_interest_quantity.is_finite()
+         and point.open_interest_quantity > 0),
         key=lambda point: point.timestamp_ms or 0,
     )
     if not usable:
@@ -183,12 +193,12 @@ def calculate_oi_change_24h(
     baseline = baselines[-1]
     if target - baseline.timestamp_ms > baseline_tolerance_ms:
         return OIChange(None, "STALE")
-    assert latest.open_interest_value_usdt is not None
-    assert baseline.open_interest_value_usdt is not None
-    if baseline.open_interest_value_usdt <= 0:
+    assert latest.open_interest_quantity is not None
+    assert baseline.open_interest_quantity is not None
+    if baseline.open_interest_quantity <= 0:
         return OIChange(None, "MISSING")
     pct = float(
-        (latest.open_interest_value_usdt / baseline.open_interest_value_usdt - Decimal(1))
+        (latest.open_interest_quantity / baseline.open_interest_quantity - Decimal(1))
         * Decimal(100)
     )
     return OIChange(pct if math.isfinite(pct) else None, "OK" if math.isfinite(pct) else "MISSING")
@@ -351,6 +361,7 @@ class GridDcaScreener:
         repository: object,
         telegram_bot: Optional[object] = None,
         on_error: Optional[object] = None,
+        watchlist_enabled: bool = True,
     ) -> None:
         if not 15 <= interval_minutes <= 30:
             raise ValueError("interval_minutes должен быть от 15 до 30")
@@ -360,6 +371,7 @@ class GridDcaScreener:
         self.repository = repository
         self.telegram_bot = telegram_bot
         self.on_error = on_error
+        self.watchlist_enabled = watchlist_enabled
         self._stop = asyncio.Event()
         self._cycle_lock = asyncio.Lock()
         self.last_cycle_stats: dict[str, object] = {}
@@ -422,7 +434,7 @@ class GridDcaScreener:
             ) for pair in pairs
         ]
         eligible = {item.asset_key: item for item in prefilter_candidates(market_candidates, self.config)}
-        active_bots = await self.repository.list_active_manual_bots()
+        active_bots = await self.repository.list_active_manual_bots() if self.watchlist_enabled else ()
         bot_priority: list[str] = []
         for bot in active_bots:
             try:
@@ -482,6 +494,7 @@ class GridDcaScreener:
             spec = bingx_contracts.get(asset)
             funding = funding_rates.get(asset)
             feature = feature_rows.get(pair.binance_symbol, {})
+            price_scale = pair.price_scale_to_bingx
             oi = calculate_oi_change_24h(
                 oi_histories.get(asset, ()), as_of_ms=as_of_ms,
                 max_age_ms=self.config.oi_max_age_ms,
@@ -490,9 +503,11 @@ class GridDcaScreener:
             snapshot_metrics = ScreenerMetrics(
                 asset_key=asset, as_of_ms=as_of_ms,
                 candle_count=int(feature.get("candle_count") or 0),
-                close=feature.get("close"), atr=feature.get("atr"), natr=feature.get("natr"),
+                close=_scaled_price(feature.get("close"), price_scale),
+                atr=_scaled_price(feature.get("atr"), price_scale), natr=feature.get("natr"),
                 er=feature.get("er"), adx=feature.get("adx"),
-                range_low=feature.get("range_low"), range_high=feature.get("range_high"),
+                range_low=_scaled_price(feature.get("range_low"), price_scale),
+                range_high=_scaled_price(feature.get("range_high"), price_scale),
                 range_pos_pct=feature.get("range_pos_pct"), max_wick_pct=feature.get("max_wick_pct"),
                 volume_24h_usdt=ticker.quote_volume_usdt if ticker else None,
                 spread_pct=book.spread_pct if book else None,
@@ -503,8 +518,7 @@ class GridDcaScreener:
                 bingx_min_notional_usdt=spec.min_notional_usdt if spec else None,
                 bingx_max_leverage=spec.max_leverage if spec else None,
                 stale_fields=("KLINES_REST_FAILED",) if pair.binance_symbol in failed_symbols else (),
-                ema50=feature.get("ema21"),
-                ema21=feature.get("ema21"),
+                ema21=_scaled_price(feature.get("ema21"), price_scale),
                 bingx_min_qty=spec.min_qty if spec else None,
                 bingx_contract_size=spec.contract_size if spec else None,
             )
@@ -519,27 +533,35 @@ class GridDcaScreener:
         await self.repository.prune_screener_history(
             now_ms=as_of_ms, history_hours=self.config.history_hours,
         )
-        await process_watchlist_cycle(
-            self.repository, metrics, now_ms=as_of_ms, telegram_bot=self.telegram_bot,
-        )
+        if self.watchlist_enabled:
+            await process_watchlist_cycle(
+                self.repository, metrics, now_ms=as_of_ms, telegram_bot=self.telegram_bot,
+            )
         status_counts = {name: 0 for name in (
             "BOTH_READY", "GRID_READY", "DCA_READY", "SKIP", "DATA_INSUFFICIENT",
         )}
         for result in results:
             status_counts[result.classification] = status_counts.get(result.classification, 0) + 1
+        ready_metrics = [item for item, result in zip(metrics, results, strict=True)
+                         if result.classification in {"BOTH_READY", "GRID_READY", "DCA_READY"}]
+        central_ready = sum(item.range_pos_pct is not None and 30 <= item.range_pos_pct <= 70
+                            for item in ready_metrics)
         self.last_cycle_stats = {
             "as_of_ms": as_of_ms, "started_at": cycle_started_at,
             "universe_pairs": len(pairs),
             "prefilter_passed": len(eligible), "scanned_symbols": len(selected_assets),
-            "classification_counts": status_counts, "http_errors": self._cycle_http_errors,
+            "classification_counts": status_counts,
+            "shadow_central_range": {"ready": len(ready_metrics), "kept": central_ready},
+            "http_errors": self._cycle_http_errors,
             "http_429": self._cycle_http_429,
             "duration_sec": time.perf_counter() - cycle_started,
         }
         logger.info(
             "Grid/DCA cycle completed started_at=%s duration_sec=%.1f pairs=%d prefilter=%d "
-            "scanned=%d statuses=%s errors=%d http_429=%d",
+            "scanned=%d statuses=%s errors=%d http_429=%d shadow_central_range=%d/%d",
             cycle_started_at, self.last_cycle_stats["duration_sec"], len(pairs), len(eligible),
             len(selected_assets), status_counts, self._cycle_http_errors, self._cycle_http_429,
+            central_ready, len(ready_metrics),
         )
         # Drop per-cycle buffers as soon as SQLite and watchlist processing finish.
         del frame, features, feature_rows, candle_rows, rows_by_asset, database_rows
@@ -553,7 +575,7 @@ class GridDcaScreener:
     ) -> tuple[dict[str, list[dict[str, object]]], set[str]]:
         rows_by_asset: dict[str, list[dict[str, object]]] = {}
         failed: set[str] = set()
-        connected_symbols = set(getattr(self.feed, "symbols", ()))
+        connected_symbols = set(getattr(self.feed, "symbols", ())) | set(getattr(self.feed.store, "symbols", ()))
         external: list[tuple[str, str]] = []
         for asset in selected_assets:
             pair = pairs[asset]
@@ -634,6 +656,6 @@ def _screener_db_row(metrics: ScreenerMetrics, result: ScreenerResult) -> dict[s
         "classification": result.classification,
         "direction": result.direction,
         "warning_flags": result.warning_flags, "reject_reasons": result.reject_reasons,
-        "metrics": asdict(metrics), "grid_preset": result.grid_preset,
+        "metrics": {**asdict(metrics), "oi_basis": "binance_quantity"}, "grid_preset": result.grid_preset,
         "dca_preset": result.dca_preset, "updated_at_ms": metrics.as_of_ms,
     }

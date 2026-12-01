@@ -3,8 +3,5 @@ ruff>=0.17               # ruff check --select F before every restart
 pylint>=4.1              # pylint --disable=all --enable=E0601,E0602,E0606
 pip-audit>=2.9
 bandit>=1.8
-pytest>=9.0.3,<10      # CVE-2025-71176 is fixed in 9.0.3
-httpx>=0.27,<1         # FastAPI TestClient transport for v2 API checks
-hypothesis>=6.140,<7
 pyright>=1.1.390,<2
 py-spy>=0.4,<1

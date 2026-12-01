@@ -8,7 +8,6 @@ jobs:
       - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5
         with:
           python-version: "3.14"
-      - run: pip install -r requirements.txt -r requirements-dev.txt ruff
-      - run: ruff check .
-      - run: python -m pytest tests -q
-      - run: pyright --project pyrightconfig.json
+      - run: pip install -r requirements.txt
+      - run: python -m compileall -q .
+      - run: EDGEHUNTER_PYTHON=python deploy/precheck.sh

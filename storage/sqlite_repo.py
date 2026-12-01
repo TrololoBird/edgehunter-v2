@@ -5,12 +5,17 @@ import json
 import math
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from dataclasses import asdict
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from core.types import AnomalyEvent, SignalPlan, Zone
+from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
+from storage.microstructure_events import SCHEMA as MICROSTRUCTURE_SCHEMA
+from storage.microstructure_events import migrate as migrate_microstructure
+from strategies.course import SIGNAL_LOGIC_VERSION
 
 
 def _positive_number(value: Any) -> Optional[float]:
@@ -37,6 +42,18 @@ _ALLOWED_TRANSITIONS = {
 }
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS minute_alert_candidates (
+    id INTEGER PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    received_ms INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    delivery_channel TEXT NOT NULL DEFAULT 'telegram',
+    reject_reason TEXT,
+    delivered_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_minute_alert_delivered ON minute_alert_candidates(delivered_ms);
 CREATE TABLE IF NOT EXISTS assets_meta (
     symbol TEXT PRIMARY KEY,
     tick_size REAL,
@@ -62,19 +79,6 @@ CREATE TABLE IF NOT EXISTS zones (
     CHECK (low_price <= high_price)
 );
 CREATE INDEX IF NOT EXISTS idx_zones_symbol_active ON zones(symbol, is_active);
-CREATE TABLE IF NOT EXISTS anomalies (
-    event_id TEXT PRIMARY KEY,
-    symbol TEXT NOT NULL,
-    ts_ms INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    z_score REAL,
-    value_usd REAL,
-    near_zone_id TEXT REFERENCES zones(zone_id),
-    near_zone_label TEXT,
-    in_zone INTEGER CHECK (in_zone IS NULL OR in_zone IN (0, 1)),
-    zone_distance_atr REAL
-);
-CREATE INDEX IF NOT EXISTS idx_anomalies_symbol_ts ON anomalies(symbol, ts_ms);
 CREATE TABLE IF NOT EXISTS signals (
     signal_id TEXT PRIMARY KEY,
     symbol TEXT NOT NULL,
@@ -95,7 +99,8 @@ CREATE TABLE IF NOT EXISTS signals (
     tg_topic_id INTEGER,
     tg_root_msg_id INTEGER,
     reject_reason TEXT,
-    snapshot_ref TEXT
+    snapshot_ref TEXT,
+    logic_version INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_signals_symbol_formed ON signals(symbol, formed_at_ms);
 CREATE TABLE IF NOT EXISTS vst_demo_orders (
@@ -146,9 +151,11 @@ SELECT a.signal_id,
        b.exit_ts_ms AS track_b_exit_ts_ms,
        b.exit_reason AS track_b_exit_reason,
        b.pnl_r_net AS track_b_r,
-       b.vst_order_id AS vst_order_id,
-       b.vst_fill_px AS vst_fill_px,
-       b.vst_slippage_bps AS vst_slippage_bps,
+       COALESCE(v.order_id, b.vst_order_id) AS vst_order_id,
+       COALESCE(v.fill_price, b.vst_fill_px) AS vst_fill_px,
+       CASE WHEN v.fill_price IS NOT NULL AND s.entry_price > 0
+            THEN (v.fill_price - s.entry_price) / s.entry_price * 10000 * CASE WHEN s.direction = 'SHORT' THEN -1 ELSE 1 END
+            ELSE b.vst_slippage_bps END AS vst_slippage_bps,
        b.vst_pnl_usdt AS vst_pnl_usdt,
        CASE WHEN a.pnl_r_net IS NOT NULL AND b.pnl_r_net IS NOT NULL
             THEN b.pnl_r_net - a.pnl_r_net ELSE NULL END AS delta_r,
@@ -161,7 +168,9 @@ FROM trades_outcomes AS a
 JOIN trades_outcomes AS b
   ON a.signal_id = b.signal_id
  AND a.track_type = 'TRACK_A_BE'
- AND b.track_type = 'TRACK_B_HOLD';
+ AND b.track_type = 'TRACK_B_HOLD'
+JOIN signals AS s ON s.signal_id = a.signal_id
+LEFT JOIN vst_demo_orders AS v ON v.signal_id = a.signal_id;
 
 CREATE TABLE IF NOT EXISTS macro_events (
     event_id TEXT PRIMARY KEY,
@@ -225,54 +234,11 @@ CREATE TABLE IF NOT EXISTS active_manual_bots (
                                   AND grid_lower < grid_upper)),
     CHECK (bot_type != 'DCA' OR dca_entry IS NOT NULL)
 );
-CREATE TABLE IF NOT EXISTS pump_dump_signals (
-    signal_id TEXT PRIMARY KEY,
-    ts_ms INTEGER NOT NULL,
-    symbol TEXT NOT NULL,
-    signal_type TEXT NOT NULL,
-    direction TEXT NOT NULL,
-    prev_state TEXT NOT NULL,
-    phase TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS pump_dump_state (
+    symbol TEXT PRIMARY KEY,
     config_hash TEXT NOT NULL,
-    soft_score INTEGER NOT NULL,
-    price_last REAL NOT NULL,
-    bid1 REAL,
-    ask1 REAL,
-    is_perp_only INTEGER NOT NULL DEFAULT 0,
-    pump_pct_from_base REAL NOT NULL,
-    vwap_dist_pct REAL,
-    poc_dist_pct REAL,
-    mss_level REAL,
-    rvol_15m REAL NOT NULL,
-    vol_z_15m REAL NOT NULL,
-    eff_ratio REAL NOT NULL,
-    upper_wick REAL NOT NULL,
-    oi_coin REAL,
-    oi_usd REAL,
-    oi_chg_15m REAL,
-    oi_chg_1h REAL,
-    oi_chg_4h REAL,
-    funding_8h_norm REAL,
-    funding_interval_h INTEGER NOT NULL DEFAULT 8,
-    funding_window_tag TEXT NOT NULL,
-    perp_norm_delta_15m REAL,
-    spot_norm_delta_15m REAL,
-    liq_short_5m_usd REAL NOT NULL DEFAULT 0,
-    liq_long_5m_usd REAL NOT NULL DEFAULT 0,
-    top_pos_ls_ratio REAL,
-    global_acc_ls_ratio REAL,
-    spread_bps REAL,
-    obi_20 REAL,
-    lvi_bid REAL,
-    rules_json TEXT NOT NULL,
-    invalidated_by_signal_id TEXT,
-    entry_price REAL,
-    sl_price REAL,
-    tp1_price REAL,
-    tp2_price REAL,
-    rr_net REAL
+    state_json TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_pump_dump_signals_ts ON pump_dump_signals(ts_ms);
 CREATE TABLE IF NOT EXISTS pump_dump_outcomes (
     signal_id TEXT NOT NULL,
     horizon TEXT NOT NULL,
@@ -337,23 +303,56 @@ class SQLiteRepo:
         async with self._write_lock:
             return await asyncio.to_thread(operation, *args)
 
+    async def latest_screener_update_ms(self) -> int | None:
+        rows = await asyncio.to_thread(self._read_rows, "SELECT MAX(updated_at_ms) FROM screener_grid_dca_latest")
+        return rows[0][0]
+
+    async def recent_card_anomalies(self, symbol: str, as_of_ms: int) -> list[dict[str, Any]]:
+        rows = await asyncio.to_thread(self._read_rows, """
+            WITH ranked AS (
+                SELECT kind, z_score, ts_ms,
+                       ROW_NUMBER() OVER (PARTITION BY kind ORDER BY ts_ms DESC, rowid DESC) AS ordinal
+                FROM microstructure_events
+                WHERE family='anomaly' AND symbol=? AND ts_ms BETWEEN ? AND ?
+                  AND kind IN ('price_z', 'oi_qty_5m_z') AND z_score IS NOT NULL
+                  AND COALESCE(json_extract(context_json, '$.evaluated_ms'), ts_ms)<=?
+            )
+            SELECT kind, z_score, ts_ms FROM ranked WHERE ordinal=1 ORDER BY ts_ms DESC, kind
+        """, (symbol, as_of_ms - 30 * 60_000, as_of_ms, as_of_ms))
+        return [dict(row) for row in rows]
+
+    def _read_rows(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+        uri = self.db_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+            connection.row_factory = sqlite3.Row
+            return connection.execute(sql, params).fetchall()
+
     def _initialize_sync(self) -> None:
         with self._connection() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
-            connection.executescript(_SCHEMA)
+            connection.executescript(_SCHEMA + MICROSTRUCTURE_SCHEMA)
+            minute_columns = {row["name"] for row in connection.execute("PRAGMA table_info(minute_alert_candidates)")}
+            if "delivery_channel" not in minute_columns:
+                connection.execute(
+                    "ALTER TABLE minute_alert_candidates ADD COLUMN delivery_channel TEXT NOT NULL DEFAULT 'telegram'"
+                )
+            connection.execute("DROP INDEX IF EXISTS idx_minute_alert_pending")
+            connection.execute("""CREATE INDEX IF NOT EXISTS idx_minute_telegram_pending
+                ON minute_alert_candidates(received_ms)
+                WHERE delivery_channel='telegram' AND reject_reason IS NULL AND delivered_ms IS NULL""")
             asset_columns = {row["name"] for row in connection.execute("PRAGMA table_info(assets_meta)")}
             if "has_spot_market" not in asset_columns:
                 connection.execute(
                     "ALTER TABLE assets_meta ADD COLUMN has_spot_market "
                     "INTEGER CHECK (has_spot_market IS NULL OR has_spot_market IN (0, 1))"
                 )
-            anomaly_columns = {row["name"] for row in connection.execute("PRAGMA table_info(anomalies)")}
-            if "in_zone" not in anomaly_columns:
-                connection.execute(
-                    "ALTER TABLE anomalies ADD COLUMN in_zone INTEGER CHECK (in_zone IS NULL OR in_zone IN (0, 1))"
-                )
-            if "zone_distance_atr" not in anomaly_columns:
-                connection.execute("ALTER TABLE anomalies ADD COLUMN zone_distance_atr REAL")
+            signal_columns = {row["name"] for row in connection.execute("PRAGMA table_info(signals)")}
+            for name, sql_type in (("logic_version", "INTEGER"), ("setup_json", "TEXT"), ("entry_fill_px", "REAL")):
+                if name not in signal_columns:
+                    connection.execute(f"ALTER TABLE signals ADD COLUMN {name} {sql_type}")
+            zone_columns = {row["name"] for row in connection.execute("PRAGMA table_info(zones)")}
+            if "structure_json" not in zone_columns:
+                connection.execute("ALTER TABLE zones ADD COLUMN structure_json TEXT")
             vst_columns = {row["name"] for row in connection.execute("PRAGMA table_info(vst_demo_orders)")}
             for name, sql_type in (("next_check_at_ms", "INTEGER NOT NULL DEFAULT 0"),
                                    ("fill_price", "REAL"), ("filled_qty", "REAL")):
@@ -365,17 +364,18 @@ class SQLiteRepo:
                 if name not in columns:
                     connection.execute(f"ALTER TABLE trades_outcomes ADD COLUMN {name} {sql_type}")
             connection.execute("DROP VIEW IF EXISTS outcomes_ab")
-            connection.executescript(_SCHEMA)
+            connection.executescript(_SCHEMA + MICROSTRUCTURE_SCHEMA)
             connection.execute("""
                 INSERT OR IGNORE INTO signal_zone_uses
                 SELECT s.signal_id, s.symbol, s.zone_id, z.low_price, z.high_price,
-                       MAX(s.formed_at_ms, CASE WHEN s.snapshot_ref LIKE 'as_of_ms:%'
-                           THEN CAST(SUBSTR(s.snapshot_ref, 10) AS INTEGER) ELSE 0 END)
+                       s.entered_at_ms
                 FROM signals s JOIN zones z USING(zone_id)
                 WHERE s.strategy_id IN ('SFP_REVERSAL','TREND_BREAKOUT')
-                  AND s.state IN ('PENDING','IN_TRADE','OUTCOME','EXPIRED','MISSED','INVALIDATED')
+                  AND s.entered_at_ms IS NOT NULL
             """)
             self._migrate_grid_screener(connection)
+            connection.commit()
+            migrate_microstructure(connection)
 
     @staticmethod
     def _migrate_grid_screener(connection: sqlite3.Connection) -> None:
@@ -402,10 +402,6 @@ class SQLiteRepo:
                 "grid_upper": "REAL", "dca_entry": "REAL", "active": "INTEGER NOT NULL DEFAULT 1",
                 "created_at_ms": "INTEGER NOT NULL DEFAULT 0", "updated_at_ms": "INTEGER NOT NULL DEFAULT 0",
                 "last_alert_code": "TEXT", "last_alert_at_ms": "INTEGER",
-            },
-            "pump_dump_signals": {
-                "entry_price": "REAL", "sl_price": "REAL",
-                "tp1_price": "REAL", "tp2_price": "REAL", "rr_net": "REAL",
             },
         }
         for table, columns in required_columns.items():
@@ -463,17 +459,21 @@ class SQLiteRepo:
     @staticmethod
     def _upsert_zone_row(connection: sqlite3.Connection, zone: Zone) -> None:
         connection.execute(
-            """INSERT INTO zones VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """INSERT INTO zones (
+                  zone_id,symbol,low_price,high_price,side,score,sources_json,tags_json,
+                  touches,extreme_ts,confirmed_at,is_active,structure_json
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(zone_id) DO UPDATE SET symbol=excluded.symbol,
                low_price=excluded.low_price, high_price=excluded.high_price,
                side=excluded.side, score=excluded.score, sources_json=excluded.sources_json,
                tags_json=excluded.tags_json, touches=excluded.touches,
                extreme_ts=excluded.extreme_ts, confirmed_at=excluded.confirmed_at,
-               is_active=excluded.is_active""",
+               is_active=excluded.is_active, structure_json=excluded.structure_json""",
             (
                 zone.zone_id, zone.symbol, zone.low, zone.high, zone.side, zone.score,
                 json.dumps(zone.sources), json.dumps(zone.tags), zone.touches,
                 zone.extreme_ts, zone.confirmed_at, int(zone.is_active),
+                json.dumps(asdict(zone.structure)) if zone.structure is not None else None,
             ),
         )
 
@@ -506,18 +506,21 @@ class SQLiteRepo:
     def _write_anomaly_sync(self, event: AnomalyEvent) -> None:
         with self._connection() as connection:
             connection.execute(
-                """INSERT INTO anomalies (
-                       event_id,symbol,ts_ms,kind,z_score,value_usd,near_zone_id,near_zone_label,
-                       in_zone,zone_distance_atr
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """INSERT INTO microstructure_events (
+                       family,event_id,symbol,ts_ms,kind,z_score,value_usd,near_zone_id,near_zone_label,
+                       in_zone,zone_distance_atr,context_json
+                   ) VALUES ('anomaly', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(event_id) DO UPDATE SET symbol=excluded.symbol, ts_ms=excluded.ts_ms,
                    kind=excluded.kind, z_score=excluded.z_score, value_usd=excluded.value_usd,
                    near_zone_id=excluded.near_zone_id, near_zone_label=excluded.near_zone_label,
-                   in_zone=excluded.in_zone, zone_distance_atr=excluded.zone_distance_atr""",
+                   in_zone=excluded.in_zone, zone_distance_atr=excluded.zone_distance_atr,
+                   context_json=excluded.context_json
+                   WHERE microstructure_events.context_json IS NULL""",
                 (
                     event.event_id, event.symbol, event.ts_ms, event.kind, event.z_score,
                     event.value_usd, event.near_zone_id, event.near_zone_label,
                     None if event.in_zone is None else int(event.in_zone), event.zone_distance_atr,
+                    json.dumps(event.context) if event.context is not None else None,
                 ),
             )
 
@@ -547,22 +550,36 @@ class SQLiteRepo:
         with self._connection() as connection:
             self._insert_signal_row(connection, plan, entered, closed, topic, root, snapshot)
 
-    async def admit_signal(self, zone: Zone, plan: SignalPlan, as_of_ms: int) -> Optional[str]:
-        return await self._run_write(self._admit_signal_sync, zone, plan, as_of_ms)
+    async def admit_signal(self, zone: Zone, plan: SignalPlan, as_of_ms: int, context=None, *, replace_pending=None) -> Optional[str]:
+        return await self._run_write(self._admit_signal_sync, zone, plan, as_of_ms, context, replace_pending)
 
-    def _admit_signal_sync(self, zone: Zone, plan: SignalPlan, as_of_ms: int) -> Optional[str]:
+    def _admit_signal_sync(self, zone: Zone, plan: SignalPlan, as_of_ms: int, context=None, replace_pending=None) -> Optional[str]:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if replace_pending is not None:
+                cursor = connection.execute(
+                    """UPDATE signals SET state='INVALIDATED', closed_at_ms=?, reject_reason='TRIANGLE_REPROJECTED'
+                       WHERE signal_id=? AND zone_id=? AND state='PENDING' AND logic_version=?""",
+                    (as_of_ms, replace_pending, zone.zone_id, SIGNAL_LOGIC_VERSION),
+                )
+                if not cursor.rowcount:
+                    return "COURSE_ACTIVE_SYMBOL"
             reason = self._signal_blocker(connection, zone, plan)
             if reason is not None:
+                connection.rollback()
                 return reason
             self._upsert_zone_row(connection, zone)
-            self._insert_signal_row(connection, plan, None, None, None, None, f"as_of_ms:{as_of_ms}")
-            if plan.strategy_id in {"SFP_REVERSAL", "TREND_BREAKOUT"}:
-                connection.execute(
-                    "INSERT INTO signal_zone_uses VALUES (?, ?, ?, ?, ?, ?)",
-                    (plan.signal_id, plan.symbol, zone.zone_id, zone.low, zone.high, as_of_ms),
-                )
+            version = SIGNAL_LOGIC_VERSION if plan.setup_kind else 3
+            snapshot = None
+            if plan.setup_kind:
+                snapshot = context() if context is not None else {}
+                events = [dict(row) for row in connection.execute(
+                    RECENT_MICROSTRUCTURE, (plan.symbol, as_of_ms - 3_600_000, as_of_ms, as_of_ms))]
+                snapshot["microstructure_events"] = events
+                snapshot["breakout_watch"] = [row for row in events if row["family"] == "breakout"]
+                snapshot["minute_impulses"] = [row for row in events if row["family"] == "minute"]
+            self._insert_signal_row(connection, plan, None, None, None, None, f"as_of_ms:{as_of_ms}",
+                                    version, snapshot, (zone.low, zone.high))
             return None
 
     async def signal_blocker(self, zone: Zone, plan: SignalPlan) -> Optional[str]:
@@ -576,14 +593,30 @@ class SQLiteRepo:
     def _signal_blocker(connection, zone: Zone, plan: SignalPlan) -> Optional[str]:
         if connection.execute("SELECT 1 FROM signals WHERE signal_id=?", (plan.signal_id,)).fetchone():
             return "SIGNAL_ALREADY_EXISTS"
+        if plan.setup_kind:
+            if connection.execute(
+                "SELECT 1 FROM signals WHERE symbol=? AND state IN ('PENDING','IN_TRADE') LIMIT 1",
+                (plan.symbol,),
+            ).fetchone():
+                return "COURSE_ACTIVE_SYMBOL"
+            last_use = connection.execute(
+                "SELECT MAX(activated_at_ms) FROM signal_zone_uses u JOIN signals s USING(signal_id) WHERE u.symbol=? AND u.zone_id=? AND s.entered_at_ms IS NOT NULL",
+                (plan.symbol, zone.zone_id),
+            ).fetchone()[0]
+            if last_use is not None and (
+                not plan.setup_kind.endswith("_REENTRY") or (plan.triggered_at_ms or 0) <= last_use
+            ):
+                return "ZONE_ALREADY_TRADED"
+            return None
         if connection.execute(
             "SELECT 1 FROM signals WHERE symbol=? AND direction<>? AND state IN ('PENDING','IN_TRADE') LIMIT 1",
             (plan.symbol, plan.direction),
         ).fetchone():
             return "ACTIVE_DIRECTION_CONFLICT"
         last_use = connection.execute("""
-            SELECT MAX(activated_at_ms) FROM signal_zone_uses
-            WHERE symbol=? AND (zone_id=? OR (low_price<=? AND high_price>=?))
+            SELECT MAX(activated_at_ms) FROM signal_zone_uses u JOIN signals s USING(signal_id)
+            WHERE u.symbol=? AND s.entered_at_ms IS NOT NULL
+              AND (u.zone_id=? OR (u.low_price<=? AND u.high_price>=?))
         """, (plan.symbol, zone.zone_id, zone.high, zone.low)).fetchone()[0]
         stamp = zone.structure_confirmed_at
         if last_use is not None and not (stamp is not None and last_use < stamp <= plan.formed_at_ms):
@@ -591,19 +624,28 @@ class SQLiteRepo:
         return None
 
     @staticmethod
-    def _insert_signal_row(connection, plan, entered, closed, topic, root, snapshot) -> None:
+    def _insert_signal_row(connection, plan, entered, closed, topic, root, snapshot, logic_version=None, context=None, zone_bounds=None) -> None:
+        setup = None
+        if plan.setup_kind:
+            setup = json.dumps({
+                **{field: getattr(plan, field) for field in (
+                    "setup_kind", "structure_tf", "trigger_tf", "entry_mode", "invalidation_low", "invalidation_high",
+                )},
+                "context_snapshot": context or {}, "zone_bounds": zone_bounds,
+            }, allow_nan=False)
+            logic_version = SIGNAL_LOGIC_VERSION
         connection.execute(
             """INSERT INTO signals (
                 signal_id, symbol, strategy_id, direction, state, formed_at_ms,
                 triggered_at_ms, entered_at_ms, closed_at_ms, entry_price, sl_price,
                 tp1_price, tp2_price, cost_pct, rr_net, zone_id, tg_topic_id,
-                tg_root_msg_id, reject_reason, snapshot_ref
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                tg_root_msg_id, reject_reason, snapshot_ref, logic_version, setup_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 plan.signal_id, plan.symbol, plan.strategy_id, plan.direction, plan.state,
                 plan.formed_at_ms, plan.triggered_at_ms, entered, closed, plan.entry,
                 plan.sl, plan.tp1, plan.tp2, plan.cost_pct, plan.rr_net, plan.zone_id,
-                topic, root, plan.reject_reason, snapshot,
+                topic, root, plan.reject_reason, snapshot, logic_version, setup,
             ),
         )
 
@@ -615,6 +657,7 @@ class SQLiteRepo:
         triggered_at_ms: Optional[int] = None,
         entered_at_ms: Optional[int] = None,
         closed_at_ms: Optional[int] = None,
+        entry_fill_px: Optional[float] = None,
     ) -> None:
         if new_state not in SIGNAL_STATES:
             raise ValueError(f"Неизвестное состояние сигнала: {new_state}")
@@ -625,9 +668,11 @@ class SQLiteRepo:
             triggered_at_ms,
             entered_at_ms,
             closed_at_ms,
+            entry_fill_px,
         )
 
-    def _update_signal_state_sync(self, signal_id: str, new_state: str, triggered: Optional[int], entered: Optional[int], closed: Optional[int]) -> None:
+    def _update_signal_state_sync(self, signal_id: str, new_state: str, triggered: Optional[int], entered: Optional[int], closed: Optional[int],
+                                  entry_fill_px: Optional[float] = None) -> None:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("SELECT state FROM signals WHERE signal_id=?", (signal_id,)).fetchone()
@@ -640,10 +685,21 @@ class SQLiteRepo:
                 """UPDATE signals SET state=?,
                    triggered_at_ms=COALESCE(?, triggered_at_ms),
                    entered_at_ms=COALESCE(?, entered_at_ms),
-                   closed_at_ms=COALESCE(?, closed_at_ms)
+                   closed_at_ms=COALESCE(?, closed_at_ms),
+                   entry_fill_px=COALESCE(entry_fill_px, ?)
                    WHERE signal_id=?""",
-                (new_state, triggered, entered, closed, signal_id),
+                (new_state, triggered, entered, closed, entry_fill_px, signal_id),
             )
+            if new_state == "IN_TRADE":
+                connection.execute("""
+                    INSERT OR IGNORE INTO signal_zone_uses
+                    SELECT s.signal_id,s.symbol,s.zone_id,
+                           COALESCE(json_extract(s.setup_json, '$.zone_bounds[0]'),z.low_price),
+                           COALESCE(json_extract(s.setup_json, '$.zone_bounds[1]'),z.high_price),s.entered_at_ms
+                    FROM signals s JOIN zones z USING(zone_id)
+                    WHERE s.signal_id=? AND s.entered_at_ms IS NOT NULL
+                      AND (s.setup_json IS NOT NULL OR s.strategy_id IN ('SFP_REVERSAL','TREND_BREAKOUT'))
+                """, (signal_id,))
 
     async def active_signals(self) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._active_signals_sync)
@@ -653,6 +709,79 @@ class SQLiteRepo:
             return [dict(row) for row in connection.execute(
                 "SELECT * FROM signals WHERE state IN ('PENDING', 'IN_TRADE') ORDER BY formed_at_ms"
             )]
+
+    async def invalidate_pending_triangle(self, signal_id: str, at_ms: int) -> None:
+        def write():
+            with self._connection() as connection:
+                connection.execute(
+                    """UPDATE signals SET state='INVALIDATED', closed_at_ms=?, reject_reason='TRIANGLE_PROJECTION_ENDED'
+                       WHERE signal_id=? AND state='PENDING' AND logic_version=?
+                         AND json_extract(setup_json,'$.setup_kind')='TRIANGLE'""",
+                    (at_ms, signal_id, SIGNAL_LOGIC_VERSION),
+                )
+        await self._run_write(write)
+
+    async def pending_triangle(self, symbol: str) -> Optional[dict[str, Any]]:
+        def read():
+            with self._connection() as connection:
+                row = connection.execute(
+                    """SELECT * FROM signals WHERE symbol=? AND logic_version=? AND state='PENDING'
+                       AND json_extract(setup_json,'$.setup_kind')='TRIANGLE' LIMIT 1""",
+                    (symbol, SIGNAL_LOGIC_VERSION),
+                ).fetchone()
+                return dict(row) if row else None
+        return await asyncio.to_thread(read)
+
+    async def pending_course_signal(self, symbol: str) -> Optional[dict[str, Any]]:
+        def read():
+            with self._connection() as connection:
+                row = connection.execute(
+                    """SELECT * FROM signals WHERE symbol=? AND state='PENDING' AND logic_version=?
+                       AND json_extract(setup_json,'$.setup_kind') IN ('TRIANGLE','PP_EARLY','PP_TRUE','POC','FLIP_POC')
+                       LIMIT 1""", (symbol, SIGNAL_LOGIC_VERSION),
+                ).fetchone()
+                return dict(row) if row else None
+        return await asyncio.to_thread(read)
+
+    async def invalidate_pending_course(self, signal_id: str, *, cutoff: int, reason: str) -> None:
+        def write():
+            with self._connection() as connection:
+                connection.execute(
+                    """UPDATE signals SET state='INVALIDATED', closed_at_ms=?, reject_reason=?
+                       WHERE signal_id=? AND state='PENDING' AND logic_version=?""",
+                    (cutoff, reason, signal_id, SIGNAL_LOGIC_VERSION),
+                )
+        await self._run_write(write)
+
+    async def unpublished_pending_signals(self, since_ms: int, include_scalp: bool = True, *,
+                                          eligible_symbols: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
+        def read():
+            with self._connection() as connection:
+                rows = [dict(row) for row in connection.execute(
+                    """SELECT signal_id,symbol,strategy_id,direction,entry_price,sl_price,tp1_price,tp2_price,setup_json,state,entry_fill_px,rr_net
+                       FROM signals WHERE tg_root_msg_id IS NULL AND state IN ('PENDING','IN_TRADE')
+                       AND MAX(formed_at_ms, COALESCE(CAST(SUBSTR(snapshot_ref, 10) AS INTEGER), 0)) >= ?
+                       AND entry_price IS NOT NULL AND sl_price IS NOT NULL AND tp1_price IS NOT NULL
+                       AND logic_version=?
+                       AND COALESCE(json_extract(setup_json,'$.context_snapshot.data_complete'),0)=1
+                       AND (? OR COALESCE(json_extract(setup_json,'$.structure_tf'),'') <> '5m')
+                       AND (COALESCE(json_extract(setup_json,'$.structure_tf'),'') <> '15m'
+                            OR json_extract(setup_json,'$.context_snapshot.rsi_divergence') IS NOT NULL
+                            OR json_extract(setup_json,'$.context_snapshot.macd_line_divergence') IS NOT NULL
+                            OR json_extract(setup_json,'$.context_snapshot.macd_hist_divergence') IS NOT NULL
+                            OR json_extract(setup_json,'$.context_snapshot.bb_squeeze')=1
+                            OR json_array_length(setup_json,'$.context_snapshot.ma200_confluence')>0)
+                       AND (? IS NULL OR symbol IN (SELECT value FROM json_each(?)))
+                       ORDER BY CASE json_extract(setup_json,'$.structure_tf')
+                                    WHEN '4h' THEN 0 WHEN '1h' THEN 1 ELSE 2 END,
+                                formed_at_ms LIMIT 10""", (since_ms, SIGNAL_LOGIC_VERSION, include_scalp,
+                           eligible, eligible),
+                )]
+                for row in rows:
+                    row["setup"] = json.loads(row.pop("setup_json") or "{}")
+                return rows
+        eligible = json.dumps(eligible_symbols) if eligible_symbols is not None else None
+        return await asyncio.to_thread(read)
 
     async def get_signal(self, signal_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self._get_one_sync, "signals", "signal_id", signal_id)
@@ -836,38 +965,6 @@ class SQLiteRepo:
                    vst_slippage_bps=?, vst_pnl_usdt=?
                    WHERE signal_id=? AND track_type='TRACK_B_HOLD'""",
                 (order_id, fill_px, slippage_bps, pnl_usdt, signal_id),
-            )
-
-    async def write_macro_event(
-        self,
-        *,
-        event_id: str,
-        ts_ms: int,
-        currency: str,
-        event_name: str,
-        impact: Optional[str] = None,
-        forecast: Optional[str] = None,
-        previous: Optional[str] = None,
-        actual: Optional[str] = None,
-        tg_msg_id: Optional[int] = None,
-    ) -> None:
-        await self._run_write(
-            self._write_macro_event_sync,
-            event_id, ts_ms, currency, event_name, impact, forecast, previous, actual, tg_msg_id,
-        )
-
-    async def get_macro_event(self, event_id: str) -> Optional[dict[str, Any]]:
-        return await asyncio.to_thread(self._get_one_sync, "macro_events", "event_id", event_id)
-
-    def _write_macro_event_sync(self, event_id: str, ts_ms: int, currency: str, event_name: str, impact: Optional[str], forecast: Optional[str], previous: Optional[str], actual: Optional[str], tg_msg_id: Optional[int]) -> None:
-        with self._connect() as connection:
-            connection.execute(
-                """INSERT INTO macro_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(event_id) DO UPDATE SET ts_ms=excluded.ts_ms,
-                   currency=excluded.currency, event_name=excluded.event_name,
-                   impact=excluded.impact, forecast=excluded.forecast,
-                   previous=excluded.previous, actual=excluded.actual, tg_msg_id=excluded.tg_msg_id""",
-                (event_id, ts_ms, currency, event_name, impact, forecast, previous, actual, tg_msg_id),
             )
 
     async def upsert_screener_latest_batch(self, rows: list[dict[str, Any]]) -> None:
@@ -1158,21 +1255,245 @@ class SQLiteRepo:
     async def release_manual_bot_alert(self, bot_id: int, alert_code: str, *, now_ms: int) -> None:
         await self._run_write(self._release_manual_bot_alert_sync, bot_id, alert_code, now_ms)
 
-    async def record_pump_dump_signal(self, signal: Any) -> None:
-        await self._run_write(self._record_pump_dump_signal_sync, signal)
+    async def save_minute_alert_candidate(self, payload, received_ms, reject_reason, delivery_channel="telegram"):
+        def write():
+            with self._connection() as db:
+                db.execute(
+                    """INSERT INTO minute_alert_candidates
+                       (symbol,direction,ts_ms,received_ms,payload,reject_reason,delivery_channel)
+                       VALUES (?,?,?,?,?,?,?)""",
+                    (payload["symbol"], payload["direction"], payload["ts_ms"], received_ms,
+                     json.dumps(payload), reject_reason, delivery_channel),
+                )
+        await self._run_write(write)
 
-    def _record_pump_dump_signal_sync(self, signal: Any) -> None:
+    async def minute_alert_rows(self, since_ms, *, delivered=False):
+        def read():
+            with self._connection() as db:
+                if delivered:
+                    rows = db.execute("""SELECT * FROM minute_alert_candidates WHERE delivered_ms>=?
+                                         ORDER BY delivered_ms,id""", (since_ms,))
+                else:
+                    rows = db.execute("""SELECT * FROM minute_alert_candidates WHERE received_ms>=?
+                                         AND delivered_ms IS NULL AND reject_reason IS NULL AND delivery_channel='telegram'
+                                         ORDER BY received_ms,id""", (since_ms,))
+                return [json.loads(row["payload"]) | {
+                    key: row[key] for key in ("id", "received_ms", "delivered_ms")
+                } for row in rows]
+        return await asyncio.to_thread(read)
+
+    async def finish_minute_alert(self, row, *, reason=None, delivered_ms=None):
+        def write():
+            with self._connection() as db:
+                db.execute("""UPDATE minute_alert_candidates SET reject_reason=?, delivered_ms=?, payload=?
+                              WHERE id=? AND delivered_ms IS NULL AND reject_reason IS NULL""",
+                           (reason, delivered_ms, json.dumps(row), row["id"]))
+                if delivered_ms is not None:
+                    db.execute("""UPDATE microstructure_events SET delivered_ms=?
+                                  WHERE family='minute' AND symbol=? AND direction=? AND ts_ms=? AND kind=?
+                                    AND delivered_ms IS NULL""",
+                               (delivered_ms, row["symbol"], row["direction"], row["ts_ms"], row["kind"]))
+        await self._run_write(write)
+
+    async def record_minute_event(self, event, received_ms, evaluated_ms, oi15, reason, channel):
+        return await self._run_write(self._record_minute_event, event, received_ms, evaluated_ms, oi15, reason, channel)
+
+    def _record_minute_event(self, event, received_ms, evaluated_ms, oi15, reason, channel):
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            classification = self._classify_minute_impulse(db, event, received_ms, evaluated_ms, oi15) if reason is None else None
+            payload = asdict(event) | {"raw_kind": event.kind, "evaluated_ms": evaluated_ms, "oi15": oi15}
+            if classification is not None:
+                kind, episode = classification
+                payload.update(kind=kind, episode_ms=episode)
+            elif reason is None:
+                reason = "duplicate_or_invalid_episode"
+            db.execute(
+                """INSERT INTO minute_alert_candidates
+                   (symbol,direction,ts_ms,received_ms,payload,reject_reason,delivery_channel)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (event.symbol, event.direction, event.ts_ms, received_ms, json.dumps(payload), reason, channel),
+            )
+        return classification, reason
+
+    def _classify_minute_impulse(self, db, event, received_ms, evaluated_ms, oi15):
+        previous = db.execute(
+            """SELECT * FROM minute_impulses WHERE symbol=? AND direction=? AND ts_ms>=?
+               ORDER BY ts_ms DESC, (kind!='WATCH') DESC LIMIT 1""",
+            (event.symbol, event.direction, event.ts_ms - 2_700_000),
+        ).fetchone()
+        kind = event.kind
+        if previous and previous["ts_ms"] > event.ts_ms:
+            return None
+        anchor = db.execute(
+            """SELECT * FROM minute_impulses WHERE symbol=? AND direction=? AND kind='BREAKOUT'
+               AND ts_ms BETWEEN ? AND ? ORDER BY ts_ms DESC LIMIT 1""",
+            (event.symbol, event.direction, event.ts_ms - 2_700_000, event.ts_ms),
+        ).fetchone()
+        if kind == "WATCH" and previous and event.ts_ms - previous["ts_ms"] < 1_800_000:
+            return None
+        if kind in {"FOLLOW_THROUGH", "CONTINUATION"} and (
+            anchor is None or event.ts_ms <= anchor["ts_ms"]
+        ):
+            return None
+        if kind == "BREAKOUT" and anchor:
+            if event.ts_ms <= anchor["ts_ms"] or not event.compact_break:
+                return None
+            kind = "CONTINUATION"
+        if kind in {"FOLLOW_THROUGH", "CONTINUATION"}:
+            episode = anchor["episode_ms"]
+            prior_stage = db.execute(
+                """SELECT price FROM minute_impulses WHERE symbol=? AND direction=? AND episode_ms=? AND kind=?
+                   ORDER BY ts_ms DESC LIMIT 1""", (event.symbol, event.direction, episode, kind),
+            ).fetchone()
+            if prior_stage and (
+                kind == "FOLLOW_THROUGH" or
+                (event.price <= prior_stage["price"] if event.direction == "LONG" else event.price >= prior_stage["price"])
+            ):
+                return None
+        elif kind.startswith("CREEPING_") and previous and previous["kind"] == kind:
+            return None
+        elif kind == "BREAKOUT" and previous and previous["kind"] == "WATCH":
+            episode = previous["episode_ms"]
+        else:
+            episode = event.ts_ms
+        cursor = db.execute(
+            """INSERT OR IGNORE INTO microstructure_events
+               (family,symbol,direction,ts_ms,kind,episode_ms,price,turnover,rvol,imbalance,oi15,received_ms,evaluated_ms)
+               VALUES ('minute',?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (event.symbol, event.direction, event.ts_ms, kind, episode, event.price, event.turnover,
+             event.rvol, event.imbalance, oi15, received_ms, evaluated_ms),
+        )
+        if not cursor.rowcount:
+            return None
+        return kind, episode
+
+    async def recent_breakout_candidates(self, since_ms):
+        def read():
+            with self._connection() as db:
+                return [(row["symbol"], row["ts_ms"], row["direction"]) for row in db.execute(
+                    """SELECT symbol, ts_ms, direction FROM minute_impulses
+                       WHERE kind='BREAKOUT' AND ts_ms>=? ORDER BY ts_ms""", (since_ms,))]
+        return await asyncio.to_thread(read)
+
+    async def save_breakout_update(self, key, detected_ms, evidence, outcomes):
+        def write():
+            with self._connection() as db:
+                db.execute("""INSERT INTO microstructure_events
+                              (family,symbol, breakout_ms, ts_ms, kind, version, detected_ms, evidence_json, outcomes_json)
+                              VALUES('breakout',?,?,?,?,?,?,?,?)
+                              ON CONFLICT(symbol, breakout_ms, ts_ms, kind, version, family)
+                              DO UPDATE SET outcomes_json=excluded.outcomes_json
+                              WHERE outcomes_json<>excluded.outcomes_json""",
+                           (*key, detected_ms, json.dumps(evidence, allow_nan=False),
+                            json.dumps(outcomes, allow_nan=False)))
+        await self._run_write(write)
+
+    async def breakout_episode_updates(self, symbol, breakout_ms, version):
+        def read():
+            with self._connection() as db:
+                return {(row["ts_ms"], row["kind"]): dict(row) for row in db.execute(
+                    """SELECT ts_ms,kind,detected_ms,delivered_ms,outcomes_json FROM breakout_updates
+                       WHERE symbol=? AND breakout_ms=? AND version=?""",
+                    (symbol, breakout_ms, version),
+                )}
+        return await asyncio.to_thread(read)
+
+    async def enrich_breakout_update(self, key, spot):
+        def write():
+            with self._connection() as db:
+                db.execute("""UPDATE microstructure_events SET evidence_json=json_set(evidence_json, '$.spot', json(?))
+                              WHERE family='breakout' AND symbol=? AND breakout_ms=? AND ts_ms=? AND kind=? AND version=?""",
+                           (json.dumps(spot, allow_nan=False), *key))
+        await self._run_write(write)
+
+    async def pending_breakout_updates(self, since_ms, version):
+        def read():
+            with self._connection() as db:
+                return [dict(row) for row in db.execute(
+                    """SELECT b.* FROM breakout_updates b
+                       WHERE b.ts_ms>=? AND b.version=? AND b.delivered_ms IS NULL
+                         AND b.kind IN ('EXHAUSTION','BREAKDOWN','RECLAIM','RETEST_FAILED')
+                         AND NOT EXISTS (
+                             SELECT 1 FROM breakout_updates n WHERE n.symbol=b.symbol
+                             AND n.breakout_ms=b.breakout_ms AND n.version=b.version AND n.ts_ms>b.ts_ms)
+                       ORDER BY b.ts_ms,b.kind LIMIT 20""", (since_ms, version))]
+        return await asyncio.to_thread(read)
+
+    async def mark_breakout_delivered(self, key, now_ms):
+        def write():
+            with self._connection() as db:
+                db.execute("""UPDATE microstructure_events SET delivered_ms=?
+                              WHERE family='breakout' AND symbol=? AND breakout_ms=? AND ts_ms=? AND kind=? AND version=?""",
+                           (now_ms, *key))
+        await self._run_write(write)
+
+    async def recent_breakouts(self, since_ms):
+        def read():
+            with self._connection() as db:
+                return [dict(row) for row in db.execute(
+                    """SELECT b.* FROM minute_impulses b WHERE b.kind='BREAKOUT' AND b.ts_ms>=?
+                       AND NOT EXISTS (SELECT 1 FROM minute_impulses n WHERE n.symbol=b.symbol
+                       AND n.direction=b.direction AND n.kind='BREAKOUT' AND n.ts_ms>b.ts_ms)""", (since_ms,))]
+        return await asyncio.to_thread(read)
+
+    async def undelivered_impulses(self, since_ms):
+        def read():
+            with self._connection() as db:
+                return [dict(row) for row in db.execute(
+                    """SELECT * FROM minute_impulses WHERE delivered_ms IS NULL AND ts_ms>=?
+                       ORDER BY (kind='WATCH'), ts_ms LIMIT 50""", (since_ms,))]
+        return await asyncio.to_thread(read)
+
+    async def mark_impulse_delivered(self, row, stamp):
+        def update():
+            with self._connection() as db:
+                db.execute("""UPDATE microstructure_events SET delivered_ms=?
+                              WHERE family='minute' AND symbol=? AND direction=? AND ts_ms=? AND kind=?""",
+                           (stamp, row["symbol"], row["direction"], row["ts_ms"], row["kind"]))
+        await self._run_write(update)
+
+    async def record_pump_dump_signal(self, signal: Any) -> None:
+        await self._run_write(self._save_pump_dump_sync, signal, None, None)
+
+    async def save_pump_dump_state(self, signal: Any, state: dict[str, Any], config_hash: str) -> None:
+        await self._run_write(self._save_pump_dump_sync, signal, state, config_hash)
+
+    async def load_pump_dump_state(self, config_hash: str, since_ms: int) -> tuple[list, list]:
+        return await asyncio.to_thread(self._load_pump_dump_state_sync, config_hash, since_ms)
+
+    def _load_pump_dump_state_sync(self, config_hash: str, since_ms: int) -> tuple[list, list]:
         with self._connection() as connection:
+            states = connection.execute(
+                "SELECT state_json FROM pump_dump_state WHERE config_hash = ?", (config_hash,),
+            ).fetchall()
+            cooldowns = connection.execute(
+                """SELECT symbol, signal_type, MAX(ts_ms) AS ts_ms FROM pump_dump_signals
+                   WHERE ts_ms >= ? GROUP BY symbol, signal_type""", (since_ms,),
+            ).fetchall()
+            return [json.loads(row[0]) for row in states], [dict(row) for row in cooldowns]
+
+    def _save_pump_dump_sync(self, signal: Any, state: Optional[dict[str, Any]], config_hash: Optional[str]) -> None:
+        with self._connection() as connection:
+            if state is not None:
+                connection.execute(
+                    """INSERT INTO pump_dump_state(symbol, config_hash, state_json) VALUES (?, ?, ?)
+                       ON CONFLICT(symbol) DO UPDATE SET config_hash=excluded.config_hash,
+                       state_json=excluded.state_json""",
+                    (state["symbol"], config_hash, json.dumps(state, allow_nan=False)),
+                )
+            if signal is None:
+                return
             connection.execute(
-                """INSERT OR IGNORE INTO pump_dump_signals (
-                    signal_id,ts_ms,symbol,signal_type,direction,prev_state,phase,config_hash,
+                """INSERT OR IGNORE INTO microstructure_events (
+                    family,signal_id,ts_ms,symbol,signal_type,direction,prev_state,phase,config_hash,
                     soft_score,price_last,bid1,ask1,is_perp_only,pump_pct_from_base,vwap_dist_pct,
                     poc_dist_pct,mss_level,rvol_15m,vol_z_15m,eff_ratio,upper_wick,oi_coin,oi_usd,
                     oi_chg_15m,oi_chg_1h,oi_chg_4h,funding_8h_norm,funding_interval_h,
                     funding_window_tag,perp_norm_delta_15m,spot_norm_delta_15m,liq_short_5m_usd,
                     liq_long_5m_usd,top_pos_ls_ratio,global_acc_ls_ratio,spread_bps,obi_20,lvi_bid,
-                    rules_json,invalidated_by_signal_id,entry_price,sl_price,tp1_price,tp2_price,rr_net
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    rules_json,invalidated_by_signal_id,entry_price,sl_price,tp1_price,tp2_price,rr_net,detected_ms
+                ) VALUES ('phase',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     signal.signal_id, int(signal.ts_ms), signal.symbol, signal.signal_type,
                     signal.direction, signal.prev_state, signal.phase, signal.config_hash,
@@ -1182,13 +1503,13 @@ class SQLiteRepo:
                     float(signal.rvol_15m), float(signal.vol_z_15m), float(signal.eff_ratio),
                     float(signal.upper_wick), signal.oi_coin, signal.oi_usd, signal.oi_chg_15m,
                     signal.oi_chg_1h, signal.oi_chg_4h, signal.funding_8h_norm,
-                    int(signal.funding_interval_h), signal.funding_window_tag,
+                    signal.funding_interval_h, signal.funding_window_tag,
                     signal.perp_norm_delta_15m, signal.spot_norm_delta_15m,
                     float(signal.liq_short_5m_usd), float(signal.liq_long_5m_usd),
                     signal.top_pos_ls_ratio, signal.global_acc_ls_ratio, signal.spread_bps,
                     signal.obi_20, signal.lvi_bid, _json_value(list(signal.rules_matched), "[]"),
                     signal.invalidated_by_signal_id, signal.entry_price, signal.sl_price,
-                    signal.tp1_price, signal.tp2_price, signal.rr_net,
+                    signal.tp1_price, signal.tp2_price, signal.rr_net, time.time_ns() // 1_000_000,
                 ),
             )
 
@@ -1198,13 +1519,12 @@ class SQLiteRepo:
     def _pending_pump_dump_signals_sync(self, since_ms: int) -> list[dict[str, Any]]:
         with self._connection() as connection:
             rows = connection.execute(
-                """SELECT s.signal_id,s.ts_ms,s.symbol,s.direction,s.price_last,s.spread_bps,
-                          s.lvi_bid,s.funding_window_tag,
+                """SELECT s.signal_id,s.ts_ms,s.symbol,s.direction,s.entry_price,s.sl_price,s.tp1_price,s.config_hash,
                           GROUP_CONCAT(o.horizon) AS done_horizons
                    FROM pump_dump_signals s
                    LEFT JOIN pump_dump_outcomes o ON o.signal_id = s.signal_id
-                   WHERE s.ts_ms >= ?
-                   GROUP BY s.signal_id""",
+                   WHERE s.ts_ms >= ? AND s.direction IN ('LONG','SHORT')
+                   GROUP BY s.signal_id HAVING COUNT(o.horizon) < 4""",
                 (since_ms,),
             ).fetchall()
             return [dict(row) for row in rows]

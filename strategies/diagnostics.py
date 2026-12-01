@@ -116,3 +116,28 @@ def _reason_ru(code: str) -> str:
     if code == "MATCHED":
         return MATCHED_RU
     return REJECT_REASONS_RU.get(code, code)
+
+
+def record_course_rejection(snapshot, zone, strategy, reason, metrics):
+    """Write a bounded per-candidate trail without adding load to the signal database."""
+    import json
+    import logging
+    from logging.handlers import RotatingFileHandler
+    from pathlib import Path
+
+    logger = logging.getLogger("edgehunter.course_rejections")
+    if not logger.handlers:
+        try:
+            path = Path("data/course_rejections.jsonl")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            logger.addHandler(RotatingFileHandler(path, maxBytes=8 * 1024 * 1024, backupCount=3))
+            logger.propagate = False
+            logger.setLevel(logging.INFO)
+        except OSError:
+            return
+    logger.info(json.dumps({
+        "ts_ms": snapshot.as_of_ms, "symbol": snapshot.symbol, "tf": zone.structure.timeframe,
+        "side": zone.structure.direction, "strategy_id": strategy, "zone_id": zone.zone_id,
+        "entry_dist_atr": metrics.get("entry_dist_atr"), "rr_gross": metrics.get("rr_gross"),
+        "reject_reason": reason,
+    }))

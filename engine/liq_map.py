@@ -6,6 +6,7 @@ from typing import Optional, Sequence
 
 from core.math_utils import round_to_tick
 from core.types import Candle
+from strategies.market_context import sampled_oi
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +69,23 @@ def cex_input_from_oi_history(
     )
 
 
+def cex_input_from_binance_quantity(snapshot, samples):
+    bars = snapshot.candles_15m or ()
+    if not bars or not snapshot.price:
+        return None
+    end = bars[-1].ts_ms + 900_000
+    if not 0 <= snapshot.as_of_ms - end < 900_000:
+        return None
+    points = sampled_oi(samples, end, 900_000, 2)
+    if len(points) != 2 or not snapshot.candles_1m:
+        return None
+    (_, before), (_, after) = points
+    return CexEstimateInput(
+        (after - before) * bars[-1].close, bars[-1].close, snapshot.as_of_ms, end,
+        tuple(snapshot.candles_1m), 60_000,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class LiqBin:
     price: float
@@ -75,6 +93,8 @@ class LiqBin:
     notional_usd: float
     layers: tuple[str, ...]
     source_count: int
+    hyperliquid_usd: float = 0.0
+    cex_est_usd: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,8 +267,9 @@ class LiquidationMapEngine:
             if weight == 0:
                 continue
             allocated = source.oi_delta_usd * weight / total_weight / 2
-            long_price = source.reference_price * (1 - 1 / leverage + source.maintenance_margin_pct)
-            short_price = source.reference_price * (1 + 1 / leverage - source.maintenance_margin_pct)
+            mmr = source.maintenance_margin_pct
+            long_price = source.reference_price * (1 - 1 / leverage) / max(1e-6, 1 - mmr)
+            short_price = source.reference_price * (1 + 1 / leverage) / (1 + mmr)
             for side, liq_price in (("long", long_price), ("short", short_price)):
                 if self._basket_burned(source, side, liq_price):
                     burned += 1
@@ -283,7 +304,10 @@ class LiquidationMapEngine:
             notional = sum(row.notional_usd for row in rows)
             price = sum(row.price * row.notional_usd for row in rows) / notional
             layers = tuple(sorted({layer for row in rows for layer in row.layers}))
-            result.append(LiqBin(price, side, notional, layers, sum(row.source_count for row in rows)))
+            fact = sum(row.notional_usd for row in rows if "hyperliquid_fact" in row.layers)
+            cex = sum(row.notional_usd for row in rows if "cex_est" in row.layers)
+            result.append(LiqBin(price, side, notional, layers,
+                                 sum(row.source_count for row in rows), fact, cex))
         return tuple(sorted(result, key=lambda row: (row.price, row.side)))
 
     @staticmethod

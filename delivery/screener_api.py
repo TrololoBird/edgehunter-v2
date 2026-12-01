@@ -1,4 +1,4 @@
-"""FastAPI routes for grid/DCA screener snapshots and manual-bot watchlist."""
+"""FastAPI routes for grid/DCA screener snapshots."""
 
 from __future__ import annotations
 
@@ -7,12 +7,9 @@ import time
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request
-
-from screener.symbols import canonical_asset_key
+from fastapi import APIRouter, Query, Request
 
 router = APIRouter(prefix="/api/screener", tags=["grid-dca-screener"])
-ALERT_COOLDOWN_MS = 4 * 60 * 60 * 1000
 CLASSIFICATION_RANK = {
     "BOTH_READY": 0, "GRID_READY": 1, "DCA_READY": 2, "SKIP": 3, "DATA_INSUFFICIENT": 4,
 }
@@ -33,9 +30,9 @@ async def grid_dca(
     items = [_screener_item(row, age_ms=max(0, now_ms - row["as_of_ms"]), max_age_ms=max_age)
              for row in rows]
     if mode == "grid":
-        items = [item for item in items if item["classification"] in {"BOTH_READY", "GRID_READY"}]
+        items = [item for item in items if item["data_status"] == "OK" and item["classification"] in {"BOTH_READY", "GRID_READY"}]
     elif mode == "dca":
-        items = [item for item in items if item["classification"] in {"BOTH_READY", "DCA_READY"}]
+        items = [item for item in items if item["data_status"] == "OK" and item["classification"] in {"BOTH_READY", "DCA_READY"}]
     items.sort(key=lambda item: (
         CLASSIFICATION_RANK.get(item["classification"], 99),
         item["er"] is None,
@@ -45,56 +42,83 @@ async def grid_dca(
     return {"mode": mode, "items": items, "count": len(items)}
 
 
-@router.get("/watchlist")
-async def watchlist(request: Request) -> dict[str, Any]:
+@router.get("/grid-dca/episodes")
+async def grid_dca_episodes(
+    request: Request,
+    hours: int = Query(24, ge=1, le=72),
+) -> dict[str, Any]:
+    now_ms = time.time_ns() // 1_000_000
+    since_ms = now_ms - hours * 3_600_000
     pool = request.app.state.read_pool
-    bots = await pool.fetch_all("SELECT * FROM active_manual_bots WHERE active=1 ORDER BY bot_id")
-    latest = await pool.fetch_all(
-        "SELECT symbol,as_of_ms,classification,metrics_json FROM screener_grid_dca_latest"
+    rows = await pool.fetch_all(
+        """SELECT symbol,as_of_ms,classification,metrics_json,grid_preset_json
+           FROM screener_grid_dca_history WHERE as_of_ms >= ?
+           ORDER BY symbol,as_of_ms,id""",
+        (since_ms - 3_600_000,),
     )
-    by_asset = {}
-    for row in latest:
-        try:
-            by_asset[str(row["symbol"]).upper()] = row
-        except (AttributeError, TypeError):
+    max_gap = request.app.state.screener_snapshot_max_age_ms or 40 * 60_000
+    ready = {"GRID_READY", "DCA_READY", "BOTH_READY"}
+    active: dict[str, list[dict[str, Any]]] = {}
+    last: dict[str, dict[str, Any]] = {}
+    episodes = []
+    for row in rows:
+        symbol, stamp = row["symbol"], row["as_of_ms"]
+        previous = last.get(symbol)
+        last[symbol] = row
+        continuous = previous is not None and stamp - previous["as_of_ms"] <= max_gap
+        observing = active.setdefault(symbol, [])
+        still_observing = []
+        for episode in observing:
+            if not continuous:
+                episode["status"] = "DATA_GAP"
+                continue
+            if stamp > episode["observation_ends_at_ms"]:
+                episode["status"] = "WINDOW_COMPLETE"
+                continue
+            close = _json_object(row["metrics_json"]).get("close")
+            try:
+                price = Decimal(str(close))
+                bounds = Decimal(episode["range_low"]), Decimal(episode["range_high"])
+                if price.is_finite():
+                    episode["last_observed_at_ms"] = stamp
+                    if not bounds[0] <= price <= bounds[1]:
+                        episode["first_observed_range_exit_ms"] = stamp
+                        episode["minutes_to_range_exit"] = (stamp - episode["started_at_ms"]) / 60_000
+                        episode["status"] = "EXIT_OBSERVED"
+                        continue
+            except InvalidOperation:
+                pass
+            still_observing.append(episode)
+        active[symbol] = still_observing
+        if row["classification"] not in ready or stamp < since_ms:
             continue
-
-    now_ms = int(time.time() * 1000)
-    items = []
-    for bot in bots:
+        if not continuous or previous["classification"] in ready:
+            continue
+        metrics = _json_object(row["metrics_json"])
+        grid = _json_object(row["grid_preset_json"])
         try:
-            asset_key = canonical_asset_key(bot["symbol"])
-        except ValueError:
-            asset_key = ""
-        snapshot = by_asset.get(asset_key)
-        metrics = _json_object(snapshot.get("metrics_json")) if snapshot else {}
-        last_alert_at = bot.get("last_alert_at_ms")
-        alert_age = now_ms - int(last_alert_at) if last_alert_at is not None else None
-        alert_active = (bot.get("active") == 1 and alert_age is not None
-                        and 0 <= alert_age < ALERT_COOLDOWN_MS)
-        items.append({
-            "bot_id": bot["bot_id"], "symbol": bot["symbol"], "exchange": bot["exchange"],
-            "bot_type": bot["bot_type"], "side": bot["side"], "active": bool(bot["active"]),
-            "grid_lower": bot["grid_lower"], "grid_upper": bot["grid_upper"],
-            "dca_entry": bot["dca_entry"], "status": "ALERT" if alert_active else "OK",
-            "last_alert_code": bot.get("last_alert_code") if alert_active else None,
-            "last_alert_at_ms": last_alert_at if alert_active else None,
-            "classification": snapshot.get("classification") if snapshot else None,
-            "as_of_ms": snapshot.get("as_of_ms") if snapshot else None,
-            "metrics": _public_metrics(metrics) if snapshot else None,
-        })
-    return {"items": items, "count": len(items)}
-
-
-@router.post("/watchlist")
-async def deny_watchlist_write() -> None:
-    raise HTTPException(status_code=403, detail="Watchlist доступен только для чтения")
-
-
-@router.delete("/watchlist/{bot_id}")
-async def deny_watchlist_delete(bot_id: int) -> None:
-    del bot_id
-    raise HTTPException(status_code=403, detail="Watchlist доступен только для чтения")
+            lower = Decimal(str(grid.get("grid_lower", metrics.get("range_low"))))
+            upper = Decimal(str(grid.get("grid_upper", metrics.get("range_high"))))
+            if not lower.is_finite() or not upper.is_finite() or not 0 < lower < upper:
+                continue
+        except InvalidOperation:
+            continue
+        episode = {"symbol": symbol, "classification": row["classification"], "started_at_ms": stamp,
+                   "range_low": str(lower), "range_high": str(upper), "last_observed_at_ms": stamp,
+                   "first_observed_range_exit_ms": None, "minutes_to_range_exit": None,
+                   "status": "OBSERVING", "observation_ends_at_ms": stamp + 4 * 3_600_000}
+        episodes.append(episode)
+        active[symbol].append(episode)
+    for ongoing in active.values():
+        for episode in ongoing:
+            if now_ms - episode["last_observed_at_ms"] > max_gap:
+                episode["status"] = "DATA_GAP"
+            elif now_ms >= episode["observation_ends_at_ms"]:
+                episode["status"] = "WINDOW_COMPLETE"
+    episodes.sort(key=lambda item: item["started_at_ms"], reverse=True)
+    return {"hours": hours, "observation": "screener_snapshot_close", "count": len(episodes),
+            "observed_range_exits": sum(item["first_observed_range_exit_ms"] is not None for item in episodes),
+            "items": episodes}
 
 
 def _screener_item(row: dict[str, Any], *, age_ms: int = 0,
@@ -106,7 +130,7 @@ def _screener_item(row: dict[str, Any], *, age_ms: int = 0,
     data_status = "STALE" if stale else (
         "INSUFFICIENT" if row["classification"] == "DATA_INSUFFICIENT" else "OK"
     )
-    grid = _json_object_or_none(row.get("grid_preset_json"))
+    grid = _json_object_or_none(row.get("grid_preset_json")) if not stale else None
     if grid:
         try:
             lower, upper = Decimal(str(grid["grid_lower"])), Decimal(str(grid["grid_upper"]))
@@ -115,7 +139,7 @@ def _screener_item(row: dict[str, Any], *, age_ms: int = 0,
                 grid["grid_interval_usdt"] = format((upper - lower) / levels, "f")
         except (KeyError, InvalidOperation):
             pass
-    dca = _json_object_or_none(row.get("dca_preset_json"))
+    dca = _json_object_or_none(row.get("dca_preset_json")) if not stale else None
     if dca and "tp_pct" in dca:
         dca["tp_price_pct"] = dca["tp_pct"]
     result = {
@@ -135,6 +159,7 @@ def _public_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
         "natr": metrics.get("natr"), "er": metrics.get("er"), "adx": metrics.get("adx"),
         "range_pos_pct": metrics.get("range_pos_pct"),
         "oi_change_24h_pct": metrics.get("oi_change_24h_pct"),
+        "oi_basis": metrics.get("oi_basis") or "legacy_notional",
         "funding_rate": metrics.get("bingx_funding_rate"),
         "volume_24h_usdt": metrics.get("volume_24h_usdt"),
         "spread_pct": metrics.get("spread_pct"),
