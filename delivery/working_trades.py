@@ -1,0 +1,143 @@
+"""Read models for the trade timeline and cohort statistics."""
+
+import json
+from collections import Counter, defaultdict
+from statistics import mean
+
+from strategies.course import SIGNAL_LOGIC_VERSION
+from strategies.fsm import REJECT_REASONS_RU
+
+ADMITTED = """MAX(s.formed_at_ms, COALESCE(s.triggered_at_ms,0),
+              COALESCE(CAST(SUBSTR(s.snapshot_ref,10) AS INTEGER),0))"""
+SIGNALS = f"""
+    SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.logic_version,
+           json_extract(s.setup_json,'$.structure_tf') AS structure_tf,
+           json_extract(s.setup_json,'$.setup_kind') AS setup_kind,
+           s.formed_at_ms,{ADMITTED} AS admitted_at_ms,s.entered_at_ms,s.closed_at_ms,s.reject_reason,
+           s.entry_price,s.sl_price,s.tp1_price,s.tp2_price,s.entry_fill_px,
+           s.tg_published_at_ms,(s.tg_root_msg_id IS NOT NULL) AS published
+    FROM signals s
+"""
+
+
+def cohort_filter(*, since_ms, logic_version, strategy_id, tf, symbol, direction):
+    fields = {
+        ADMITTED: (">=", since_ms),
+        "s.logic_version": ("=", logic_version),
+        "s.strategy_id": ("=", strategy_id),
+        "json_extract(s.setup_json,'$.structure_tf')": ("=", tf),
+        "s.symbol": ("=", symbol),
+        "s.direction": ("=", direction),
+    }
+    choices = [(f"{field}{op}?", value) for field, (op, value) in fields.items() if value is not None]
+    return (" AND ".join(clause for clause, _ in choices) or "1=1", tuple(value for _, value in choices))
+
+
+def geometry(row, *, fill=None):
+    entry = row["entry_price"] if fill is None else fill
+    sl = row["sl_price"]
+    sign = 1 if row["direction"] == "LONG" else -1
+    risk = sign * (entry - sl) if entry is not None and sl is not None else 0
+    return {"entry": entry, "risk_pct": 100 * risk / entry if risk > 0 and entry > 0 else None,
+            **{key + "_r": sign * (row[key + "_price"] - entry) / risk
+               if risk > 0 and row[key + "_price"] is not None else None for key in ("tp1", "tp2")}}
+
+
+async def read_working_trades(pool, *, signal_id=None, source=None, limit=100, offset=0):
+    source_sql = " AND EXISTS(SELECT 1 FROM working_trades w WHERE w.signal_id=s.signal_id AND w.source=?)" if source else ""
+    where = "s.signal_id=?" if signal_id else "1=1"
+    params = ((signal_id,) if signal_id else ()) + ((source,) if source else ())
+    plans = await pool.fetch_all(SIGNALS + f" WHERE {where}{source_sql} ORDER BY admitted_at_ms DESC,s.signal_id LIMIT ? OFFSET ?",
+                                 (*params, limit, offset))
+    if not plans:
+        return []
+    ids = json.dumps([plan["signal_id"] for plan in plans])
+    rows = await pool.fetch_all("""
+        SELECT * FROM working_trades WHERE signal_id IN (SELECT value FROM json_each(?))
+        AND (? IS NULL OR source=?) ORDER BY source
+    """, (ids, source, source))
+    events = await pool.fetch_all("""
+        SELECT * FROM trade_events WHERE signal_id IN (SELECT value FROM json_each(?))
+        AND (? IS NULL OR source=?) ORDER BY event_ts_ms,id
+    """, (ids, source, source))
+    timeline = defaultdict(list)
+    for event in events:
+        event["details"] = json.loads(event.pop("details_json") or "null")
+        event["reason_ru"] = REJECT_REASONS_RU.get(event["reason"], event["reason"])
+        timeline[event["signal_id"], event["source"]].append(event)
+    executions = defaultdict(dict)
+    for row in rows:
+        row.pop("execution_json", None)
+        row["events"] = timeline[row["signal_id"], row["source"]]
+        executions[row["signal_id"]][row["source"]] = row
+    for plan in plans:
+        published, entered = plan["tg_published_at_ms"], plan["entered_at_ms"]
+        plan["publish_vs_entry"] = ("unknown" if published is None or entered is None else
+                                    "before_entry" if published < entered else
+                                    "after_entry" if published > entered else "same_timestamp")
+        plan["publish_vs_entry_ms"] = published - entered if published is not None and entered is not None else None
+        plan["missed_reason"] = plan["reject_reason"] if plan["state"] == "MISSED" else None
+        plan["missed_reason_ru"] = REJECT_REASONS_RU.get(plan["missed_reason"], plan["missed_reason"])
+        plan["plan_geometry"] = geometry(plan)
+        plan["model_geometry"] = geometry(plan, fill=plan["entry_fill_px"] or plan["entry_price"]) if entered else None
+        plan["sources"] = executions[plan["signal_id"]]
+    return plans
+
+
+def _average(values):
+    samples = [value for value in values if value is not None]
+    return mean(samples) if samples else None
+
+
+def _result_stats(samples):
+    gains = sum(value for value in samples if value > 0)
+    losses = -sum(value for value in samples if value < 0)
+    drawdown = peak = total = 0.0
+    for value in samples:
+        total += value
+        peak = max(peak, total)
+        drawdown = max(drawdown, peak - total)
+    return {"win_rate": sum(value > 0 for value in samples) / len(samples) if samples else None,
+            "expectancy_r": _average(samples), "profit_factor": gains / losses if losses > 0 else None,
+            "max_drawdown_r": drawdown if samples else None}
+
+
+def model_summary(plans, outcomes, hits):
+    fills = [plan for plan in plans if plan["entered_at_ms"] is not None]
+    missed = Counter(plan["reject_reason"] or "UNKNOWN" for plan in plans if plan["state"] == "MISSED")
+    paired = {}
+    for letter in ("a", "b"):
+        reason_field, ts_field, r_field = (f"track_{letter}_{suffix}" for suffix in ("exit_reason", "exit_ts_ms", "r"))
+        track_rows = sorted((row for row in outcomes if row[r_field] is not None), key=lambda row: row[ts_field] or 0)
+        n = len(track_rows)
+        reasons = Counter(row[reason_field] for row in track_rows)
+        event_field = "tp1_partial" if letter == "a" else "tp1_touch"
+        tp1_tracked = [row for row in track_rows if (row["logic_version"] or 0) >= SIGNAL_LOGIC_VERSION]
+        tp1 = sum(hits.get(row["signal_id"], {}).get(event_field) is not None
+                  and hits[row["signal_id"]][event_field] <= (row[ts_field] or 0) for row in tp1_tracked)
+        paired[letter] = {
+            "closed_count": n, "tp1_rate": tp1 / len(tp1_tracked) if tp1_tracked else None,
+            **{key + "_rate": sum(reasons[item] for item in names) / n if n else None
+               for key, names in (("tp2", ("TP2",)), ("sl", ("SL",)), ("be", ("BE", "STRUCTURE_BE")))},
+            **_result_stats([row[r_field] for row in track_rows]),
+        }
+    return {
+        "plans_total": len(plans), "published_count": sum(plan["published"] for plan in plans),
+        "entered_count": len(fills), "pending_count": sum(plan["state"] == "PENDING" for plan in plans),
+        "no_fill_closed_count": sum(plan["closed_at_ms"] is not None and plan["entered_at_ms"] is None for plan in plans),
+        "missed_by_reason": dict(missed), "fill_rate": len(fills) / len(plans) if plans else None,
+        "avg_time_to_entry_ms": _average(max(0, plan["entered_at_ms"] - plan["admitted_at_ms"]) for plan in fills),
+        "avg_risk_pct": _average(geometry(plan)["risk_pct"] for plan in plans),
+        "mfe_r": _average(row["mfe_r"] for row in outcomes), "mae_r": _average(row["mae_r"] for row in outcomes),
+        "tracks": paired, **{key: paired["b"][key] for key in ("win_rate", "expectancy_r", "profit_factor", "max_drawdown_r")},
+    }
+
+
+def vst_summary(rows):
+    closed = [row for row in rows if row["position_status"] == "CLOSED"]
+    pnl = [row["realized_pnl_usdt"] for row in closed if row["realized_pnl_usdt"] is not None]
+    return {"plans_total": len(rows), "entered_count": sum(row["entered_at_ms"] is not None for row in rows),
+            "positions_closed": len(closed), "open_positions": sum(row["position_status"] == "OPEN" for row in rows),
+            "entry_order_states": dict(Counter(row["entry_order_status"] or row["state"] for row in rows)),
+            "realized_pnl_usdt": sum(pnl) if pnl else None,
+            "win_rate": sum(value > 0 for value in pnl) / len(pnl) if pnl else None}

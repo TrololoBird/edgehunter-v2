@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from core.types import MarketSnapshot
+from delivery.working_trades import SIGNALS, cohort_filter, model_summary, read_working_trades, vst_summary
 from data.external_feeds import MACRO_SOURCES
 from engine.coin_state import CoinStates, build_coin_state, liquidity_pools
 from engine.course_structure import STRUCTURE_TFS
@@ -213,6 +214,7 @@ def create_app(
             await pool.close()
 
     app = FastAPI(title="EdgeHunter v2", version="2.0", lifespan=lifespan)
+    app.state.started_at_ms = _now_ms()
     app.state.repository = repository
     app.state.read_pool = pool
     app.state.screener_snapshot_max_age_ms = screener_snapshot_max_age_ms
@@ -270,7 +272,15 @@ def create_app(
         writer = archive_status() if archive_status is not None else None
         writer_ok = writer is None or (writer["worker_running"] and not writer["retrying"])
         status = "ok" if wal_status and writer_ok and (not feed_running or quality) else "degraded"
+        store = getattr(app.state.feed, "store", None)
+        reference = store.build_snapshot("BTCUSDT", as_of_ms=now_ms) if store is not None else None
+        coin = coin_states.get("BTCUSDT", now_ms, max_age_ms=180_000)
         return _safe({
+            "reference_symbol": "BTCUSDT" if reference is not None else None,
+            "spot_cvd_15m": reference.spot_cvd_15m if reference is not None else None,
+            "futures_cvd_15m": reference.futures_cvd_15m if reference is not None else None,
+            "live_candle_1d": reference.live_candle_1d if reference is not None else None,
+            "structure_trends": coin.structure_trends if coin is not None else {},
             "status": status,
             "ok": status == "ok",
             "fresh_tickers": fresh_tickers,
@@ -278,6 +288,8 @@ def create_app(
             "data_quality_ok": quality,
             "minute_integrity_ok": minute_integrity_ok,
             "market_coverage": coverage,
+            "universe": getattr(app.state.feed, "universe_status", lambda: {})(),
+            "started_at_ms": app.state.started_at_ms,
             "rss_bytes": resources["rss_bytes"],
             "uptime_sec": round(time.monotonic() - app.state.started_monotonic, 3),
             "picows_uptime_seconds": stats.get("ws_uptime_s"),
@@ -348,8 +360,6 @@ def create_app(
                 cached = coin_cache.get((symbol, timeframe, direction, signal_id))
                 if cached is not None and time.monotonic() - cached[0] < 2.0:
                     return cached[1]
-                if symbol not in feed_obj.symbols and hasattr(feed_obj, "promote_hot"):
-                    feed_obj.promote_hot(symbol)
                 if feed_obj.needs_on_demand_refresh(symbol, as_of_ms=_now_ms()):
                     snapshot = await feed_obj.on_demand_rest(symbol)
                 else:
@@ -420,14 +430,19 @@ def create_app(
         else:
             diagnostics = {}
             plans = {}
-            evaluation = await asyncio.to_thread(course_decisions, snapshot, list(selection.structure_levels),
-                                                 selection.structure_trends or {}, diagnostics=diagnostics)
+            phase_context = {**(phase or {}), **getattr(feed_obj, "pump_regime", lambda _: {})(symbol)}
+            in_core = feed_obj is None or (symbol in feed_obj.symbols and snapshot.has_spot_market is True)
+            evaluation = await asyncio.to_thread(
+                course_decisions, snapshot, list(selection.structure_levels),
+                selection.structure_trends or {}, diagnostics=diagnostics, phase_context=phase_context,
+            ) if in_core else []
             for zone, plan, reason in evaluation:
                 meta = zone.structure
                 if meta.direction != direction:
                     continue
                 if plan and not reason:
-                    reason = await repository.signal_blocker(zone, plan)
+                    reason = ("DATA_DEGRADED" if feed_obj is not None and market.data_gaps
+                              else await repository.signal_blocker(zone, plan))
                     if not reason:
                         plans[zone.zone_id] = (plan, meta)
                 decisions.append({"strategy_id": COURSE_STRATEGIES[meta.kind], "direction": meta.direction,
@@ -476,7 +491,16 @@ def create_app(
             candles_out.append(asdict(live))
         post_impulse = _post_impulse(snapshot)
         events = store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms) if store else ()
+        working = (await read_working_trades(pool, signal_id=scenario["signal_id"], limit=1)
+                   if scenario and scenario.get("signal_id") else [])
+        universe = getattr(feed_obj, "universe_status", lambda _: {})(symbol)
+        universe = {key: value for key, value in universe.items()
+                    if key.endswith("_count") or key == "symbol_contour"}
+        vst_events = (working[0]["sources"].get("bingx_vst", {}).get("events", []) if working else [])
         payload_out = _safe({
+            "universe": universe, "spot_cvd_15m": snapshot.spot_cvd_15m,
+            "futures_cvd_15m": snapshot.futures_cvd_15m, "live_candle_1d": snapshot.live_candle_1d,
+            "vst_events": vst_events,
             "symbol": symbol, "timeframe": timeframe, "as_of_ms": snapshot.as_of_ms,
             "source_venue": snapshot.source_venue,
             "price": snapshot.price, "tick_size": snapshot.tick_size,
@@ -673,20 +697,66 @@ def create_app(
         return {"symbol": coin_data["symbol"], "as_of_ms": coin_data["as_of_ms"],
                 **coin_data["liquidation"]}
 
+    @app.get("/api/working-trades")
+    async def working_trades(
+        source: str | None = Query(None, pattern="^(candle_simulation|bingx_vst)$"),
+        limit: int = Query(100, ge=1, le=250), offset: int = Query(0, ge=0),
+    ) -> dict[str, Any]:
+        items = await read_working_trades(pool, source=source, limit=limit, offset=offset)
+        return _safe({"items": items, "limit": limit, "offset": offset})
+
+    @app.get("/api/working-trades/{signal_id}")
+    async def working_trade(signal_id: str) -> dict[str, Any]:
+        items = await read_working_trades(pool, signal_id=signal_id, limit=1)
+        if not items:
+            raise HTTPException(404, detail="Сделка не найдена")
+        return _safe(items[0])
+
     @app.get("/api/stats")
-    async def stats(logic_version: Optional[int] = None) -> dict[str, Any]:
-        all_outcomes = await app.state.read_pool.fetch_all(
-            "SELECT o.signal_id,s.strategy_id,s.direction,s.logic_version,o.track_a_exit_reason,o.track_b_exit_reason,o.track_a_r,o.track_b_r,o.be_whipsaw_flag,o.mfe_r,o.mae_r,o.vst_order_id,o.vst_fill_px,o.vst_slippage_bps,o.vst_pnl_usdt,o.track_a_exit_ts_ms,o.track_b_exit_ts_ms FROM outcomes_ab o JOIN signals s ON s.signal_id=o.signal_id ORDER BY COALESCE(o.track_b_exit_ts_ms,o.track_a_exit_ts_ms)"
+    async def stats(
+        logic_version: int | None = None, since_start: bool = False, since_ms: int | None = Query(None, ge=0),
+        source: str | None = Query(None, pattern="^(candle_simulation|bingx_vst)$"),
+        strategy_id: str | None = None, tf: str | None = None, symbol: str | None = None,
+        direction: str | None = Query(None, pattern="^(LONG|SHORT)$"),
+    ) -> dict[str, Any]:
+        if tf and tf not in TIMEFRAME_MS:
+            raise HTTPException(422, detail="Неизвестный таймфрейм")
+        cutoff = max(since_ms or 0, app.state.started_at_ms if since_start else 0) or None
+        version = (SIGNAL_LOGIC_VERSION if app.state.feed is not None else None) if logic_version is None else logic_version
+        where, params = cohort_filter(since_ms=cutoff, logic_version=version, strategy_id=strategy_id,
+                                      tf=tf, symbol=_normalize_symbol(symbol) if symbol else None, direction=direction)
+        vst_rows = await pool.fetch_all(f"""
+            SELECT w.state,w.entered_at_ms,w.position_status,w.realized_pnl_usdt,w.entry_order_status
+            FROM working_trades w JOIN signals s USING(signal_id)
+            WHERE w.source='bingx_vst' AND {where}
+        """, params) if source != "candle_simulation" else []
+        vst = vst_summary(vst_rows)
+        if source == "bingx_vst":
+            return _safe({"source": source, "logic_version": version, "since_ms": cutoff,
+                          "cohort_summary": vst, "bingx_vst": vst})
+        plans, all_outcomes, hit_rows = await asyncio.gather(
+            pool.fetch_all(SIGNALS + f" WHERE {where}", params),
+            pool.fetch_all(f"""
+                SELECT o.*,s.strategy_id,s.direction,s.logic_version
+                FROM outcomes_ab o JOIN signals s USING(signal_id)
+                WHERE {where} ORDER BY COALESCE(o.track_b_exit_ts_ms,o.track_a_exit_ts_ms),s.signal_id
+            """, params),
+            pool.fetch_all(f"""
+                SELECT e.signal_id,
+                       MIN(CASE WHEN e.kind='TP1_PARTIAL' THEN e.event_ts_ms END) AS tp1_partial,
+                       MIN(CASE WHEN e.kind='TP_TOUCHED' AND e.track='TP1' THEN e.event_ts_ms END) AS tp1_touch
+                FROM trade_events e JOIN signals s USING(signal_id)
+                WHERE e.source='candle_simulation' AND e.kind IN ('TP1_PARTIAL','TP_TOUCHED') AND {where}
+                GROUP BY e.signal_id
+            """, params),
         )
         def unambiguous(row):
             return not any((row.get(key) or "").startswith("AMBIGUOUS_")
                            for key in ("track_a_exit_reason", "track_b_exit_reason"))
 
-        clean = [row for row in all_outcomes if unambiguous(row)]
-        version = (SIGNAL_LOGIC_VERSION if app.state.feed is not None else None) if logic_version is None else logic_version
-        outcomes = [row for row in clean if version is None or row["logic_version"] == version]
-        excluded_ambiguous = sum(not unambiguous(row) and (version is None or row["logic_version"] == version)
-                                 for row in all_outcomes)
+        clean = outcomes = [row for row in all_outcomes if unambiguous(row)]
+        excluded_ambiguous = len(all_outcomes) - len(outcomes)
+        summary = model_summary(plans, outcomes, {row["signal_id"]: row for row in hit_rows})
         by_strategy: dict[str, list[dict[str, Any]]] = {strategy: [] for strategy in STRATEGIES}
         equity = []
         running = 0.0
@@ -709,10 +779,6 @@ def create_app(
                 "be_whipsaw_rate": whipsaws / len(rows) if rows else None,
                 "mfe_r_mean": _mean(row.get("mfe_r") for row in rows),
                 "mae_r_mean": _mean(row.get("mae_r") for row in rows)}
-        journal = await app.state.read_pool.fetch_all(
-            "SELECT signal_id,order_id,state,fill_price,submission_json,completion_json FROM vst_demo_orders"
-        )
-        vst = _vst_summary(all_outcomes, journal)
         diagnostics = (app.state.reject_diagnostics.snapshot(as_of_ms=_now_ms())
                        if app.state.reject_diagnostics is not None else None)
         by_version = {}
@@ -727,6 +793,7 @@ def create_app(
         ]
         return _safe({"strategies": strategy_stats, "strategy_cohorts": cohorts, "equity_curve": equity,
                       "logic_version": version, "excluded_ambiguous": excluded_ambiguous,
+                      "cohort_summary": summary, "since_ms": cutoff, "source": "candle_simulation",
                       "outcomes_source": "candle_simulation",
                       "paired_tracks": {"count": len(outcomes), "bca": "95%", "methods": "paired BCa bootstrap + sign-flip permutation",
                                         "be_whipsaw_rate": sum(int(row.get("be_whipsaw_flag") or 0) for row in outcomes) / len(outcomes) if outcomes else None},
@@ -744,6 +811,7 @@ def create_app(
         app.state.ws_clients.add(websocket)
         previous_messages = -1
         previous_candle = None
+        previous_context_ms = 0
         try:
             while True:
                 feed_obj = app.state.feed
@@ -764,6 +832,16 @@ def create_app(
                         if candle is not None and candle != previous_candle:
                             previous_candle = candle
                             payload["candles"].append({"symbol": symbol, "timeframe": timeframe, **asdict(candle)})
+                        if now_ms - previous_context_ms >= 5000:
+                            snapshot = feed_obj.store.build_snapshot(symbol, as_of_ms=now_ms)
+                            state = coin_states.get(symbol, now_ms, max_age_ms=180_000)
+                            payload["timeframe_context"] = {
+                                "live_candle_1d": snapshot.live_candle_1d,
+                                "spot_cvd_15m": snapshot.spot_cvd_15m, "futures_cvd_15m": snapshot.futures_cvd_15m,
+                                "structure_trends": state.structure_trends if state else {},
+                                "universe": {"symbol_contour": feed_obj.universe_status(symbol)["symbol_contour"]},
+                            }
+                            previous_context_ms = now_ms
                         payload["prices"] = [{"symbol": symbol, "price": market[1] if market else None,
                             "price_ts_ms": feed_obj.ticker_updated_at(symbol)
                             if hasattr(feed_obj, "ticker_updated_at") else None}]
@@ -826,32 +904,6 @@ def _rss_bytes() -> Optional[int]:
         return int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
     except (OSError, ValueError, IndexError):
         return None
-
-
-def _vst_summary(outcomes: list[dict[str, Any]], journal: list[dict[str, Any]]) -> dict[str, Any]:
-    orders = {
-        row["signal_id"]: (row.get("vst_fill_px") is not None, row.get("vst_pnl_usdt") is not None)
-        for row in outcomes if row.get("vst_order_id")
-    }
-    states: dict[str, int] = {}
-    for row in journal:
-        states[row["state"]] = states.get(row["state"], 0) + 1
-        if not row["order_id"]:
-            continue
-        fill, pnl = orders.get(row["signal_id"], (False, False))
-        fill |= row["fill_price"] is not None
-        for field in ("submission_json", "completion_json"):
-            try:
-                payload = json.loads(row[field] or "{}")
-                order = payload.get("order", payload)
-                average = float(order.get("avgPrice") or order.get("fillPrice") or 0)
-                fill |= math.isfinite(average) and average > 0
-            except (AttributeError, TypeError, ValueError):
-                continue
-        orders[row["signal_id"]] = fill, pnl
-    return {"orders": len(orders), "fill_prices_known": sum(fill for fill, _ in orders.values()),
-            "pnl_known": sum(pnl for _, pnl in orders.values()), "journal_states": states,
-            "attempts": len(journal)}
 
 
 def _parquet_stats(root: Path) -> dict[str, bool | int | None]:

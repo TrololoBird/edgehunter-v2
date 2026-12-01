@@ -975,6 +975,17 @@ class MarketFeed:
         self.hot_symbols[symbol] = time.monotonic() + ttl_sec
         return True
 
+    def universe_status(self, symbol: str | None = None) -> dict:
+        stamp = time.monotonic()
+        hot = tuple(sorted(name for name, expiry in self.hot_symbols.items() if expiry > stamp))
+        return {
+            "course_core_count": len(self.symbols), "course_core": self.symbols,
+            "pump_dump_radar_count": len(self.minute_symbols), "pump_dump_radar": tuple(sorted(self.minute_symbols)),
+            "hot_tracked_count": len(hot), "hot_tracked": hot,
+            "symbol_contour": ("COURSE_CORE" if symbol in self.symbols else "HOT_RADAR" if symbol in hot
+                               else "PUMP_DUMP_RADAR" if symbol in self.minute_symbols else None),
+        }
+
     def minute_status(self):
         cutoff = now_ms() - 75_000
         return {"subscribed": len(self.minute_symbols),

@@ -131,11 +131,14 @@ def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=N
             empty += " · данные Hyperliquid недоступны"
     check = getattr(feed, "incomplete_signal_data", None)
     activity = getattr(feed, "spot_activity", None)
-    gaps = check(snapshot.symbol, snapshot.as_of_ms) if check else ("feed_unavailable",)
+    status = getattr(feed, "universe_status", lambda _symbol: {})(snapshot.symbol)
+    contour = status.get("symbol_contour")
+    gaps = (check(snapshot.symbol, snapshot.as_of_ms, allow_hot=contour == "HOT_RADAR")
+            if check else ("feed_unavailable",))
     walls = (coin_states if coin_states is not None else CoinStates()).book_walls(snapshot, feed)
     return CoinState(
         snapshot.symbol, snapshot.as_of_ms,
-        "core_70" if snapshot.symbol in getattr(feed, "symbols", ()) else "hot_degraded", gaps,
+        contour or "ON_DEMAND", gaps,
         (phase or {}).get("phase", "NEUTRAL"), (phase or {}).get("pump_pct"),
         activity(snapshot.symbol, snapshot.as_of_ms) if activity else None,
         snapshot.spot_cvd_15m, snapshot.futures_cvd_15m, quantity_oi_deltas(samples, snapshot.as_of_ms)[1],

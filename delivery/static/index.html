@@ -24,6 +24,7 @@
       <div class="panel chart-panel">
         <div class="panel-head"><div><h1 id="coin-title">BTCUSDT</h1><span id="quote-meta" class="muted">Ожидание среза…</span><div id="coin-telemetry" class="telemetry-bar"></div></div>
           <div class="toolbar"><select id="timeframe"><option>15m</option><option>5m</option><option>1m</option><option>1h</option><option>4h</option><option>1d</option><option>1w</option></select><div class="segmented"><button data-direction="LONG" class="selected long">Long</button><button data-direction="SHORT" class="short">Short</button></div><label class="toggle"><input type="checkbox" id="all-zones"><span>Все зоны</span></label><button type="button" id="events-toggle">События</button></div></div>
+        <div id="timeframe-context" class="timeframe-context" aria-label="Контекст таймфреймов"></div>
         <div class="chart-grid"><div><div id="price-chart" class="price-chart"></div><div class="sub-label">OPEN INTEREST · BINANCE</div><div class="sub-chart-frame"><div id="oi-chart" class="sub-chart"></div><div id="oi-empty" class="chart-empty" hidden>Нет данных OI</div></div><div class="sub-label sub-label-row"><span>SPOT vs FUTURES CVD · от начала окна</span><span class="legend"><span id="cvd-spot-legend"><i style="background:#10B981"></i>Spot CVD</span><span><i style="background:#3B82F6"></i>Futures CVD</span></span></div><div id="cvd-chart" class="sub-chart"></div></div><aside class="liq-side"><h3>Ликвидации</h3><div id="liq-bars"></div><div id="magnet-summary" class="magnet-summary">Магниты: —</div></aside></div>
       </div>
       <div class="bottom-grid"><article class="panel"><div class="panel-head"><h2>Канонические зоны</h2><span id="zone-count" class="badge">—</span></div><div id="zones-list" class="zone-list"></div></article><article class="panel scenario"><div class="panel-head"><h2>Выбранный сценарий</h2><span id="scenario-state" class="badge amber">—</span></div><div id="scenario-body" class="scenario-body">Нет подтверждённого сценария</div><h3>Что дальше?</h3><div id="post-impulse" class="muted">Недостаточно выборки или данных</div></article></div>
@@ -41,7 +42,21 @@
         <div id="screener-content" class="table-wrap"><div class="empty">Загрузка…</div></div>
       </div>
     </section>
-    <section id="view-stats" class="view"><div class="panel"><h1>Парная статистика A/B</h1><div id="stats-content" class="table-wrap"></div><h3>Накопленный результат B, R</h3><div id="equity-empty" class="empty" hidden>Пока нет завершённых исходов B</div><div id="equity-chart" hidden></div><h3>BingX VST</h3><div id="vst-stats" class="table-wrap"></div></div></section>
+    <section id="view-stats" class="view"><div class="panel">
+      <h1>Статистика сделок</h1>
+      <form id="stats-filters" class="stats-filters">
+        <label>Период <select name="period"><option value="start">Текущий запуск</option><option value="24">24ч</option><option value="168">7д</option><option value="all">Все</option></select></label>
+        <label>Логика <select name="logic_version"><option value="10">v10</option><option value="9">v9</option></select></label>
+        <label>Стратегия <select name="strategy_id"><option value="">Все</option><option>SFP_REVERSAL</option><option>TREND_BREAKOUT</option><option>ABSORPTION_BOUNCE</option><option>PATTERN_EXPANSION</option></select></label>
+        <label>ТФ <select name="tf"><option value="">Все</option><option>15m</option><option>1h</option><option>4h</option></select></label>
+        <label>Монета <input name="symbol" placeholder="BTCUSDT" size="9"></label>
+        <label>Сторона <select name="direction"><option value="">Любая</option><option>LONG</option><option>SHORT</option></select></label>
+        <button type="submit">Применить</button>
+      </form>
+      <h3>Модель · 1m Binance</h3><div id="cohort-stats" class="stats-grid"></div><div id="cohort-tracks" class="table-wrap"></div>
+      <h3>Парная статистика A/B</h3><div id="stats-content" class="table-wrap"></div><h3>Накопленный результат B, R</h3><div id="equity-empty" class="empty" hidden>Пока нет завершённых исходов B</div><div id="equity-chart" hidden></div></div>
+      <div class="panel"><h2>BingX VST (демо)</h2><div id="vst-stats" class="stats-grid"></div></div>
+    </section>
     <section id="view-health" class="view"><div class="panel"><h1>Состояние процесса</h1><div id="health-content" class="health-grid"></div><h3>Биржи</h3><div id="venues-content" class="table-wrap"></div><h3>Интеграции</h3><div id="integration-health" class="table-wrap"></div></div></section>
   </main>
   <footer>EdgeHunter v2.0 · Аналитика детерминирована · <span>Lightweight Charts™ by TradingView</span></footer>

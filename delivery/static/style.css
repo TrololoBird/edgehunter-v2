@@ -44,3 +44,27 @@
 #funnel-content {grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr))}
 #funnel-content .stage {min-width:0}
 #funnel-content .price-range {white-space:normal;overflow-wrap:anywhere}
+
+.timeframe-context {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem 1rem;
+  align-items: center;
+  border-block: 1px solid var(--border);
+  padding: .55rem 0;
+  margin-top: .7rem;
+  font-size: .76rem;
+  color: var(--muted);
+}
+.timeframe-context b { margin-left: .2rem; }
+.market-contour { font-weight: 700; }
+.stats-filters { display: flex; flex-wrap: wrap; align-items: end; gap: .6rem; margin: .75rem 0 1rem; }
+.stats-filters label { display: grid; gap: .25rem; font-size: .72rem; color: var(--muted); }
+.trade-timeline { grid-column: 1 / -1; margin-top: .6rem; max-width: 100%; }
+.trade-timeline summary { cursor: pointer; color: var(--blue); font-weight: 600; }
+.timeline-body { margin-top: .4rem; font-size: .76rem; }
+.timeline-meta { display: grid; gap: .18rem; color: var(--muted); }
+.timeline-body h4 { margin: .75rem 0 .3rem; }
+.timeline-body ol { margin: 0; padding: 0; list-style: none; }
+.timeline-body li { display: grid; grid-template-columns: minmax(5.2rem, 1fr) 2fr; gap: .4rem; padding: .35rem 0; border-top: 1px solid var(--border); }
+.timeline-body time { font-variant-numeric: tabular-nums; color: var(--muted); }
