@@ -56,6 +56,7 @@ from engine.microstructure import (
 )
 from execution.bingx_vst_adapter import BingXVSTAdapter, BingXVSTClient, VSTRejected, VSTUnavailable
 from execution.signal_book import SignalBook, signal_replay_window
+from strategies.course import SIGNAL_LOGIC_VERSION
 from snapshot.store import TIMEFRAME_MS
 from soak import _analyze
 from storage.parquet_recorder import ParquetRecorder, read_closed_candles
@@ -90,6 +91,7 @@ class EdgeHunterApp:
             "endpoint": VST_BASE_URL, "credentials_present": vst_credentials, "authenticated": False,
             "readonly_only": self.settings.bingx_vst_readonly_only, "dry_run": False,
             "submission_enabled": False, "open_positions_at_start": None, "last_reconcile_ms": None,
+            "last_sync_ms": None, "open_positions_count": None,
             "last_error": None if vst_credentials else "VST_CREDENTIALS_MISSING",
         }
         self.renderer = CardRenderer(workers=2)
@@ -170,6 +172,11 @@ class EdgeHunterApp:
 
     async def run(self) -> None:
         await self.repo.initialize()
+        closed_artifacts = await self.repo.invalidate_degraded_unpublished_course(
+            "QNTUSDT", time.time_ns() // 1_000_000,
+        )
+        if closed_artifacts:
+            logger.info("QNTUSDT COURSE data-degraded unpublished plans closed without fill: %d", closed_artifacts)
         self._followup_watermark_ms = await self.repo.get_or_init_followup_watermark(time.time_ns() // 1_000_000)
         states, cooldowns = await self.repo.load_pump_dump_state(
             self.pump_dump_engine.config.config_hash, time.time_ns() // 1_000_000 - 4 * 3_600_000,
@@ -420,9 +427,25 @@ class EdgeHunterApp:
                 await asyncio.sleep(15)
             else:
                 await self._external_first_refresh.wait()
+                break
+        started = time.monotonic()
+        while not self._stop.is_set():
+            now_ms = time.time_ns() // 1_000_000
+            ready, total = self.feed.core_signal_readiness(now_ms)
+            if total and ready * 10 >= total * 9:
                 self._history_ready.set()
-                logger.info("Initial market history ready; strategy evaluations enabled")
+                logger.info("Initial market history ready; COURSE WS/OI coverage %d/%d after %.1fs; strategy evaluations enabled",
+                            ready, total, time.monotonic() - started)
                 return
+            if time.monotonic() - started >= 90:
+                logger.warning("COURSE startup WS/OI warmup reached 90s at %d/%d; admission stays gated", ready, total)
+                started = time.monotonic()
+            await asyncio.sleep(1)
+
+    def _core_data_gaps(self, symbol: str) -> tuple[str, ...]:
+        if not self._history_ready.is_set() or self.feed is None:
+            return ("startup_warmup",)
+        return self.feed.incomplete_signal_data(symbol, time.time_ns() // 1_000_000)
 
     async def _signal_lifecycle_loop(self) -> None:
         assert self.feed is not None
@@ -446,6 +469,9 @@ class EdgeHunterApp:
                 pass
 
     async def _replay_signal(self, row, now_ms):
+        needs_live_gate = row["logic_version"] == SIGNAL_LOGIC_VERSION and row["state"] == "PENDING"
+        if needs_live_gate and self._core_data_gaps(row["symbol"]):
+            return False
         start, end = signal_replay_window(row, now_ms)
         window = await self.feed.signal_candles(row["symbol"], start_ms=start, end_ms=end)
         if window.recovered:
@@ -454,6 +480,8 @@ class EdgeHunterApp:
             except Exception as exc:
                 self._record_error("signal_backfill_archive", exc, symbol=row["symbol"],
                                    as_of_ms=now_ms, signal_id=row["signal_id"])
+        if needs_live_gate and self._core_data_gaps(row["symbol"]):
+            return False
         setup = json.loads(row.get("setup_json") or "{}")
         setup.pop("context_snapshot", None)
         setup.pop("zone_bounds", None)
@@ -504,6 +532,10 @@ class EdgeHunterApp:
                 await self.repo.invalidate_pending_triangle(old["signal_id"], snapshot.as_of_ms)
 
     async def _admit_course(self, zone, plan, as_of_ms, context):
+        gaps = self._core_data_gaps(plan.symbol)
+        if gaps:
+            return "DATA_DEGRADED"
+
         if zone.structure.entry_revision_ms is None:
             return await self.repo.admit_signal(zone, plan, as_of_ms, context)
         async with self._signal_lock:
@@ -521,6 +553,8 @@ class EdgeHunterApp:
                 current = await self.repo.get_signal(old["signal_id"])
                 if current and current["state"] == "PENDING":
                     replace_pending = old["signal_id"]
+            if self._core_data_gaps(plan.symbol):
+                return "DATA_DEGRADED"
             return await self.repo.admit_signal(zone, plan, as_of_ms, context, replace_pending=replace_pending)
 
     async def _archive_loop(self) -> None:
@@ -783,7 +817,7 @@ class EdgeHunterApp:
 
     async def _update_zone_watches(self, snapshot, structures) -> None:
         symbol = snapshot.symbol
-        if symbol not in self.feed.symbols:
+        if self._core_data_gaps(symbol):
             return
         minutes = closed_series(snapshot, "1m", lookback=1440)
         if not minutes:
@@ -966,7 +1000,7 @@ class EdgeHunterApp:
                 self._phase_oi_queued.discard(symbol)
             try:
                 now_ms = time.time_ns() // 1_000_000
-                if symbol not in self.feed.symbols and self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True):
+                if self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True):
                     continue
                 state = self.pump_dump_engine.get_state(symbol)
                 width = TIMEFRAME_MS["15m"]
@@ -1089,6 +1123,8 @@ class EdgeHunterApp:
                     else:
                         symbol = next(iter(pending))
                     pending.pop(symbol, None)
+                    if symbol not in self.feed.symbols:
+                        continue
                     now_ms = time.time_ns() // 1_000_000
                     try:
                         snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
@@ -1192,7 +1228,10 @@ class EdgeHunterApp:
         assert key and secret
         watermark = await self.repo.get_or_init_vst_watermark(time.time_ns() // 1_000_000)
         async with BingXVSTClient(key, secret) as client:
-            adapter = BingXVSTAdapter(client, self.repo, self.settings, self._vst_status)
+            adapter = BingXVSTAdapter(
+                client, self.repo, self.settings, self._vst_status,
+                signal_data_complete=lambda symbol: not self._core_data_gaps(symbol),
+            )
             while not self._stop.is_set():
                 try:
                     await adapter.step(watermark)

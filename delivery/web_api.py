@@ -432,17 +432,17 @@ def create_app(
             plans = {}
             phase_context = {**(phase or {}), **getattr(feed_obj, "pump_regime", lambda _: {})(symbol)}
             in_core = feed_obj is None or (symbol in feed_obj.symbols and snapshot.has_spot_market is True)
+            can_calculate = in_core and (feed_obj is None or not market.data_gaps)
             evaluation = await asyncio.to_thread(
                 course_decisions, snapshot, list(selection.structure_levels),
                 selection.structure_trends or {}, diagnostics=diagnostics, phase_context=phase_context,
-            ) if in_core else []
+            ) if can_calculate else []
             for zone, plan, reason in evaluation:
                 meta = zone.structure
                 if meta.direction != direction:
                     continue
                 if plan and not reason:
-                    reason = ("DATA_DEGRADED" if feed_obj is not None and market.data_gaps
-                              else await repository.signal_blocker(zone, plan))
+                    reason = await repository.signal_blocker(zone, plan)
                     if not reason:
                         plans[zone.zone_id] = (plan, meta)
                 decisions.append({"strategy_id": COURSE_STRATEGIES[meta.kind], "direction": meta.direction,
@@ -470,6 +470,9 @@ def create_app(
                     factor_tf, factor_anchor = meta.timeframe, "entry"
                 else:
                     scenario = next((row for row in decisions if row["reject_reason_ru"]), None)
+                    if scenario is None and in_core and market.data_gaps:
+                        scenario = {"reject_reason": "DATA_DEGRADED", "reject_reason_ru": REJECT_REASONS_RU["DATA_DEGRADED"],
+                                    "missing_fields": market.data_gaps}
         if scenario and scenario.get("signal_id"):
             plan = scenario["plan"]
             saved = plan.get("context_snapshot") or {}

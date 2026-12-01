@@ -33,6 +33,8 @@ FLOW_FRESH_MAX_AGE_MS = 180_000
 CORE_ROTATION_SECONDS = 4 * 3600
 HOT_CAPACITY = 30
 MIN_RADAR_TURNOVER = 5_000_000
+MIN_CORE_TURNOVER = 12_000_000
+MAX_CORE_SPREAD_FRACTION = 0.001
 NON_STRUCTURAL_BASES = {
     "USDT", "USDC", "FDUSD", "USDE", "USD1", "USDP", "TUSD", "BUSD", "DAI",
     "USDS", "USDG", "RLUSD", "USDD", "USDX", "SUSD", "PYUSD", "GUSD",
@@ -167,6 +169,7 @@ class MarketFeed:
         self._direct_reconnects = 0
         self._direct_errors = 0
         self._prime_done = asyncio.Event()
+        self._core_warming: set[str] = set()
 
     @property
     def stats(self) -> FeedStats:
@@ -222,7 +225,9 @@ class MarketFeed:
             latest_oi_ms = max(self._binance_oi_qty.get(symbol, ()), default=0)
             if not 0 <= as_of_ms - latest_oi_ms <= 300_000:
                 oi_stale.append(symbol)
-        return {"futures_missing": futures_missing, "spot_missing": spot_missing,
+        core_ready, core_total = self.core_signal_readiness(as_of_ms)
+        return {"course_signal_ready": core_ready, "course_signal_total": core_total,
+                "futures_missing": futures_missing, "spot_missing": spot_missing,
                 "minute_candles_missing": candles_missing, "minute_history_incomplete": minute_history_incomplete,
                 "binance_oi_stale": oi_stale, "spot_expected": len(spot_expected),
                 "futures_trade_stale": futures_trade_stale, "spot_trade_stale": spot_trade_stale,
@@ -233,12 +238,10 @@ class MarketFeed:
 
     def _trade_stream_live(self, venue: str, symbol: str, as_of_ms: int) -> bool:
         """Keep quiet pairs fresh while their subscribed trade stream is alive."""
-        last_trade = self._trade_cursors.get((venue, symbol), (0, None))[0]
-        if last_trade and 0 <= as_of_ms - last_trade <= FLOW_FRESH_MAX_AGE_MS:
-            return True
         streams = self._spot_trade_streams if venue == "binance-spot" else self._futures_trade_streams
         key = streams.get(symbol)
-        return bool(key and key in self._stream_keys and self._stream_updates.get(key, 0) > 0)
+        return bool(key and key in self._stream_keys
+                    and 0 <= as_of_ms - self._stream_updates.get(key, 0) <= FLOW_FRESH_MAX_AGE_MS)
 
     def spot_activity(self, symbol: str, as_of_ms: int) -> str | None:
         if symbol not in self.spot_market_symbols:
@@ -266,8 +269,14 @@ class MarketFeed:
         if symbol not in self.symbols:
             return ("outside_core",)
         missing = []
+        if symbol in self._core_warming:
+            missing.append("history_warmup")
         if not 0 <= stamp - self._ticker_updates.get(symbol, 0) <= 60_000:
             missing.append("last_price")
+        for tf, width in TIMEFRAME_MS.items():
+            candle = self.store.latest_candle(symbol, tf, as_of_ms=stamp, require_taker_buy_quote=False)
+            if candle is None or not 0 <= stamp - candle.ts_ms - width < width:
+                missing.append(tf)
         book = self.store.latest_book(symbol, as_of_ms=stamp, max_age_ms=30_000)
         if (book is None or not book.bids or not book.asks
                 or time.monotonic() - self._last_book.get((BINANCE, symbol), 0) > 30):
@@ -286,6 +295,10 @@ class MarketFeed:
                 or not any(0 <= stamp - t <= 180_000 for t in history)):
             missing.append("binance_oi")
         return tuple(missing)
+
+    def core_signal_readiness(self, stamp: int) -> tuple[int, int]:
+        core = self.symbols
+        return sum(not self.incomplete_signal_data(symbol, stamp) for symbol in core), len(core)
 
     def secondary_market(self, symbol: str) -> dict:
         result = {}
@@ -358,21 +371,35 @@ class MarketFeed:
                 self._minute_quote_24h[name] = (stamp, volume)
             book = book_by_symbol.get(name, {})
             bid, ask = number(book.get("bidPrice")), number(book.get("askPrice"))
-            if (name in spot_markets and volume >= 30_000_000 and move is not None and abs(move) < 40
+            if (name in spot_markets and volume >= MIN_CORE_TURNOVER and move is not None and abs(move) < 40
                     and bid is not None and ask is not None and 0 < bid <= ask
-                    and (ask - bid) / ((ask + bid) / 2) <= 0.0008):
+                    and (ask - bid) / ((ask + bid) / 2) <= MAX_CORE_SPREAD_FRACTION):
                 candidates.append((name, volume))
         candidates.sort(key=lambda item: (-item[1], item[0]))
-        core = tuple(name for name, _ in candidates[:self.top_n])
+        # A spot market can seed only one core contract's trade flow.
+        core_list = []
+        used_spot = set()
+        for name, _ in candidates:
+            if len(core_list) >= self.top_n:
+                break
+            code = spot_markets[name]
+            if code in used_spot:
+                continue
+            used_spot.add(code)
+            core_list.append(name)
+        core = tuple(core_list)
         if not core:
             raise RuntimeError("Binance COURSE_CORE is empty")
+        new_spot = {name: spot_markets[name] for name in core}
+        self._core_warming.intersection_update(core)
+        self._core_warming.update(name for name in core if self.spot_market_symbols.get(name) != new_spot[name])
         self.symbols = core
         self.minute_symbols = catalog
         self._all_spot_markets = spot_markets
-        self.spot_market_symbols = {name: spot_markets[name] for name in core}
+        self.spot_market_symbols = new_spot
         self.spot_symbols = core
-        for name, volume in candidates[:self.top_n]:
-            self._metadata(name, volume)
+        for name in core:
+            self._metadata(name, self._minute_quote_24h[name][1])
         for name in tuple(self.hot_symbols):
             if name not in catalog or name in core:
                 self.hot_symbols.pop(name)
@@ -653,6 +680,7 @@ class MarketFeed:
                     if baseline is not None:
                         self._minute_history[symbol] = history
                         self._minute_baselines[symbol] = baseline
+        self._core_warming.difference_update(symbols)
         self._prime_done.set()
 
     def resolve_symbol(self, symbol: str) -> str:
@@ -1568,14 +1596,16 @@ class MarketFeed:
                         (stamp, spot_cvd, self._spot_turnover.get(symbol, 0.0)))
             await asyncio.sleep(1)
 
-    async def run(self, *, duration_s=None):
+    async def run(self, *, duration_s=None, rotation_interval_s: float = CORE_ROTATION_SECONDS):
+        if rotation_interval_s <= 0:
+            raise ValueError("rotation_interval_s must be positive")
         self._started = time.monotonic()
         deadline = self._started + duration_s if duration_s is not None else math.inf
-        rotate_at = self._started + CORE_ROTATION_SECONDS
+        rotate_at = self._started + rotation_interval_s
         added = ()
         while not self._stop.is_set() and time.monotonic() < deadline:
             current = (self.symbols, frozenset(self.minute_symbols), self.spot_market_symbols.copy())
-            refresh = asyncio.create_task(self._rotate_universe(rotate_at, current))
+            refresh = asyncio.create_task(self._rotate_universe(rotate_at, current, rotation_interval_s))
             streams = asyncio.create_task(self._run_subscriptions(added))
             try:
                 done, _ = await asyncio.wait((streams, refresh), return_when=asyncio.FIRST_COMPLETED,
@@ -1589,16 +1619,29 @@ class MarketFeed:
                 for task in (refresh, streams):
                     task.cancel()
                 await asyncio.gather(refresh, streams, return_exceptions=True)
-            rotate_at = time.monotonic() + CORE_ROTATION_SECONDS
+            rotate_at = time.monotonic() + rotation_interval_s
             clients = (*self.transport.clients.values(), await self.transport.binance_spot())
             await asyncio.gather(*(client.close_ws_clients() for client in clients))
             for client in clients:
                 client.orderbooks.clear()
             self._futures_trade_streams.clear()
             self._spot_trade_streams.clear()
+            self._stream_keys.clear()
             self._stream_updates.clear()
+            self._last_book.clear()
+            for symbol in added:
+                self._reset_cvd_seed(symbol)
 
-    async def _rotate_universe(self, rotate_at, current):
+    def _reset_cvd_seed(self, symbol: str) -> None:
+        for cache in (self._spot_seed_cutoffs, self._cvd_seed_cutoffs, self._spot_cvd, self._futures_cvd,
+                      self._unseeded_spot_minutes, self._unseeded_trade_minutes, self._spot_turnover,
+                      self._spot_flow, self._spot_cvd_trade_ts, self._futures_cvd_trade_ts):
+            cache.pop(symbol, None)
+        for venue in (BINANCE, "binance-spot"):
+            self._trade_cursors.pop((venue, symbol), None)
+        self.store.reset_cvd(symbol)
+
+    async def _rotate_universe(self, rotate_at, current, interval_s):
         while True:
             await asyncio.sleep(max(0, rotate_at - time.monotonic()))
             try:
@@ -1609,9 +1652,15 @@ class MarketFeed:
                 rotate_at = time.monotonic() + 900
                 continue
             updated = (self.symbols, frozenset(self.minute_symbols), self.spot_market_symbols)
-            if set(current[0]) != set(updated[0]) or current[1:] != updated[1:]:
-                return tuple(symbol for symbol in self.symbols if symbol not in current[0])
-            rotate_at = time.monotonic() + CORE_ROTATION_SECONDS
+            added = tuple(symbol for symbol in self.symbols
+                          if current[2].get(symbol) != self.spot_market_symbols[symbol])
+            removed = tuple(symbol for symbol in current[0] if symbol not in updated[0])
+            if added or removed or current[1] != updated[1]:
+                logger.info("Universe WS rotation: core added=%s removed=%s radar=%d", added, removed, len(updated[1]))
+                return added
+            logger.info("Universe rotation checked: unchanged subscriptions, core=%d radar=%d",
+                        len(updated[0]), len(updated[1]))
+            rotate_at = time.monotonic() + interval_s
 
     async def _run_subscriptions(self, added):
         jobs = []
@@ -1637,7 +1686,11 @@ class MarketFeed:
                         rows = [self.transport.instruments[BINANCE][ref]]
                     if len(rows) == 1:
                         instruments.append(rows[0])
-                names = {i.symbol: refs[i.asset] for i in instruments}
+                if venue == BINANCE:
+                    instruments = [self.transport.instruments[BINANCE][symbol] for symbol in self.symbols]
+                    names = {i.symbol: i.native_id for i in instruments}
+                else:
+                    names = {i.symbol: refs[i.asset] for i in instruments}
                 symbols = list(names)
                 if not symbols:
                     continue
@@ -1656,7 +1709,7 @@ class MarketFeed:
                         start(venue, "candles", client.watch_ohlcv_for_symbols, (pairs,), lambda _: None)
                         trade_key = start(venue, "trades", client.watch_trades_for_symbols, (shard,),
                                            lambda rows, n=names: self._trades(BINANCE, rows, n))
-                        self._futures_trade_streams.update((symbol, trade_key) for symbol in shard)
+                        self._futures_trade_streams.update((names[code], trade_key) for code in shard)
                         start(venue, "books", client.watch_order_book_for_symbols, (shard, 20, {"watchOrderBookRate": "500"}),
                               lambda book, n=names: self._book(BINANCE, book, n))
                 else:

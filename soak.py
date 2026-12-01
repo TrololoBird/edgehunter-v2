@@ -51,6 +51,19 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteR
     if coin_states is not None:
         coin_states.publish(state)
 
+    if state.data_gaps:
+        strategies = tuple(dict.fromkeys(COURSE_STRATEGIES.values()))
+        return {
+            "zone_count": len(selection.zones),
+            "structure_levels": selection.structure_levels,
+            "anomaly_count": len(anomalies),
+            "strategy_results": {"DATA_DEGRADED": len(strategies)},
+            "strategy_results_by_strategy": {strategy: {"DATA_DEGRADED": 1} for strategy in strategies},
+            "degraded_fields_by_strategy": {
+                strategy: dict.fromkeys(state.data_gaps, 1) for strategy in strategies
+            },
+        }
+
     def context(plan, zone):
         geometry = diagnostics[zone.zone_id]["geometry"]
         target_zones = {}
@@ -81,8 +94,6 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteR
         course_decisions, snapshot, list(selection.structure_levels),
         selection.structure_trends or {}, diagnostics=diagnostics, phase_context=phase_context,
     ) if snapshot.symbol in feed.symbols and snapshot.has_spot_market is True else []
-    if state.data_gaps:
-        evaluation = [(zone, None, reason or "DATA_DEGRADED") for zone, _, reason in evaluation]
     if retire_pending is not None:
         await retire_pending(snapshot, evaluation, selection.structure_levels)
     for zone, plan, reason in evaluation:

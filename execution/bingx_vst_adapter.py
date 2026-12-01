@@ -303,7 +303,8 @@ class BingXVSTClient:
                 )
             begin = end + 1
         open_orders = records(await self.request("GET", SWAP + "trade/openOrders"), "orders")
-        positions = records(await self.request("GET", SWAP + "user/positions"), "positions")
+        positions = [row for row in records(await self.request("GET", SWAP + "user/positions"), "positions")
+                     if decimal(row.get("positionAmt"))]
         observed = now_ms()
         await repo.save_vst_snapshot(observed, positions, open_orders, len(orders), fills)
         self._fills_through = stamp
@@ -373,7 +374,8 @@ def _price_event(kind, stamp, *, track="", price=None, qty=None, reason=None):
 
 
 class BingXVSTAdapter:
-    def __init__(self, client, repository, settings, status):
+    def __init__(self, client, repository, settings, status, *, signal_data_complete):
+        self.signal_data_complete = signal_data_complete
         self.client = client
         self.repo = repository
         self.settings = settings
@@ -383,6 +385,7 @@ class BingXVSTAdapter:
         view, fills_count = await self.client.reconcile(self.repo)
         self.status.update(authenticated=True, last_reconcile_ms=view.observed_ms,
                            open_positions=len(view.positions), open_orders=len(view.open_orders),
+                           last_sync_ms=view.observed_ms, open_positions_count=len(view.positions),
                            last_fill_batch_count=fills_count, last_error=None)
         if self.status.get("open_positions_at_start") is None:
             self.status["open_positions_at_start"] = len(view.positions)
@@ -410,6 +413,8 @@ class BingXVSTAdapter:
 
     async def _submit_candidate(self, row, view, contracts, busy):
         stamp = now_ms()
+        if not self.signal_data_complete(row["symbol"]):
+            return
         allowlist = self.settings.bingx_vst_symbol_allowlist
         if allowlist and row["symbol"] not in allowlist:
             return
@@ -440,7 +445,7 @@ class BingXVSTAdapter:
         })
         if not isinstance(result, dict) or decimal(result.get("leverage")) != execution["leverage"]:
             raise VSTUnavailable("leverage not confirmed")
-        if now_ms() >= expiry:
+        if now_ms() >= expiry or not self.signal_data_complete(row["symbol"]):
             return
         execution["submit_started_ms"] = now_ms()
         execution["entry_attempts"] = 0
@@ -448,15 +453,17 @@ class BingXVSTAdapter:
                                                  symbol=contract.symbol, execution=execution):
             return
         busy.add(contract.symbol)
-        await self._post_entry(row["signal_id"], execution, view)
+        await self._post_entry(row["signal_id"], row["symbol"], execution, view)
 
-    async def _post_entry(self, signal_id, execution, view):
+    async def _post_entry(self, signal_id, symbol, execution, view):
         stamp = now_ms()
-        if stamp >= execution["entry_expires_ms"]:
+        if stamp >= execution["entry_expires_ms"] or not self.signal_data_complete(symbol):
             return
         execution["last_entry_attempt_ms"] = stamp
         execution["entry_attempts"] += 1
         await self.repo.save_vst_trade(signal_id, stamp, {"execution_json": execution})
+        if not self.signal_data_complete(symbol):
+            return
         request = execution["request"]
         order, reason = await self.client.place_entry(request)
         if order is None:
@@ -769,7 +776,7 @@ class BingXVSTAdapter:
         live = row["signal_state"] in {"PENDING", "IN_TRADE"} and stamp < execution["entry_expires_ms"]
         if (live and not conflict and not self.settings.bingx_vst_readonly_only
                 and execution["entry_attempts"] < 2 and stamp - execution.get("last_entry_attempt_ms", 0) >= 15_000):
-            await self._post_entry(sid, execution, view)
+            await self._post_entry(sid, row["symbol"], execution, view)
             return None
         if not live and not conflict and (
             execution["entry_attempts"] == 0 or stamp >= execution["entry_expires_ms"] + 300_000

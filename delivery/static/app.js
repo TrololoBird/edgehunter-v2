@@ -377,7 +377,8 @@
     TP_TOUCHED: 'Касание цели',
     TP1_PARTIAL: 'TP1 · фиксация 50%', TP_FILLED: 'Цель исполнена', TRACK_CLOSED: 'Трек закрыт',
     POSITION_CLOSED: 'Позиция закрыта', MISSED: 'Вход пропущен', EXPIRED: 'Срок входа истёк',
-    INVALIDATED: 'План отменён', ORDER_CANCELLED: 'Ордер отменён', ORDER_OPEN: 'Ордер выставлен',
+    INVALIDATED: 'План отменён', NO_FILL_CLOSED: 'План закрыт без входа',
+    ORDER_CANCELLED: 'Ордер отменён', ORDER_OPEN: 'Ордер выставлен',
     ORDER_REJECTED: 'Ордер отклонён',
   };
   const timelineLink = id => `<details class="trade-timeline" data-trade-id="${esc(id)}"><summary>Ход сделки</summary><div class="timeline-body"></div></details>`;

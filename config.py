@@ -60,11 +60,7 @@ def load_runtime_config(
     *, environ: Optional[Mapping[str, str]] = None,
     config_path: Optional[str | Path] = None,
 ) -> RuntimeConfig:
-    """Load v2 integrations from environment and selected non-secret TOML keys.
-
-    Only supported ``notify`` and ``v2`` integration keys are read from TOML.
-    Legacy ML, executor and recorder settings are intentionally ignored.
-    """
+    """Load supported v2 integration settings and legacy BingX credential aliases."""
     env = os.environ if environ is None else environ
     configured_path = config_path or env.get("EDGEHUNTER_V2_CONFIG")
     legacy_path = Path(configured_path) if configured_path else Path("config.local.toml")
@@ -111,8 +107,8 @@ def load_runtime_config(
             if isinstance(key, str) and isinstance(value, str) and value.startswith("https://"):
                 endpoints[key] = value
 
-    key = _first(env, "BINGX_VST_API_KEY")
-    secret = _first(env, "BINGX_VST_API_SECRET")
+    key = _bingx_credential(env, config, "key")
+    secret = _bingx_credential(env, config, "secret")
     vst_allowlist = tuple(dict.fromkeys(
         item.strip().upper().replace("-", "") for item in
         (env.get("EDGEHUNTER_BINGX_VST_SYMBOL_ALLOWLIST") or "").split(",") if item.strip()
@@ -171,6 +167,30 @@ def load_runtime_config(
         grid_dca_requests_per_minute_bingx=bingx_rpm, grid_dca_base_order_usdt=base_order,
         screener_write_token=screener_write_token,
     )
+
+
+def _bingx_credential(env: Mapping[str, str], config: dict, field: str) -> Optional[str]:
+    suffix = f"API_{field.upper()}"
+    names = tuple(f"{prefix}_{suffix}" for prefix in ("BINGX_VST", "BINGX", "BINGX_DEMO"))
+    value = _first(env, *names)
+    if value:
+        return value
+    sections = []
+    for name in ("v2", "executor"):
+        section = config.get(name)
+        if not isinstance(section, dict):
+            continue
+        sections.extend(section.get(sub) for sub in ("bingx_vst", "vst", "bingx", "bingx_demo"))
+    sections.extend(config.get(name) for name in ("vst", "bingx", "v2", "executor"))
+    fields = (*names, *(name.lower() for name in names), f"api_{field}", field)
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        for key in fields:
+            raw = section.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    return None
 
 
 def _first(env: Mapping[str, str], *names: str) -> Optional[str]:

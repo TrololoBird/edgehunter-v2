@@ -590,6 +590,9 @@ class SQLiteRepo:
             snapshot = None
             if plan.setup_kind:
                 snapshot = context() if context is not None else {}
+                if snapshot.get("data_complete") is not True or snapshot.get("data_gaps"):
+                    connection.rollback()
+                    return "DATA_DEGRADED"
                 events = [dict(row) for row in connection.execute(
                     RECENT_MICROSTRUCTURE, (plan.symbol, as_of_ms - 3_600_000, as_of_ms, as_of_ms))]
                 snapshot["microstructure_events"] = events
@@ -844,6 +847,21 @@ class SQLiteRepo:
                 return dict(row) if row else None
         return await asyncio.to_thread(read)
 
+    async def invalidate_degraded_unpublished_course(self, symbol: str, stamp: int) -> int:
+        def write():
+            with self._connection() as db:
+                changed = db.execute("""
+                    UPDATE signals SET state='INVALIDATED',closed_at_ms=?,reject_reason='DATA_DEGRADED'
+                    WHERE symbol=? AND logic_version=? AND state='PENDING' AND entered_at_ms IS NULL
+                      AND tg_root_msg_id IS NULL
+                      AND json_extract(setup_json,'$.context_snapshot.data_complete')=0
+                    RETURNING signal_id
+                """, (stamp, symbol, SIGNAL_LOGIC_VERSION)).fetchall()
+                for row in changed:
+                    trade_journal.sync_model(db, row["signal_id"])
+                return len(changed)
+        return await self._run_write(write)
+
     async def invalidate_pending_course(self, signal_id: str, *, cutoff: int, reason: str) -> None:
         def write():
             with self._connection() as connection:
@@ -1012,6 +1030,7 @@ class SQLiteRepo:
             SELECT s.* FROM signals s WHERE s.state IN ('PENDING','IN_TRADE')
             AND MAX(s.formed_at_ms,COALESCE(CAST(SUBSTR(s.snapshot_ref,10) AS INTEGER),0))>=?
             AND s.entry_price>0 AND s.sl_price>0 AND s.tp1_price>0 AND s.tp2_price>0
+            AND (s.setup_json IS NULL OR json_extract(s.setup_json,'$.context_snapshot.data_complete')=1)
             AND NOT EXISTS (SELECT 1 FROM working_trades w WHERE w.signal_id=s.signal_id AND w.source='bingx_vst')
             AND NOT EXISTS (SELECT 1 FROM vst_demo_orders v WHERE v.signal_id=s.signal_id)
             ORDER BY CASE WHEN json_extract(s.setup_json,'$.entry_mode')='next_open' THEN 0 ELSE 1 END,

@@ -172,7 +172,8 @@ def render_trade_event_reply(event):
         "TP1_PARTIAL": "TP1 · частичная фиксация 50%", "TP_FILLED": "Цель исполнена",
         "TRACK_CLOSED": "Трек закрыт", "POSITION_CLOSED": "Позиция закрыта",
         "ORDER_CANCELLED": "Ордер отменён", "MISSED": "Вход пропущен", "EXPIRED": "Срок входа истёк",
-        "INVALIDATED": "План отменён", "ORDER_OPEN": "Лимитный ордер выставлен",
+        "INVALIDATED": "План отменён", "NO_FILL_CLOSED": "План закрыт без входа",
+        "ORDER_OPEN": "Лимитный ордер выставлен",
         "ORDER_REJECTED": "Ордер отклонён",
     }
     tracks = {"TRACK_A_BE": "A · TP1 + безубыток", "TRACK_B_HOLD": "B · удержание"}

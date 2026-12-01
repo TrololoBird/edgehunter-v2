@@ -468,6 +468,14 @@ class SnapshotStore:
         self.ensure_symbol(symbol)
         self._flows[symbol].append(ts_ms, spot_cvd, futures_cvd, oi_usd)
 
+    def reset_cvd(self, symbol: str) -> None:
+        ring = self._flows.get(symbol)
+        if ring is not None:
+            for field, valid in (("spot_cvd", "spot_valid"), ("futures_cvd", "futures_valid")):
+                ring.rows[valid].fill(False)
+                ring.latest_values.pop(field, None)
+        self._flow_cvd_live[symbol] = (False, False)
+
     def set_flow_cvd_freshness(self, symbol: str, *, spot_live: bool, futures_live: bool) -> None:
         """Record WS liveness separately from the last trade timestamp."""
         self.ensure_symbol(symbol)

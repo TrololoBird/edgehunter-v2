@@ -75,7 +75,9 @@ CREATE TABLE IF NOT EXISTS vst_reconcile_snapshots (
 """
 
 MODEL_ROW = """
-    SELECT signal_id, 'candle_simulation', state,
+    SELECT signal_id, 'candle_simulation',
+           CASE WHEN state='INVALIDATED' AND reject_reason='DATA_DEGRADED' AND entered_at_ms IS NULL
+                THEN 'NO_FILL_CLOSED' ELSE state END,
            COALESCE(closed_at_ms,entered_at_ms,
                     CASE WHEN snapshot_ref LIKE 'as_of_ms:%' THEN CAST(SUBSTR(snapshot_ref,10) AS INTEGER) END,
                     triggered_at_ms, formed_at_ms),
@@ -114,7 +116,8 @@ def sync_model(db, signal_id, *, state_event=True):
         return
     row = db.execute("SELECT * FROM working_trades WHERE signal_id=? AND source=?", (signal_id, MODEL)).fetchone()
     kind = {"PENDING": "PLAN_ADMITTED", "IN_TRADE": "ENTRY_FILLED", "MISSED": "MISSED",
-            "EXPIRED": "EXPIRED", "INVALIDATED": "INVALIDATED", "OUTCOME": "POSITION_CLOSED"}.get(row["state"])
+            "EXPIRED": "EXPIRED", "INVALIDATED": "INVALIDATED", "OUTCOME": "POSITION_CLOSED",
+            "NO_FILL_CLOSED": "NO_FILL_CLOSED"}.get(row["state"])
     if kind:
         price = row["entry_fill_px"] if kind == "ENTRY_FILLED" else row["binance_ref_px"] if kind == "PLAN_ADMITTED" else None
         write_events(db, signal_id, MODEL, ({"kind": kind, "event_ts_ms": row["updated_at_ms"],
