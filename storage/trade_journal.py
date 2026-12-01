@@ -50,6 +50,28 @@ CREATE TABLE IF NOT EXISTS trade_events (
 );
 CREATE INDEX IF NOT EXISTS idx_trade_events_time ON trade_events(event_ts_ms, id);
 CREATE INDEX IF NOT EXISTS idx_trade_events_telegram ON trade_events(tg_state, event_ts_ms, id);
+CREATE TABLE IF NOT EXISTS vst_fills (
+    fill_id TEXT PRIMARY KEY,
+    signal_id TEXT REFERENCES signals(signal_id),
+    exchange_symbol TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    side TEXT,
+    fill_ts_ms INTEGER NOT NULL,
+    price REAL NOT NULL,
+    quantity REAL NOT NULL,
+    realized_pnl_usdt REAL,
+    fee_usdt REAL,
+    raw_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vst_fills_order ON vst_fills(order_id,fill_ts_ms);
+CREATE TABLE IF NOT EXISTS vst_reconcile_snapshots (
+    id INTEGER PRIMARY KEY,
+    observed_at_ms INTEGER NOT NULL,
+    positions_json TEXT NOT NULL,
+    open_orders_json TEXT NOT NULL,
+    orders_count INTEGER NOT NULL,
+    fills_count INTEGER NOT NULL
+);
 """
 
 MODEL_ROW = """
@@ -125,4 +147,20 @@ def backfill_model(db):
         SELECT signal_id,'candle_simulation','TRACK_CLOSED',track_type,exit_ts_ms,exit_price,exit_reason,
                json_object('pnl_r',pnl_r_net,'mfe_r',mfe_r,'mae_r',mae_r),'HISTORICAL'
         FROM trades_outcomes WHERE track_type IN ('TRACK_A_BE','TRACK_B_HOLD')
+    """)
+
+
+
+def backfill_vst(db):
+    db.execute("""
+        INSERT OR IGNORE INTO working_trades (
+            signal_id,source,state,updated_at_ms,binance_ref_px,vst_fill_px,exchange_symbol,
+            client_order_id,entry_order_id,entry_order_status,position_status,filled_qty,realized_pnl_usdt
+        )
+        SELECT s.signal_id,'bingx_vst','LEGACY_' || v.state,
+               COALESCE(s.closed_at_ms,s.entered_at_ms,s.triggered_at_ms,s.formed_at_ms),
+               s.entry_price,COALESCE(v.fill_price,o.vst_fill_px),v.exchange_symbol,v.client_order_id,
+               v.order_id,v.state,'UNKNOWN',v.filled_qty,o.vst_pnl_usdt
+        FROM vst_demo_orders v JOIN signals s USING(signal_id)
+        LEFT JOIN trades_outcomes o ON o.signal_id=s.signal_id AND o.track_type='TRACK_B_HOLD'
     """)

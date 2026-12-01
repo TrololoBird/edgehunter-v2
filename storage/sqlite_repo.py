@@ -389,6 +389,7 @@ class SQLiteRepo:
             """)
             self._migrate_grid_screener(connection)
             trade_journal.backfill_model(connection)
+            trade_journal.backfill_vst(connection)
             connection.commit()
             migrate_microstructure(connection)
 
@@ -998,6 +999,130 @@ class SQLiteRepo:
 
     async def get_ab_outcome(self, signal_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self._get_one_sync, "outcomes_ab", "signal_id", signal_id)
+
+    async def get_or_init_vst_watermark(self, now_ms: int) -> int:
+        def write():
+            with self._connection() as db:
+                db.execute("INSERT OR IGNORE INTO service_state VALUES ('vst_watermark_ms',?)", (str(now_ms),))
+                return int(db.execute("SELECT value FROM service_state WHERE key='vst_watermark_ms'").fetchone()[0])
+        return await self._run_write(write)
+
+    async def vst_candidates(self, since_ms: int) -> list[dict[str, Any]]:
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT s.* FROM signals s WHERE s.state IN ('PENDING','IN_TRADE')
+            AND MAX(s.formed_at_ms,COALESCE(CAST(SUBSTR(s.snapshot_ref,10) AS INTEGER),0))>=?
+            AND s.entry_price>0 AND s.sl_price>0 AND s.tp1_price>0 AND s.tp2_price>0
+            AND NOT EXISTS (SELECT 1 FROM working_trades w WHERE w.signal_id=s.signal_id AND w.source='bingx_vst')
+            AND NOT EXISTS (SELECT 1 FROM vst_demo_orders v WHERE v.signal_id=s.signal_id)
+            ORDER BY CASE WHEN json_extract(s.setup_json,'$.entry_mode')='next_open' THEN 0 ELSE 1 END,
+                     s.formed_at_ms DESC LIMIT 30
+        """, (since_ms,))
+        return [dict(row) for row in rows]
+
+    async def active_vst_trades(self) -> list[dict[str, Any]]:
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT w.*,s.symbol,s.direction,s.setup_json,s.formed_at_ms,s.snapshot_ref,
+                   s.state AS signal_state
+            FROM working_trades w JOIN signals s USING(signal_id)
+            WHERE w.source='bingx_vst' AND w.execution_json IS NOT NULL
+              AND w.state NOT IN ('CLOSED','NO_FILL_CLOSED','REJECTED')
+            ORDER BY w.updated_at_ms,w.signal_id
+        """)
+        return [dict(row) for row in rows]
+
+    async def reserve_vst_trade(
+        self, signal_id: str, stamp: int, *, client_id: str, symbol: str, execution: dict,
+    ) -> bool:
+        def write():
+            with self._connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                changed = db.execute("""
+                    INSERT INTO working_trades (signal_id,source,state,updated_at_ms,binance_ref_px,
+                                                exchange_symbol,client_order_id,entry_order_status,
+                                                position_status,execution_json)
+                    SELECT signal_id,'bingx_vst','SUBMITTING',?,entry_price,?,?,'SUBMITTING','FLAT',?
+                    FROM signals s WHERE signal_id=? AND state IN ('PENDING','IN_TRADE')
+                    AND NOT EXISTS (
+                        SELECT 1 FROM working_trades w WHERE w.source='bingx_vst' AND w.exchange_symbol=?
+                        AND w.execution_json IS NOT NULL
+                        AND w.state NOT IN ('CLOSED','NO_FILL_CLOSED','REJECTED')
+                    ) ON CONFLICT(signal_id,source) DO NOTHING
+                """, (stamp, symbol, client_id, json.dumps(execution), signal_id, symbol))
+                if not changed.rowcount:
+                    return False
+                db.execute("""
+                    INSERT INTO vst_demo_orders (signal_id,client_order_id,exchange_symbol,state,submission_json)
+                    VALUES (?,?,?,'SUBMITTING',?)
+                """, (signal_id, client_id, symbol, json.dumps(execution)))
+                return True
+        return await self._run_write(write)
+
+    async def skip_vst_trade(self, signal_id: str, stamp: int, reason: str) -> None:
+        def write():
+            with self._connection() as db:
+                db.execute("""
+                    INSERT INTO working_trades
+                        (signal_id,source,state,updated_at_ms,closed_at_ms,reason,binance_ref_px,position_status)
+                    SELECT signal_id,'bingx_vst','REJECTED',?,?,?,entry_price,'FLAT' FROM signals WHERE signal_id=?
+                    ON CONFLICT(signal_id,source) DO NOTHING
+                """, (stamp, stamp, reason, signal_id))
+        await self._run_write(write)
+
+    async def save_vst_snapshot(self, stamp: int, positions, open_orders, orders_count: int, fills) -> None:
+        def write():
+            with self._connection() as db:
+                db.execute("""
+                    INSERT INTO vst_reconcile_snapshots
+                        (observed_at_ms,positions_json,open_orders_json,orders_count,fills_count)
+                    VALUES (?,?,?,?,?)
+                """, (stamp, json.dumps(positions), json.dumps(open_orders), orders_count, len(fills)))
+                db.executemany("""
+                    INSERT OR IGNORE INTO vst_fills
+                        (fill_id,exchange_symbol,order_id,side,fill_ts_ms,price,quantity,realized_pnl_usdt,fee_usdt,raw_json)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)
+                """, [(fill["fill_id"], fill["symbol"], fill["order_id"], fill["side"], fill["ts_ms"],
+                       fill["price"], fill["qty"], fill["pnl"], fill["fee"], json.dumps(fill["raw"]))
+                      for fill in fills])
+        await self._run_write(write)
+
+    async def save_vst_trade(self, signal_id: str, stamp: int, changes: dict, events=(), order_ids=()) -> None:
+        fields = ("state", "entered_at_ms", "closed_at_ms", "reason", "vst_fill_px", "entry_order_id",
+                  "entry_order_status", "position_status", "filled_qty", "realized_pnl_usdt", "execution_json")
+        def write():
+            with self._connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                updates = {field: changes[field] for field in fields if field in changes}
+                if "execution_json" in updates:
+                    updates["execution_json"] = json.dumps(updates["execution_json"], allow_nan=False)
+                assignments = ", ".join(field + "=?" for field in updates)
+                db.execute(
+                    f"UPDATE working_trades SET updated_at_ms=?{', ' + assignments if assignments else ''} "
+                    "WHERE signal_id=? AND source='bingx_vst'", (stamp, *updates.values(), signal_id),
+                )
+                for order_id in order_ids:
+                    db.execute("UPDATE vst_fills SET signal_id=? WHERE order_id=? AND signal_id IS NULL",
+                               (signal_id, order_id))
+                trade_journal.write_events(db, signal_id, trade_journal.VST, events)
+                if "entry_order_status" in updates:
+                    state = {"FILLED": "FILLED", "CANCELLED": "CANCELLED",
+                             "EXPIRED": "EXPIRED", "FAILED": "FAILED", "REJECTED": "FAILED",
+                             "NEW": "OPEN", "PENDING": "OPEN", "PARTIALLYFILLED": "OPEN"}.get(
+                                 updates["entry_order_status"], "SUBMITTING")
+                    db.execute("""
+                        UPDATE vst_demo_orders SET state=?,order_id=COALESCE(?,order_id),
+                            fill_price=COALESCE(?,fill_price),filled_qty=COALESCE(?,filled_qty),
+                            completion_json=COALESCE(?,completion_json)
+                        WHERE signal_id=?
+                    """, (state, updates.get("entry_order_id"), updates.get("vst_fill_px"), updates.get("filled_qty"),
+                          updates.get("execution_json"), signal_id))
+        await self._run_write(write)
+
+    async def vst_fills_for_orders(self, order_ids: tuple[str, ...]) -> list[dict[str, Any]]:
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT * FROM vst_fills WHERE order_id IN (SELECT value FROM json_each(?))
+            ORDER BY fill_ts_ms,fill_id
+        """, (json.dumps(order_ids),))
+        return [dict(row) for row in rows]
 
     async def reserve_vst_order(self, signal_id: str, client_id: str, symbol: str) -> bool:
         return await self._run_write(self._reserve_vst_order_sync, signal_id, client_id, symbol)

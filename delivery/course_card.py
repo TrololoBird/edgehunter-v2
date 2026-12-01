@@ -167,7 +167,8 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
 def render_trade_event_reply(event):
     source = "BingX VST · демо" if event["source"] == "bingx_vst" else "Модель · 1m Binance"
     labels = {
-        "ENTRY_FILLED": "Вход исполнен", "TP_TOUCHED": "Цена коснулась цели",
+        "ENTRY_FILLED": "Вход исполнен", "ENTRY_PARTIAL": "Вход исполнен частично",
+        "TP_TOUCHED": "Цена коснулась цели",
         "TP1_PARTIAL": "TP1 · частичная фиксация 50%", "TP_FILLED": "Цель исполнена",
         "TRACK_CLOSED": "Трек закрыт", "POSITION_CLOSED": "Позиция закрыта",
         "ORDER_CANCELLED": "Ордер отменён", "MISSED": "Вход пропущен", "EXPIRED": "Срок входа истёк",

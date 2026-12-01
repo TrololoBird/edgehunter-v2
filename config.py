@@ -37,7 +37,11 @@ class RuntimeConfig:
     send_minute_alerts_to_main: bool = False  # Only minute impulses; terminal zone alerts have their own route.
     bingx_api_key: Optional[str] = field(default=None, repr=False)
     bingx_api_secret: Optional[str] = field(default=None, repr=False)
-    bingx_dry_run: bool = True
+    bingx_vst_enabled: bool = True
+    bingx_vst_readonly_only: bool = False
+    bingx_vst_order_margin_usdt: float = 100.0
+    bingx_vst_leverage: int = 5
+    bingx_vst_symbol_allowlist: tuple[str, ...] = ()
     macro_endpoints: Mapping[str, str] = field(default_factory=dict)
     grid_dca_enabled: bool = False
     grid_dca_interval_minutes: int = 20
@@ -107,10 +111,12 @@ def load_runtime_config(
             if isinstance(key, str) and isinstance(value, str) and value.startswith("https://"):
                 endpoints[key] = value
 
-    key = _first(env, "BINGX_VST_API_KEY", "BINGX_API_KEY")
-    secret = _first(env, "BINGX_VST_API_SECRET", "BINGX_API_SECRET")
-    dry_setting = _first(env, "EDGEHUNTER_BINGX_VST_DRY_RUN")
-    dry_run = (dry_setting.lower() not in {"0", "false", "no", "off"}) if dry_setting else not bool(key and secret)
+    key = _first(env, "BINGX_VST_API_KEY")
+    secret = _first(env, "BINGX_VST_API_SECRET")
+    vst_allowlist = tuple(dict.fromkeys(
+        item.strip().upper().replace("-", "") for item in
+        (env.get("EDGEHUNTER_BINGX_VST_SYMBOL_ALLOWLIST") or "").split(",") if item.strip()
+    ))
     enabled = _boolean(_env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_ENABLED", "enabled"), False)
     interval = _integer(_env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_INTERVAL_MINUTES", "interval_minutes"), 20)
     if not 15 <= interval <= 30:
@@ -150,7 +156,13 @@ def load_runtime_config(
         telegram_course_5m=_boolean(env.get("EDGEHUNTER_TG_COURSE_5M"), False),
         telegram_trade_followup_enabled=_boolean(env.get("EDGEHUNTER_TG_TRADE_FOLLOWUP_ENABLED"), True),
         send_minute_alerts_to_main=_boolean(env.get("SEND_MINUTE_ALERTS_TO_MAIN"), False),
-        bingx_api_key=key, bingx_api_secret=secret, bingx_dry_run=dry_run,
+        bingx_api_key=key, bingx_api_secret=secret,
+        bingx_vst_enabled=_boolean(env.get("EDGEHUNTER_BINGX_VST_ENABLED"), True),
+        bingx_vst_readonly_only=_boolean(env.get("EDGEHUNTER_BINGX_VST_READONLY_ONLY"), False),
+        bingx_vst_order_margin_usdt=_positive_float(
+            env.get("EDGEHUNTER_BINGX_VST_ORDER_MARGIN_USDT"), 100.0, allow_zero=False),
+        bingx_vst_leverage=_positive_integer(env.get("EDGEHUNTER_BINGX_VST_LEVERAGE"), 5),
+        bingx_vst_symbol_allowlist=vst_allowlist,
         macro_endpoints=endpoints, grid_dca_enabled=enabled,
         grid_dca_interval_minutes=interval, grid_dca_min_volume_usdt=min_volume,
         grid_dca_max_spread_pct=max_spread, grid_dca_history_hours=history_hours,

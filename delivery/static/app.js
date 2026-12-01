@@ -373,7 +373,8 @@
   }
 
   const eventLabels = {
-    PLAN_ADMITTED: 'План принят', ENTRY_FILLED: 'Вход исполнен', TP_TOUCHED: 'Касание цели',
+    PLAN_ADMITTED: 'План принят', ENTRY_FILLED: 'Вход исполнен', ENTRY_PARTIAL: 'Вход исполнен частично',
+    TP_TOUCHED: 'Касание цели',
     TP1_PARTIAL: 'TP1 · фиксация 50%', TP_FILLED: 'Цель исполнена', TRACK_CLOSED: 'Трек закрыт',
     POSITION_CLOSED: 'Позиция закрыта', MISSED: 'Вход пропущен', EXPIRED: 'Срок входа истёк',
     INVALIDATED: 'План отменён', ORDER_CANCELLED: 'Ордер отменён', ORDER_OPEN: 'Ордер выставлен',

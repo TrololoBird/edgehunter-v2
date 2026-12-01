@@ -54,6 +54,7 @@ from engine.microstructure import (
     quantity_oi_deltas,
     same_breakout_level,
 )
+from execution.bingx_vst_adapter import BingXVSTAdapter, BingXVSTClient, VSTRejected, VSTUnavailable
 from execution.signal_book import SignalBook, signal_replay_window
 from snapshot.store import TIMEFRAME_MS
 from soak import _analyze
@@ -82,6 +83,15 @@ class EdgeHunterApp:
         self.feed: Optional[MarketFeed] = None
         self.bot: Optional[TelegramBot] = None
         self.integrations: dict[str, Any] = {}
+        vst_credentials = bool(self.settings.bingx_api_key and self.settings.bingx_api_secret)
+        self._vst_status = {
+            "enabled": self.settings.bingx_vst_enabled and vst_credentials,
+            "configured_enabled": self.settings.bingx_vst_enabled,
+            "endpoint": VST_BASE_URL, "credentials_present": vst_credentials, "authenticated": False,
+            "readonly_only": self.settings.bingx_vst_readonly_only, "dry_run": False,
+            "submission_enabled": False, "open_positions_at_start": None, "last_reconcile_ms": None,
+            "last_error": None if vst_credentials else "VST_CREDENTIALS_MISSING",
+        }
         self.renderer = CardRenderer(workers=2)
         self.web_app: Any = None
         self._stop = asyncio.Event()
@@ -215,6 +225,8 @@ class EdgeHunterApp:
             self._tasks.append(self._start_supervised(self._deliver_strategy_signals, "v2-signal-delivery"))
             if self.settings.telegram_trade_followup_enabled:
                 self._tasks.append(self._start_supervised(self._deliver_trade_events, "v2-trade-followup"))
+        if self._vst_status["enabled"]:
+            self._tasks.append(self._start_supervised(self._bingx_vst_loop, "v2-bingx-vst"))
         if self.settings.grid_dca_enabled:
             self._tasks.append(self._start_supervised(self._grid_dca_after_history, "v2-grid-dca-worker"))
         await self._stop.wait()
@@ -1175,6 +1187,23 @@ class EdgeHunterApp:
                         row["signal_id"], label, now_ms, row["entry_price"], *outcome,
                     )
 
+    async def _bingx_vst_loop(self) -> None:
+        key, secret = self.settings.bingx_api_key, self.settings.bingx_api_secret
+        assert key and secret
+        watermark = await self.repo.get_or_init_vst_watermark(time.time_ns() // 1_000_000)
+        async with BingXVSTClient(key, secret) as client:
+            adapter = BingXVSTAdapter(client, self.repo, self.settings, self._vst_status)
+            while not self._stop.is_set():
+                try:
+                    await adapter.step(watermark)
+                except (VSTRejected, VSTUnavailable) as exc:
+                    if self._vst_status.get("last_error") != str(exc):
+                        logger.warning("BingX VST reconcile: %s", exc)
+                    self._vst_status.update(authenticated=False, submission_enabled=False, last_error=str(exc))
+                    await asyncio.sleep(20)
+                else:
+                    await asyncio.sleep(3)
+
     def _refresh_integration_status(self) -> None:
         macro = getattr(self.external_snapshot, "macro", {}) or {}
         available_macro = [key for key, value in macro.items() if value is not None]
@@ -1203,16 +1232,7 @@ class EdgeHunterApp:
                 "poll_errors": self.bot.poll_errors if self.bot is not None else 0,
                 "last_success_ms": self.bot.last_success_ms if self.bot is not None else None,
             },
-            "bingx_vst": {
-                "enabled": False,
-                "dry_run": True,
-                "frozen": True,
-                "endpoint": VST_BASE_URL,
-                "credentials_present": bool(self.settings.bingx_api_key and self.settings.bingx_api_secret),
-                "authenticated": False,
-                "submission_enabled": False,
-                "open_positions_at_start": None,
-            },
+            "bingx_vst": self._vst_status,
             "macro": {
                 "configured_sources": list(DEFAULT_MACRO_ENDPOINTS),
                 "available_metrics": available_macro,
