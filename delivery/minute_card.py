@@ -2,6 +2,8 @@
 
 from html import escape
 
+from engine.microstructure import BREAKOUT_LEVEL_TF
+
 LABELS = {
     "WATCH": "Всплеск оборота",
     "BREAKOUT": "Минутный пробой",
@@ -39,9 +41,15 @@ def render_minute_card(row):
             values.append(oi_regime(row["dp5"], row["oi5"]))
         oi = " · ".join(values) or "нет свежих данных"
     trades = row["trades"] if row["trades"] is not None else "нет данных"
+    level = row.get("level")
+    level_line = ""
+    if level is not None and row["kind"] == "BREAKOUT":
+        side = "Поддержка" if row["direction"] == "SHORT" else "Сопротивление"
+        level_line = f"{side} {BREAKOUT_LEVEL_TF} {level:.12g}\n"
     return (
         f"<b>{escape(row['symbol'])} · {LABELS[row['kind']]} · {escape(row['direction'])}</b>\n"
         f"Цена: {row['price']:.12g} ({changes})\n"
+        f"{level_line}"
         f"Оборот ({window}): {row['turnover']:,.0f} USDT ({row['rvol']:.1f}×)"
         f" · Дельта ({window}): {row['imbalance']:+.1%} · Сделок (1м): {trades}\n"
         f"ΔOI: {oi}\n"

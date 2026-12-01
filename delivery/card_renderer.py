@@ -18,14 +18,25 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
 from PIL import Image
 
-from engine.course_structure import closed_series
-from engine.levels import LevelEngine
+from engine.course_structure import (
+    SENIOR_CHART_TFS, TF_RANK, closed_series, course_levels, on_active_side, senior_display_levels,
+)
 
 PALETTE = {"background": "#0B111B", "card": "#131B29", "border": "#1E293B",
            "text": "#E6EDF7", "muted": "#8A99B2", "green": "#10B981",
            "red": "#EF4444", "amber": "#F59E0B", "blue": "#3B82F6"}
 TEMPLATES = ("call_day", "scalp_3in1", "coin4h", "liq", "btc_3levels", "macro_radar", "course_plan")
 _RENDER_LOCK = threading.Lock()
+
+
+def _render_bounds(bounds):
+    if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+        return None
+    try:
+        low, high = map(float, bounds)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return (low, high) if math.isfinite(low) and math.isfinite(high) and low <= high else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,8 +72,16 @@ class CardRenderer:
             candles = closed_series(snapshot, tf, lookback=100)
             if not candles:
                 raise ValueError(f"Нет закрытых свечей {snapshot.symbol} {tf}")
-            selection = LevelEngine().build(snapshot, course=True)
-            zones = LevelEngine.course_chart_zones(snapshot, selection.structure_levels, tf)
+            structures, _ = course_levels(snapshot)
+            zones = [zone for zone in structures if TF_RANK[zone.structure.timeframe] >= TF_RANK[tf]
+                     and on_active_side(zone, snapshot.price)]
+            present = {(zone.structure.timeframe, zone.side) for zone in zones}
+            for senior in SENIOR_CHART_TFS:
+                if TF_RANK[senior] < TF_RANK[tf]:
+                    continue
+                for side in ("support", "resistance"):
+                    if (senior, side) not in present:
+                        zones.extend(senior_display_levels(snapshot, senior, side))
         # Matplotlib global font/cache state is not thread-safe; pool stays bounded at 2.
         with _RENDER_LOCK:
             width, height = (1200, 900) if template in {"coin4h", "btc_3levels", "macro_radar"} else (1200, 675)
@@ -120,15 +139,30 @@ class CardRenderer:
             ("Entry", "entry_price", "blue"), ("SL", "sl_price", "red"),
             ("TP1", "tp1_price", "green"), ("TP2", "tp2_price", "amber"),
         ) if plan.get(key) is not None]
-        saved_zone = None
-        if isinstance(zone_bounds, (list, tuple)) and len(zone_bounds) >= 2:
-            try:
-                candidate = (float(zone_bounds[0]), float(zone_bounds[1]))
-                if all(math.isfinite(value) for value in candidate) and candidate[0] <= candidate[1]:
-                    saved_zone = candidate
-            except (TypeError, ValueError):
-                saved_zone = None
-        zone_prices = list(saved_zone or ())
+        saved_zone = _render_bounds(zone_bounds)
+        context = (plan.get("setup") or {}).get("context_snapshot") or {}
+        geometry = context.get("geometry") or {}
+        targets = []
+        long = plan["direction"] == "LONG"
+        target_side = "resistance" if long else "support"
+        for key in ("tp1", "tp2"):
+            source = geometry.get(f"{key}_source") or {}
+            target_tf, price = source.get("tf"), plan.get(f"{key}_price")
+            if source.get("kind") != "zone" or target_tf not in TF_RANK or price is None:
+                continue
+            bounds = _render_bounds((context.get("target_zones") or {}).get(key))
+            if bounds is None:
+                if any(zone.side == target_side and zone.structure.timeframe == target_tf
+                       and zone.low <= price <= zone.high for zone in zones):
+                    continue
+                bounds = (price, price)
+            elif any(zone.side == target_side and zone.structure.timeframe == target_tf
+                     and (zone.low, zone.high) == bounds for zone in zones):
+                continue
+            targets.append((*bounds, f"{'RES' if long else 'SUP'} {target_tf} {key.upper()} (план)"))
+        zone_prices = [price for zone in zones for price in (zone.low, zone.high)]
+        zone_prices.extend(saved_zone or ())
+        zone_prices.extend(price for low, high, _ in targets for price in (low, high))
         low = min([bar.low for bar in candles] + [price for _, price, _ in lines] + zone_prices)
         high = max([bar.high for bar in candles] + [price for _, price, _ in lines] + zone_prices)
         span = max(high - low, high * .001)
@@ -147,13 +181,21 @@ class CardRenderer:
                 ax.axhspan(zone_low, zone_high, color=color, alpha=.13)
             zone_labels.append(((zone_low + zone_high) / 2, f"ПЛАН {tf}", color))
         for zone in zones:
-            if zone.low >= top or zone.high <= bottom:
-                continue
             support = zone.side == "support"
             color = c["green"] if support else c["red"]
-            ax.axhspan(zone.low, zone.high, color=color, alpha=.09)
-            mid = (max(bottom, zone.low) + min(top, zone.high)) / 2
+            if zone.low == zone.high:
+                ax.axhline(zone.low, color=color, linewidth=.8, alpha=.65)
+            else:
+                ax.axhspan(zone.low, zone.high, color=color, alpha=.09)
+            mid = (zone.low + zone.high) / 2
             zone_labels.append((mid, f"{'SUP' if support else 'RES'} {zone.structure.timeframe}", color))
+        for low, high, label in targets:
+            color = c["green"] if target_side == "support" else c["red"]
+            if low == high:
+                ax.axhline(low, color=color, linewidth=1.2, linestyle=":", alpha=.8)
+            else:
+                ax.axhspan(low, high, color=color, alpha=.12, hatch="//")
+            zone_labels.append(((low + high) / 2, label, color))
         for i, bar in enumerate(candles):
             color = c["green"] if bar.close >= bar.open else c["red"]
             ax.vlines(i, bar.low, bar.high, color=color, linewidth=.8)

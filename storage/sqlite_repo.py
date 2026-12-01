@@ -1369,12 +1369,27 @@ class SQLiteRepo:
         return kind, episode
 
     async def recent_breakout_candidates(self, since_ms):
-        def read():
-            with self._connection() as db:
-                return [(row["symbol"], row["ts_ms"], row["direction"]) for row in db.execute(
-                    """SELECT symbol, ts_ms, direction FROM minute_impulses
-                       WHERE kind='BREAKOUT' AND ts_ms>=? ORDER BY ts_ms""", (since_ms,))]
-        return await asyncio.to_thread(read)
+        return await asyncio.to_thread(self._read_rows, """
+            SELECT b.symbol, b.ts_ms, b.direction, (
+                SELECT json_extract(c.payload, '$.level') FROM minute_alert_candidates c
+                WHERE c.symbol=b.symbol AND c.ts_ms=b.ts_ms AND c.direction=b.direction
+                  AND json_extract(c.payload, '$.kind')='BREAKOUT'
+                ORDER BY c.id LIMIT 1
+            ) AS level
+            FROM minute_impulses b WHERE b.kind='BREAKOUT' AND b.ts_ms>=? ORDER BY b.ts_ms
+        """, (since_ms,))
+
+    async def recent_minute_deliveries(self, symbol, since_ms):
+        return await asyncio.to_thread(self._read_rows, """
+            SELECT delivered_ms, direction, json_extract(payload, '$.kind') AS kind,
+                   json_extract(payload, '$.episode_ms') AS episode,
+                   json_extract(payload, '$.level') AS level
+            FROM minute_alert_candidates WHERE symbol=? AND delivered_ms>=?
+            UNION ALL
+            SELECT delivered_ms, json_extract(evidence_json, '$.direction'), kind, breakout_ms,
+                   json_extract(evidence_json, '$.support')
+            FROM breakout_updates WHERE symbol=? AND delivered_ms>=?
+        """, (symbol, since_ms, symbol, since_ms))
 
     async def save_breakout_update(self, key, detected_ms, evidence, outcomes):
         def write():
@@ -1413,7 +1428,8 @@ class SQLiteRepo:
                 return [dict(row) for row in db.execute(
                     """SELECT b.* FROM breakout_updates b
                        WHERE b.ts_ms>=? AND b.version=? AND b.delivered_ms IS NULL
-                         AND b.kind IN ('EXHAUSTION','BREAKDOWN','RECLAIM','RETEST_FAILED')
+                         AND b.kind IN ('EXHAUSTION','BREAKDOWN','RECLAIM','RETEST_FAILED','BOUNCE')
+                         AND json_extract(b.evidence_json, '$.telegram_reject_reason') IS NULL
                          AND NOT EXISTS (
                              SELECT 1 FROM breakout_updates n WHERE n.symbol=b.symbol
                              AND n.breakout_ms=b.breakout_ms AND n.version=b.version AND n.ts_ms>b.ts_ms)
@@ -1426,6 +1442,15 @@ class SQLiteRepo:
                 db.execute("""UPDATE microstructure_events SET delivered_ms=?
                               WHERE family='breakout' AND symbol=? AND breakout_ms=? AND ts_ms=? AND kind=? AND version=?""",
                            (now_ms, *key))
+        await self._run_write(write)
+
+    async def suppress_breakout_delivery(self, key, reason):
+        def write():
+            with self._connection() as db:
+                db.execute("""UPDATE microstructure_events
+                              SET evidence_json=json_set(evidence_json, '$.telegram_reject_reason', ?)
+                              WHERE family='breakout' AND symbol=? AND breakout_ms=? AND ts_ms=? AND kind=?
+                                AND version=? AND delivered_ms IS NULL""", (reason, *key))
         await self._run_write(write)
 
     async def recent_breakouts(self, since_ms):

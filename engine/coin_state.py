@@ -130,14 +130,36 @@ def liquidity_pools(snapshot, tf):
                                for bar in bars[p.index + 1:])]
             if matches:
                 level = max((*matches, current.price), key=lambda value: side * value)
-                result[kind, level] = {"kind": kind, "price": level, "touches": len(matches) + 1}
-    return tuple(result.values())
+                key = kind, level
+                touches = max(len(matches) + 1, result.get(key, {}).get("touches", 0))
+                result[key] = {"kind": kind, "price": level, "touches": touches}
+    return merge_liquidity_pools(result.values(), .25 * atr)
+
+
+def merge_liquidity_pools(pools, distance):
+    selected = []
+    for pool in sorted(pools, key=lambda item: (-item["touches"], item["price"], item["kind"])):
+        if not any(other["kind"] == pool["kind"] and (
+            other["price"] == pool["price"] or abs(other["price"] - pool["price"]) < distance
+        ) for other in selected):
+            selected.append(pool)
+    return tuple(selected)
+
+
+def pool_role(pool, entry, stop, sign, atr):
+    price = pool["price"]
+    if pool["kind"] == ("SSL" if sign > 0 else "BSL"):
+        if sign * (price - entry) < 0 < sign * (price - stop):
+            return "squeeze_to_stop"
+        if 0 <= sign * (stop - price) <= .15 * atr:
+            return "stop_sweep"
+    return "near_entry" if abs(price - entry) <= atr else None
 
 
 def plan_liquidity(snapshot, plan, state):
     atr = atr14(closed_series(snapshot, plan.structure_tf))
     if not atr:
-        return {"walls": (), "pools": ()}
+        return {"walls": (), "pools": (), "tick_size": snapshot.tick_size}
     sign = 1 if plan.direction == "LONG" else -1
     walls = []
     for wall in state.orderbook_walls:
@@ -151,10 +173,7 @@ def plan_liquidity(snapshot, plan, state):
             walls.append({**wall, "role": "target_obstacle"})
     pools = []
     for pool in liquidity_pools(snapshot, plan.structure_tf):
-        price = pool["price"]
-        stops = pool["kind"] == ("SSL" if sign > 0 else "BSL")
-        if stops and abs(price - plan.sl) <= .15 * atr:
-            pools.append({**pool, "role": "near_stop"})
-        elif abs(price - plan.entry) <= atr:
-            pools.append({**pool, "role": "near_entry"})
-    return {"walls": tuple(walls), "pools": tuple(pools)}
+        role = pool_role(pool, plan.entry, plan.sl, sign, atr)
+        if role:
+            pools.append({**pool, "role": role})
+    return {"walls": tuple(walls), "pools": tuple(pools), "tick_size": snapshot.tick_size}

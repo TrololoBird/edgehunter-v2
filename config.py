@@ -33,6 +33,7 @@ class RuntimeConfig:
     telegram_chat_id: Optional[str] = None
     telegram_topic_ids: Mapping[str, int] = field(default_factory=dict)
     telegram_course_5m: bool = False
+    send_minute_alerts_to_main: bool = False
     bingx_api_key: Optional[str] = field(default=None, repr=False)
     bingx_api_secret: Optional[str] = field(default=None, repr=False)
     bingx_dry_run: bool = True
@@ -146,6 +147,7 @@ def load_runtime_config(
     return RuntimeConfig(
         telegram_token=token, telegram_chat_id=chat_id, telegram_topic_ids=topic_ids,
         telegram_course_5m=_boolean(env.get("EDGEHUNTER_TG_COURSE_5M"), False),
+        send_minute_alerts_to_main=_boolean(env.get("SEND_MINUTE_ALERTS_TO_MAIN"), False),
         bingx_api_key=key, bingx_api_secret=secret, bingx_dry_run=dry_run,
         macro_endpoints=endpoints, grid_dca_enabled=enabled,
         grid_dca_interval_minutes=interval, grid_dca_min_volume_usdt=min_volume,

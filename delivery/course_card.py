@@ -1,11 +1,22 @@
 """Render structural plans and their saved passive context."""
 
+from decimal import Decimal
 from html import escape
 from math import isfinite
+
+from core.math_utils import round_to_tick
+from engine.coin_state import merge_liquidity_pools, pool_role
 
 
 def _price(value):
     return f"{value:.8g}" if value is not None else "—"
+
+
+def _pool_price(value, tick_size):
+    if tick_size is None or not isfinite(tick_size) or tick_size <= 0:
+        return _price(value)
+    decimals = max(0, -Decimal(str(tick_size)).normalize().as_tuple().exponent)
+    return f"{round_to_tick(value, tick_size):.{decimals}f}"
 
 
 def _money(value, *, signed=False):
@@ -46,7 +57,7 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=()):
     )
 
 
-def render_course_card(row, *, anomalies=()):
+def render_course_card(row, *, anomalies=(), tick_size=None):
     setup = row.get("setup") or {}
     ctx = setup.get("context_snapshot") or {}
     geometry = ctx.get("geometry") or {}
@@ -88,13 +99,31 @@ def render_course_card(row, *, anomalies=()):
     if htf:
         factors.append(escape(f"Старший контекст {htf['tf']} {htf['direction']} ({htf['source']})"
                               + (" · встречный" if htf["direction"] != row["direction"] else "")))
-    zone = f"{_price(geometry.get('value_low'))}–{_price(geometry.get('value_high'))}"
+    bounds = setup.get("zone_bounds")
+    low, high = bounds if isinstance(bounds, (list, tuple)) and len(bounds) == 2 else (
+        geometry.get("value_low"), geometry.get("value_high"),
+    )
+    zone = _price(low) if low == high else f"{_price(low)}–{_price(high)}"
     protection = escape(str(geometry.get("protection_source") or "—"))
     liquidity = ctx.get("liquidity") or {}
     signals = []
     sign = 1 if row["direction"] == "LONG" else -1
+    atr = (geometry.get("stop_buffer") or 0) / (geometry.get("stop_buffer_atr") or .25)
+    tick_size = liquidity.get("tick_size") or tick_size
+    pool_labels = {"squeeze_to_stop": "Риск сквиза к SL", "stop_sweep": "Риск прокола стопа",
+                   "near_entry": "Пул у входа"}
+    pool_priority = {"stop_sweep": 0, "squeeze_to_stop": 1, "near_entry": 2}
+    pools = []
+    for pool in merge_liquidity_pools(liquidity.get("pools", ()), .25 * atr):
+        role = pool_role(pool, row["entry_price"], row["sl_price"], sign, atr)
+        if role in pool_labels:
+            pools.append((pool_priority[role], -pool["touches"], pool["price"], pool["kind"], role))
+    for _, touches, price, kind, role in sorted(pools)[:2]:
+        signals.append(f"{pool_labels[role]}: {kind} {_pool_price(price, tick_size)} ({-touches} свингов)")
     stop_side = "bid" if sign > 0 else "ask"
     for wall in liquidity.get("walls", ()):
+        if len(signals) == 2:
+            break
         distance = sign * (wall["price"] - row["entry_price"])
         if wall["side"] == stop_side and distance < 0:
             role = "Защита"
@@ -103,11 +132,6 @@ def render_course_card(row, *, anomalies=()):
         else:
             continue
         signals.append(f"{role}: {wall['side'].upper()} {_money(wall['notional_usd'])} на {_price(wall['price'])}")
-        if len(signals) == 3:
-            break
-    for pool in liquidity.get("pools", ())[:3]:
-        role = "Риск прокола стопа" if pool["role"] == "near_stop" else "Пул у входа"
-        signals.append(f"{role}: {pool['kind']} {_price(pool['price'])} ({pool['touches']} свингов)")
     liquidity_line = "\n" + "\n".join(signals) if signals else ""
     body = (
         f"<b>{escape(row['symbol'])} · {name} · {tf} · {escape(row['direction'])}{badge}</b>\n"

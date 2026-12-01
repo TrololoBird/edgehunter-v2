@@ -18,6 +18,7 @@ import aiohttp
 TOPICS = ("Коллы дня", "Скальп", "BTC: план и уровни", "Паттерны", "Альты",
           "Новости и макро / Календарь", "Демо / Сервис")
 COMMAND_TOPICS = {"coin4h": 2, "liq": 2}
+MINUTE_ALERT_TOPIC = "Паттерны"
 logger = logging.getLogger(__name__)
 _HTML_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9]*)(?:\s[^>]*)?>")
 _HTML_VOID_TAGS = {"br", "hr", "img", "meta", "input", "source", "area", "base", "embed", "link", "param", "track", "wbr"}
@@ -27,12 +28,14 @@ class TelegramBot:
     def __init__(self, *, token: Optional[str] = None, chat_id: Optional[str] = None,
                  topic_ids: Optional[Mapping[str, int]] = None, repository: Any = None,
                  command_handlers: Optional[Mapping[str, Callable[[str], Awaitable[Any]]]] = None,
+                 send_minute_alerts_to_main: bool = False,
                  timeout_s: float = 20.0) -> None:
         self.token = token or os.getenv("EDGEHUNTER_V2_TG_TOKEN")
         self.chat_id = chat_id or os.getenv("EDGEHUNTER_V2_TG_CHAT_ID")
         self.topic_ids = {key: int((topic_ids or {}).get(key, os.getenv(f"EDGEHUNTER_TG_TOPIC_{i+1}", "0")))
                           for i, key in enumerate(TOPICS)}
         self.repository = repository
+        self.send_minute_alerts_to_main = send_minute_alerts_to_main
         self.command_handlers = dict(command_handlers or {})
         self.timeout_s = timeout_s
         self._last_global = 0.0
@@ -61,9 +64,16 @@ class TelegramBot:
         return stack
 
     @classmethod
+    def _close_html(cls, text: str) -> str:
+        if text.rfind("<") > text.rfind(">"):
+            text = text[:text.rfind("<")]
+        return text + "".join(f"</{tag}>" for tag in reversed(cls._open_html_tags(text)))
+
+    @classmethod
     def trim_caption(cls, caption: str, limit: int = 1024) -> str:
         if limit < 1:
             return ""
+        caption = cls._close_html(caption)
         if len(caption) <= limit:
             return caption
         prefix = caption[:max(0, limit - 1)]
@@ -71,6 +81,8 @@ class TelegramBot:
             # Do not leave a partial HTML tag at the cut point.
             if prefix.rfind("<") > prefix.rfind(">"):
                 prefix = prefix[:prefix.rfind("<")]
+            if prefix.rfind("&") > prefix.rfind(";") and prefix.rfind("&") > prefix.rfind(">"):
+                prefix = prefix[:prefix.rfind("&")]
             suffix = "".join(f"</{name}>" for name in reversed(cls._open_html_tags(prefix)))
             if len(prefix) + 1 + len(suffix) <= limit:
                 return prefix + "…" + suffix
@@ -91,6 +103,9 @@ class TelegramBot:
             raise ValueError(f"Неизвестный Telegram topic: {topic}")
         value = self.topic_ids[topic]
         return value or None
+
+    def minute_alerts_enabled(self) -> bool:
+        return bool(self.topic_id(MINUTE_ALERT_TOPIC) or self.send_minute_alerts_to_main)
 
     async def _throttle(self) -> None:
         async with self._rate_lock:
@@ -169,16 +184,17 @@ class TelegramBot:
         if not first and self.repository is not None:
             signal = await self.repository.get_signal(signal_id)
             root = signal.get("tg_root_msg_id") if signal else None
-        fits_caption = len(text.encode("utf-16-le")) // 2 <= 1024
-        if photo is not None and fits_caption:
+        text = self._close_html(text)
+        if photo is None:
+            result = await self.send(text, topic=topic, reply_to=root)
+        elif len(text) <= 1024:
             result = await self.send_card(photo, text, topic=topic, reply_to=root)
         else:
-            result = await self.send(text, topic=topic, reply_to=root)
+            result = await self.send_card(photo, "График плана", topic=topic, reply_to=root)
+            await self.send(text, topic=topic, reply_to=result["message_id"])
         message_id = result.get("message_id")
         if first and self.repository is not None:
             await self.repository.set_signal_telegram_root(signal_id, self.topic_id(topic), message_id)
-        if photo is not None and not fits_caption:
-            await self.send_card(photo, "График плана", topic=topic, reply_to=message_id)
         return result
 
     async def handle_command(self, text: str) -> Any:

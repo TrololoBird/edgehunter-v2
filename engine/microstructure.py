@@ -312,7 +312,8 @@ MINUTE = 60_000
 WATCH_MINUTES = 60
 OUTCOME_MINUTES = (15, 60)
 HISTORY_MINUTES = WATCH_MINUTES + max(OUTCOME_MINUTES) + 5
-RULE_VERSION = 4
+RULE_VERSION = 5
+BREAKOUT_LEVEL_TF = "1m"
 
 LABELS = {
     "EXHAUSTION": "Покупки ослабли",
@@ -326,6 +327,7 @@ LABELS = {
 
 
 SHORT_LABELS = {
+    "BOUNCE": "Отскок под поддержкой",
     "EXHAUSTION": "Продажи ослабли", "SWEEP": "Прокол сопротивления",
     "RECLAIM": "Цена вернулась под сопротивление",
     "BREAKDOWN": "Закрытие выше сопротивления",
@@ -344,10 +346,12 @@ class BreakoutUpdate:
     delta: float | None
     vwap: float | None
     direction: str = "LONG"
+    level_tf: str = BREAKOUT_LEVEL_TF
 
 
 def observe_breakout(
     candles: tuple[Candle, ...], breakout_ms: int, direction: str = "LONG",
+    *, breakout_level: float | None = None,
 ) -> tuple[list[BreakoutUpdate], dict[int, Candle]]:
     start = breakout_ms // MINUTE * MINUTE - MINUTE
     bars = {bar.ts_ms: bar for bar in candles if bar.ts_ms >= start}
@@ -369,6 +373,8 @@ def observe_breakout(
     below = False
     awaiting_retest = False
     exhausted = broken = retested = swept = reclaimed = False
+    previous = peak_bar
+    bounced = False
     for offset in range(WATCH_MINUTES + 1):
         bar = signed.get(start + offset * MINUTE)
         if bar is None:
@@ -403,7 +409,8 @@ def observe_breakout(
                 kind = "BREAKDOWN"
                 broken = True
                 awaiting_retest = True
-            elif awaiting_retest and bar.open <= support <= bar.high and not retested:
+            elif (awaiting_retest and bar.open <= support <= bar.high and not retested
+                  and (sign > 0 or bar.close < previous.close)):
                 kind = "RETEST_FAILED"
                 retested = True
             below = True
@@ -427,12 +434,23 @@ def observe_breakout(
             updates.append(BreakoutUpdate(output_kind, bar.ts_ms + MINUTE, sign * bar.close,
                                           sign * peak, sign * level, sign * delta if delta is not None else None,
                                           turnover / volume if volume else None, direction))
+        # Signed SHORT prices fall on an actual upward bounce. The low must
+        # already exist before this candle, and the close must move toward support.
+        if (sign < 0 and offset and not bounced and breakout_level is not None
+                and peak_bar.close > -breakout_level and bar.high <= peak
+                and -breakout_level < bar.close < min(previous.close, bar.open)
+                and bar.close < peak):
+            updates.append(BreakoutUpdate("BOUNCE", bar.ts_ms + MINUTE, -bar.close,
+                                          -peak, breakout_level, -delta if delta is not None else None,
+                                          turnover / volume if volume else None, direction))
+            bounced = True
         if kind in {"NEW_HIGH", "AMBIGUOUS"}:
             # A fresh high invalidates these levels and starts the next swing.
             peak = bar.high
             support = trough = None
             below = awaiting_retest = False
             exhausted = broken = retested = swept = reclaimed = False
+        previous = bar
     return updates, bars
 
 

@@ -29,7 +29,7 @@ from data.market_feed import MarketFeed, put_drop_oldest
 from delivery.card_renderer import CardRenderer
 from delivery.course_card import render_course_card, with_market_context
 from delivery.minute_card import render_minute_card
-from delivery.tg_bot import TelegramBot
+from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot
 from engine.coin_state import CoinStates, build_coin_state
 from engine.liq_map import LiquidationMapEngine, cex_input_from_binance_quantity
 from engine.microstructure import (
@@ -96,6 +96,9 @@ class EdgeHunterApp:
         self._impulse_pending = asyncio.Event()
         self._breakout_watches: dict[tuple[str, int], int] = {}
         self._breakout_directions: dict[tuple[str, int], str] = {}
+        self._breakout_levels: dict[tuple[str, int], float] = {}
+        self._minute_send_locks: dict[str, asyncio.Lock] = {}
+        self._last_minute_send: dict[str, float] = {}
         self._breakout_spot_queue: asyncio.Queue[tuple] = asyncio.Queue(maxsize=64)
         self._priority_symbols: dict[str, None] = {}
         self._strategy_pending = asyncio.Event()
@@ -176,10 +179,10 @@ class EdgeHunterApp:
         await self.feed.__aenter__()
         for row in await self.repo.recent_breakouts(time.time_ns() // 1_000_000 - 2_700_000):
             self.feed.minute_breakouts[row["symbol"], row["direction"]] = row
-        for symbol, stamp, direction in await self.repo.recent_breakout_candidates(
+        for symbol, stamp, direction, level in await self.repo.recent_breakout_candidates(
             time.time_ns() // 1_000_000 - HISTORY_MINUTES * MINUTE,
         ):
-            self._register_breakout(symbol, stamp, direction)
+            self._register_breakout(symbol, stamp, direction, level)
         self.external_feeds.hyperliquid.transport = self.feed.transport
         await self.external_feeds.__aenter__()
         await self._persist_asset_metadata()
@@ -574,7 +577,7 @@ class EdgeHunterApp:
                     self.feed.minute_breakouts[event.symbol, event.direction] = {
                         "ts_ms": event.ts_ms, "direction": event.direction, "price": event.price,
                     }
-                    self._register_breakout(event.symbol, event.ts_ms, event.direction)
+                    self._register_breakout(event.symbol, event.ts_ms, event.direction, event.level)
                 if channel == "internal_trigger":
                     self.feed.minute_counts["internal_trigger"] += 1
                 else:
@@ -596,6 +599,7 @@ class EdgeHunterApp:
                                  if not self.feed.incomplete_signal_data(symbol, stamp))
                 for row in await self.repo.unpublished_pending_signals(since, eligible_symbols=eligible):
                     anomalies = await self.repo.recent_card_anomalies(row["symbol"], stamp)
+                    metadata = self.feed.store.asset_metadata(row["symbol"])
                     photo = None
                     try:
                         snapshot = self.feed.store.build_snapshot(row["symbol"], as_of_ms=time.time_ns() // 1_000_000)
@@ -611,7 +615,9 @@ class EdgeHunterApp:
                     except Exception as exc:
                         self._record_error("course_card_render", exc, symbol=row["symbol"], signal_id=row["signal_id"])
                     await self.bot.publish_trade_event(
-                        row["signal_id"], render_course_card(row, anomalies=anomalies), first=True, photo=photo,
+                        row["signal_id"],
+                        render_course_card(row, anomalies=anomalies, tick_size=metadata.tick_size if metadata else None),
+                        first=True, photo=photo,
                     )
             except Exception as exc:
                 self._record_error("signal_delivery", exc)
@@ -637,8 +643,33 @@ class EdgeHunterApp:
         )
         self.coin_states.publish(market)
         anomalies = await self.repo.recent_card_anomalies(symbol, now)
-        await self.bot.send(with_market_context(body, market.market_context(), anomalies=anomalies), topic="Паттерны")
+        await self.bot.send(with_market_context(body, market.market_context(), anomalies=anomalies),
+                            topic=MINUTE_ALERT_TOPIC)
         return True
+
+    async def _deliver_minute_alert(self, symbol, body, *, direction, kind, level, episode_ms, event_ms):
+        assert self.bot is not None
+        if not self.bot.minute_alerts_enabled():
+            return "telegram_topic_required"
+        lock = self._minute_send_locks.setdefault(symbol, asyncio.Lock())
+        async with lock:
+            now = time.time_ns() // 1_000_000
+            if now - event_ms >= self.minute_alert_config.delivery_ttl_ms:
+                return "expired"
+            if time.monotonic() - self._last_minute_send.get(symbol, float("-inf")) < 900:
+                return "symbol_cooldown"
+            deliveries = await self.repo.recent_minute_deliveries(symbol, now - HISTORY_MINUTES * MINUTE)
+            for previous in deliveries:
+                if now - previous["delivered_ms"] < 900_000:
+                    return "symbol_cooldown"
+                if (previous["kind"] == kind and (previous["direction"] or "LONG") == direction
+                        and (previous["level"] == level if level is not None
+                             else previous["episode"] == episode_ms)):
+                    return "duplicate_level_state"
+            if not await self._deliver_market_event(symbol, body):
+                return "data_incomplete"
+            self._last_minute_send[symbol] = time.monotonic()
+            return None
 
     def promote_to_core_hot(self, symbol):
         if symbol in self.feed.symbols:
@@ -726,9 +757,13 @@ class EdgeHunterApp:
                     oi5 = (points[-1][1] / points[0][1] - 1) * 100 if len(points) == 2 else None
                     row.update(oi5=oi5, oi15=oi15, oi1h=oi1h)
                     row["send_started_ms"] = time.time_ns() // 1_000_000
-                    if not await self._deliver_market_event(row["symbol"], render_minute_card(row)):
-                        await self.repo.finish_minute_alert(row, reason="data_incomplete")
-                        self.feed.minute_counts["data_incomplete"] += 1
+                    reason = await self._deliver_minute_alert(
+                        row["symbol"], render_minute_card(row), direction=row["direction"], kind=row["kind"],
+                        level=row.get("level"), episode_ms=row["episode_ms"], event_ms=row["ts_ms"],
+                    )
+                    if reason:
+                        await self.repo.finish_minute_alert(row, reason=reason)
+                        self.feed.minute_counts[reason] += 1
                         continue
                     row["delivered_ms"] = time.time_ns() // 1_000_000
                     cooldown.remember(row)
@@ -740,9 +775,12 @@ class EdgeHunterApp:
             except TimeoutError:
                 pass
 
-    def _register_breakout(self, symbol: str, stamp: int, direction: str = "LONG") -> None:
+    def _register_breakout(self, symbol: str, stamp: int, direction: str = "LONG",
+                           level: float | None = None) -> None:
         self._breakout_watches.setdefault((symbol, stamp), -1)
         self._breakout_directions[symbol, stamp] = direction
+        if level is not None:
+            self._breakout_levels[symbol, stamp] = level
         if self.feed is not None:
             if symbol not in self.feed.symbols:
                 self.feed.restore_breakout_candle(symbol, stamp)
@@ -779,7 +817,9 @@ class EdgeHunterApp:
                     expired = now >= stamp + HISTORY_MINUTES * MINUTE
                     if bars and (bars[-1].ts_ms > last or expired):
                         direction = self._breakout_directions.get((symbol, stamp), "LONG")
-                        updates, indexed = observe_breakout(bars, stamp, direction)
+                        updates, indexed = observe_breakout(
+                            bars, stamp, direction, breakout_level=self._breakout_levels.get((symbol, stamp)),
+                        )
                         saved = await self.repo.breakout_episode_updates(symbol, stamp, RULE_VERSION) if updates else {}
                         for update in updates:
                             previous = saved.get((update.ts_ms, update.kind))
@@ -803,9 +843,10 @@ class EdgeHunterApp:
                     if expired:
                         self._breakout_watches.pop((symbol, stamp), None)
                         self._breakout_directions.pop((symbol, stamp), None)
+                        self._breakout_levels.pop((symbol, stamp), None)
                 except Exception as exc:
                     self._record_error("breakout_watch", exc, symbol=symbol, as_of_ms=now)
-            if self.bot is not None and self._history_ready.is_set():
+            if self.bot is not None and self.bot.minute_alerts_enabled() and self._history_ready.is_set():
                 try:
                     ttl = self.minute_alert_config.delivery_ttl_ms
                     since = time.time_ns() // 1_000_000 - ttl
@@ -826,22 +867,31 @@ class EdgeHunterApp:
                                 continue
                             if row["kind"] == "RECLAIM" and distance <= 0:
                                 continue
+                            if row["kind"] == "BOUNCE" and bar.close >= item["support"]:
+                                continue
                         from engine.microstructure import SHORT_LABELS
                         labels = SHORT_LABELS if short else BREAKOUT_LABELS
                         level_label = (("Максимум отката" if short else "Минимум отката")
                                        if row["kind"] == "EXHAUSTION" else ("Сопротивление" if short else "Поддержка"))
+                        if row["kind"] == "BOUNCE":
+                            level_label = "Поддержка"
                         peak_label = "дно" if short else "пик"
                         spot_line = " · ".join(
                             f"{venue} {quote['close']:.8g}" for venue, quote in (item.get("spot") or {}).items()
                         )
-                        delivered = await self._deliver_market_event(
+                        reason = await self._deliver_minute_alert(
                             row["symbol"],
                             f"<b>{escape(row['symbol'])} · {labels[row['kind']]}</b>\n"
-                            f"{level_label} {item['support']:.8g} · {peak_label} {item['peak']:.8g} · закрытие {item['price']:.8g}"
+                            f"{level_label} {escape(item['level_tf'])} {item['support']:.12g}"
+                            f" · {peak_label} {item['peak']:.8g} · закрытие {item['price']:.8g}"
                             + (f"\nСпот: {spot_line}" if spot_line else ""),
+                            direction="SHORT" if short else "LONG", kind=row["kind"], level=item["support"],
+                            episode_ms=row["breakout_ms"], event_ms=row["ts_ms"],
                         )
-                        if delivered:
+                        if reason is None:
                             await self.repo.mark_breakout_delivered(key, time.time_ns() // 1_000_000)
+                        elif reason in {"symbol_cooldown", "duplicate_level_state"}:
+                            await self.repo.suppress_breakout_delivery(key, reason)
                 except Exception as exc:
                     self._record_error("breakout_watch_delivery", exc, as_of_ms=now)
             await asyncio.sleep(3)
@@ -929,7 +979,8 @@ class EdgeHunterApp:
                     self._phase_waiting_oi[symbol] = (anchor, previous, coverage)
                 else:
                     self._phase_waiting_oi.pop(symbol, None)
-                if (pd_sig is not None and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
+                if (pd_sig is not None and self.bot is not None and self.bot.topic_id(MINUTE_ALERT_TOPIC)
+                        and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
                         and not self.feed.incomplete_signal_data(symbol, now_ms)):
                     if self.bot is not None and pd_sig.signal_type == "PRE_PUMP_COMPRESSION":
                         await self._deliver_market_event(
@@ -1081,9 +1132,14 @@ class EdgeHunterApp:
                 "chat_id_present": bool(self.settings.telegram_chat_id),
                 "topics_configured": len(self.settings.telegram_topic_ids),
                 "topics_missing": topics_missing,
-                "topics_fallback": {topic: "main_chat_without_thread_id" for topic in topics_missing},
-                "warning": ("Топики без message_thread_id отправляются в основной чат" if topics_missing
-                            else None),
+                "minute_alerts_enabled": self.bot.minute_alerts_enabled() if self.bot is not None else False,
+                "topics_fallback": {
+                    topic: ("main_chat_without_thread_id" if topic == "Коллы дня" or (
+                        topic == MINUTE_ALERT_TOPIC and self.settings.send_minute_alerts_to_main
+                    ) else "no_automatic_fallback") for topic in topics_missing
+                },
+                "warning": ("Минутные алерты отключены без топика «Паттерны» или SEND_MINUTE_ALERTS_TO_MAIN"
+                            if self.bot is not None and not self.bot.minute_alerts_enabled() else None),
                 "poll_errors": self.bot.poll_errors if self.bot is not None else 0,
                 "last_success_ms": self.bot.last_success_ms if self.bot is not None else None,
             },
@@ -1151,6 +1207,7 @@ class EdgeHunterApp:
 
         return TelegramBot(token=token, chat_id=chat_id,
                            topic_ids=self.settings.telegram_topic_ids,
+                           send_minute_alerts_to_main=self.settings.send_minute_alerts_to_main,
                            repository=self.repo, command_handlers={"coin4h": coin4h, "liq": liq})
 
 

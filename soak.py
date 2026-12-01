@@ -7,6 +7,7 @@ from collections import Counter
 from dataclasses import replace
 from typing import Any
 
+from core.math_utils import round_to_tick
 from core.types import AnomalyEvent
 from data.market_feed import MarketFeed
 from engine.coin_state import build_coin_state, plan_liquidity
@@ -50,10 +51,26 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteR
         coin_states.publish(state)
 
     def context(plan, zone):
+        geometry = diagnostics[zone.zone_id]["geometry"]
+        target_zones = {}
+        long = plan.direction == "LONG"
+        for target in ("tp1", "tp2"):
+            source = geometry[f"{target}_source"]
+            if source["kind"] != "zone":
+                continue
+            candidates = [level for level in selection.structure_levels
+                          if level.is_active and level.structure.timeframe == source["tf"]
+                          and level.side == ("resistance" if long else "support")
+                          and round_to_tick(level.low if long else level.high, snapshot.tick_size,
+                                            "floor" if long else "ceil") == getattr(plan, target)]
+            if candidates:
+                match = min(candidates, key=lambda level: level.low if long else -level.high)
+                target_zones[target] = (match.low, match.high)
         return {
             **state.market_context(),
             **indicator_context(snapshot, plan, zone.structure),
-            "geometry": diagnostics[zone.zone_id]["geometry"],
+            "geometry": geometry,
+            "target_zones": target_zones,
             "liquidity": plan_liquidity(snapshot, plan, state),
             "funding_8h": (derivatives or {}).get("funding_8h"),
         }
