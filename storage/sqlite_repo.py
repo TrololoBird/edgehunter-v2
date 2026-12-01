@@ -1353,23 +1353,59 @@ class SQLiteRepo:
         return await asyncio.to_thread(self._read_rows,
             "SELECT zone_id,status,state_json FROM breakout_zone_watch WHERE symbol=?", (symbol,))
 
+    async def archived_zone_ids(self, symbol, zone_ids):
+        if not zone_ids:
+            return set()
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT z.zone_id FROM json_each(?) AS ids
+            JOIN breakout_zone_latches z ON z.symbol=? AND z.zone_id=ids.value
+        """, (json.dumps(zone_ids), symbol))
+        return {row["zone_id"] for row in rows}
+
     async def save_zone_watches(self, rows, observed_ms, retired):
         def write():
             with self._connection() as db:
                 db.executemany("""DELETE FROM breakout_zone_watch WHERE symbol=? AND zone_id=? AND status='INTACT'""",
                                retired)
                 db.executemany("""
-                    INSERT INTO breakout_zone_watch(symbol,zone_id,status,state_json,event_ms,observed_ms,event_json)
-                    VALUES (?,?,?,?,?,?,?)
+                    INSERT INTO breakout_zone_watch
+                        (symbol,zone_id,status,state_json,event_ms,observed_ms,event_json,delivery_reason)
+                    SELECT ?,?,?,?,?,?,?,?
+                    WHERE NOT EXISTS (SELECT 1 FROM breakout_zone_latches WHERE symbol=? AND zone_id=?)
                     ON CONFLICT(symbol,zone_id) DO UPDATE SET status=excluded.status,
                         state_json=excluded.state_json, event_ms=excluded.event_ms,
-                        observed_ms=excluded.observed_ms, event_json=excluded.event_json
+                        observed_ms=excluded.observed_ms, event_json=excluded.event_json,
+                        delivery_reason=excluded.delivery_reason
                     WHERE breakout_zone_watch.status IN ('INTACT','SWEEP_PENDING')
                 """, [(state.symbol, state.zone_id, state.status, json.dumps(asdict(state), allow_nan=False),
-                       event.ts_ms if event else None, observed_ms if event else None,
-                       json.dumps(asdict(event), allow_nan=False) if event else None)
+                       event.ts_ms if event else None,
+                       observed_ms if event else state.last_ms if state.status == "COMPLETED" else None,
+                       json.dumps(asdict(event), allow_nan=False) if event else None,
+                       "sweep_expired" if state.status == "COMPLETED" else None, state.symbol, state.zone_id)
                       for state, event in rows])
         await self._run_write(write)
+
+    async def prune_zone_watches(self, cutoff_ms):
+        def write():
+            with self._connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("""
+                    UPDATE breakout_zone_watch
+                    SET status='COMPLETED', delivery_reason='sweep_expired',
+                        observed_ms=json_extract(state_json, '$.last_ms'),
+                        state_json=json_set(state_json, '$.status', 'COMPLETED')
+                    WHERE status='SWEEP_PENDING'
+                      AND json_extract(state_json, '$.sweep_deadline_ms') IS NULL
+                """)
+                rows = [tuple(row) for row in db.execute("""
+                    SELECT symbol,zone_id FROM breakout_zone_watch
+                    WHERE status IN ('COMPLETED','BROKEN')
+                      AND COALESCE(delivered_ms, observed_ms, event_ms) < ?
+                """, (cutoff_ms,))]
+                db.executemany("INSERT OR IGNORE INTO breakout_zone_latches VALUES (?,?)", rows)
+                db.executemany("DELETE FROM breakout_zone_watch WHERE symbol=? AND zone_id=?", rows)
+                return rows
+        return await self._run_write(write)
 
     async def pending_zone_alerts(self):
         return await asyncio.to_thread(self._read_rows, """

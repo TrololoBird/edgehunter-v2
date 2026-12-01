@@ -94,7 +94,9 @@ class TelegramBot:
     def reply_parameters(message_id: int) -> dict[str, Any]:
         return {"message_id": message_id, "allow_sending_without_reply": True}
 
-    def topic_id(self, topic: str | int) -> Optional[int]:
+    def topic_id(self, topic: str | int | None) -> Optional[int]:
+        if topic is None:
+            return None
         if isinstance(topic, int):
             if 0 <= topic < len(TOPICS):
                 return self.topic_ids[TOPICS[topic]] or None
@@ -106,6 +108,9 @@ class TelegramBot:
 
     def minute_alerts_enabled(self) -> bool:
         return bool(self.topic_id(MINUTE_ALERT_TOPIC) or self.send_minute_alerts_to_main)
+
+    def zone_alert_topic(self) -> str | None:
+        return MINUTE_ALERT_TOPIC if self.topic_id(MINUTE_ALERT_TOPIC) else None
 
     async def _throttle(self) -> None:
         async with self._rate_lock:
@@ -157,7 +162,7 @@ class TelegramBot:
             raise RuntimeError(f"Telegram API error {data.get('error_code')}")
         raise RuntimeError("Telegram retries exhausted")
 
-    async def send(self, text: str, *, topic: str | int, reply_to: Optional[int] = None,
+    async def send(self, text: str, *, topic: str | int | None, reply_to: Optional[int] = None,
                    parse_mode: str = "HTML") -> dict[str, Any]:
         payload: dict[str, Any] = {"chat_id": self.chat_id, "text": self.trim_caption(text, 4096),
                                    "parse_mode": parse_mode}

@@ -4,6 +4,11 @@ import sqlite3
 
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS breakout_zone_latches (
+    symbol TEXT NOT NULL,
+    zone_id TEXT NOT NULL,
+    PRIMARY KEY(symbol, zone_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS microstructure_events (
     family TEXT NOT NULL CHECK (family IN ('minute','breakout','anomaly','phase')),
     symbol TEXT NOT NULL,

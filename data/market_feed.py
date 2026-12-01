@@ -1111,6 +1111,7 @@ class MarketFeed:
                 consume(result)
                 delay = 1.0
             except asyncio.CancelledError:
+                self._stream_keys.discard(key)
                 raise
             except Exception as exc:
                 self._stream_errors += 1

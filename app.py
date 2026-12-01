@@ -35,6 +35,7 @@ from engine.course_structure import atr14, closed_series
 from engine.liq_map import LiquidationMapEngine, cex_input_from_binance_quantity
 from engine.microstructure import (
     ALERT_PRIORITY,
+    COURSE_WATCH_KINDS,
     MINUTE,
     OUTCOME_HORIZONS,
     TERMINAL_ZONE_STATES,
@@ -632,7 +633,7 @@ class EdgeHunterApp:
             except TimeoutError:
                 pass
 
-    async def _deliver_market_event(self, symbol: str, body: str) -> bool:
+    async def _deliver_market_event(self, symbol: str, body: str, *, topic: str | None = MINUTE_ALERT_TOPIC) -> bool:
         assert self.feed is not None and self.bot is not None
         now = time.time_ns() // 1_000_000
         if self.feed.incomplete_signal_data(symbol, now):
@@ -650,7 +651,7 @@ class EdgeHunterApp:
         self.coin_states.publish(market)
         anomalies = await self.repo.recent_card_anomalies(symbol, now)
         await self.bot.send(with_market_context(body, market.market_context(), anomalies=anomalies),
-                            topic=MINUTE_ALERT_TOPIC)
+                            topic=topic)
         return True
 
     def promote_to_core_hot(self, symbol):
@@ -742,7 +743,8 @@ class EdgeHunterApp:
         watches = self._zone_watches[symbol]
         completed = self._terminal_zones[symbol]
         active = {zone.zone_id: zone for zone in structures
-                  if zone.is_active and zone.structure is not None and zone.side in {"support", "resistance"}}
+                  if zone.is_active and zone.structure is not None and zone.structure.kind in COURSE_WATCH_KINDS
+                  and zone.side in {"support", "resistance"}}
         latest = minutes[-1].ts_ms + MINUTE
         by_close = {bar.ts_ms + MINUTE: index for index, bar in enumerate(minutes)}
         minute_closes = tuple(by_close)
@@ -783,9 +785,9 @@ class EdgeHunterApp:
                     state, minute, atr=atr, volume_spike=volume, oi_anomaly=oi_outlier, cvd_anomaly=cvd_outlier,
                     oi_confirmation=oi_change, zone_close=zone_close,
                 )
-                if terminal:
+                if state.status in TERMINAL_ZONE_STATES:
                     break
-            if terminal:
+            if state.status in TERMINAL_ZONE_STATES:
                 terminal_ids.append(zone_id)
             elif zone_id in active or state.status == "SWEEP_PENDING":
                 next_watches[zone_id] = state
@@ -794,9 +796,12 @@ class EdgeHunterApp:
                 continue
             if state != initial:
                 changes.append((state, terminal))
-        for zone_id, zone in active.items():
-            if zone_id in watches or zone_id in completed:
+        new_ids = [zone_id for zone_id in active if zone_id not in watches and zone_id not in completed]
+        archived = await self.repo.archived_zone_ids(symbol, new_ids)
+        for zone_id in new_ids:
+            if zone_id in archived:
                 continue
+            zone = active[zone_id]
             boundary = zone.low if zone.side == "support" else zone.high
             state = ZoneWatch(symbol, zone_id, zone.structure.timeframe, zone.side, boundary, latest, latest)
             next_watches[zone_id] = state
@@ -823,8 +828,8 @@ class EdgeHunterApp:
                         continue
                     if now - row["event_ms"] >= self.minute_alert_config.delivery_ttl_ms:
                         reason = "expired"
-                    elif self.bot is None or not self.bot.minute_alerts_enabled():
-                        reason = "telegram_topic_required"
+                    elif self.bot is None:
+                        reason = "telegram_unconfigured"
                     else:
                         item = json.loads(row["event_json"])
                         side = "поддержки" if item["side"] == "support" else "сопротивления"
@@ -835,7 +840,7 @@ class EdgeHunterApp:
                                 f" {item['support']:.12g} · закрытие {item['price']:.12g}")
                         if item["sweep_extreme"] is not None:
                             body += f" · Сквиз до {item['sweep_extreme']:.12g}"
-                        if not await self._deliver_market_event(symbol, body):
+                        if not await self._deliver_market_event(symbol, body, topic=self.bot.zone_alert_topic()):
                             continue
                         delivered_ms = time.time_ns() // 1_000_000
                         self._zone_alert_acks[key] = delivered_ms
@@ -961,8 +966,15 @@ class EdgeHunterApp:
 
     async def _data_pipeline(self) -> None:
         assert self.feed is not None
+        next_zone_prune = 0.0
         while not self._stop.is_set():
             now_ms = time.time_ns() // 1_000_000
+            if self._history_ready.is_set() and time.monotonic() >= next_zone_prune:
+                for symbol, zone_id in await self.repo.prune_zone_watches(now_ms - 3 * TIMEFRAME_MS["1d"]):
+                    completed = self._terminal_zones.get(symbol)
+                    if completed is not None:
+                        completed.discard(zone_id)
+                next_zone_prune = time.monotonic() + 3_600
             self._strategy_pending.clear()
             scheduled = time.monotonic() - self._last_analyzed >= 60
             if self._history_ready.is_set() and (scheduled or self._priority_symbols):
@@ -1086,6 +1098,9 @@ class EdgeHunterApp:
                 "topics_configured": len(self.settings.telegram_topic_ids),
                 "topics_missing": topics_missing,
                 "minute_alerts_enabled": self.bot.minute_alerts_enabled() if self.bot is not None else False,
+                "terminal_zone_alert_route": (
+                    (self.bot.zone_alert_topic() or "main_chat_without_thread_id") if self.bot is not None else None
+                ),
                 "topics_fallback": {
                     topic: ("main_chat_without_thread_id" if topic == "Коллы дня" or (
                         topic == MINUTE_ALERT_TOPIC and self.settings.send_minute_alerts_to_main

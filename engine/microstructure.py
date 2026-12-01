@@ -238,6 +238,10 @@ def detect_creeping_impulse(
 MINUTE = 60_000
 LABELS = {"RECLAIMED": "Ложный пробой", "DISPLACED": "Истинный пробой"}
 TERMINAL_ZONE_STATES = frozenset({"RECLAIMED", "DISPLACED", "COMPLETED", "BROKEN"})
+COURSE_WATCH_KINDS = frozenset({
+    "POC", "FLIP_POC", "STOP_VOLUME", "PP_EARLY", "PP_TRUE", "RANGE", "TRIANGLE", "FLAG", "WEDGE",
+})
+SWEEP_ZONE_BARS = 4
 
 
 def breakout_evidence(bar, history, oi_samples):
@@ -278,6 +282,19 @@ class ZoneWatch:
     sweep_extreme: float | None = None
     sweep_atr: float | None = None
     confirmed_sweep: bool = False
+    sweep_deadline_ms: int | None = None
+
+
+def _sweep_deadline(tf: str, sweep_close_ms: int) -> int:
+    width = TIMEFRAME_MS[tf]
+    # Binance weekly candles start on Monday UTC; other Course intervals align to the epoch.
+    anchor = 4 * TIMEFRAME_MS["1d"] if tf == "1w" else 0
+    start = anchor + (sweep_close_ms - anchor) // width * width
+    return start + SWEEP_ZONE_BARS * width
+
+
+def _expire_sweep(state: ZoneWatch, stamp: int) -> ZoneWatch:
+    return replace(state, status="COMPLETED", last_ms=max(stamp, state.last_ms))
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +323,12 @@ def observe_breakout(
     width = TIMEFRAME_MS[state.tf]
     bar_close_ms = bar.ts_ms + MINUTE if bar else 0
     close_ms = zone_close.ts_ms + width if zone_close else 0
+    observed_ms = max(bar_close_ms, close_ms)
+    if state.status == "SWEEP_PENDING" and (
+        state.sweep_deadline_ms is None or observed_ms > state.sweep_deadline_ms
+    ):
+        # A legacy pending state has no verifiable sweep start.
+        return _expire_sweep(state, state.sweep_deadline_ms or state.last_ms), None
     zone_broken = (zone_close is not None and close_ms > state.zone_close_ms
                    and sign * (zone_close.close - state.boundary) < 0)
     if close_ms > state.zone_close_ms:
@@ -316,32 +339,35 @@ def observe_breakout(
     if bar is not None and bar_close_ms > state.last_ms:
         if bar.ts_ms > state.last_ms and state.status == "SWEEP_PENDING":
             # A gap can hide a reclaim or displacement. Do not combine evidence across it.
-            state = replace(state, status="INTACT", sweep_extreme=None,
-                            sweep_atr=None, confirmed_sweep=False)
+            state = replace(state, confirmed_sweep=False)
         state = replace(state, last_ms=bar_close_ms)
         atr = state.sweep_atr or atr
         extreme = bar.low if sign > 0 else bar.high
         signed_boundary = sign * state.boundary
         signed_close = sign * bar.close
         if atr and state.status == "INTACT" and sign * extreme < signed_boundary - .15 * atr:
-            state = replace(state, status="SWEEP_PENDING", sweep_extreme=extreme, sweep_atr=atr)
+            state = replace(state, status="SWEEP_PENDING", sweep_extreme=extreme, sweep_atr=atr,
+                            sweep_deadline_ms=_sweep_deadline(state.tf, bar_close_ms))
         if state.status == "SWEEP_PENDING":
+            confirming_sweep = sign * extreme < signed_boundary and (volume_spike or oi_anomaly or cvd_anomaly)
             extreme = min(state.sweep_extreme, extreme) if sign > 0 else max(state.sweep_extreme, extreme)
             state = replace(state, sweep_extreme=extreme,
-                            confirmed_sweep=state.confirmed_sweep or volume_spike or oi_anomaly or cvd_anomaly)
+                            confirmed_sweep=state.confirmed_sweep or confirming_sweep)
         recovered = (state.status == "SWEEP_PENDING"
                      and signed_close >= signed_boundary + .10 * state.sweep_atr)
         if atr and signed_close <= signed_boundary - .40 * atr and (volume_spike or oi_confirmation):
             kind = "DISPLACED"
         elif recovered and state.confirmed_sweep:
             kind = "RECLAIMED"
-        elif recovered:
-            state = replace(state, status="INTACT", sweep_extreme=None, sweep_atr=None, confirmed_sweep=False)
         if kind:
             price, stamp = bar.close, bar_close_ms
     if zone_broken:
         kind, price, stamp = "DISPLACED", zone_close.close, close_ms
     if kind is None:
+        if (state.status == "SWEEP_PENDING" and state.sweep_deadline_ms is not None
+                and observed_ms >= state.sweep_deadline_ms
+                and (close_ms == observed_ms or bar is None)):
+            return _expire_sweep(state, observed_ms), None
         return state, None
     direction = ("LONG" if sign > 0 else "SHORT") if kind == "RECLAIMED" else ("SHORT" if sign > 0 else "LONG")
     return replace(state, status=kind), BreakoutUpdate(

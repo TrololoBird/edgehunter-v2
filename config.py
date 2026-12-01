@@ -33,7 +33,7 @@ class RuntimeConfig:
     telegram_chat_id: Optional[str] = None
     telegram_topic_ids: Mapping[str, int] = field(default_factory=dict)
     telegram_course_5m: bool = False
-    send_minute_alerts_to_main: bool = False
+    send_minute_alerts_to_main: bool = False  # Only minute impulses; terminal zone alerts have their own route.
     bingx_api_key: Optional[str] = field(default=None, repr=False)
     bingx_api_secret: Optional[str] = field(default=None, repr=False)
     bingx_dry_run: bool = True
