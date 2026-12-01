@@ -6,6 +6,10 @@ MODEL = "candle_simulation"
 VST = "bingx_vst"
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS service_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS working_trades (
     signal_id TEXT NOT NULL REFERENCES signals(signal_id),
     source TEXT NOT NULL CHECK(source IN ('candle_simulation','bingx_vst')),

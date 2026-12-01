@@ -6,6 +6,7 @@ from math import isfinite
 
 from core.math_utils import round_to_tick
 from engine.coin_state import merge_liquidity_pools, pool_role
+from strategies.fsm import REJECT_REASONS_RU
 
 
 def _price(value):
@@ -161,3 +162,26 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
     )
     summary = with_market_context(body, ctx, include_events=True, anomalies=anomalies)
     return summary + f"\n<b>Факторы курса</b>\n{' · '.join(factors) or '—'}" + liquidity_line
+
+
+def render_trade_event_reply(event):
+    source = "BingX VST · демо" if event["source"] == "bingx_vst" else "Модель · 1m Binance"
+    labels = {
+        "ENTRY_FILLED": "Вход исполнен", "TP_TOUCHED": "Цена коснулась цели",
+        "TP1_PARTIAL": "TP1 · частичная фиксация 50%", "TP_FILLED": "Цель исполнена",
+        "TRACK_CLOSED": "Трек закрыт", "POSITION_CLOSED": "Позиция закрыта",
+        "ORDER_CANCELLED": "Ордер отменён", "MISSED": "Вход пропущен", "EXPIRED": "Срок входа истёк",
+        "INVALIDATED": "План отменён", "ORDER_OPEN": "Лимитный ордер выставлен",
+        "ORDER_REJECTED": "Ордер отклонён",
+    }
+    tracks = {"TRACK_A_BE": "A · TP1 + безубыток", "TRACK_B_HOLD": "B · удержание"}
+    kind = labels.get(event["kind"], event["kind"])
+    track = event["track"]
+    text = f"<b>{escape(event['symbol'])} · {escape(event['direction'])} · {source}</b>\n{escape(kind)}"
+    if track:
+        text += f" · {escape(tracks.get(track, track))}"
+    if event.get("price") is not None:
+        text += f" · {_price(event['price'])}"
+    if event.get("reason"):
+        text += f"\n{escape(REJECT_REASONS_RU.get(event['reason'], event['reason']))}"
+    return text

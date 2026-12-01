@@ -11,6 +11,7 @@ import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import aiohttp
@@ -22,6 +23,13 @@ MINUTE_ALERT_TOPIC = "Паттерны"
 logger = logging.getLogger(__name__)
 _HTML_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9]*)(?:\s[^>]*)?>")
 _HTML_VOID_TAGS = {"br", "hr", "img", "meta", "input", "source", "area", "base", "embed", "link", "param", "track", "wbr"}
+
+
+@dataclass(frozen=True, slots=True)
+class FollowupResult:
+    status: str
+    message_id: int | None = None
+    retry_after_s: int | None = None
 
 
 class TelegramBot:
@@ -112,10 +120,10 @@ class TelegramBot:
     def zone_alert_topic(self) -> str | None:
         return MINUTE_ALERT_TOPIC if self.topic_id(MINUTE_ALERT_TOPIC) else None
 
-    async def _throttle(self) -> None:
+    async def _throttle(self, chat_id: str | None = None) -> None:
         async with self._rate_lock:
             now = time.monotonic()
-            chat = str(self.chat_id)
+            chat = str(chat_id if chat_id is not None else self.chat_id)
             recent = [stamp for stamp in self._chat_times.get(chat, []) if now - stamp < 60]
             delay = max(0.0, 1.0 - (now - self._last_global))
             if len(recent) >= 20:
@@ -182,6 +190,56 @@ class TelegramBot:
         if reply_to is not None:
             payload["reply_parameters"] = self.reply_parameters(reply_to)
         return await self._post("sendPhoto", payload, photo=photo)
+
+    async def send_trade_followup(
+        self, *, chat_id: str, topic_id: int | None, reply_to: int, text: str,
+    ) -> FollowupResult:
+        if not self.token:
+            return FollowupResult("RETRY", retry_after_s=60)
+        if self._session is None:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_s))
+        payload = {
+            "chat_id": chat_id, "text": self.trim_caption(text, 4096), "parse_mode": "HTML",
+            "reply_parameters": {"message_id": reply_to, "allow_sending_without_reply": False},
+        }
+        if topic_id is not None:
+            payload["message_thread_id"] = topic_id
+        await self._throttle(chat_id)
+        try:
+            async with self._session.post(
+                f"https://api.telegram.org/bot{self.token}/sendMessage", json=payload, allow_redirects=False,
+            ) as response:
+                if response.status == 429:
+                    try:
+                        data = await response.json()
+                        retry = int((data.get("parameters") or {}).get("retry_after") or 1)
+                    except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, AttributeError):
+                        retry = 15
+                    return FollowupResult("RETRY", retry_after_s=max(1, retry))
+                data = await response.json()
+                if not isinstance(data, dict):
+                    return FollowupResult("AMBIGUOUS_VERIFY")
+        except aiohttp.ClientConnectorError:
+            return FollowupResult("RETRY", retry_after_s=15)
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            return FollowupResult("AMBIGUOUS_VERIFY")
+        if data.get("ok"):
+            result = data.get("result")
+            message_id = result.get("message_id") if isinstance(result, dict) else None
+            return FollowupResult("SENT", message_id) if isinstance(message_id, int) else FollowupResult("AMBIGUOUS_VERIFY")
+        code = data.get("error_code", response.status)
+        if code == 429:
+            retry = (data.get("parameters") or {}).get("retry_after") or 1
+            return FollowupResult("RETRY", retry_after_s=max(1, int(retry)))
+        description = str(data.get("description") or "").lower()
+        if code in (403, 404) or code == 400 and any(
+            msg in description for msg in ("message to be replied", "reply message", "thread not found", "topic_closed",
+                                           "topic closed", "chat not found", "message_id_invalid")
+        ):
+            return FollowupResult("ROOT_UNAVAILABLE")
+        if isinstance(code, int) and 400 <= code < 500:
+            return FollowupResult("FAILED")
+        return FollowupResult("AMBIGUOUS_VERIFY")
 
     async def publish_trade_event(self, signal_id: str, text: str, *, topic: str = "Коллы дня",
                                   first: bool = False, photo: bytes | None = None) -> dict[str, Any]:

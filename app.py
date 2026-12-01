@@ -26,7 +26,7 @@ from config import TOPICS, VST_BASE_URL, load_runtime_config
 from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
 from data.market_feed import MarketFeed, put_drop_oldest
 from delivery.card_renderer import CardRenderer
-from delivery.course_card import render_course_card, with_market_context
+from delivery.course_card import render_course_card, render_trade_event_reply, with_market_context
 from delivery.minute_card import render_minute_card, render_zone_breakout_card
 from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot
 from engine.coin_state import CoinStates, build_coin_state
@@ -160,6 +160,7 @@ class EdgeHunterApp:
 
     async def run(self) -> None:
         await self.repo.initialize()
+        self._followup_watermark_ms = await self.repo.get_or_init_followup_watermark(time.time_ns() // 1_000_000)
         states, cooldowns = await self.repo.load_pump_dump_state(
             self.pump_dump_engine.config.config_hash, time.time_ns() // 1_000_000 - 4 * 3_600_000,
         )
@@ -212,6 +213,8 @@ class EdgeHunterApp:
             self._tasks.append(self._start_supervised(self._deliver_impulses, "v2-impulse-delivery"))
             self._tasks.append(self._start_supervised(self.bot.run, "v2-telegram"))
             self._tasks.append(self._start_supervised(self._deliver_strategy_signals, "v2-signal-delivery"))
+            if self.settings.telegram_trade_followup_enabled:
+                self._tasks.append(self._start_supervised(self._deliver_trade_events, "v2-trade-followup"))
         if self.settings.grid_dca_enabled:
             self._tasks.append(self._start_supervised(self._grid_dca_after_history, "v2-grid-dca-worker"))
         await self._stop.wait()
@@ -641,6 +644,28 @@ class EdgeHunterApp:
                 await asyncio.wait_for(self._stop.wait(), timeout=5)
             except TimeoutError:
                 pass
+
+    async def _deliver_trade_events(self) -> None:
+        assert self.bot is not None
+        while not self._stop.is_set():
+            rows = await self.repo.pending_trade_events_for_telegram(self._followup_watermark_ms)
+            for row in rows:
+                text = render_trade_event_reply(row)
+                if not await self.repo.claim_trade_followup(row["id"]):
+                    continue
+                result = await self.bot.send_trade_followup(
+                    chat_id=row["tg_chat_id"], topic_id=row["tg_topic_id"],
+                    reply_to=row["tg_root_msg_id"], text=text,
+                )
+                retry_at = (time.time_ns() // 1_000_000 + result.retry_after_s * 1000
+                            if result.retry_after_s is not None else None)
+                await self.repo.finish_trade_followup(
+                    row["id"], result.status, message_id=result.message_id, retry_at_ms=retry_at,
+                )
+                if result.status in {"AMBIGUOUS_VERIFY", "ROOT_UNAVAILABLE", "FAILED"}:
+                    logger.warning("Telegram follow-up event %s: %s", row["id"], result.status)
+            if not rows:
+                await asyncio.sleep(1)
 
     async def _deliver_market_event(self, symbol: str, body: str, *,
                                     topic: str | None = MINUTE_ALERT_TOPIC, allow_hot: bool = False) -> bool:
@@ -1158,6 +1183,8 @@ class EdgeHunterApp:
         self.integrations.update({
             "telegram": {
                 "enabled": self.bot is not None,
+                "trade_followup_enabled": self.settings.telegram_trade_followup_enabled,
+                "trade_followup_watermark_ms": self._followup_watermark_ms,
                 "token_present": bool(self.settings.telegram_token),
                 "chat_id_present": bool(self.settings.telegram_chat_id),
                 "topics_configured": len(self.settings.telegram_topic_ids),

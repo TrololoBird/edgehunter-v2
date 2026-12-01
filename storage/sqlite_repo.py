@@ -677,6 +677,65 @@ class SQLiteRepo:
 
         trade_journal.sync_model(connection, plan.signal_id)
 
+    async def get_or_init_followup_watermark(self, now_ms: int) -> int:
+        def write():
+            with self._connection() as connection:
+                connection.execute("""
+                    INSERT OR IGNORE INTO service_state (key,value) VALUES ('trade_followup_watermark_ms',?)
+                """, (str(now_ms),))
+                connection.execute("UPDATE trade_events SET tg_state='AMBIGUOUS_VERIFY' WHERE tg_state='SENDING'")
+                row = connection.execute("""
+                    SELECT value FROM service_state WHERE key='trade_followup_watermark_ms'
+                """).fetchone()
+                return int(row["value"])
+        return await self._run_write(write)
+
+    async def pending_trade_events_for_telegram(self, watermark_ms: int, limit: int = 20) -> list[dict[str, Any]]:
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT e.*,s.symbol,s.direction,s.tg_chat_id,s.tg_topic_id,s.tg_root_msg_id
+            FROM trade_events e JOIN signals s ON s.signal_id=e.signal_id
+            WHERE e.event_ts_ms>=? AND e.kind<>'PLAN_ADMITTED'
+              AND e.tg_state IN ('PENDING','RETRY')
+              AND COALESCE(e.tg_retry_at_ms,0)<=?
+              AND s.tg_root_msg_id IS NOT NULL AND s.tg_chat_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM trade_events pause WHERE pause.signal_id=e.signal_id
+                    AND pause.tg_state IN ('AMBIGUOUS_VERIFY','ROOT_UNAVAILABLE','SENDING')
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM trade_events prior
+                  WHERE prior.signal_id=e.signal_id AND prior.event_ts_ms>=?
+                    AND prior.kind<>'PLAN_ADMITTED' AND prior.tg_state IN ('PENDING','RETRY')
+                    AND (prior.event_ts_ms,prior.id)<(e.event_ts_ms,e.id)
+              )
+            ORDER BY e.event_ts_ms ASC,e.id ASC LIMIT ?
+        """, (watermark_ms, time.time_ns() // 1_000_000, watermark_ms, limit))
+        return [dict(row) for row in rows]
+
+    async def claim_trade_followup(self, event_id: int) -> bool:
+        def write():
+            with self._connection() as connection:
+                changed = connection.execute("""
+                    UPDATE trade_events SET tg_state='SENDING'
+                    WHERE id=? AND tg_state IN ('PENDING','RETRY') AND NOT EXISTS (
+                        SELECT 1 FROM trade_events pause WHERE pause.signal_id=trade_events.signal_id
+                          AND pause.tg_state IN ('AMBIGUOUS_VERIFY','ROOT_UNAVAILABLE','SENDING')
+                    )
+                """, (event_id,))
+                return changed.rowcount == 1
+        return await self._run_write(write)
+
+    async def finish_trade_followup(
+        self, event_id: int, status: str, *, message_id: int | None = None, retry_at_ms: int | None = None,
+    ) -> None:
+        def write():
+            with self._connection() as connection:
+                connection.execute("""
+                    UPDATE trade_events SET tg_state=?,tg_message_id=?,tg_retry_at_ms=?
+                    WHERE id=? AND tg_state='SENDING'
+                """, (status, message_id, retry_at_ms, event_id))
+        await self._run_write(write)
+
     async def record_trade_events(self, signal_id: str, events, *, source: str = trade_journal.MODEL) -> None:
         def write():
             with self._connection() as connection:
