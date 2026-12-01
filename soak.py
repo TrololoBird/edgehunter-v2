@@ -46,7 +46,8 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteR
     strategy_results: Counter[str] = Counter()
     strategy_results_by_strategy: dict[str, Counter[str]] = {}
     state = build_coin_state(snapshot, feed=feed, samples=oi_samples, positions=positions,
-                             phase=phase_context, trends=selection.structure_trends, zones=selection.zones)
+                             phase=phase_context, trends=selection.structure_trends, zones=selection.zones,
+                             coin_states=coin_states)
     if coin_states is not None:
         coin_states.publish(state)
 

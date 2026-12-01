@@ -567,6 +567,14 @@ class SnapshotStore:
         ring = self._oi_flows.get(symbol)
         return ring.snapshot(as_of_ms=as_of_ms) if ring is not None else ()
 
+    def book_points(self, symbol: str, *, as_of_ms: int) -> tuple[BookPoint, ...]:
+        ring = self._books.get(symbol)
+        if ring is None:
+            return ()
+        head = self._book_heads[symbol]
+        points = (point for point in ring[head:] + ring[:head] if point is not None and point.ts_ms <= as_of_ms)
+        return tuple(sorted(points, key=lambda point: point.ts_ms))
+
     def latest_book(self, symbol: str, *, as_of_ms: int, max_age_ms: int = 2_000) -> Optional[BookPoint]:
         if symbol not in self._books:
             return None

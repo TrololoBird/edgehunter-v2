@@ -50,7 +50,7 @@ def higher_context(zone, levels, trends, market_price=None):
     return {"tf": tf, "direction": meta.direction, "source": "trend"} if trend else None
 
 
-def _targets(zone, levels, bars, entry, sign):
+def _targets(zone, levels, bars, entry, sign, *, stop, tick, rounding):
     meta = zone.structure
     intermediate, main = [], []
     for other in levels:
@@ -76,7 +76,15 @@ def _targets(zone, levels, bars, entry, sign):
             if any((b.high >= pivot.price if sign > 0 else b.low <= pivot.price) for b in bars[pivot.index+1:]):
                 continue
             main.append((pivot.price, meta.timeframe, "swing"))
-    return intermediate, min(main, key=lambda p: abs(p[0] - entry), default=None)
+    main.sort(key=lambda candidate: abs(candidate[0] - entry))
+    risk = sign * (entry - stop)
+    if risk > 0 and entry > 0:
+        for candidate in main:
+            target = round_to_tick(candidate[0], tick, rounding)
+            reward = sign * (target - entry)
+            if target > 0 and reward / entry <= TP2_MAX_FRACTION[meta.timeframe] and reward / risk >= TARGET_NET_R:
+                return intermediate, candidate
+    return intermediate, main[0] if main else None
 
 
 def price_admission(snapshot: MarketSnapshot, plan: SignalPlan) -> str | None:
@@ -101,6 +109,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
     grouped = {tf: closed_series(snapshot, tf) for tf in TRADE_TFS}
     atrs = {tf: atr14(bars) for tf, bars in grouped.items()}
     tick, price = snapshot.tick_size, snapshot.price
+    daily = closed_series(snapshot, "1d", lookback=1)
     decisions = []
 
     def evaluate(zone):
@@ -152,7 +161,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         buffer = .25 * atr
         rounding = "floor" if sign > 0 else "ceil"
         stop = round_to_tick(boundary - sign * buffer, tick, rounding)
-        intermediate, target = _targets(zone, levels, bars, entry, sign)
+        intermediate, target = _targets(zone, levels, bars, entry, sign, stop=stop, tick=tick, rounding=rounding)
         if target is None:
             return None, "COURSE_NO_STRUCTURAL_TARGET"
         target_price, target_tf, target_kind = target
@@ -189,6 +198,11 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         plan = SignalPlan(key, snapshot.symbol, STRATEGIES[meta.kind], meta.direction, "PENDING",
                           close, close, entry, stop, tp1, tp2, 0.0, rr, zone.zone_id, None,
                           meta.kind, tf, tf, mode, low, high)
+        if tf in {"15m", "1h"} and daily:
+            bar = daily[-1]
+            direction = 1 if plan.direction == "LONG" else -1
+            if bar.low <= plan.entry <= bar.high and direction * (bar.close - bar.open) < 0:
+                metrics["geometry"]["wick_trap_1d"] = True
         reason = price_admission(snapshot, plan)
         return (None, reason) if reason else (plan, None)
 

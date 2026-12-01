@@ -290,6 +290,7 @@ class ZoneWatch:
     sweep_atr: float | None = None
     confirmed_sweep: bool = False
     sweep_deadline_ms: int | None = None
+    outer_boundary: float | None = None
 
 
 def _sweep_deadline(tf: str, sweep_close_ms: int) -> int:
@@ -336,8 +337,9 @@ def observe_breakout(
     ):
         # A legacy pending state has no verifiable sweep start.
         return _expire_sweep(state, state.sweep_deadline_ms or state.last_ms), None
+    invalidation = state.outer_boundary if state.outer_boundary is not None else state.boundary
     zone_broken = (zone_close is not None and close_ms > state.zone_close_ms
-                   and sign * (zone_close.close - state.boundary) < 0)
+                   and sign * (zone_close.close - invalidation) < 0)
     if close_ms > state.zone_close_ms:
         state = replace(state, zone_close_ms=close_ms)
     kind = None
@@ -362,7 +364,7 @@ def observe_breakout(
                             confirmed_sweep=state.confirmed_sweep or confirming_sweep)
         recovered = (state.status == "SWEEP_PENDING"
                      and signed_close >= signed_boundary + .10 * state.sweep_atr)
-        if atr and signed_close <= signed_boundary - .40 * atr and (volume_spike or oi_confirmation):
+        if atr and signed_close <= sign * invalidation - .40 * atr and (volume_spike or oi_confirmation):
             kind = "DISPLACED"
         elif recovered and state.confirmed_sweep:
             kind = "RECLAIMED"

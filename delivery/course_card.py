@@ -39,7 +39,10 @@ def _source(source):
 def with_market_context(body, ctx, *, include_events=False, anomalies=()):
     oi = ctx.get("oi_chg_15m")
     oi_text = f"{oi:+.2f}%" if oi is not None else "—"
-    magnets = " / ".join(_price((ctx.get(key) or {}).get("price")) for key in ("bottom_magnet", "top_magnet"))
+    magnet_levels = tuple(ctx.get(key) or {} for key in ("bottom_magnet", "top_magnet"))
+    magnets = " / ".join(_price(level.get("price")) for level in magnet_levels)
+    has_hl = any("hyperliquid_fact" in (level.get("layers") or ()) for level in magnet_levels)
+    magnet_source = "HL" if has_hl else "оценка OI"
     event_line = ""
     if include_events:
         impulses = ", ".join(escape(item["kind"]) for item in ctx.get("minute_impulses", ())[:3])
@@ -51,7 +54,7 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=()):
         event_line += f"\nАномалии 30 мин: {summary}"
     return (
         f"{body}\n<b>Рыночный фон</b>\n"
-        f"Фаза {escape(str(ctx.get('phase') or '—'))} · ΔOI 15m {oi_text} · Магниты {magnets}\n"
+        f"Фаза {escape(str(ctx.get('phase') or '—'))} · ΔOI 15m {oi_text} · Магниты [{magnet_source}] {magnets}\n"
         f"CVD spot/perp: {_money(ctx.get('spot_cvd'), signed=True)} / "
         f"{_money(ctx.get('futures_cvd'), signed=True)}{event_line}"
     )
@@ -95,6 +98,8 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
             anchor = "TP1" if "_tp1_" in key else "TP2"
             side = "Сопротивление" if row["direction"] == "LONG" else "Поддержка"
             factors.append(f"{side} / Цель {average} ({anchor}, {ctx[key]:.2f} ATR)")
+    if geometry.get("wick_trap_1d"):
+        factors.append("Контекст 1d: внутри дневной свечи (риск ловушки ТФ)")
     htf = geometry.get("htf_context")
     if htf:
         factors.append(escape(f"Старший контекст {htf['tf']} {htf['direction']} ({htf['source']})"
@@ -105,11 +110,13 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
     )
     zone = _price(low) if low == high else f"{_price(low)}–{_price(high)}"
     protection = escape(str(geometry.get("protection_source") or "—"))
+    boundary = geometry.get("protective_boundary")
     liquidity = ctx.get("liquidity") or {}
     signals = []
     sign = 1 if row["direction"] == "LONG" else -1
     atr = (geometry.get("stop_buffer") or 0) / (geometry.get("stop_buffer_atr") or .25)
     tick_size = liquidity.get("tick_size") or tick_size
+    cancellation = f" · Отмена: 2 тела за {Decimal(str(boundary)):f}" if boundary is not None else ""
     pool_labels = {"squeeze_to_stop": "Риск сквиза к SL", "stop_sweep": "Риск прокола стопа",
                    "near_entry": "Пул у входа"}
     pool_priority = {"stop_sweep": 0, "squeeze_to_stop": 1, "near_entry": 2}
@@ -137,7 +144,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
         f"<b>{escape(row['symbol'])} · {name} · {tf} · {escape(row['direction'])}{badge}</b>\n"
         f"Вход ({mode}): {_price(row['entry_price'])}{fill_line} · Зона: {zone}\n"
         f"Защита: {_price(geometry.get('protective_boundary'))} ({protection}) · "
-        f"SL: {_price(row['sl_price'])} (буфер 0.25 ATR)\n"
+        f"SL: {_price(row['sl_price'])} (буфер 0.25 ATR){cancellation}\n"
         f"TP1: {_price(row['tp1_price'])} ({_source(geometry.get('tp1_source'))}{rr1}) · "
         f"TP2: {_price(row['tp2_price'])} ({_source(geometry.get('tp2_source'))}, R:R {target_rr}){extended}\n"
         f"<b>Факторы курса</b>\n{' · '.join(factors) or '—'}"

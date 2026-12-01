@@ -20,7 +20,6 @@ from typing import Any, Optional
 os.environ.setdefault("POLARS_MAX_THREADS", "2")
 os.environ.setdefault("_RJEM_MALLOC_CONF", "dirty_decay_ms:500,muzzy_decay_ms:0")
 
-import aiohttp
 import uvicorn
 
 from config import TOPICS, VST_BASE_URL, load_runtime_config
@@ -31,7 +30,7 @@ from delivery.course_card import render_course_card, with_market_context
 from delivery.minute_card import render_minute_card, render_zone_breakout_card
 from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot
 from engine.coin_state import CoinStates, build_coin_state
-from engine.course_structure import atr14, closed_series
+from engine.course_structure import atr14, closed_series, structure_bounds
 from engine.liq_map import LiquidationMapEngine, cex_input_from_binance_quantity
 from engine.microstructure import (
     ALERT_PRIORITY,
@@ -645,7 +644,7 @@ class EdgeHunterApp:
             positions=getattr(self.external_snapshot, "hyperliquid_positions", None),
             phase={"phase": phase.phase, "pump_pct": phase.move_pct},
             trends=previous.structure_trends if previous else None,
-            zones=previous.active_zones if previous else (),
+            zones=previous.active_zones if previous else (), coin_states=self.coin_states,
         )
         self.coin_states.publish(market)
         anomalies = await self.repo.recent_card_anomalies(symbol, now)
@@ -741,9 +740,13 @@ class EdgeHunterApp:
                                             if row["status"] in TERMINAL_ZONE_STATES}
         watches = self._zone_watches[symbol]
         completed = self._terminal_zones[symbol]
-        active = {zone.zone_id: zone for zone in structures
-                  if zone.is_active and zone.structure is not None and zone.structure.kind in COURSE_WATCH_KINDS
-                  and zone.structure.timeframe in BREAKOUT_WATCH_TFS and zone.side in {"support", "resistance"}}
+        watchable = {zone.zone_id: zone for zone in structures
+                     if zone.structure is not None and zone.structure.kind in COURSE_WATCH_KINDS
+                     and zone.structure.timeframe in BREAKOUT_WATCH_TFS and zone.side in {"support", "resistance"}}
+        active = {zone_id: zone for zone_id, zone in watchable.items() if zone.is_active}
+
+        def outer_boundary(zone):
+            return structure_bounds(zone.structure)[0 if zone.side == "support" else 1]
 
         def active_key(zone):
             boundary = zone.low if zone.side == "support" else zone.high
@@ -772,7 +775,8 @@ class EdgeHunterApp:
                 retired.append((symbol, zone_id))
                 continue
             existing_levels.add(level)
-            state = initial
+            zone = watchable.get(zone_id)
+            state = replace(initial, outer_boundary=outer_boundary(zone)) if zone is not None else initial
             if state.tf not in frames:
                 bars = closed_series(snapshot, state.tf)
                 frames[state.tf] = bars, {bar.ts_ms + TIMEFRAME_MS[state.tf]: bar for bar in bars}
@@ -821,7 +825,8 @@ class EdgeHunterApp:
             if zone_id in archived or level in occupied:
                 continue
             boundary = zone.low if zone.side == "support" else zone.high
-            state = ZoneWatch(symbol, zone_id, zone.structure.timeframe, zone.side, boundary, latest, latest)
+            state = ZoneWatch(symbol, zone_id, zone.structure.timeframe, zone.side, boundary, latest, latest,
+                              outer_boundary=outer_boundary(zone))
             next_watches[zone_id] = state
             changes.append((state, None))
             occupied.add(level)

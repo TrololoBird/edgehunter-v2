@@ -11,6 +11,9 @@ from engine.liq_map import (
 )
 from engine.microstructure import quantity_oi_deltas
 
+WALL_MIN_AGE_MS = 20_000
+BOOK_MAX_AGE_MS = 30_000
+
 
 @dataclass(frozen=True, slots=True)
 class CoinState:
@@ -51,6 +54,38 @@ class CoinStates:
     def __init__(self):
         self._states = {}
         self._impulses = {}
+        self._book_levels = {}
+
+    def book_walls(self, snapshot, feed):
+        store = getattr(feed, "store", None)
+        books = store.book_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms) if store else ()
+        latest = books[-1] if books else None
+        previous, first_seen = self._book_levels.get(snapshot.symbol, (None, {}))
+        if latest is None or snapshot.as_of_ms - latest.ts_ms > BOOK_MAX_AGE_MS:
+            if previous is not None and snapshot.as_of_ms - previous.ts_ms > BOOK_MAX_AGE_MS:
+                self._book_levels.pop(snapshot.symbol, None)
+            return ()
+
+        # Resume only if the ring still contains the last consumed update.
+        # With a gap, rebuild the timing from the snapshots that are available.
+        cursor = next((i for i, book in enumerate(books) if book is previous), None)
+        if cursor is None:
+            previous_book, first_seen = None, {}
+        else:
+            previous_book = previous
+            books = books[cursor + 1:]
+        for book in books:
+            if previous_book is not None and book.ts_ms - previous_book.ts_ms > BOOK_MAX_AGE_MS:
+                first_seen = {}
+            first_seen = {
+                (side, price): first_seen.get((side, price), book.ts_ms)
+                for side, levels in (("bid", book.bids), ("ask", book.asks))
+                for price, amount in levels[:20] if price > 0 and amount > 0
+            }
+            previous_book = book
+        if previous is None or latest.ts_ms >= previous.ts_ms:
+            self._book_levels[snapshot.symbol] = latest, first_seen
+        return _walls(snapshot, latest, first_seen)
 
     def note_minute_impulse(self, symbol, event, evaluated_ms):
         if event.kind == "WATCH":
@@ -77,7 +112,7 @@ class CoinStates:
         return None
 
 
-def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=None, zones=()):
+def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=None, zones=(), coin_states=None):
     cex = cex_input_from_binance_quantity(snapshot, samples)
     liq = LiquidationMapEngine().build(
         as_of_ms=snapshot.as_of_ms, reference_price=snapshot.price, hyperliquid_positions=positions,
@@ -96,35 +131,32 @@ def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=N
     check = getattr(feed, "incomplete_signal_data", None)
     activity = getattr(feed, "spot_activity", None)
     gaps = check(snapshot.symbol, snapshot.as_of_ms) if check else ("feed_unavailable",)
+    walls = (coin_states if coin_states is not None else CoinStates()).book_walls(snapshot, feed)
     return CoinState(
         snapshot.symbol, snapshot.as_of_ms,
         "core_70" if snapshot.symbol in getattr(feed, "symbols", ()) else "hot_degraded", gaps,
         (phase or {}).get("phase", "NEUTRAL"), (phase or {}).get("pump_pct"),
         activity(snapshot.symbol, snapshot.as_of_ms) if activity else None,
         snapshot.spot_cvd, snapshot.futures_cvd, quantity_oi_deltas(samples, snapshot.as_of_ms)[1],
-        liq, empty, _walls(snapshot, feed), dict(trends or {}), tuple(z for z in zones if z.is_active),
+        liq, empty, walls, dict(trends or {}), tuple(z for z in zones if z.is_active),
     )
 
 
-def _walls(snapshot, feed):
-    store = getattr(feed, "store", None)
-    book = store.latest_book(snapshot.symbol, as_of_ms=snapshot.as_of_ms, max_age_ms=30_000) if store else None
-    if book is None and not 0 <= snapshot.as_of_ms - (snapshot.orderbook_ts_ms or 0) <= 30_000:
-        return ()
+def _walls(snapshot, book, first_seen):
     volumes = [bar.quote_volume for bar in closed_series(snapshot, "1m", lookback=20)
                if bar.quote_volume is not None and bar.quote_volume > 0]
     if len(volumes) < 10:
         return ()
     floor = 2 * median(volumes)
     result = []
-    for side, levels in (("bid", book.bids if book else snapshot.bids),
-                         ("ask", book.asks if book else snapshot.asks)):
+    for side, levels in (("bid", book.bids), ("ask", book.asks)):
         rows = [(price, price * amount) for price, amount in (levels or ())[:20] if price > 0 and amount > 0]
         if len(rows) < 5:
             continue
         baseline = median(size for _, size in rows)
         result.extend({"side": side, "price": price, "notional_usd": size, "multiple": size / baseline}
-                      for price, size in rows if size >= max(floor, 5 * baseline))
+                      for price, size in rows if size >= max(floor, 5 * baseline)
+                      and book.ts_ms - first_seen[side, price] >= WALL_MIN_AGE_MS)
     return tuple(sorted(result, key=lambda wall: wall["notional_usd"], reverse=True))
 
 

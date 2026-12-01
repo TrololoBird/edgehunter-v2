@@ -392,7 +392,8 @@ def create_app(
         phase_state = pump_dump_engine.states.get(symbol) if pump_dump_engine else None
         phase = {"phase": phase_state.phase, "pump_pct": phase_state.move_pct} if phase_state else None
         market = build_coin_state(snapshot, feed=feed_obj, samples=samples, positions=positions,
-                                  phase=phase, trends=selection.structure_trends, zones=zones)
+                                  phase=phase, trends=selection.structure_trends, zones=zones,
+                                  coin_states=coin_states if not is_fallback and provider is None else None)
         recent_events = await pool.fetch_all(RECENT_MICROSTRUCTURE, (
             symbol, snapshot.as_of_ms - 3_600_000, snapshot.as_of_ms, snapshot.as_of_ms,
         ))

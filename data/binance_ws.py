@@ -241,12 +241,12 @@ class BinanceGlobalStream:
     def _dispatch(self, msg: object) -> None:
         if isinstance(msg, dict) and "data" in msg:
             msg = msg["data"]
-        if not isinstance(msg, list) or not msg:
+        if not isinstance(msg, list):
             return
-        first = msg[0]
-        if not isinstance(first, dict):
+        msg = [row for row in msg if isinstance(row, dict) and row.get("st") in (None, 1)]
+        if not msg:
             return
-        ev = first.get("e")
+        ev = msg[0].get("e")
         self.messages += 1
         if ev == "markPriceUpdate" and self._on_mark_prices is not None:
             self._on_mark_prices(msg)

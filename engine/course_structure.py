@@ -130,10 +130,11 @@ def on_active_side(zone: Zone, price: float | None) -> bool:
         return True
     # A zone remains visible while price is inside/touching it.  Invalidate
     # only after a complete close beyond the outer boundary.
+    low, high = structure_bounds(zone.structure) if zone.structure is not None else (zone.low, zone.high)
     if zone.side == "support":
-        return price >= zone.low
+        return price >= low
     if zone.side == "resistance":
-        return price <= zone.high
+        return price <= high
     return True
 
 
@@ -161,7 +162,7 @@ def _zone(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign: int
     meta = replace(meta, reacted=reacted, invalidated=invalidated, retest_at_ms=retest, invalidated_at_ms=invalidated_at)
     kind = meta.kind
     key = f"course6:{symbol}:{meta.timeframe}:{kind}:{meta.started_at_ms}:{meta.breakout_at_ms}:{meta.direction}"
-    inside = not bars or (bars[-1].close >= meta.value_low if sign > 0 else bars[-1].close <= meta.value_high)
+    inside = not bars or (bars[-1].close >= outer if sign > 0 else bars[-1].close <= outer)
     return Zone(key, symbol, meta.value_low, meta.value_high, "support" if sign > 0 else "resistance",
                 7.0, (f"course_{meta.kind.lower()}_{meta.timeframe}",), (), touches, meta.started_at_ms,
                 meta.breakout_at_ms, not invalidated and inside, meta.breakout_at_ms, meta)
@@ -191,7 +192,7 @@ def _poc_zones(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign
                      breakout_at_ms=broken_at, value_low=low, value_high=high,
                      base_low=protective if sign < 0 else min(meta.base_low, low),
                      base_high=protective if sign > 0 else max(meta.base_high, high),
-                     flipped_from=parent.zone_id,
+                     wick_low=None, wick_high=None, flipped_from=parent.zone_id,
                      setup_origin="atr_capped_parent")
     zone = _zone(symbol, mirror, post, -sign)
     if nearby:
