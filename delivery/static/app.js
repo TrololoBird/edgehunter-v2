@@ -440,7 +440,7 @@
         ['Wall', `Стена у цели · ${fmt(geometry.wall_age_s, 0)} с`, geometry.opposing_wall_warning],
         ['Funding', tags.funding_window, tags.funding_window],
         ['Macro', 'Окно события', tags.macro_window],
-        ['WEEKEND_CME', 'Обслуживание CME', tags.weekend_cme_closed],
+        ['WEEKEND_CME', geometry.weekend_formed ? 'База выходного дня' : (geometry.weekend_cme_warning ? 'Интрадей в выходные' : 'Обслуживание CME'), geometry.weekend_cme_warning || tags.weekend_cme_closed],
         ['BASE_ON_BASE', 'Короткий SL не защищает вторую базу', geometry.base_on_base?.short_stop_warning],
       ].filter(([, , active]) => active).map(([label, value]) => [label, value, 'amber-text']),
     ];

@@ -209,7 +209,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None):
         ("Wall", geometry.get("opposing_wall_warning")),
         ("Funding " + str(tags["funding_window"]) if tags.get("funding_window") in {"PRE_30M", "POST_15M"}
          else "Funding", tags.get("funding_window")),
-        ("CME", tags.get("weekend_cme_closed")),
+        ("CME", geometry.get("weekend_cme_warning") or tags.get("weekend_cme_closed")),
         ("Macro", tags.get("macro_window")),
         ("Basis", tags.get("basis_warning")),
     ) if active]

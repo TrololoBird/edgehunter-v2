@@ -56,6 +56,46 @@ def test_range_stop_buffer_uses_base_height_without_atr():
     assert _stop_buffer(wide, 10, .15, swept_bar, 100) == pytest.approx(5.0)
 
 
+def test_weekend_cme_warning_flags_intraday_and_weekend_bases_only():
+    from core.types import MarketSnapshot
+    from strategies.course import course_decisions
+
+    chicago = ZoneInfo("America/Chicago")
+
+    def at(day, hour):
+        return int(datetime(2026, 12, day, hour, tzinfo=chicago).timestamp() * 1000)
+
+    weekend_ms = at(5, 12)  # Saturday 12:00 Chicago
+    weekday_start = at(3, 10)  # Thursday
+    weekday_end = at(3, 14)
+
+    def make_bars(tf, count):
+        step = 3_600_000 if tf == "1h" else 14_400_000
+        start = weekend_ms - count * step
+        return tuple(Candle(start + i * step, 100, 102, 99, 101, 100) for i in range(count))
+
+    snap = MarketSnapshot("BTCUSDT", weekend_ms, price=105.0, price_ts_ms=weekend_ms, tick_size=0.1,
+                          candles_15m=make_bars("1h", 30), candles_1h=make_bars("1h", 30),
+                          candles_4h=make_bars("4h", 30))
+
+    def zone_for(tf, started, breakout):
+        meta = StructureLevel(tf, "POC", "LONG", started, breakout, 97, 102, 100, 99, 101, 4, .7, "fixture")
+        return _zone("BTCUSDT", meta, (), 1)
+
+    z_1h_weekday = zone_for("1h", weekday_start, weekday_end)
+    z_4h_weekday = zone_for("4h", weekday_start, weekday_end)
+    z_4h_weekend = zone_for("4h", at(5, 4), at(5, 8))
+    tp_target = _zone("BTCUSDT", StructureLevel("4h", "POC", "SHORT", weekday_start, weekday_end,
+                                                118, 122, 120, 119, 121, 4, .7, "fixture"), (), -1)
+    diagnostics = {}
+    course_decisions(snap, [z_1h_weekday, z_4h_weekday, z_4h_weekend, tp_target],
+                     {"1h": 1, "4h": 1, "1d": 1}, diagnostics=diagnostics)
+    assert diagnostics[z_1h_weekday.zone_id]["geometry"]["weekend_cme_warning"] is True
+    assert diagnostics[z_4h_weekday.zone_id]["geometry"]["weekend_cme_warning"] is False
+    assert diagnostics[z_4h_weekend.zone_id]["geometry"]["weekend_cme_warning"] is True
+    assert diagnostics[z_4h_weekend.zone_id]["geometry"]["weekend_formed"] is True
+
+
 def test_cme_weekend_distinguishes_calendar_from_current_maintenance():
     chicago = ZoneInfo("America/Chicago")
 

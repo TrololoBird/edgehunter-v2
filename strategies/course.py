@@ -8,6 +8,7 @@ from core.math_utils import round_to_tick
 from core.types import MarketSnapshot, SignalPlan, Zone
 from engine.course_structure import TF_RANK, atr14, closed_series, range_wick_intact, structure_bounds
 from snapshot.store import TIMEFRAME_MS
+from strategies.course_context import cme_weekend
 
 SIGNAL_LOGIC_VERSION = 14
 TRADE_TFS = ("15m", "1h", "4h")
@@ -195,6 +196,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
     daily = snapshot.live_candle_1d
     decisions = []
     regime = phase_context or {}
+    weekend_now, _ = cme_weekend(snapshot.as_of_ms)
     buffer_fraction = max(.10, min(.20, regime.get("stop_buffer_fraction", .15)))
     fresh_htf_directions = {
         event["direction"] for event in recent_breakouts
@@ -349,10 +351,13 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             metrics["wall_age_s"] = max((wall.get("age_s", 0) for wall in blocking_walls), default=None)
         wall_warning = (metrics.get("wall_age_s") or 0) >= 90
         target_distance = abs(tp2 - entry) / atr
+        weekend_formed = cme_weekend(meta.started_at_ms)[0] and cme_weekend(meta.breakout_at_ms)[0]
+        weekend_cme_warning = (tf in {"5m", "15m", "1h"} and weekend_now) or weekend_formed
         metrics["geometry"] = {
             "freshness": freshness,
             **_nested_geometry(zone, levels, sign, atr, tick, buffer_fraction, entry, stop, tp2, cost),
             "opposing_wall_warning": wall_warning, "wall_age_s": metrics.get("wall_age_s"),
+            "weekend_formed": weekend_formed, "weekend_cme_warning": weekend_cme_warning,
             "value_low": zone.low, "value_high": zone.high, "protective_boundary": boundary,
             "protection_source": protection_source, "stop_buffer_atr": buffer / atr, "stop_buffer": buffer,
             "risk_pct": metrics["risk_pct"], "risk_atr": metrics["risk_atr"], "structure_atr": atr,
