@@ -28,6 +28,9 @@ STRATEGIES = {
 }
 
 
+COURSE_ADMITTED_KINDS = ("POC", "FLIP_POC", "PP_EARLY", "PP_TRUE", "RANGE", "STOP_VOLUME")
+
+
 def higher_context(zone, levels, trends, market_price=None):
     meta = zone.structure
     prices = (meta.poc,) if market_price is None else (meta.poc, market_price)
@@ -151,6 +154,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         tf = meta.timeframe
         bars, atr = grouped[tf], atrs[tf]
         metrics = diagnostics.setdefault(zone.zone_id, {}) if diagnostics is not None else {}
+        metrics.update(
+            z_30m=max(price_z, key=abs, default=None), oi_delta_15m=oi_chg_15m,
+            perp_cvd_15m=futures, spot_cvd_15m=spot,
+        )
         if not tick or tick <= 0 or not math.isfinite(tick) or not atr:
             return None, "DATA_DEGRADED"
         if (not price or not math.isfinite(price) or price <= 0 or snapshot.price_ts_ms is None
@@ -165,9 +172,11 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         )
         if signed_flush[sign] or btc_flush:
             return None, "COURSE_ADVERSE_FLUSH"
+        move_24h, funding_8h = regime.get("move_24h_pct"), regime.get("funding_8h")
         if (regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP"}
-                or abs(regime.get("move_24h_pct") or 0) >= 30
-                or regime.get("funding_hours") == 1 or abs(regime.get("funding_8h") or 0) >= 0.0008):
+                or (move_24h is not None and abs(move_24h) >= 30)
+                or regime.get("funding_hours") == 1
+                or (funding_8h is not None and abs(funding_8h) >= 0.0008)):
             return None, "COURSE_PUMP_DUMP_REGIME"
         close = bars[-1].ts_ms + TIMEFRAME_MS[tf]
         htf = higher_context(zone, levels, trends, price)
@@ -261,9 +270,12 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if not 0 < sign * (tp1 - entry) < sign * (tp2 - entry):
             return None, "COURSE_INVALID_TP1"
         opposing_wall = "ask" if sign > 0 else "bid"
-        if any((wall.get("role") == "target_obstacle" or
-                (wall.get("role") is None and wall.get("side") == opposing_wall))
-               and 0 < sign * (wall["price"] - entry) < sign * (tp1 - entry) for wall in orderbook_walls):
+        blocking_walls = [wall for wall in orderbook_walls
+                          if (wall.get("role") == "target_obstacle"
+                              or (wall.get("role") is None and wall.get("side") == opposing_wall))
+                          and 0 < sign * (wall["price"] - entry) < sign * (tp1 - entry)]
+        if blocking_walls:
+            metrics["wall_age_s"] = max((wall.get("age_s", 0) for wall in blocking_walls), default=None)
             return None, "COURSE_WALL_BLOCKS_TP1"
         target_distance = abs(tp2 - entry) / atr
         metrics["geometry"] = {

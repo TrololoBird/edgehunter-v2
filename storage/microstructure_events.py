@@ -146,7 +146,6 @@ LEGACY = {
 
 
 def migrate(connection: sqlite3.Connection) -> None:
-    connection.execute("BEGIN IMMEDIATE")
     for table, (family, columns) in LEGACY.items():
         existing = connection.execute("SELECT type FROM sqlite_master WHERE name=?", (table,)).fetchone()
         if existing is not None and existing[0] == "table":

@@ -160,7 +160,8 @@ def _walls(snapshot, book, first_seen):
         if len(rows) < 5:
             continue
         baseline = median(size for _, size in rows)
-        result.extend({"side": side, "price": price, "notional_usd": size, "multiple": size / baseline}
+        result.extend({"side": side, "price": price, "notional_usd": size, "multiple": size / baseline,
+                       "age_s": (book.ts_ms - first_seen[side, price]) / 1000}
                       for price, size in rows if size >= max(floor, 5 * baseline)
                       and book.ts_ms - first_seen[side, price] >= WALL_MIN_AGE_MS)
     return tuple(sorted(result, key=lambda wall: wall["notional_usd"], reverse=True))

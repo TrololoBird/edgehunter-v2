@@ -214,6 +214,8 @@ class MultiExchangeTransport:
         self.by_asset: dict[AssetId, list[InstrumentId]] = defaultdict(list)
         self.oi_samples: dict[InstrumentId, deque[DerivativePoint]] = {}
         self._spot = None
+        self._market_retries: set[asyncio.Task] = set()
+        self.catalog_updated = asyncio.Event()
         self._liquidations_seen: dict[tuple, float] = {}
         for venue in venues:
             mixin = {"bingx": (_BingXSwapOnly,), "binanceusdm": (_BinanceClosedCandles,)}.get(venue, ())
@@ -258,10 +260,33 @@ class MultiExchangeTransport:
             self.instruments[venue] = instruments
             logger.info("CCXT %s loaded %d perpetual markets", venue, len(instruments))
 
+        async def retry(venue: str) -> None:
+            while True:
+                await asyncio.sleep(30)
+                try:
+                    await load(venue)
+                except Exception as error:
+                    logger.warning("CCXT %s catalog retry failed: %s", venue, type(error).__name__)
+                else:
+                    self.catalog_updated.set()
+                    return
+
+        venues = tuple(self.clients)
         try:
-            async with asyncio.TaskGroup() as tasks:
-                for venue in self.clients:
-                    tasks.create_task(load(venue), name=f"ccxt-markets-{venue}")
+            jobs = [load(venue) for venue in venues]
+            if "binanceusdm" in self.clients:
+                jobs.append(self.binance_spot())
+            results = await asyncio.gather(*jobs, return_exceptions=True)
+            if len(results) > len(venues) and isinstance(results[-1], BaseException):
+                raise results[-1]
+            for venue, result in zip(venues, results[:len(venues)], strict=True):
+                if isinstance(result, BaseException):
+                    if venue == "binanceusdm":
+                        raise result
+                    logger.warning("CCXT %s catalog deferred: %s", venue, type(result).__name__)
+                    task = asyncio.create_task(retry(venue), name=f"ccxt-catalog-retry-{venue}")
+                    self._market_retries.add(task)
+                    task.add_done_callback(self._market_retries.discard)
         except BaseException:
             await self.close()
             raise
@@ -298,6 +323,10 @@ class MultiExchangeTransport:
         return self._spot
 
     async def close(self) -> None:
+        retries = tuple(self._market_retries)
+        for task in retries:
+            task.cancel()
+        await asyncio.gather(*retries, return_exceptions=True)
         clients = list(self.clients.values())
         if self._spot is not None:
             clients.append(self._spot)

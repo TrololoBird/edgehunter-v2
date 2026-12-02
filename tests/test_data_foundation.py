@@ -1,0 +1,105 @@
+import asyncio
+import json
+import sqlite3
+import threading
+from dataclasses import asdict, replace
+
+import polars as pl
+import pytest
+
+from execution.signal_book import SignalBook
+from storage.parquet_compact import compact
+from storage.parquet_recorder import ParquetRecorder, read_closed_candles, read_flow
+from snapshot.store import FlowPoint
+
+
+def test_parquet_keeps_complete_rows_and_replaces_equal_quality(tmp_path, candle):
+    legacy = tmp_path / "BTCUSDT" / "1m"
+    legacy.mkdir(parents=True)
+    pl.DataFrame([{"symbol": "BTCUSDT", "timeframe": "1m", **asdict(candle), "spot_cvd": None}]).write_parquet(
+        legacy / "1970-01.parquet",
+    )
+
+    async def write():
+        recorder = ParquetRecorder(tmp_path)
+        try:
+            missing = replace(candle, close=102, quote_volume=None, taker_buy_quote=None)
+            await recorder.record_candle("BTCUSDT", "1m", missing)
+            assert recorder.watermarks == {}
+            await recorder.flush()
+            assert recorder.watermarks == {("BTCUSDT", "1m"): candle.ts_ms}
+            assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 120_000) == (candle,)
+            await recorder.record_candles("BTCUSDT", "1m", [replace(candle, close=104)])
+            await recorder.record_candles("ETHUSDT", "1m", [candle])
+            await recorder.record_flow_points("BTCUSDT", [FlowPoint(70_000, 2.0, None, 700.0)])
+        finally:
+            await recorder.close()
+
+    asyncio.run(write())
+    assert len(list((tmp_path / "candles").rglob("*.parquet"))) == 1
+    assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 120_000) == (replace(candle, close=104),)
+    assert read_flow(tmp_path, "BTCUSDT", 0, 120_000) == (FlowPoint(70_000, 2.0, None, 700.0),)
+    compact(tmp_path, before_ms=86_400_000)
+    assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 120_000) == (replace(candle, close=104),)
+
+
+def test_writer_drains_cancelled_commit(repo):
+    entered, proceed = threading.Event(), threading.Event()
+
+    def write():
+        with repo._connection() as db:
+            db.execute("INSERT INTO service_state VALUES ('cancelled_write', 'completed')")
+            entered.set()
+            assert proceed.wait(5)
+
+    async def exercise():
+        task = asyncio.create_task(repo._run_write(write))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            proceed.set()
+        await repo.close()
+
+    asyncio.run(exercise())
+    with sqlite3.connect(repo.db_path) as db:
+        assert db.execute("SELECT value FROM service_state WHERE key='cancelled_write'").fetchone() == ("completed",)
+
+
+def test_vst_snapshot_heartbeat_does_not_skip_fills(repo):
+    stamp = 4 * 86_400_000
+    first = {"fill_id": "f1", "order_id": "synthetic-order", "symbol": "BTC-USDT", "side": "BUY",
+             "ts_ms": stamp, "price": 100, "qty": 1, "pnl": None, "fee": -0.05, "raw": {}}
+    second = {**first, "fill_id": "f2"}
+
+    async def exercise():
+        await repo.save_vst_snapshot(1, [], [], 0, [])
+        await repo.save_vst_snapshot(stamp, [], [], 0, [first])
+        await repo.save_vst_snapshot(stamp + 1, [], [], 0, [second])
+        await repo.save_vst_snapshot(stamp + 300_000, [], [], 0, [])
+
+    asyncio.run(exercise())
+    with sqlite3.connect(repo.db_path) as db:
+        assert db.execute("SELECT observed_at_ms FROM vst_reconcile_snapshots ORDER BY id").fetchall() == [
+            (stamp,), (stamp + 300_000,),
+        ]
+        assert db.execute("SELECT count(*) FROM vst_fills").fetchone() == (2,)
+
+
+def test_replay_accepts_legacy_nested_atr(repo, plan, candle):
+    async def exercise():
+        await repo.create_signal(plan)
+        row, = await repo.active_signals()
+        row["setup_json"] = json.dumps({
+            "structure_tf": "15m", "setup_kind": "POC", "entry_mode": "limit",
+            "context_snapshot": {"geometry": {"structure_atr": 5.0}}, "zone_bounds": [98, 101],
+        })
+        await SignalBook(repo).replay_active(row, [replace(candle, low=101, high=120)], as_of_ms=120_000)
+
+    asyncio.run(exercise())
+    with sqlite3.connect(repo.db_path) as db:
+        assert db.execute("""
+            SELECT json_extract(details_json, '$.min_gap_to_entry_atr') FROM trade_events WHERE kind='MISSED'
+        """).fetchone() == (0.2,)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import glob
@@ -86,13 +87,17 @@ async def _fetch_klines_paginated(
             break
         cur = last_open + step_ms
         await asyncio.sleep(0.05)
-    # Deduplicate and clip strictly to [start_ms, end_ms]
+    cutoff_ms = min(end_ms + 1, time.time_ns() // 1_000_000)
+    # Keep complete, grid-aligned bars in the requested interval.
     dedup: dict[int, list[Any]] = {}
     for row in rows:
         ts = int(row[0])
-        if start_ms <= ts <= end_ms:
+        if start_ms <= ts and ts % step_ms == 0 and int(row[6]) < cutoff_ms:
             dedup[ts] = row
-    return [dedup[k] for k in sorted(dedup)]
+    stamps = sorted(dedup)
+    if any(right - left != step_ms for left, right in zip(stamps, stamps[1:])):
+        raise ValueError(f"Discontinuous {interval} candles for {symbol}")
+    return [dedup[k] for k in stamps]
 
 
 def _klines_to_df(rows: list[list[Any]], *, include_taker: bool = True) -> pl.DataFrame:

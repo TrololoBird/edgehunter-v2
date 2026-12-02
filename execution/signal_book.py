@@ -32,6 +32,22 @@ def _setup(row: dict[str, Any]) -> dict[str, Any]:
     return json.loads(row.get("setup_json") or "{}")
 
 
+_PLAN_SETUP_FIELDS = {
+    "setup_kind", "structure_tf", "trigger_tf", "entry_mode", "invalidation_low", "invalidation_high", "structure_atr",
+}
+
+
+def _plan_setup(row: dict[str, Any]) -> dict[str, Any]:
+    setup = _setup(row)
+    fields = {key: value for key, value in setup.items() if key in _PLAN_SETUP_FIELDS}
+    if fields.get("structure_atr") is None:
+        context = setup.get("context_snapshot") or {}
+        atr = (context.get("geometry") or {}).get("structure_atr")
+        if isinstance(atr, (int, float)) and math.isfinite(atr) and atr > 0:
+            fields["structure_atr"] = atr
+    return fields
+
+
 def _replay_limits(row: dict[str, Any]) -> tuple[int, int]:
     meta = _setup(row)
     if not meta:
@@ -158,7 +174,7 @@ class SignalBook:
             row["signal_id"], row["symbol"], row["strategy_id"], row["direction"], row["state"],
             row["formed_at_ms"], row["triggered_at_ms"], row["entry_price"], row["sl_price"],
             row["tp1_price"], row["tp2_price"], row["cost_pct"], row["rr_net"],
-            row["zone_id"], row["reject_reason"], **_setup(row),
+            row["zone_id"], row["reject_reason"], **_plan_setup(row),
         )
         if plan.entry is None or plan.sl is None or plan.tp1 is None:
             raise ValueError(f"Неполный план: {plan.signal_id}")

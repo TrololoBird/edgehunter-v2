@@ -1,13 +1,12 @@
 import asyncio
 import sqlite3
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 
 from core.types import Zone
 from snapshot.store import FlowPoint
-from execution.bingx_vst_adapter import BingXVSTAdapter
+from execution.bingx_vst_adapter import AccountView, BingXVSTAdapter, leg_client_id
 from execution.signal_book import SignalBook
 from storage.parquet_compact import compact
 from storage.parquet_recorder import ParquetRecorder, read_closed_candles
@@ -18,6 +17,7 @@ def test_initialization_repairs_legacy_macro_events(repo):
     with sqlite3.connect(repo.db_path) as db:
         assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
         db.execute("ALTER TABLE macro_events DROP COLUMN notified_at_ms")
+        db.execute("PRAGMA user_version=0")
     asyncio.run(repo.initialize())
     asyncio.run(repo.initialize())
     with sqlite3.connect(repo.db_path) as db:
@@ -57,13 +57,19 @@ def test_signal_book_replay_respects_closed_bars_and_gaps(repo, plan, candle):
 
 def test_matching_foreign_stop_is_not_owned(stop_order):
     adapter = BingXVSTAdapter(None, None, None, {}, signal_data_complete=None)
-    view = SimpleNamespace(orders={stop_order["orderId"]: stop_order})
+    view = AccountView([], [stop_order], {stop_order["orderId"]: stop_order}, False, 60_000)
     row = {"exchange_symbol": stop_order["symbol"]}
     execution = {
         "legs": {}, "request": {"side": "BUY", "positionSide": "BOTH"},
         "targets": {"SL": "90"}, "submit_started_ms": 60_000,
     }
     assert adapter._match_leg(view, row, execution, "synthetic-entry", "SL") == (stop_order, False)
+    entry_id = "e" * 40
+    execution["request"]["clientOrderId"] = entry_id
+    stop_order["clientOrderId"] = leg_client_id(entry_id, "SL")
+    assert len(stop_order["clientOrderId"]) == 40
+    assert adapter._match_leg(view, row, execution, "synthetic-entry", "SL") == (stop_order, True)
+    del stop_order["clientOrderId"]
     execution["legs"]["SL"] = {"order_id": stop_order["orderId"]}
     assert adapter._match_leg(view, row, execution, "synthetic-entry", "SL") == (stop_order, True)
 
@@ -81,7 +87,7 @@ def test_parquet_round_trip_survives_compaction(tmp_path, candle):
 
     asyncio.run(write())
     assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 120_000) == (candle,)
-    assert compact(tmp_path, before_ms=120_000)[::2] == (2, 2)
+    assert compact(tmp_path, before_ms=86_400_000)[::2] == (2, 2)
     assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 120_000) == (candle,)
 
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from typing import Mapping
 
 from strategies.fsm import REJECT_REASONS_RU
@@ -118,6 +118,8 @@ def _reason_ru(code: str) -> str:
     return REJECT_REASONS_RU.get(code, code)
 
 
+_rejection_log_state: OrderedDict[str, tuple[str, int]] = OrderedDict()
+
 def record_course_rejection(snapshot, zone, strategy, reason, metrics):
     """Write a bounded per-candidate trail without adding load to the signal database."""
     import json
@@ -135,9 +137,20 @@ def record_course_rejection(snapshot, zone, strategy, reason, metrics):
             logger.setLevel(logging.INFO)
         except OSError:
             return
+    stamp = snapshot.as_of_ms
+    previous = _rejection_log_state.get(zone.zone_id)
+    if previous and previous[0] == reason and stamp - previous[1] < 30 * 60_000:
+        return
+    _rejection_log_state[zone.zone_id] = (reason, stamp)
+    _rejection_log_state.move_to_end(zone.zone_id)
+    if len(_rejection_log_state) > 50_000:
+        _rejection_log_state.popitem(last=False)
     logger.info(json.dumps({
         "ts_ms": snapshot.as_of_ms, "symbol": snapshot.symbol, "tf": zone.structure.timeframe,
         "side": zone.structure.direction, "strategy_id": strategy, "zone_id": zone.zone_id,
         "entry_dist_atr": metrics.get("entry_dist_atr"), "rr_gross": metrics.get("rr_gross"),
         "reject_reason": reason,
+        **{name: metrics.get(name) for name in (
+            "z_30m", "oi_delta_15m", "perp_cvd_15m", "spot_cvd_15m", "rr_net", "wall_age_s",
+        )},
     }))

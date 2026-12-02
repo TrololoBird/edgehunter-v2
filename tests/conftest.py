@@ -10,7 +10,8 @@ from storage.sqlite_repo import SQLiteRepo
 def repo(tmp_path):
     repository = SQLiteRepo(tmp_path / "journal.sqlite")
     asyncio.run(repository.initialize())
-    return repository
+    yield repository
+    asyncio.run(repository.close())
 
 
 @pytest.fixture

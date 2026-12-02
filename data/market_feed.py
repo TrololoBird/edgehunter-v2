@@ -43,21 +43,15 @@ NON_STRUCTURAL_BASES = {
 EVENT_QUEUE_MAXSIZE = 5_000
 
 
-def put_drop_oldest(queue: asyncio.Queue, item: object) -> None:
-    """Put an event without allowing a stalled consumer to grow memory forever."""
-    try:
-        queue.put_nowait(item)
-        return
-    except asyncio.QueueFull:
-        pass
-    try:
+def put_drop_oldest(queue: asyncio.Queue, item: object) -> int:
+    """Return the number of dropped items when the event queue reaches capacity."""
+    dropped = 0
+    if queue.full():
         queue.get_nowait()
-    except asyncio.QueueEmpty:
-        pass
-    try:
-        queue.put_nowait(item)
-    except asyncio.QueueFull:
-        pass
+        queue.task_done()
+        dropped = 1
+    queue.put_nowait(item)
+    return dropped
 
 
 def alert_oi_deltas(history, stamp, current):
@@ -142,6 +136,7 @@ class MarketFeed:
         self.phase_closes = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
         self.structure_closes: asyncio.Queue[str] = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
         self.minute_counts = Counter()
+        self.queue_drops_total = 0
         self._minute_quote_24h = {}
         self._move_24h: dict[str, float] = {}
         self._radar_funding: dict[str, tuple[int, float, float | None, int | None]] = {}
@@ -927,7 +922,7 @@ class MarketFeed:
                 enqueue(event)
         if closed or candidates:
             atr = wilder_atr(tuple(history)) if closed and candidates else None
-            put_drop_oldest(self.minute_events, (symbol, candle, closed, candidates, received, now_ms(), atr))
+            self.queue_drops_total += put_drop_oldest(self.minute_events, (symbol, candle, closed, candidates, received, now_ms(), atr))
         if closed:
             history = self._minute_history.setdefault(symbol, deque(maxlen=60))
             if history and history[-1].ts_ms >= opened:
@@ -1028,6 +1023,11 @@ class MarketFeed:
     def _on_firehose_kline(self, row: dict, event_ms: int | None) -> None:
         self._messages += 1
         if row.get("x") is True:
+            stamp = int(row["t"])
+            symbol = row["s"]
+            previous = self.store.latest_candle(symbol, "1m", as_of_ms=stamp, require_taker_buy_quote=False)
+            if previous is not None and stamp - previous.ts_ms > MINUTE_MS:
+                self._queue_minute_gap(symbol, previous.ts_ms + MINUTE_MS, stamp)
             self._on_closed_candle(row)
         else:
             self._on_live_candle(row)
@@ -1090,9 +1090,9 @@ class MarketFeed:
             self.store.merge_candles(symbol, "1m", bars)
 
     def _publish_structure_close(self, symbol: str, timeframe: str, close_ms: int) -> None:
-        put_drop_oldest(self.structure_closes, symbol)
+        self.queue_drops_total += put_drop_oldest(self.structure_closes, symbol)
         if timeframe == "15m":
-            put_drop_oldest(self.phase_closes, (symbol, close_ms))
+            self.queue_drops_total += put_drop_oldest(self.phase_closes, (symbol, close_ms))
 
     def _on_closed_candle(self, row: dict) -> None:
         symbol, timeframe = row["s"], row["i"]
@@ -1111,9 +1111,9 @@ class MarketFeed:
                     if r_live is not None and r_live.ts_ms <= ts:
                         self._live_candles.pop((symbol, tf), None)
                     if tf == "15m":
-                        put_drop_oldest(self.phase_closes, (symbol, close_ms))
+                        self.queue_drops_total += put_drop_oldest(self.phase_closes, (symbol, close_ms))
                 if rolled:
-                    put_drop_oldest(self.structure_closes, symbol)
+                    self.queue_drops_total += put_drop_oldest(self.structure_closes, symbol)
             elif inserted and timeframe != "1m":
                 self._publish_structure_close(symbol, timeframe, ts + TIMEFRAME_MS[timeframe])
 
@@ -1608,20 +1608,25 @@ class MarketFeed:
         while not self._stop.is_set() and time.monotonic() < deadline:
             current = (self.symbols, frozenset(self.minute_symbols), self.spot_market_symbols.copy())
             refresh = asyncio.create_task(self._rotate_universe(rotate_at, current, rotation_interval_s))
+            self.transport.catalog_updated.clear()
             streams = asyncio.create_task(self._run_subscriptions(added))
+            catalog = asyncio.create_task(self.transport.catalog_updated.wait())
             try:
-                done, _ = await asyncio.wait((streams, refresh), return_when=asyncio.FIRST_COMPLETED,
+                done, _ = await asyncio.wait((streams, refresh, catalog), return_when=asyncio.FIRST_COMPLETED,
                                              timeout=max(0, deadline - time.monotonic()) if duration_s is not None else None)
                 if streams in done:
                     streams.result()
-                if refresh not in done:
+                if refresh in done:
+                    added = refresh.result()
+                    rotate_at = time.monotonic() + rotation_interval_s
+                elif catalog in done:
+                    added = ()
+                else:
                     return
-                added = refresh.result()
             finally:
-                for task in (refresh, streams):
+                for task in (refresh, streams, catalog):
                     task.cancel()
-                await asyncio.gather(refresh, streams, return_exceptions=True)
-            rotate_at = time.monotonic() + rotation_interval_s
+                await asyncio.gather(refresh, streams, catalog, return_exceptions=True)
             clients = (*self.transport.clients.values(), await self.transport.binance_spot())
             await asyncio.gather(*(client.close_ws_clients() for client in clients))
             for client in clients:

@@ -115,9 +115,13 @@ def trade_fill(row, orders) -> dict | None:
         return None
     if fill_id is None:
         fill_id = "legacy-" + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+    fee = numeric(row.get("fee", row.get("commission")))
+    if fee is not None and fee > 0:
+        logger.warning("BingX VST returned a positive fee; treating it as a debit")
+        fee = -fee
     return {"fill_id": fill_id, "order_id": oid, "symbol": symbol, "ts_ms": stamp, "price": price,
             "qty": qty, "pnl": numeric(row.get("realizedPnl", row.get("profit"))),
-            "fee": numeric(row.get("fee", row.get("commission"))),
+            "fee": fee,
             "client_order_id": (identifier(row, "clientOrderId", "clientOrderID") or
                                 identifier(parent, "clientOrderId", "clientOrderID")),
             "trigger_order_id": identifier(row, "triggerOrderId", "triggerOrderID"),
@@ -282,15 +286,27 @@ class BingXVSTClient:
             return row, None
         return None, None
 
-    async def reconcile(self, repo, *, fill_floor_ms=0):
+    async def _order_history(self, start_ms, end_ms):
+        rows = records(await self.request("GET", SWAP + "trade/allOrders", {
+            "limit": 500, "startTime": start_ms, "endTime": end_ms,
+        }), "orders")
+        if len(rows) < 500:
+            return rows
+        if start_ms >= end_ms:
+            raise VSTUnavailable("allOrders reached the page limit inside one millisecond")
+        middle = (start_ms + end_ms) // 2
+        return await self._order_history(start_ms, middle) + await self._order_history(middle + 1, end_ms)
+
+    async def reconcile(self, repo, *, fill_floor_ms=0, oldest_intent_ms=None):
         stamp = now_ms()
         mode = await self.request("GET", "/openApi/swap/v1/positionSide/dual")
         if not isinstance(mode, dict) or str(mode.get("dualSidePosition")).lower() not in {"true", "false"}:
             raise VSTUnavailable("unknown position mode")
         dual_side = str(mode["dualSidePosition"]).lower() == "true"
-        orders = records(await self.request("GET", SWAP + "trade/allOrders", {
-            "limit": 500, "startTime": stamp - 7 * 86_400_000 + 60_000, "endTime": stamp,
-        }), "orders")
+        floor = stamp - 7 * 86_400_000
+        if oldest_intent_ms is not None:
+            floor = max(floor, oldest_intent_ms - 60_000)
+        orders = await self._order_history(floor, stamp)
         orders_by_id = {oid: row for row in orders if (oid := order_id(row)) is not None}
         open_orders = records(await self.request("GET", SWAP + "trade/openOrders"), "orders")
         orders_by_id.update({oid: row for row in open_orders if (oid := order_id(row)) is not None})
@@ -334,6 +350,13 @@ def resolve_contract(symbol, contracts) -> Contract | None:
     options = [contract for venue_symbol, contract in contracts.items()
                if canonical_asset_key(venue_symbol) == key]
     return options[0] if len(options) == 1 else None
+
+
+def leg_client_id(entry_id, label):
+    if not entry_id:
+        return None
+    suffix = "_" + label.lower()
+    return entry_id[:40 - len(suffix)] + suffix
 
 
 def entry_client_id(signal_id: str) -> str:
@@ -383,10 +406,6 @@ def make_entry(row, contract, dual_side, mark, margin, leverage):
         "symbol": contract.symbol, "type": "MARKET" if mode == "next_open" else "LIMIT",
         "side": "BUY" if long else "SELL", "positionSide": position_side,
         "quantity": decimal_str(qty), "clientOrderId": entry_client_id(row["signal_id"]),
-        "stopLoss": json.dumps({"type": "STOP_MARKET", "workingType": "MARK_PRICE",
-                                "stopPrice": float(stop)}, separators=(",", ":")),
-        "takeProfit": json.dumps({"type": "TAKE_PROFIT_MARKET", "workingType": "MARK_PRICE",
-                                  "stopPrice": float(tp2)}, separators=(",", ":")),
     }
     if mode == "limit":
         request.update(price=decimal_str(entry), timeInForce="GTC")
@@ -414,7 +433,11 @@ class BingXVSTAdapter:
     async def step(self, watermark_ms):
         if self._fill_floor_ms is None:
             self._fill_floor_ms = await self.repo.vst_fill_floor()
-        view, fills_count = await self.client.reconcile(self.repo, fill_floor_ms=self._fill_floor_ms)
+        active = await self.repo.active_vst_trades()
+        oldest = min((row["formed_at_ms"] for row in active), default=None)
+        view, fills_count = await self.client.reconcile(
+            self.repo, fill_floor_ms=self._fill_floor_ms, oldest_intent_ms=oldest,
+        )
         self.status.update(authenticated=True, last_reconcile_ms=view.observed_ms,
                            open_positions=len(view.positions), open_orders=len(view.open_orders),
                            last_sync_ms=view.observed_ms, open_positions_count=len(view.positions),
@@ -422,7 +445,6 @@ class BingXVSTAdapter:
                            last_fill_batch_count=fills_count, last_error=None)
         if self.status.get("open_positions_at_start") is None:
             self.status["open_positions_at_start"] = len(view.positions)
-        active = await self.repo.active_vst_trades()
         issues = []
         try:
             contracts = await self.client.contracts()
@@ -542,6 +564,10 @@ class BingXVSTAdapter:
         leg = execution["legs"].get(label, {})
         if leg.get("order_id"):
             return view.orders.get(leg["order_id"]), True
+        client_id = leg.get("client_id") or leg_client_id(execution["request"].get("clientOrderId"), label)
+        if client_id and (owned := view.match_entry(client_id)) is not None:
+            if owned.get("symbol") == row["exchange_symbol"]:
+                return owned, True
         kind = "STOP_MARKET" if label == "SL" else "TAKE_PROFIT_MARKET"
         price = Decimal(execution["targets"][label])
         request = execution["request"]
@@ -556,8 +582,6 @@ class BingXVSTAdapter:
                     or decimal(candidate.get("stopPrice")) != price):
                 continue
             parent = identifier(candidate, "parentOrderId", "parentOrderID", "sourceOrderId", "linkOrderId")
-            if parent == entry_id and label != "TP1":
-                return candidate, True
             if parent and parent != entry_id:
                 continue
             if (timestamp(candidate, 0) >= cutoff - 2_000
@@ -571,19 +595,18 @@ class BingXVSTAdapter:
         legs = execution["legs"]
         qty = decimal_str(quantity)
         previous = legs.get(label, {})
-        legs[label] = {"attempted_at_ms": stamp, "qty": qty,
+        client_id = leg_client_id(execution["request"]["clientOrderId"], label)
+        legs[label] = {"attempted_at_ms": stamp, "qty": qty, "client_id": client_id,
                        "attempts": previous.get("attempts", 0) + 1,
                        "prior_ids": [*previous.get("prior_ids", ()), *([previous["order_id"]]
                                      if previous.get("order_id") else [])]}
         await self.repo.save_vst_trade(row["signal_id"], stamp, {"execution_json": execution})
         entry = execution["request"]
-        # Conditional order types have no clientOrderId on BingX. The durable
-        # intent is reconciled by symbol, side, type, exact trigger and quantity.
         request = {
             "symbol": row["exchange_symbol"], "side": "SELL" if entry["side"] == "BUY" else "BUY",
             "positionSide": entry["positionSide"], "quantity": qty,
             "type": "STOP_MARKET" if label == "SL" else "TAKE_PROFIT_MARKET",
-            "workingType": "MARK_PRICE", "stopPrice": execution["targets"][label],
+            "workingType": "MARK_PRICE", "stopPrice": execution["targets"][label], "clientOrderId": client_id,
         }
         position_id = identifier(position, "positionId")
         if position_id and entry["positionSide"] != "BOTH":
@@ -812,10 +835,18 @@ class BingXVSTAdapter:
             return "VST_POSITION_QTY_MISMATCH"
 
         sign = 1 if row["direction"] == "LONG" else -1
-        active_stop = matched.get("SL") or unverified.get("SL")
-        stop_live = active_stop is not None and order_status(active_stop) in ORDER_ACTIVE
-        stop_qty = decimal(active_stop.get("origQty")) if stop_live else None
-        stop_inadequate = bool(stop_qty and position_qty - stop_qty > tolerance)
+        active_stop = matched.get("SL")
+        stop_qty = ((decimal(active_stop.get("origQty")) or Decimal(0))
+                    if active_stop is not None and order_status(active_stop) in ORDER_ACTIVE else Decimal(0))
+        stop_live = stop_qty >= max(Decimal(0), qty_remaining - tolerance)
+        foreign_stop_detected = "SL" in unverified
+        if foreign_stop_detected and not execution.get("foreign_stop_detected"):
+            logger.warning("FOREIGN_STOP_DETECTED: symbol=%s", row["symbol"])
+        if (execution.get("owned_stop_live") != stop_live
+                or execution.get("foreign_stop_detected") != foreign_stop_detected):
+            execution.update(owned_stop_live=stop_live, foreign_stop_detected=foreign_stop_detected)
+            await self.repo.save_vst_trade(signal_id, stamp, {"execution_json": execution})
+        stop_inadequate = Decimal(0) < stop_qty and not stop_live
         stop_passed = mark is not None and sign * (mark - Decimal(execution["targets"]["SL"])) <= 0
         time_expired = stamp >= entered_ms + execution["trade_ttl_ms"]
         stop_stalled = stamp >= entered_ms + 45_000
@@ -838,11 +869,11 @@ class BingXVSTAdapter:
             "SL", "TP2",
         )
         for label in required_legs:
-            if label in unverified or not self._can_retry_leg(legs.get(label), matched.get(label), stamp):
+            if (label in unverified and label != "SL") or not self._can_retry_leg(legs.get(label), matched.get(label), stamp):
                 continue
             price = Decimal(execution["targets"][label])
             # Attached children can take a moment to appear after a fill.
-            if label != "TP1" and stamp - entered_ms < 10_000:
+            if label != "SL" and stamp - entered_ms < 10_000:
                 continue
             sign = 1 if row["direction"] == "LONG" else -1
             if mark is None or sign * (mark - price) * (1 if label == "SL" else -1) >= 0:

@@ -1,6 +1,7 @@
 """Async-facing SQLite WAL repository isolated from the live v1 database."""
 
 import asyncio
+import hashlib
 import json
 import math
 import sqlite3
@@ -17,6 +18,7 @@ from storage.microstructure_events import SCHEMA as MICROSTRUCTURE_SCHEMA
 from storage.microstructure_events import migrate as migrate_microstructure
 from snapshot.store import TIMEFRAME_MS
 from storage import trade_journal
+from storage.db_executor import SQLiteWriter
 from strategies.course import SIGNAL_LOGIC_VERSION
 
 
@@ -290,7 +292,10 @@ class SQLiteRepo:
 
     def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
         self.db_path = Path(db_path)
-        self._write_lock = asyncio.Lock()
+        self._writer = SQLiteWriter()
+
+    async def close(self) -> None:
+        await self._writer.close()
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -316,8 +321,7 @@ class SQLiteRepo:
 
     async def _run_write(self, operation: Any, *args: Any) -> Any:
         """Serialize this repository's writes while keeping SQLite off the event loop."""
-        async with self._write_lock:
-            return await asyncio.to_thread(operation, *args)
+        return await self._writer.run(operation, *args)
 
     async def sync_macro_events(self, events: list[dict], now_ms: int) -> None:
         rows = []
@@ -425,7 +429,13 @@ class SQLiteRepo:
     def _initialize_sync(self) -> None:
         with self._connection() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
-            connection.executescript(_SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
+            connection.execute("BEGIN IMMEDIATE")
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version > 1:
+                raise RuntimeError(f"Unsupported SQLite schema version: {version}")
+            if version == 1:
+                return
+            _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
             event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
             if "payload_json" not in event_columns:
                 connection.execute("ALTER TABLE trade_events ADD COLUMN "
@@ -467,7 +477,7 @@ class SQLiteRepo:
                 if name not in columns:
                     connection.execute(f"ALTER TABLE trades_outcomes ADD COLUMN {name} {sql_type}")
             connection.execute("DROP VIEW IF EXISTS outcomes_ab")
-            connection.executescript(_SCHEMA + MICROSTRUCTURE_SCHEMA)
+            _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA)
             connection.execute("""
                 INSERT OR IGNORE INTO signal_zone_uses
                 SELECT s.signal_id, s.symbol, s.zone_id, z.low_price, z.high_price,
@@ -499,8 +509,10 @@ class SQLiteRepo:
                     SELECT 1 FROM vst_demo_orders d WHERE d.order_id=f.order_id AND d.exchange_symbol=f.exchange_symbol
                 )
             """)
-            connection.commit()
             migrate_microstructure(connection)
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_vst_snapshot_observed "
+                               "ON vst_reconcile_snapshots(observed_at_ms)")
+            connection.execute("PRAGMA user_version=1")
 
     @staticmethod
     def _migrate_grid_screener(connection: sqlite3.Connection) -> None:
@@ -769,6 +781,7 @@ class SQLiteRepo:
             setup = json.dumps({
                 **{field: getattr(plan, field) for field in (
                     "setup_kind", "structure_tf", "trigger_tf", "entry_mode", "invalidation_low", "invalidation_high",
+                    "structure_atr",
                 )},
                 "context_snapshot": context or {}, "zone_bounds": zone_bounds,
             }, allow_nan=False)
@@ -790,6 +803,22 @@ class SQLiteRepo:
 
         trade_journal.sync_model(connection, plan.signal_id)
 
+    async def telegram_update_offset(self) -> int:
+        rows = await asyncio.to_thread(
+            self._read_rows, "SELECT value FROM service_state WHERE key='telegram_update_offset'",
+        )
+        return int(rows[0]["value"]) if rows else 0
+
+    async def save_telegram_update_offset(self, offset: int) -> None:
+        def write():
+            with self._connection() as db:
+                db.execute("""
+                    INSERT INTO service_state(key,value) VALUES('telegram_update_offset',?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                    WHERE CAST(excluded.value AS INTEGER)>CAST(service_state.value AS INTEGER)
+                """, (str(offset),))
+        await self._run_write(write)
+
     async def get_or_init_followup_watermark(self, now_ms: int) -> int:
         def write():
             with self._connection() as connection:
@@ -801,12 +830,25 @@ class SQLiteRepo:
                     WHERE kind NOT IN (SELECT value FROM json_each(?))
                       AND tg_state IN ('PENDING','RETRY','SENDING','AMBIGUOUS_VERIFY','ROOT_UNAVAILABLE')
                 """, (json.dumps(sorted(trade_journal.TELEGRAM_EVENT_KINDS)),))
-                connection.execute("UPDATE trade_events SET tg_state='AMBIGUOUS_VERIFY' WHERE tg_state='SENDING'")
+                connection.execute(
+                    "UPDATE trade_events SET tg_state='AMBIGUOUS_VERIFY',tg_retry_at_ms=? WHERE tg_state='SENDING'",
+                    (now_ms + 120_000,),
+                )
                 row = connection.execute("""
                     SELECT value FROM service_state WHERE key='trade_followup_watermark_ms'
                 """).fetchone()
                 return int(row["value"])
         return await self._run_write(write)
+
+    async def skip_expired_ambiguous_followups(self, now_ms: int) -> None:
+        def write():
+            with self._connection() as connection:
+                connection.execute("""
+                    UPDATE trade_events SET tg_state='SKIPPED_AMBIGUOUS',tg_retry_at_ms=NULL
+                    WHERE tg_state='AMBIGUOUS_VERIFY'
+                      AND COALESCE(tg_retry_at_ms, event_ts_ms + 120000)<=?
+                """, (now_ms,))
+        await self._run_write(write)
 
     async def pending_trade_events_for_telegram(self, watermark_ms: int, limit: int = 20) -> list[dict[str, Any]]:
         rows = await asyncio.to_thread(self._read_rows, """
@@ -847,6 +889,8 @@ class SQLiteRepo:
     async def finish_trade_followup(
         self, event_id: int, status: str, *, message_id: int | None = None, retry_at_ms: int | None = None,
     ) -> None:
+        if status == "AMBIGUOUS_VERIFY":
+            retry_at_ms = time.time_ns() // 1_000_000 + 120_000
         def write():
             with self._connection() as connection:
                 connection.execute("""
@@ -954,13 +998,13 @@ class SQLiteRepo:
                 return dict(row) if row else None
         return await asyncio.to_thread(read)
 
-    async def pending_course_signal(self, symbol: str) -> Optional[dict[str, Any]]:
+    async def pending_course_signal(self, symbol: str, kinds: tuple[str, ...]) -> Optional[dict[str, Any]]:
         def read():
             with self._connection() as connection:
                 row = connection.execute(
                     """SELECT * FROM signals WHERE symbol=? AND state='PENDING' AND logic_version=?
-                       AND json_extract(setup_json,'$.setup_kind') IN ('TRIANGLE','PP_EARLY','PP_TRUE','POC','FLIP_POC')
-                       LIMIT 1""", (symbol, SIGNAL_LOGIC_VERSION),
+                       AND json_extract(setup_json,'$.setup_kind') IN (SELECT value FROM json_each(?))
+                       LIMIT 1""", (symbol, SIGNAL_LOGIC_VERSION, json.dumps(kinds)),
                 ).fetchone()
                 return dict(row) if row else None
         return await asyncio.to_thread(read)
@@ -1306,11 +1350,27 @@ class SQLiteRepo:
     async def save_vst_snapshot(self, stamp: int, positions, open_orders, orders_count: int, fills) -> None:
         def write():
             with self._connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                current = _canonical_vst_snapshot(positions, open_orders)
+                previous = db.execute(
+                    "SELECT observed_at_ms,positions_json,open_orders_json "
+                    "FROM vst_reconcile_snapshots ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if (previous is None or stamp >= previous["observed_at_ms"] + 300_000
+                        or _snapshot_digest(current) != _snapshot_digest(_canonical_vst_snapshot(
+                            json.loads(previous["positions_json"]), json.loads(previous["open_orders_json"])
+                        ))):
+                    db.execute("""
+                        INSERT INTO vst_reconcile_snapshots
+                            (observed_at_ms,positions_json,open_orders_json,orders_count,fills_count)
+                        VALUES (?,?,?,?,?)
+                    """, (stamp, *current, orders_count, len(fills)))
                 db.execute("""
-                    INSERT INTO vst_reconcile_snapshots
-                        (observed_at_ms,positions_json,open_orders_json,orders_count,fills_count)
-                    VALUES (?,?,?,?,?)
-                """, (stamp, json.dumps(positions), json.dumps(open_orders), orders_count, len(fills)))
+                    DELETE FROM vst_reconcile_snapshots WHERE id IN (
+                        SELECT id FROM vst_reconcile_snapshots WHERE observed_at_ms < ?
+                        ORDER BY observed_at_ms LIMIT 1000
+                    )
+                """, (stamp - 72 * 3_600_000,))
                 entries = set()
                 for fill in fills:
                     owner = self._vst_fill_owner(db, fill)
@@ -1503,14 +1563,16 @@ class SQLiteRepo:
             connection.executemany(sql, values)
 
     async def save_screener_cycle(
-        self, rows: list[dict[str, Any]], *, now_ms: int, history_hours: int
+        self, rows: list[dict[str, Any]], *, now_ms: int, history_hours: int, interval_minutes: int = 20
     ) -> None:
         """Atomically append history and replace latest snapshots in one short txn."""
-        await self._run_write(self._save_screener_cycle_sync, rows, now_ms, history_hours)
+        await self._run_write(self._save_screener_cycle_sync, rows, now_ms, history_hours, interval_minutes)
 
     def _save_screener_cycle_sync(
-        self, rows: list[dict[str, Any]], now_ms: int, history_hours: int
+        self, rows: list[dict[str, Any]], now_ms: int, history_hours: int, interval_minutes: int = 20
     ) -> None:
+        if not rows:
+            return
         history_limit = now_ms - history_hours * 60 * 60 * 1000
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -1529,7 +1591,7 @@ class SQLiteRepo:
                 )
                 hours = self._hours_in_regime_sync(
                     connection, str(row["symbol"]), str(row["classification"]),
-                    now_ms, history_limit,
+                    now_ms, history_limit, interval_minutes,
                 )
                 latest_values = (*values[:9], hours, values[10])
                 connection.execute(
@@ -1602,7 +1664,7 @@ class SQLiteRepo:
     @staticmethod
     def _hours_in_regime_sync(
         connection: sqlite3.Connection, symbol: str, classification: str,
-        now_ms: int, cutoff_ms: int,
+        now_ms: int, cutoff_ms: int, interval_minutes: int = 20,
     ) -> Optional[float]:
         rows = connection.execute(
             """SELECT as_of_ms,classification FROM screener_grid_dca_history
@@ -1614,10 +1676,14 @@ class SQLiteRepo:
         if rows[0]["classification"] != classification:
             return 0.0
         earliest = int(rows[0]["as_of_ms"])
+        max_gap = 2 * interval_minutes * 60_000
+        if now_ms - earliest > max_gap:
+            return 0.0
         for row in rows[1:]:
-            if row["classification"] != classification:
+            previous = int(row["as_of_ms"])
+            if row["classification"] != classification or earliest - previous > max_gap:
                 break
-            earliest = int(row["as_of_ms"])
+            earliest = previous
         return max(0.0, (now_ms - earliest) / 3_600_000)
 
     async def add_manual_bot(
@@ -2047,13 +2113,46 @@ def _json_value(value: Any, default: Optional[str]) -> Optional[str]:
         return default
     if isinstance(value, str):
         return value
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=_json_default)
+    return json.dumps(_finite_json(value), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _execute_schema(connection: sqlite3.Connection, script: str) -> None:
+    statement = ""
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            connection.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise ValueError("Incomplete SQLite migration statement")
+
+
+def _finite_json(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _finite_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_json(item) for item in value]
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    return _finite_json(_json_default(value))
 
 
 def _json_default(value: Any) -> Any:
     if isinstance(value, Decimal):
-        return str(value)
+        return str(value) if value.is_finite() else None
     if hasattr(value, "__dataclass_fields__"):
         from dataclasses import asdict
         return asdict(value)
     raise TypeError(f"Не сериализуется в JSON: {type(value).__name__}")
+
+
+def _canonical_vst_snapshot(*collections):
+    return tuple("[" + ",".join(sorted(
+        json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False) for row in rows
+    )) + "]" for rows in collections)
+
+
+def _snapshot_digest(documents):
+    return hashlib.sha256(json.dumps(documents, separators=(",", ":")).encode()).digest()

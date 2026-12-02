@@ -125,6 +125,7 @@ class ReadOnlySQLitePool:
 def create_app(
     *,
     db_path: str | Path = "data/edgehunter_v2_clean.db",
+    parquet_dir: str | Path | None = None,
     feed: Any = None,
     external_snapshot: Any = None,
     snapshot_provider: Optional[Callable[[str], Any]] = None,
@@ -144,7 +145,7 @@ def create_app(
     coin_states = coin_states if coin_states is not None else CoinStates()
     pool = ReadOnlySQLitePool(db_path, size=2)
     started = time.monotonic()
-    parquet_root = Path(os.getenv("EDGEHUNTER_PARQUET_DIR", "data/parquet"))
+    parquet_root = Path(parquet_dir if parquet_dir is not None else os.getenv("EDGEHUNTER_PARQUET_DIR", "data/parquet"))
     wal_path = pool.path.with_name(pool.path.name + "-wal")
 
     async def refresh_health_cache() -> None:
@@ -212,6 +213,7 @@ def create_app(
                 with suppress(asyncio.CancelledError):
                     await task
             await pool.close()
+            await repository.close()
 
     app = FastAPI(title="EdgeHunter v2", version="2.0", lifespan=lifespan)
     app.state.started_at_ms = _now_ms()
@@ -277,6 +279,7 @@ def create_app(
         coin = coin_states.get("BTCUSDT", now_ms, max_age_ms=180_000)
         universe = getattr(app.state.feed, "universe_status", lambda: {})()
         return _safe({
+            "queue_drops_total": getattr(app.state.feed, "queue_drops_total", None),
             "reference_symbol": "BTCUSDT" if reference is not None else None,
             "spot_cvd_15m": reference.spot_cvd_15m if reference is not None else None,
             "futures_cvd_15m": reference.futures_cvd_15m if reference is not None else None,
@@ -336,12 +339,13 @@ def create_app(
         if isinstance(macro_payload, list):
             events.extend(row for row in macro_payload if isinstance(row, dict)
                           and isinstance(row.get("ts_ms"), (int, float))
-                          and row["ts_ms"] >= now_ms)
+                          and row["ts_ms"] >= now_ms - 15 * 60_000)
             events.sort(key=lambda row: row["ts_ms"])
         upcoming = events[0] if events else None
         in_window = bool(upcoming and upcoming["ts_ms"] - 30 * 60_000 <= now_ms <= upcoming["ts_ms"] + 15 * 60_000)
         return _safe({"metrics": data, "sources": MACRO_SOURCES, "calendar": upcoming, "macro_window": in_window,
-                      "as_of_ms": getattr(snap, "as_of_ms", None)})
+                      "as_of_ms": getattr(snap, "as_of_ms", None),
+                      "freshness": getattr(snap, "macro_freshness", {})})
 
     level_cache: dict[tuple[Any, ...], Any] = {}
     coin_cache: dict[tuple[str, str, str, str | None], tuple[float, dict[str, Any]]] = {}

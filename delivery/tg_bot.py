@@ -50,7 +50,7 @@ class TelegramBot:
         self._chat_times: dict[str, list[float]] = {}
         self._rate_lock = asyncio.Lock()
         self._session: Optional[aiohttp.ClientSession] = None
-        self._update_offset = 0
+        self._update_offset: int | None = None
         self._stopping = asyncio.Event()
         self.poll_errors = 0
         self.last_success_ms: Optional[int] = None
@@ -198,6 +198,8 @@ class TelegramBot:
             return FollowupResult("RETRY", retry_after_s=60)
         if self._session is None:
             self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_s))
+        if self.chat_id is None or str(chat_id) != str(self.chat_id):
+            return FollowupResult("SKIPPED_FOREIGN_CHAT")
         payload = {
             "chat_id": chat_id, "text": self.trim_caption(text, 4096), "parse_mode": "HTML",
             "reply_parameters": {"message_id": reply_to, "allow_sending_without_reply": False},
@@ -295,6 +297,8 @@ class TelegramBot:
         if self._session is None:
             self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_s + 5))
         url = f"https://api.telegram.org/bot{self.token}/getUpdates"
+        if self._update_offset is None:
+            self._update_offset = await self.repository.telegram_update_offset() if self.repository else 0
         params = {"offset": self._update_offset, "timeout": max(0, min(timeout_s, 50)),
                   "allowed_updates": '["message"]'}
         async with self._session.get(url, params=params) as response:
@@ -302,25 +306,26 @@ class TelegramBot:
         if not payload.get("ok"):
             raise RuntimeError(f"Telegram getUpdates error {payload.get('error_code')}")
         updates = payload.get("result", [])
-        next_offset = self._update_offset
-        for update in updates:
-            next_offset = max(next_offset, int(update.get("update_id", 0)) + 1)
+        for update in sorted(updates, key=lambda item: int(item["update_id"])):
             message = update.get("message", {})
             text = message.get("text", "")
-            if not text.startswith(("/coin4h", "/liq")):
-                continue
-            result = await self.handle_command(text)
-            thread_id = message.get("message_thread_id")
-            topic = next((name for name, configured in self.topic_ids.items()
-                          if configured and configured == thread_id), "BTC: план и уровни")
-            reply_to = message.get("message_id")
-            if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], bytes):
-                await self.send_card(result[0], str(result[1]), topic=topic, reply_to=reply_to)
-            elif hasattr(result, "png") and hasattr(result, "template"):
-                await self.send_card(result.png, f"{result.template}", topic=topic, reply_to=reply_to)
-            else:
-                await self.send(self.escape(str(result)), topic=topic, reply_to=reply_to)
-        self._update_offset = next_offset
+            if (self.chat_id is not None and str(message.get("chat", {}).get("id")) == str(self.chat_id)
+                    and text.startswith(("/coin4h", "/liq"))):
+                result = await self.handle_command(text)
+                thread_id = message.get("message_thread_id")
+                topic = next((name for name, configured in self.topic_ids.items()
+                              if configured and configured == thread_id), "BTC: план и уровни")
+                reply_to = message.get("message_id")
+                if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], bytes):
+                    await self.send_card(result[0], str(result[1]), topic=topic, reply_to=reply_to)
+                elif hasattr(result, "png") and hasattr(result, "template"):
+                    await self.send_card(result.png, f"{result.template}", topic=topic, reply_to=reply_to)
+                else:
+                    await self.send(self.escape(str(result)), topic=topic, reply_to=reply_to)
+            next_offset = max(self._update_offset, int(update["update_id"]) + 1)
+            if self.repository:
+                await self.repository.save_telegram_update_offset(next_offset)
+            self._update_offset = next_offset
         self.last_success_ms = time.time_ns() // 1_000_000
         return len(updates)
 

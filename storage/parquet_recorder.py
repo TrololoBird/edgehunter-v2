@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
-import re
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -15,44 +14,60 @@ import polars as pl
 
 from core.types import Candle
 from snapshot.store import FlowPoint, TIMEFRAME_MS
-from storage.parquet_compact import ROW_KEY, SEGMENT, partition_lock, partition_segments, publish_parquet
+from storage.parquet_compact import SEGMENT, partition_lock, publish_parquet
+from storage.parquet_schema import CANDLE_FIELDS, CANDLES, FLOW, FLOW_FIELDS, merge_rows, normalized
 
 
-def read_closed_candles(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms: int) -> tuple[Candle, ...]:
-    width = TIMEFRAME_MS[timeframe]
+def _market_rows(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms: int):
+    if end_ms < start_ms:
+        return None
+    candles = timeframe != "flow"
+    schema = CANDLES if candles else FLOW
     first_month = time.strftime("%Y-%m", time.gmtime(start_ms / 1000))
     last_month = time.strftime("%Y-%m", time.gmtime(end_ms / 1000))
-    folder = root / symbol / timeframe
+    root_v2 = root / "candles" / timeframe if candles else root / "flow"
     for attempt in range(2):
         files = []
-        for path in sorted(folder.glob("*.parquet"), key=lambda path: (path.name[:7], len(path.stem) != 7, path.name)):
+        for path in (root / symbol / timeframe).glob("*.parquet"):
             if not first_month <= path.name[:7] <= last_month:
                 continue
             segment = SEGMENT.fullmatch(path.name)
-            if segment and (int(segment[3]) < start_ms or int(segment[2]) > end_ms - width):
+            if segment and (int(segment[3]) < start_ms or int(segment[2]) > end_ms):
                 continue
             files.append(path)
-        if not files:
-            return ()
+        for day_ms in range(start_ms // 86_400_000 * 86_400_000, end_ms + 1, 86_400_000):
+            date = time.strftime("%Y-%m-%d", time.gmtime(day_ms / 1000))
+            files.extend((root_v2 / date).glob("*.parquet"))
+        frames = []
         try:
-            frame = (
-                pl.scan_parquet(files, missing_columns="insert")
-                .filter(pl.col("ts_ms").is_between(start_ms, end_ms - width))
-                .select("ts_ms", "open", "high", "low", "close", "volume", "quote_volume", "taker_buy_quote")
-                .unique(subset=["ts_ms"], keep="last").sort("ts_ms").collect()
-            )
+            for path in sorted(files):
+                frame = pl.scan_parquet(path).filter(
+                    (pl.col("symbol") == symbol) & pl.col("ts_ms").is_between(start_ms, end_ms)
+                ).collect()
+                if frame.is_empty():
+                    continue
+                if not candles and "perp_cvd" not in frame.columns and "futures_cvd" in frame.columns:
+                    frame = frame.rename({"futures_cvd": "perp_cvd"})
+                frames.append(normalized(frame, schema))
         except FileNotFoundError:
             if attempt == 0:
                 continue
             raise
-        candles = []
-        for row in frame.iter_rows():
-            try:
-                candles.append(Candle(*row))
-            except (TypeError, ValueError):
-                continue
-        return tuple(candles)
-    return ()
+        return merge_rows(frames, candles=candles) if frames else None
+    return None
+
+
+def read_closed_candles(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms: int) -> tuple[Candle, ...]:
+    width = TIMEFRAME_MS[timeframe]
+    rows = _market_rows(root, symbol, timeframe, start_ms, end_ms - width)
+    if rows is None:
+        return ()
+    return tuple(Candle(*row) for row in rows.select("ts_ms", *CANDLE_FIELDS).iter_rows())
+
+
+def read_flow(root: Path, symbol: str, start_ms: int, end_ms: int) -> tuple[FlowPoint, ...]:
+    rows = _market_rows(root, symbol, "flow", start_ms, end_ms)
+    return () if rows is None else tuple(FlowPoint(*row) for row in rows.select("ts_ms", *FLOW_FIELDS).iter_rows())
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +88,7 @@ class ParquetRecord:
 
 
 class ParquetRecorder:
-    """Batch records off-loop into monthly zstd Parquet partitions."""
+    """Batch records off-loop into UTC day partitions with hourly files."""
 
     def __init__(self, root: str | Path = "data/parquet", *, batch_size: int = 1000, queue_size: int = 20_000,
                  flush_interval: float = 30.0) -> None:
@@ -86,6 +101,7 @@ class ParquetRecorder:
         self._worker: Optional[asyncio.Task[None]] = None
         self._write_lock = asyncio.Lock()
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-parquet")
+        self.watermarks: dict[tuple[str, str], int] = {}
         self.last_write_ms: int | None = None
         self.write_failures = 0
         self.retrying = False
@@ -228,39 +244,36 @@ class ParquetRecorder:
         async with self._write_lock:
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(self._pool, self._write_sync, batch)
+            for record in batch:
+                key = (record.symbol, record.timeframe)
+                self.watermarks[key] = max(record.ts_ms, self.watermarks.get(key, -1))
             self.last_write_ms = time.time_ns() // 1_000_000
 
     def _write_sync(self, batch: list[ParquetRecord]) -> None:
         groups: dict[Path, list[dict[str, Any]]] = {}
+        ingested_ns = time.time_ns()
         for record in batch:
-            month = time.strftime("%Y-%m", time.gmtime(record.ts_ms / 1000))
-            symbol = re.sub(r"[^A-Za-z0-9_.-]", "_", record.symbol)
-            timeframe = re.sub(r"[^A-Za-z0-9_.-]", "_", record.timeframe)
-            folder = self.root / symbol / timeframe
-            path = folder / f"{month}.parquet"
-            groups.setdefault(path, []).append(asdict(record))
-        for base, rows in groups.items():
-            base.parent.mkdir(parents=True, exist_ok=True)
-            incoming = pl.DataFrame(
-                rows, schema_overrides={key: pl.Float64 for key in rows[0] if key not in ROW_KEY},
-            ).unique(subset=ROW_KEY, keep="last").sort(ROW_KEY)
-            first, last = int(incoming["ts_ms"].min()), int(incoming["ts_ms"].max())
+            if record.timeframe not in TIMEFRAME_MS and record.timeframe != "flow":
+                raise ValueError(f"Unknown archive timeframe: {record.timeframe}")
+            stamp = time.gmtime(record.ts_ms / 1000)
+            date = time.strftime("%Y-%m-%d", stamp)
+            folder = (self.root / "flow" if record.timeframe == "flow"
+                      else self.root / "candles" / record.timeframe) / date
+            path = folder / f"{stamp.tm_hour:02d}.parquet"
+            row = asdict(record)
+            row["ingested_ns"] = ingested_ns
+            row["perp_cvd"] = row.pop("futures_cvd")
+            groups.setdefault(path, []).append(row)
+        for path, rows in groups.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            candles = rows[0]["timeframe"] != "flow"
+            schema = CANDLES if candles else FLOW
+            incoming = pl.DataFrame([{key: row[key] for key in schema} for row in rows], schema=schema)
+            base = path.with_name("day.parquet")
             with partition_lock(base):
-                segments = partition_segments(base)
-                overlapping = [path for path, lo, hi in segments if lo <= last and first <= hi]
-                if base.exists():
-                    overlapping.insert(0, base)
-                if overlapping:
-                    existing = (
-                        pl.scan_parquet(overlapping).filter(pl.col("ts_ms").is_between(first, last))
-                        .select(ROW_KEY).collect().unique()
-                    )
-                    incoming = incoming.join(existing, on=ROW_KEY, how="anti")
-                if incoming.is_empty():
-                    continue
-                lo, hi = int(incoming["ts_ms"].min()), int(incoming["ts_ms"].max())
-                path = base.with_name(f"{base.stem}-{lo}-{hi}-{time.time_ns()}.parquet")
-                publish_parquet(incoming, path)
+                destination = base if base.exists() else path
+                prior = [pl.read_parquet(destination)] if destination.exists() else []
+                publish_parquet(merge_rows([*prior, incoming], candles=candles), destination)
 
     @staticmethod
     def read(path: str | Path) -> pl.DataFrame:

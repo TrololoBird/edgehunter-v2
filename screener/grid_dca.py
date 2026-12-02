@@ -547,6 +547,7 @@ class GridDcaScreener:
 
         await self.repository.save_screener_cycle(
             database_rows, now_ms=as_of_ms, history_hours=self.config.history_hours,
+            interval_minutes=self.interval_minutes,
         )
         await self.repository.prune_screener_history(
             now_ms=as_of_ms, history_hours=self.config.history_hours,

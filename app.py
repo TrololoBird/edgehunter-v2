@@ -59,10 +59,10 @@ from engine.microstructure import (
 )
 from execution.bingx_vst_adapter import BingXVSTAdapter, BingXVSTClient, VSTRejected, VSTUnavailable
 from execution.signal_book import SignalBook, signal_replay_window
-from strategies.course import SIGNAL_LOGIC_VERSION
+from strategies.course import COURSE_ADMITTED_KINDS, SIGNAL_LOGIC_VERSION
 from snapshot.store import TIMEFRAME_MS
 from soak import _analyze
-from storage.parquet_recorder import ParquetRecorder, read_closed_candles
+from storage.parquet_recorder import ParquetRecorder, read_closed_candles, read_flow
 from storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
 from strategies.diagnostics import StrategyRejectDiagnostics
 from strategies.market_context import sampled_oi
@@ -83,7 +83,7 @@ class EdgeHunterApp:
         self.settings = load_runtime_config()
         self.repo = SQLiteRepo(self.db_path)
         self.coin_states = CoinStates()
-        self.recorder = ParquetRecorder(self.parquet_path, batch_size=35_000, queue_size=60_000, flush_interval=900.0)
+        self.recorder = ParquetRecorder(self.parquet_path, batch_size=35_000, queue_size=60_000, flush_interval=90.0)
         self.external_feeds = ExternalFeeds(macro=MacroFeed(self.settings.macro_endpoints or None))
         self.external_snapshot: Any = None
         self.reject_diagnostics = StrategyRejectDiagnostics()
@@ -106,8 +106,8 @@ class EdgeHunterApp:
         self._signal_lock = asyncio.Lock()
         self._signal_book = SignalBook(self.repo)
         self._tasks: list[asyncio.Task[Any]] = []
-        self._last_candle: dict[tuple[str, str], int] = {}
-        self._last_flow: dict[str, int] = {}
+        self._queued_candle: dict[tuple[str, str], int] = {}
+        self._queued_flow: dict[str, int] = {}
         self._last_analyzed = 0.0
         self._last_pump_archive_check = None
         self._phase_waiting_oi: dict[str, tuple[int, dict[str, Any], tuple[bool, bool]]] = {}
@@ -206,7 +206,7 @@ class EdgeHunterApp:
         self.bot = self._make_telegram()
         from delivery.web_api import create_app
         self._refresh_integration_status()
-        web = create_app(db_path=self.db_path, feed=self.feed, external_snapshot=self.external_snapshot,
+        web = create_app(db_path=self.db_path, parquet_dir=self.parquet_path, feed=self.feed, external_snapshot=self.external_snapshot,
                          initialize_db=False, reject_diagnostics=self.reject_diagnostics,
                          runtime_errors=self._runtime_errors, integrations=self.integrations,
                          screener_write_token=self.settings.screener_write_token,
@@ -294,6 +294,7 @@ class EdgeHunterApp:
         except Exception as exc:
             self._record_error("parquet_close", exc)
         await self.renderer.close()
+        await self.repo.close()
 
     async def _grid_dca_after_history(self) -> None:
         assert self.feed is not None
@@ -402,6 +403,13 @@ class EdgeHunterApp:
 
         loaded = 0
         for symbol in tuple(self.feed.symbols):
+            try:
+                flows = await asyncio.to_thread(read_flow, root, symbol, cutoff_ms - 65 * MINUTE, cutoff_ms)
+                for point in flows:
+                    self.feed.store.append_flow(symbol, point.ts_ms, spot_cvd=point.spot_cvd,
+                                                futures_cvd=point.futures_cvd, oi_usd=point.oi_usd)
+            except Exception as exc:
+                logger.warning("Parquet hydrate skipped %s/flow: %s", symbol, exc)
             for timeframe, width in TIMEFRAME_MS.items():
                 cap = DEFAULT_CANDLE_CAPACITY.get(timeframe, 500)
                 try:
@@ -436,20 +444,21 @@ class EdgeHunterApp:
                 self._record_error("history_prime", exc)
                 await asyncio.sleep(15)
             else:
-                await self._external_first_refresh.wait()
                 break
         started = time.monotonic()
+        warned = False
         while not self._stop.is_set():
             now_ms = time.time_ns() // 1_000_000
             ready, total = self.feed.core_signal_readiness(now_ms)
-            if total and ready * 10 >= total * 9:
+            btc_ready = not self.feed.incomplete_signal_data("BTCUSDT", now_ms)
+            if btc_ready and ((total and ready * 10 >= total * 7) or time.monotonic() - started >= 90):
                 self._history_ready.set()
                 logger.info("Initial market history ready; COURSE WS/OI coverage %d/%d after %.1fs; strategy evaluations enabled",
                             ready, total, time.monotonic() - started)
                 return
-            if time.monotonic() - started >= 90:
+            if not warned and time.monotonic() - started >= 90:
                 logger.warning("COURSE startup WS/OI warmup reached 90s at %d/%d; admission stays gated", ready, total)
-                started = time.monotonic()
+                warned = True
             await asyncio.sleep(1)
 
     def _core_data_gaps(self, symbol: str) -> tuple[str, ...]:
@@ -501,7 +510,7 @@ class EdgeHunterApp:
 
     async def _retire_course_pending(self, snapshot, decisions, levels):
         async with self._signal_lock:
-            old = await self.repo.pending_course_signal(snapshot.symbol)
+            old = await self.repo.pending_course_signal(snapshot.symbol, (*COURSE_ADMITTED_KINDS, "TRIANGLE"))
             if not old:
                 return
             setup = json.loads(old["setup_json"] or "{}")
@@ -591,7 +600,7 @@ class EdgeHunterApp:
                 if candle is None:
                     continue
                 key = (symbol, timeframe)
-                last = self._last_candle.get(key, -1)
+                last = self._queued_candle.get(key, -1)
                 if candle.ts_ms > last:
                     width = TIMEFRAME_MS[timeframe]
                     if last >= 0 and candle.ts_ms - last > width:
@@ -599,13 +608,13 @@ class EdgeHunterApp:
                         for missing in rows:
                             if last < missing.ts_ms < candle.ts_ms:
                                 await self.recorder.record_candle(symbol, timeframe, missing)
-                                self._last_candle[key] = missing.ts_ms
+                                self._queued_candle[key] = missing.ts_ms
                     await self.recorder.record_candle(symbol, timeframe, candle)
-                    self._last_candle[key] = candle.ts_ms
+                    self._queued_candle[key] = candle.ts_ms
             latest = self.feed.store.latest_archival_flow(symbol, as_of_ms=now_ms)
-            if latest is not None and latest.ts_ms > self._last_flow.get(symbol, -1):
+            if latest is not None and latest.ts_ms > self._queued_flow.get(symbol, -1):
                 await self.recorder.record_flow(symbol, latest)
-                self._last_flow[symbol] = latest.ts_ms
+                self._queued_flow[symbol] = latest.ts_ms
 
     async def _minute_impulses(self):
         assert self.feed is not None
@@ -704,6 +713,7 @@ class EdgeHunterApp:
     async def _deliver_trade_events(self) -> None:
         assert self.bot is not None
         while not self._stop.is_set():
+            await self.repo.skip_expired_ambiguous_followups(time.time_ns() // 1_000_000)
             rows = await self.repo.pending_trade_events_for_telegram(self._followup_watermark_ms)
             for row in rows:
                 text = render_trade_event_reply(row)

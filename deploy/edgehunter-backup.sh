@@ -35,7 +35,7 @@ if not active:
         prefix = key.encode() + b"="
         active = next((os.fsdecode(item[len(prefix):]) for item in variables
                        if item.startswith(prefix)), None)
-    else:
+    if not active:
         assignments = shlex.split(service_property("Environment"))
         active = next((item.split("=", 1)[1] for item in assignments
                        if item.startswith(key + "=")), None)

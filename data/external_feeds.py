@@ -11,7 +11,7 @@ import math
 import os
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -61,6 +61,7 @@ class ExternalSnapshot:
     hyperliquid_public_info: Optional[bool]
     macro: Mapping[str, Optional[Any]]
     external_feed_errors: int = 0
+    macro_freshness: Mapping[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class _SessionOwner:
@@ -206,6 +207,7 @@ class MacroFeed(_SessionOwner):
         self.errors_by_source: Counter[str] = Counter()
         self.last_error_by_source: dict[str, str] = {}
         self._cache: dict[str, tuple[float, Any]] = {}
+        self.fetched_at_ms: dict[str, int] = {}
         self._cooldown_until: dict[str, float] = {}
 
     def _record_error(self, key: str, reason: str) -> None:
@@ -240,6 +242,7 @@ class MacroFeed(_SessionOwner):
                     if value is None:
                         self._record_error(key, "unrecognized_or_empty_payload")
                         return key, cached[1] if cached is not None else None
+                    self.fetched_at_ms[key] = time.time_ns() // 1_000_000
                     if key in ttl_by_key:
                         self._cache[key] = (now, value)
                     return key, value
@@ -288,9 +291,14 @@ class ExternalFeeds:
         self._macro_cache.update((key, value) for key, value in macro.items() if value is not None)
         if public_info is not None:
             self._public_info = public_info
-        return ExternalSnapshot(time.time_ns() // 1_000_000, hl, self._public_info,
-                                {**macro, **self._macro_cache},
-                                external_feed_errors=self.error_count)
+        now_ms = time.time_ns() // 1_000_000
+        freshness = {}
+        for key in macro:
+            stamp = self.macro.fetched_at_ms.get(key)
+            ttl_ms = (24 if key in {"ETF_flows", "macro_calendar"} else 6) * 3_600_000
+            freshness[key] = {"fetched_at_ms": stamp, "stale": stamp is None or now_ms - stamp >= ttl_ms}
+        return ExternalSnapshot(now_ms, hl, self._public_info, {**macro, **self._macro_cache},
+                                external_feed_errors=self.error_count, macro_freshness=freshness)
 
 
 def _valid_address(value: str) -> bool:

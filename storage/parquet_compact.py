@@ -14,6 +14,8 @@ from collections.abc import Iterator
 
 import polars as pl
 
+from storage.parquet_schema import merge_rows
+
 ROW_KEY = ["symbol", "timeframe", "ts_ms"]
 SEGMENT = re.compile(r"(\d{4}-\d{2})-(\d+)-(\d+)(?:-[a-z0-9]+)?\.parquet")
 
@@ -72,8 +74,20 @@ def compact(root: Path, *, before_ms: int) -> tuple[int, int, int, int]:
                 continue
             sources = ([base] if base.exists() else []) + segments
             frames = [pl.read_parquet(path) for path in sources]
-            merged = pl.concat(frames, how="diagonal_relaxed")
-            unique = merged.unique(subset=ROW_KEY, keep="first").sort(ROW_KEY)
+            ranked = [
+                frame.with_columns(pl.lit(rank).alias("_legacy_ingest"))
+                for rank, frame in enumerate(frames)
+            ]
+            merged = pl.concat(ranked, how="diagonal_relaxed")
+            quality = pl.sum_horizontal(
+                pl.col(name).is_not_null().cast(pl.UInt8)
+                for name in ("quote_volume", "taker_buy_quote") if name in merged.columns
+            ) if "quote_volume" in merged.columns or "taker_buy_quote" in merged.columns else pl.lit(0)
+            unique = (
+                merged.with_columns(quality.alias("_quality"))
+                .sort(["_quality", "_legacy_ingest"], maintain_order=True)
+                .unique(subset=ROW_KEY, keep="last").sort(ROW_KEY).drop("_quality", "_legacy_ingest")
+            )
             publish_parquet(unique, base, verify=True)
             for path in segments:
                 path.unlink()
@@ -82,6 +96,32 @@ def compact(root: Path, *, before_ms: int) -> tuple[int, int, int, int]:
             removed += len(segments) - int(base not in sources)
             rows_before += merged.height
             rows_after += unique.height
+    for dataset in (root / "candles", root / "flow"):
+        candle_dataset = dataset.name == "candles"
+        patterns = "*/*" if candle_dataset else "*"
+        for folder in sorted(dataset.glob(patterns)):
+            try:
+                day = datetime.strptime(folder.name, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if (day.timestamp() + 86_400) * 1000 > before_ms:
+                continue
+            base = folder / "day.parquet"
+            with partition_lock(base):
+                hours = sorted(folder.glob("[0-2][0-9].parquet"))
+                if not hours:
+                    continue
+                exists = base.exists()
+                frames = [pl.read_parquet(path) for path in ([base] if exists else []) + hours]
+                unique = merge_rows(frames, candles=candle_dataset)
+                publish_parquet(unique, base, verify=True)
+                for path in hours:
+                    path.unlink()
+                _sync_directory(folder)
+                partitions += 1
+                removed += len(hours) - int(not exists)
+                rows_before += sum(frame.height for frame in frames)
+                rows_after += unique.height
     return partitions, removed, rows_before, rows_after
 
 

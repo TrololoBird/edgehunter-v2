@@ -31,7 +31,7 @@ class _KlineListener(picows.WSListener):
             transport.send(picows.WSMsgType.TEXT, orjson.dumps({
                 "method": "SUBSCRIBE", "params": params, "id": request_id,
             }))
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(30):
                 await ack
         finally:
             self._acknowledgements.pop(request_id, None)
@@ -72,6 +72,7 @@ async def _retire_socket(transport, delay: float) -> None:
 async def _run_socket(stream, subscribe, description: str) -> None:
     delay = 1.0
     retiring = set()
+    predecessor = None
     try:
         while not stream._stop.is_set():
             transport = None
@@ -93,7 +94,13 @@ async def _run_socket(stream, subscribe, description: str) -> None:
                 if stop in done:
                     return
                 if disconnect not in done:
-                    await subscription
+                    async with asyncio.timeout(30):
+                        await subscription
+                    if predecessor is not None:
+                        task = asyncio.create_task(_retire_socket(predecessor, stream._overlap_s))
+                        retiring.add(task)
+                        task.add_done_callback(retiring.discard)
+                        predecessor = None
                     done, _ = await asyncio.wait(
                         (disconnect, stop), timeout=stream._rotate_after_s,
                         return_when=asyncio.FIRST_COMPLETED,
@@ -103,9 +110,7 @@ async def _run_socket(stream, subscribe, description: str) -> None:
                 if disconnect in done:
                     await disconnect
                     raise ConnectionError("Binance WebSocket closed")
-                task = asyncio.create_task(_retire_socket(transport, stream._overlap_s))
-                retiring.add(task)
-                task.add_done_callback(retiring.discard)
+                predecessor = transport
                 transport = None
                 delay = 1.0
             except Exception as exc:
@@ -127,6 +132,8 @@ async def _run_socket(stream, subscribe, description: str) -> None:
                 except TimeoutError:
                     delay = min(30.0, delay * 2)
     finally:
+        if predecessor is not None:
+            predecessor.disconnect()
         for task in retiring:
             task.cancel()
         await asyncio.gather(*retiring, return_exceptions=True)

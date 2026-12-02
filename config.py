@@ -32,7 +32,6 @@ class RuntimeConfig:
     telegram_token: Optional[str] = field(default=None, repr=False)
     telegram_chat_id: Optional[str] = None
     telegram_topic_ids: Mapping[str, int] = field(default_factory=dict)
-    telegram_course_5m: bool = False
     telegram_trade_followup_enabled: bool = True
     send_minute_alerts_to_main: bool = False  # Only minute impulses; terminal zone alerts have their own route.
     bingx_api_key: Optional[str] = field(default=None, repr=False)
@@ -107,6 +106,10 @@ def load_runtime_config(
             if isinstance(key, str) and isinstance(value, str) and value.startswith("https://"):
                 endpoints[key] = value
 
+    for name in ("US10Y", "DXY", "USDJPY", "Gold", "Oil", "Nasdaq", "SPY", "VIX", "ETF_flows", "macro_calendar"):
+        if url := env.get(f"EDGEHUNTER_MACRO_{name.upper()}_URL"):
+            endpoints[name] = url
+
     key = _bingx_credential(env, config, "key")
     secret = _bingx_credential(env, config, "secret")
     vst_allowlist = tuple(dict.fromkeys(
@@ -149,7 +152,6 @@ def load_runtime_config(
         screener_write_token = _string(grid_dca.get("write_token")) or ""
     return RuntimeConfig(
         telegram_token=token, telegram_chat_id=chat_id, telegram_topic_ids=topic_ids,
-        telegram_course_5m=_boolean(env.get("EDGEHUNTER_TG_COURSE_5M"), False),
         telegram_trade_followup_enabled=_boolean(env.get("EDGEHUNTER_TG_TRADE_FOLLOWUP_ENABLED"), True),
         send_minute_alerts_to_main=_boolean(env.get("SEND_MINUTE_ALERTS_TO_MAIN"), False),
         bingx_api_key=key, bingx_api_secret=secret,

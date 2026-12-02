@@ -37,6 +37,11 @@ def calculate_indicators(
     if candles.is_empty():
         return _empty_features()
 
+    if "partial" in candles.columns:
+        candles = candles.filter(pl.col("partial").eq(False))
+    if "close_time" in candles.columns:
+        candles = candles.filter(pl.col("close_time") < as_of_ms)
+
     frame = (
         candles.select(
             pl.col("symbol").cast(pl.String),
@@ -47,13 +52,18 @@ def calculate_indicators(
             pl.col("close").cast(pl.Float64),
         )
         .filter((pl.col("ts_ms") + FOUR_HOURS_MS <= as_of_ms)
+                & (pl.col("ts_ms") % FOUR_HOURS_MS == 0)
                 & pl.col("open").is_finite() & pl.col("high").is_finite()
                 & pl.col("low").is_finite() & pl.col("close").is_finite()
                 & (pl.col("close") > 0) & (pl.col("high") >= pl.col("low")))
+        .unique(subset=["symbol", "ts_ms"], keep="last")
         .sort(["symbol", "ts_ms"])
         .group_by("symbol", maintain_order=True)
         .tail(candle_limit)
         .sort(["symbol", "ts_ms"])
+        .with_columns(pl.col("ts_ms").diff().over("symbol").alias("_step"))
+        .filter((pl.col("_step").is_null() | (pl.col("_step") == FOUR_HOURS_MS)).all().over("symbol"))
+        .drop("_step")
         .with_columns((pl.col("ts_ms") + FOUR_HOURS_MS).alias("candle_close_ms"))
         .with_columns((pl.col("close").cum_count().over("symbol") - 1).alias("_idx"))
     )
