@@ -1,5 +1,6 @@
 """Passive indicators computed on the admit-time closed structure timeframe."""
 
+from math import isfinite
 from statistics import pstdev
 
 from core.types import MarketSnapshot, SignalPlan, StructureLevel
@@ -7,6 +8,40 @@ from engine.course_structure import PIVOT_RIGHT, atr14, closed_series, confirmed
 from snapshot.store import TIMEFRAME_MS
 
 MA_CONFLUENCE_ATR = .5
+
+
+def _btc_changes(snapshot, store):
+    if store is None:
+        return None, None
+    minute = TIMEFRAME_MS["1m"]
+    as_of_ms = snapshot.as_of_ms
+    if snapshot.symbol == "BTCUSDT":
+        stamp, price = snapshot.price_ts_ms, snapshot.price
+    else:
+        stamp, price, *_ = store.latest_market("BTCUSDT") or (None, None)
+    if (stamp is None or price is None or not isfinite(price) or price <= 0
+            or not 0 <= as_of_ms - stamp <= minute):
+        return None, None
+    boundary = stamp // minute * minute
+    bars = store.candles("BTCUSDT", "1m", as_of_ms=boundary, max_items=30, require_taker_buy_quote=False)
+
+    def move(window):
+        selected = bars[-window:]
+        if (len(selected) != window or not isfinite(selected[0].open) or selected[0].open <= 0
+                or any(bar.ts_ms != boundary - (window - i) * minute for i, bar in enumerate(selected))):
+            return None
+        return 100 * (price / selected[0].open - 1)
+
+    return move(15), move(30)
+
+
+async def course_admission_context(snapshot, store, state, repo):
+    btc_dp15, btc_dp30 = _btc_changes(snapshot, store)
+    anomalies, breakouts = await repo.recent_course_events(snapshot.symbol, snapshot.as_of_ms) if repo else ((), ())
+    return {"recent_anomalies": anomalies, "recent_breakouts": breakouts,
+            "spot_cvd_15m": state.spot_cvd_15m, "futures_cvd_15m": state.futures_cvd_15m,
+            "oi_chg_15m": state.oi_chg_15m, "btc_dp15": btc_dp15, "btc_dp30": btc_dp30,
+            "orderbook_walls": state.orderbook_walls}
 
 
 def _rsi14(closes: list[float]) -> list[float | None]:

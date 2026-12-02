@@ -125,6 +125,15 @@ def structure_bounds(meta: StructureLevel) -> tuple[float, float]:
             meta.wick_high if meta.wick_high is not None else meta.base_high)
 
 
+def range_wick_intact(meta: StructureLevel, bars: tuple[Candle, ...]) -> bool:
+    subsequent = tuple(bar for bar in bars if bar.ts_ms >= meta.breakout_at_ms)
+    if not subsequent or subsequent[0].ts_ms != meta.breakout_at_ms:
+        return False
+    if meta.direction == "LONG":
+        return meta.wick_low is not None and all(bar.low >= meta.wick_low for bar in subsequent)
+    return meta.wick_high is not None and all(bar.high <= meta.wick_high for bar in subsequent)
+
+
 def on_active_side(zone: Zone, price: float | None) -> bool:
     if not zone.is_active:
         return False

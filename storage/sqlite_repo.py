@@ -396,7 +396,27 @@ class SQLiteRepo:
         """, (symbol, as_of_ms - 30 * 60_000, as_of_ms, as_of_ms))
         return [dict(row) for row in rows]
 
-    def _read_rows(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+    async def recent_course_events(self, symbol: str, as_of_ms: int) -> tuple[list[dict], list[dict]]:
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT kind,ts_ms,z_score,NULL AS direction,NULL AS level_tf
+            FROM microstructure_events
+            WHERE symbol=:symbol AND family='anomaly' AND kind IN ('price_z','oi_qty_5m_z')
+              AND ts_ms BETWEEN :half_hour AND :stamp AND z_score IS NOT NULL
+              AND COALESCE(evaluated_ms,json_extract(context_json,'$.evaluated_ms'),ts_ms)<=:stamp
+            UNION ALL
+            SELECT json_extract(event_json,'$.kind'),event_ms,NULL,
+                   json_extract(event_json,'$.direction'),json_extract(event_json,'$.level_tf')
+            FROM breakout_zone_watch
+            WHERE symbol=:symbol AND event_ms BETWEEN :hour AND :stamp
+              AND observed_ms<=:stamp
+              AND json_extract(event_json,'$.level_tf') IN ('1h','4h')
+              AND json_extract(event_json,'$.kind') IN ('RECLAIMED','DISPLACED')
+        """, {"symbol": symbol, "stamp": as_of_ms, "half_hour": as_of_ms - 1_800_000,
+              "hour": as_of_ms - 3_600_000})
+        return ([dict(row) for row in rows if row["level_tf"] is None],
+                [dict(row) for row in rows if row["level_tf"] is not None])
+
+    def _read_rows(self, sql: str, params: tuple | dict = ()) -> list[sqlite3.Row]:
         uri = self.db_path.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
             connection.row_factory = sqlite3.Row
@@ -406,6 +426,10 @@ class SQLiteRepo:
         with self._connection() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript(_SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
+            event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
+            if "payload_json" not in event_columns:
+                connection.execute("ALTER TABLE trade_events ADD COLUMN "
+                                   "payload_json TEXT GENERATED ALWAYS AS (details_json) VIRTUAL")
             macro_columns = {row["name"] for row in connection.execute("PRAGMA table_info(macro_events)")}
             if "notified_at_ms" not in macro_columns:
                 connection.execute("ALTER TABLE macro_events ADD COLUMN notified_at_ms INTEGER")
@@ -1132,6 +1156,7 @@ class SQLiteRepo:
     async def vst_candidates(self, since_ms: int) -> list[dict[str, Any]]:
         rows = await asyncio.to_thread(self._read_rows, """
             SELECT s.* FROM signals s WHERE s.state IN ('PENDING','IN_TRADE')
+            AND s.logic_version=?
             AND MAX(s.formed_at_ms,COALESCE(CAST(SUBSTR(s.snapshot_ref,10) AS INTEGER),0))>=?
             AND s.entry_price>0 AND s.sl_price>0 AND s.tp1_price>0 AND s.tp2_price>0
             AND (s.setup_json IS NULL OR json_extract(s.setup_json,'$.context_snapshot.data_complete')=1)
@@ -1139,7 +1164,7 @@ class SQLiteRepo:
             AND NOT EXISTS (SELECT 1 FROM vst_demo_orders v WHERE v.signal_id=s.signal_id)
             ORDER BY CASE WHEN json_extract(s.setup_json,'$.entry_mode')='next_open' THEN 0 ELSE 1 END,
                      s.formed_at_ms DESC LIMIT 30
-        """, (since_ms,))
+        """, (SIGNAL_LOGIC_VERSION, since_ms))
         return [dict(row) for row in rows]
 
     async def active_vst_trades(self) -> list[dict[str, Any]]:

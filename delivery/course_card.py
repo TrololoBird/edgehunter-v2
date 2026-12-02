@@ -23,6 +23,7 @@ VST_REASONS = {
     "VST_SYMBOL_BUSY": "По инструменту уже есть демо-позиция или ордер",
     "VST_GEOMETRY_OR_SIZE": "Цена или объём не соответствуют требованиям контракта",
     "VST_GEOMETRY_REJECTED": "Уровни сделки не соответствуют требованиям контракта",
+    "VST_TOO_CLOSE_TO_TP1": "Цена BingX прошла больше 45% пути от входа до TP1",
     "VST_SIZE_BELOW_MINIMUM": "Объём ниже биржевого минимума",
     "VST_ENTRY_WINDOW_EXPIRED": "Срок выставления ордера истёк",
     "VST_ENTRY_STATUS_UNKNOWN": "Биржа вернула неизвестный статус входного ордера",
@@ -138,6 +139,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
     fill_line = f" · модельный вход {_price(fill)}" if fill is not None else ""
     rr = geometry.get("rr", row.get("rr_net"))
     target_rr = f"{rr:.2f}" if rr is not None else "—"
+    rr_label = "Net R:R" if row.get("cost_pct", 0) else "R:R"
     tp1_rr = geometry.get("tp1_rr")
     tp1_source = geometry.get("tp1_source") or {}
     if tp1_source.get("kind") == "1.5R":
@@ -215,7 +217,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None):
         f"Вход: {_price(row['entry_price'])}{fill_line} · Зона: {zone}\n"
         f"SL: {_price(row['sl_price'])}{cancellation} · Защита {protection}\n"
         f"TP1: {_price(row['tp1_price'])} ({tp1_label}) · "
-        f"TP2: {_price(row['tp2_price'])} ({_source(geometry.get('tp2_source'))}, R:R {target_rr}){extended}\n"
+        f"TP2: {_price(row['tp2_price'])} ({_source(geometry.get('tp2_source'))}, {rr_label} {target_rr}){extended}\n"
         f"HTF: {escape(htf or '—')}"
     )
     summary = with_market_context(body, ctx, include_events=True, anomalies=anomalies)

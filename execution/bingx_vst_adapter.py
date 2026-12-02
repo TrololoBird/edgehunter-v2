@@ -20,6 +20,7 @@ from yarl import URL
 from config import VST_BASE_URL
 from execution.signal_book import _activation_ms, _replay_limits
 from screener.symbols import canonical_asset_key, symbol_multiplier
+from strategies.course import SIGNAL_LOGIC_VERSION, TARGET_NET_R
 
 logger = logging.getLogger(__name__)
 VST_HOST = "open-api-vst.bingx.com"
@@ -336,7 +337,27 @@ def resolve_contract(symbol, contracts) -> Contract | None:
 
 
 def entry_client_id(signal_id: str) -> str:
-    return "eh10-" + hashlib.sha256(signal_id.encode()).hexdigest()[:29]
+    namespace = signal_id.partition(":")[0]
+    version = namespace.removeprefix("v")
+    if not (namespace.startswith("v") and 1 <= len(version) <= 3 and version.isascii() and version.isdecimal()):
+        version = "10"
+    prefix = f"eh{version}-"
+    return prefix + hashlib.sha256(signal_id.encode()).hexdigest()[:34 - len(prefix)]
+
+
+def _entry_rejection(mark, entry, stop, tp1, tp2, cost, *, sign, mode):
+    reference = mark if mode == "next_open" else entry
+    risk = sign * (reference - stop)
+    if not (min(entry, stop, tp1, tp2) > 0 and risk > 0 and cost is not None and cost >= 0
+            and sign * (tp1 - reference) > 0 and sign * (mark - stop) > 0 and sign * (tp1 - mark) > 0):
+        return "VST_GEOMETRY_REJECTED"
+    if mode == "limit" and sign * (mark - entry) > Decimal("0.45") * sign * (tp1 - entry):
+        return "VST_TOO_CLOSE_TO_TP1"
+    net_risk = risk / reference + cost
+    net_reward = sign * (tp2 - reference) / reference - cost
+    if net_reward < Decimal(str(TARGET_NET_R)) * net_risk:
+        return "VST_GEOMETRY_REJECTED"
+    return None
 
 
 def make_entry(row, contract, dual_side, mark, margin, leverage):
@@ -347,12 +368,12 @@ def make_entry(row, contract, dual_side, mark, margin, leverage):
     rounding = ROUND_FLOOR if long else ROUND_CEILING
     entry, stop, tp1, tp2 = (quantize(Decimal(str(row[field])) * scale, contract.price_step, rounding)
                              for field in ("entry_price", "sl_price", "tp1_price", "tp2_price"))
-    reference = mark if mode == "next_open" else entry
-    risk = sign * (reference - stop)
-    if not (min(entry, stop, tp1, tp2) > 0 and risk > 0
-            and sign * (tp1 - reference) > 0 and sign * (tp2 - reference) >= 3 * risk
-            and sign * (mark - stop) > 0 and sign * (tp1 - mark) > 0):
+    cost = decimal(row.get("cost_pct"))
+    if cost is None:
         return None, "VST_GEOMETRY_REJECTED"
+    if reason := _entry_rejection(mark, entry, stop, tp1, tp2, cost, sign=sign, mode=mode):
+        return None, reason
+    reference = mark if mode == "next_open" else entry
     qty = quantize(Decimal(str(margin)) * leverage / reference, contract.qty_step)
     half = quantize(qty / 2, contract.qty_step)
     if half <= 0 or half < contract.min_qty or half * min(reference, tp1, tp2) < contract.min_notional:
@@ -373,7 +394,7 @@ def make_entry(row, contract, dual_side, mark, margin, leverage):
     return {"request": request, "targets": {name: decimal_str(px) for name, px in
             (("SL", stop), ("TP1", tp1), ("TP2", tp2))}, "entry_expires_ms": expiry,
             "trade_ttl_ms": ttl, "margin_usdt": margin, "leverage": leverage,
-            "reference_price": float(reference), "legs": {}}, None
+            "reference_price": float(reference), "cost_pct": decimal_str(cost), "legs": {}}, None
 
 
 def _price_event(kind, stamp, *, track="", price=None, qty=None, reason=None, details=None):
@@ -851,9 +872,19 @@ class BingXVSTAdapter:
         stamp = view.observed_ms
         sid, symbol = row["signal_id"], row["exchange_symbol"]
         conflict = any(item.get("symbol") == symbol for item in view.positions + view.open_orders)
-        live = row["signal_state"] in {"PENDING", "IN_TRADE"} and stamp < execution["entry_expires_ms"]
+        live = (sid.startswith(f"v{SIGNAL_LOGIC_VERSION}:") and row["signal_state"] in {"PENDING", "IN_TRADE"}
+                and stamp < execution["entry_expires_ms"])
         if (live and not conflict and not self.settings.bingx_vst_readonly_only
                 and execution["entry_attempts"] < 2 and stamp - execution.get("last_entry_attempt_ms", 0) >= 15_000):
+            request = execution["request"]
+            mark = await self.client.market_price(symbol)
+            mode = "limit" if request["type"] == "LIMIT" else "next_open"
+            entry = Decimal(request["price"]) if mode == "limit" else mark
+            stop, tp1, tp2 = (Decimal(execution["targets"][label]) for label in ("SL", "TP1", "TP2"))
+            cost = decimal(execution.get("cost_pct", 0))
+            sign = 1 if row["direction"] == "LONG" else -1
+            if reason := _entry_rejection(mark, entry, stop, tp1, tp2, cost, sign=sign, mode=mode):
+                return reason
             await self._post_entry(sid, row["symbol"], execution, view)
             return None
         if not live and not conflict and (

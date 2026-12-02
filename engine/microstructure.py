@@ -1393,7 +1393,7 @@ def detect_market_anomalies(snapshot, zones, oi_samples):
     oi_change = changes[-1] if len(changes) >= 21 and abs(changes[-1]) >= 0.001 else None
     frame = AnomalyFrame(snapshot, price_change=price_change, price_history=returns[:-1],
                          oi_delta_pct=oi_change, oi_history=changes[:-1])
-    detected = AnomalyDetector().detect(frame, zones)
+    detected = AnomalyDetector().detect(frame, zones, price_threshold_ceiling=3.0)
     result = []
     for item in detected:
         stamp = oi_end if item.kind == "oi_z" else price_end
@@ -1434,6 +1434,7 @@ class AnomalyDetector:
         self,
         frame: AnomalyFrame,
         zones: Optional[Sequence[Zone]] = None,
+        *, price_threshold_ceiling: float | None = None,
     ) -> tuple[DetectedAnomaly, ...]:
         snapshot = frame.snapshot
         active_zones = tuple(
@@ -1462,7 +1463,8 @@ class AnomalyDetector:
                 current_value = current / adv
                 history_values = tuple(value / adv for value in history)
             z_score = modified_zscore(current_value, history_values, self.min_history)
-            if z_score is None or abs(z_score) < threshold:
+            cutoff = min(threshold, price_threshold_ceiling) if kind == "price_z" and price_threshold_ceiling is not None else threshold
+            if z_score is None or abs(z_score) < cutoff:
                 continue
             nearest, distance, in_zone = self._nearest_zone(snapshot.price, snapshot.atr_15m, active_zones)
             results.append(DetectedAnomaly(
@@ -1472,7 +1474,7 @@ class AnomalyDetector:
                 kind=kind,
                 z_score=z_score,
                 value_usd=value_usd,
-                threshold=threshold,
+                threshold=cutoff,
                 in_zone=in_zone,
                 nearest_zone_id=nearest.zone_id if nearest else None,
                 zone_distance_atr=distance,

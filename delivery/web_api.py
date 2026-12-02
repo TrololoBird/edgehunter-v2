@@ -35,7 +35,7 @@ from snapshot.store import TIMEFRAME_MS
 from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
 from strategies.course import SIGNAL_LOGIC_VERSION, course_decisions
 from strategies.course import STRATEGIES as COURSE_STRATEGIES
-from strategies.course_context import indicator_context, market_indicator_context
+from strategies.course_context import course_admission_context, indicator_context, market_indicator_context
 from strategies.fsm import REJECT_REASONS_RU
 from strategies.market_context import flow_confirmation, htf_regime
 from strategies.post_impulse import analyze_post_impulse
@@ -48,7 +48,7 @@ STAGES = ("FORMING", "PENDING", "IN_TRADE", "OUTCOME", "MISSED", "EXPIRED", "INV
 SCALP_SIGNAL_SELECT = """
     SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.formed_at_ms,
            s.entry_price AS entry,s.sl_price AS sl,s.tp1_price AS tp1,s.tp2_price AS tp2,
-           s.zone_id,s.setup_json,s.entry_fill_px,z.low_price,z.high_price,z.side,z.score,
+           s.zone_id,s.setup_json,s.entry_fill_px,s.cost_pct,s.rr_net,z.low_price,z.high_price,z.side,z.score,
            z.sources_json,z.is_active,z.structure_json
     FROM signals s JOIN zones z ON z.zone_id=s.zone_id AND z.symbol=s.symbol
 """
@@ -439,10 +439,14 @@ def create_app(
             phase_context = {**(phase or {}), **getattr(feed_obj, "pump_regime", lambda _: {})(symbol)}
             in_core = feed_obj is None or (symbol in feed_obj.symbols and snapshot.has_spot_market is True)
             can_calculate = in_core and (feed_obj is None or not market.data_gaps)
-            evaluation = await asyncio.to_thread(
-                course_decisions, snapshot, list(selection.structure_levels),
-                selection.structure_trends or {}, diagnostics=diagnostics, phase_context=phase_context,
-            ) if can_calculate else []
+            evaluation = []
+            if can_calculate:
+                admission_context = await course_admission_context(snapshot, store, market, repository)
+                evaluation = await asyncio.to_thread(
+                    course_decisions, snapshot, list(selection.structure_levels),
+                    selection.structure_trends or {}, diagnostics=diagnostics, phase_context=phase_context,
+                    **admission_context,
+                )
             for zone, plan, reason in evaluation:
                 meta = zone.structure
                 if meta.direction != direction:
@@ -453,9 +457,9 @@ def create_app(
                         plans[zone.zone_id] = (plan, meta)
                 decisions.append({"strategy_id": COURSE_STRATEGIES[meta.kind], "direction": meta.direction,
                                   "zone_id": zone.zone_id, "structure": asdict(meta),
-                                  "matched": not reason, "plan": ({**{key: value for key, value in asdict(plan).items()
-                                               if key not in {"cost_pct", "rr_net"}},
-                                      "price_rr": plan.rr_net, "geometry": diagnostics[zone.zone_id]["geometry"]}
+                                  "matched": not reason, "plan": ({**asdict(plan),
+                                      "price_rr": diagnostics[zone.zone_id]["rr_gross"],
+                                      "geometry": diagnostics[zone.zone_id]["geometry"]}
                                       if plan and not reason else None),
                                   "reject_reason": reason, "reject_reason_ru": REJECT_REASONS_RU.get(reason),
                                   "missing_fields": []})
@@ -570,8 +574,8 @@ def create_app(
         for row in rows:
             row["setup"] = json.loads(row.pop("setup_json") or "null")
             if row["logic_version"] == SIGNAL_LOGIC_VERSION:
-                row["price_rr"] = row.pop("rr_net")
-                row.pop("cost_pct")
+                geometry = ((row["setup"] or {}).get("context_snapshot") or {}).get("geometry") or {}
+                row["price_rr"] = geometry.get("rr_gross")
             row["reject_reason_ru"] = REJECT_REASONS_RU.get(row.get("reject_reason"), row.get("reject_reason"))
         grouped = {state: [row for row in rows if row["state"] == state] for state in STAGES}
         counts = await app.state.read_pool.fetch_all("SELECT state, COUNT(*) AS n FROM signals GROUP BY state")
@@ -771,9 +775,9 @@ def create_app(
                 GROUP BY e.signal_id
             """, params),
             pool.fetch_all(f"""
-                SELECT COUNT(json_extract(e.details_json,'$.min_gap_to_entry_pct')) AS missed_gap_count,
-                       AVG(json_extract(e.details_json,'$.min_gap_to_entry_pct')) AS min_gap_to_entry_pct,
-                       AVG(json_extract(e.details_json,'$.min_gap_to_entry_atr')) AS min_gap_to_entry_atr
+                SELECT COUNT(json_extract(e.payload_json,'$.min_gap_to_entry_pct')) AS missed_gap_count,
+                       AVG(json_extract(e.payload_json,'$.min_gap_to_entry_pct')) AS min_gap_to_entry_pct,
+                       AVG(json_extract(e.payload_json,'$.min_gap_to_entry_atr')) AS min_gap_to_entry_atr
                 FROM trade_events e JOIN signals s USING(signal_id)
                 WHERE e.source='candle_simulation' AND e.kind='MISSED' AND s.state='MISSED' AND {where}
             """, params),
@@ -1020,7 +1024,7 @@ def _scalp_setup(row):
                  "is_active": bool(row["is_active"]),
                  "structure": json.loads(row["structure_json"] or "null")},
         "plan": {**{field: row[field] for field in ("strategy_id", "entry", "sl", "tp1", "tp2",
-                                                   "entry_fill_px")},
+                                                   "entry_fill_px", "cost_pct", "rr_net")},
                  **setup,
                  "geometry": (setup.get("context_snapshot") or {}).get("geometry"),
                  "price_rr": abs(row["tp2"] - row["entry"]) / abs(row["entry"] - row["sl"])

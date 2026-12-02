@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS trade_events (
     qty REAL,
     reason TEXT,
     details_json TEXT,
+    payload_json TEXT GENERATED ALWAYS AS (details_json) VIRTUAL,
     tg_state TEXT NOT NULL DEFAULT 'PENDING',
     tg_message_id INTEGER,
     tg_retry_at_ms INTEGER,

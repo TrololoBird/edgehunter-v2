@@ -442,7 +442,8 @@
     const tick = tickSize ?? plan.context_snapshot?.liquidity?.tick_size;
     const priceText = value => fmtTickPrice(value, tick);
     const tp1r = geometry.tp1_rr ?? priceRR(plan.entry, plan.sl, plan.tp1);
-    const tp2r = geometry.rr ?? priceRR(plan.entry, plan.sl, plan.tp2);
+    const tp2r = plan.rr_net ?? geometry.rr ?? priceRR(plan.entry, plan.sl, plan.tp2);
+    const rrLabel = plan.cost_pct > 0 ? 'Net R:R' : 'R:R';
     const riskText = geometry.risk_pct == null ? '' : `Риск <b>${percent(geometry.risk_pct)}${geometry.risk_atr == null ? '' : ' / ' + fmt(geometry.risk_atr, 2) + ' ATR'}</b> · `;
     const cancelText = geometry.protective_boundary == null ? '' : `<div>Отмена: 2 тела за <b>${priceText(geometry.protective_boundary)}</b></div>`;
     const zone = scenario.zone;
@@ -479,7 +480,7 @@
         ? `Магниты ${fmtPrice(observed.bottom_magnet?.price)} / ${fmtPrice(observed.top_magnet?.price)}` : null,
       ...(observed.minute_impulses || []).slice(0, 3).map(item => item.kind),
     ].filter(Boolean).map(esc).join(' · ') : '';
-    $('scenario-body').innerHTML = `${linkedZone}${observedLabel ? `<div class="muted">${observedLabel}</div>` : ''}<div class="scenario-grid">${fields.map(([n,v]) => `<div class="scenario-item"><small>${n}</small><b class="price-range">${priceText(v)}</b></div>`).join('')}</div><div>${riskText}R:R <b class="blue">${fmt(tp2r, 2)}</b></div>${cancelText}${liquidityText ? `<div class="muted">${liquidityText}</div>` : ''}<div class="muted">${Object.entries(checks || {}).map(([k,v]) => `${esc(k)} ${v ? '✓' : '—'}`).join(' · ')}</div>`;
+    $('scenario-body').innerHTML = `${linkedZone}${observedLabel ? `<div class="muted">${observedLabel}</div>` : ''}<div class="scenario-grid">${fields.map(([n,v]) => `<div class="scenario-item"><small>${n}</small><b class="price-range">${priceText(v)}</b></div>`).join('')}</div><div>${riskText}${rrLabel} <b class="blue">${fmt(tp2r, 2)}</b></div>${cancelText}${liquidityText ? `<div class="muted">${liquidityText}</div>` : ''}<div class="muted">${Object.entries(checks || {}).map(([k,v]) => `${esc(k)} ${v ? '✓' : '—'}`).join(' · ')}</div>`;
     showCourseIndicators(indicators);
     if (scenario.signal_id) $('scenario-body').insertAdjacentHTML('beforeend', timelineLink(scenario.signal_id));
   }

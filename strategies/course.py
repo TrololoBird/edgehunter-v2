@@ -6,10 +6,10 @@ import math
 
 from core.math_utils import round_to_tick
 from core.types import MarketSnapshot, SignalPlan, Zone
-from engine.course_structure import TF_RANK, atr14, closed_series, structure_bounds
+from engine.course_structure import TF_RANK, atr14, closed_series, range_wick_intact, structure_bounds
 from snapshot.store import TIMEFRAME_MS
 
-SIGNAL_LOGIC_VERSION = 10
+SIGNAL_LOGIC_VERSION = 11
 TRADE_TFS = ("15m", "1h", "4h")
 TP2_MAX_FRACTION = {"15m": .15, "1h": .25, "4h": .30}
 TARGET_NET_R = 3.0
@@ -70,6 +70,32 @@ def _targets(zone, levels, entry, sign):
     return intermediate, min(main, key=lambda candidate: abs(candidate[0] - entry), default=None)
 
 
+def _has_htf_conflict(tf, htf, direction):
+    directions = {item["tf"]: item["direction"] for item in htf}
+    opposite = "SHORT" if direction == "LONG" else "LONG"
+    hour4 = directions.get("4h")
+    if tf == "15m":
+        return directions.get("1h") != direction or hour4 == opposite
+    if tf == "1h":
+        return hour4 == opposite or (hour4 is None and directions.get("1d") == opposite)
+    return directions.get("1d") == opposite
+
+
+def _estimated_cost(snapshot: MarketSnapshot, mode: str) -> float:
+    spread = 0.0003
+    if snapshot.bids and snapshot.asks:
+        bid, ask = snapshot.bids[0][0], snapshot.asks[0][0]
+        if math.isfinite(bid) and math.isfinite(ask) and 0 < bid <= ask:
+            spread = (ask - bid) / ((ask + bid) / 2)
+    return (0.0002 if mode == "limit" else 0.0005) + 0.0005 + spread
+
+
+def net_reward_risk(entry: float, stop: float, target: float, sign: int, cost_pct: float) -> float:
+    risk = sign * (entry - stop) / entry + cost_pct
+    reward = sign * (target - entry) / entry - cost_pct
+    return reward / risk if risk > 0 else 0.0
+
+
 def price_admission(snapshot: MarketSnapshot, plan: SignalPlan) -> str | None:
     price = snapshot.price
     if price is None or not math.isfinite(price) or price <= 0:
@@ -77,18 +103,22 @@ def price_admission(snapshot: MarketSnapshot, plan: SignalPlan) -> str | None:
     sign = 1 if plan.direction == "LONG" else -1
     if sign * (price - plan.sl) <= 0:
         return "STOP_ALREADY_REACHED"
+    if plan.entry_mode == "limit" and sign * (price - plan.entry) > 0.45 * sign * (plan.tp1 - plan.entry):
+        return "COURSE_TOO_CLOSE_TO_TP1"
     if sign * (price - plan.tp1) >= 0:
         return "TP1_ALREADY_REACHED"
     if plan.entry_mode == "next_open":
-        risk = sign * (price - plan.sl)
-        reward = sign * (plan.tp2 - price)
-        if risk <= 0 or reward / risk < TARGET_NET_R:
+        if net_reward_risk(price, plan.sl, plan.tp2, sign, plan.cost_pct or 0.0) < TARGET_NET_R:
             return "CHASE_REJECTED"
     return None
 
 
 def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[str, int], *,
-                     diagnostics: dict | None = None, phase_context: dict | None = None
+                     diagnostics: dict | None = None, phase_context: dict | None = None,
+                     recent_breakouts=(), recent_anomalies=(),
+                     spot_cvd_15m: float | None = None, futures_cvd_15m: float | None = None,
+                     oi_chg_15m: float | None = None, btc_dp15: float | None = None, btc_dp30: float | None = None,
+                     orderbook_walls=(),
                      ) -> list[tuple[Zone, SignalPlan | None, str | None]]:
     grouped = {tf: closed_series(snapshot, tf) for tf in TRADE_TFS}
     atrs = {tf: atr14(bars) for tf, bars in grouped.items()}
@@ -96,12 +126,27 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
     daily = snapshot.live_candle_1d
     decisions = []
     regime = phase_context or {}
+    fresh_htf_directions = {
+        event["direction"] for event in recent_breakouts
+        if event.get("kind") in {"RECLAIMED", "DISPLACED"}
+        and event.get("level_tf", event.get("tf")) in {"1h", "4h"}
+        and snapshot.as_of_ms - 3_600_000 <= event["ts_ms"] <= snapshot.as_of_ms
+    }
+    price_z = tuple(event["z_score"] for event in recent_anomalies if event.get("kind") == "price_z"
+                    and event.get("z_score") is not None
+                    and snapshot.as_of_ms - 1_800_000 <= event["ts_ms"] <= snapshot.as_of_ms)
+    spot = snapshot.spot_cvd_15m if spot_cvd_15m is None else spot_cvd_15m
+    futures = snapshot.futures_cvd_15m if futures_cvd_15m is None else futures_cvd_15m
+    signed_flush = {
+        1: any(z <= -3.0 for z in price_z)
+           or (oi_chg_15m is not None and oi_chg_15m <= -0.35 and futures is not None and futures < 0),
+        -1: any(z >= 3.0 for z in price_z)
+            or (oi_chg_15m is not None and oi_chg_15m >= 0.35 and futures is not None and futures > 0)
+            or (spot is not None and spot > 0 and futures is not None and futures > 0
+                and any(z >= 3.0 for z in price_z)),
+    }
 
     def evaluate(zone):
-        if (regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP"}
-                or abs(regime.get("move_24h_pct") or 0) >= 30
-                or regime.get("funding_hours") == 1 or abs(regime.get("funding_8h") or 0) >= 0.0008):
-            return None, "COURSE_PUMP_DUMP_REGIME"
         meta = zone.structure
         tf = meta.timeframe
         bars, atr = grouped[tf], atrs[tf]
@@ -112,38 +157,61 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 or not 0 <= snapshot.as_of_ms - snapshot.price_ts_ms <= 60_000):
             return None, "COURSE_STALE_PRICE"
         sign = 1 if meta.direction == "LONG" else -1
+        if ("SHORT" if sign > 0 else "LONG") in fresh_htf_directions:
+            return None, "COURSE_HTF_REJECTION"
+        btc_flush = tf in {"15m", "1h"} and (
+            (btc_dp15 is not None and sign * btc_dp15 <= -0.8)
+            or (btc_dp30 is not None and sign * btc_dp30 <= -1.2)
+        )
+        if signed_flush[sign] or btc_flush:
+            return None, "COURSE_ADVERSE_FLUSH"
+        if (regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP"}
+                or abs(regime.get("move_24h_pct") or 0) >= 30
+                or regime.get("funding_hours") == 1 or abs(regime.get("funding_8h") or 0) >= 0.0008):
+            return None, "COURSE_PUMP_DUMP_REGIME"
         close = bars[-1].ts_ms + TIMEFRAME_MS[tf]
         htf = higher_context(zone, levels, trends, price)
-        if any(item["direction"] not in (None, meta.direction) for item in htf):
+        if _has_htf_conflict(tf, htf, meta.direction):
             return None, "COURSE_HTF_CONFLICT"
-        if tf == "15m" and meta.kind == "RANGE" and any(item["trend"] != sign for item in htf):
-            return None, "COURSE_HTF_CONFLICT"
+        if tf == "15m" and meta.kind == "FLIP_POC" and meta.setup_origin != "local_break_swing":
+            return None, "COURSE_NO_LOCAL_SWING"
         is_pp = meta.kind.startswith("PP_")
         retest_now = is_pp and meta.retest_at_ms == close
         first_retest = retest_now and zone.touches == 1
         mode = ("next_open" if retest_now
                 and abs(bars[-1].close - meta.poc) <= 0.35 * atr else "limit")
-        if mode == "limit" and zone.touches and not first_retest:
-            return None, "COURSE_USED_LEVEL"
         entry = round_to_tick(bars[-1].close if mode == "next_open" else meta.poc, tick, "nearest")
+        low, high = structure_bounds(meta)
+        boundary = low if sign > 0 else high
+        protection_source = meta.setup_origin or "structure"
+        rounding = "floor" if sign > 0 else "ceil"
+        protected_range_retest = False
+        if meta.kind == "RANGE":
+            wick = meta.wick_low if sign > 0 else meta.wick_high
+            if wick is None or not math.isfinite(wick):
+                return None, "COURSE_INVALID_GEOMETRY"
+            if sign * (entry - wick) < 0.25 * atr:
+                same_level = round_to_tick(wick, tick, "nearest") == entry
+                protected_range_retest = same_level and (
+                    meta.retest_at_ms is not None or (zone.touches >= 1 and range_wick_intact(meta, bars))
+                )
+                if not protected_range_retest:
+                    return None, "COURSE_INVALID_GEOMETRY"
+                boundary = round_to_tick(entry - sign * 0.50 * atr, tick, rounding)
+                low, high = (boundary, high) if sign > 0 else (low, boundary)
+            if round_to_tick(boundary, tick, "nearest") == entry:
+                return None, "COURSE_INVALID_GEOMETRY"
         metrics["entry_dist_atr"] = abs(price - entry) / atr
         if mode == "limit":
+            if (zone.touches or meta.reacted) and not (first_retest or protected_range_retest):
+                return None, "COURSE_USED_LEVEL"
             entry_limit = (3 if tf in {"1h", "4h"} else 2) * atr
             if meta.kind == "RANGE" and abs(price - entry) > min(entry_limit, (meta.base_high - meta.base_low) / 4):
                 return None, "COURSE_RANGE_TOO_FAR"
             if abs(price - entry) > entry_limit:
                 return None, "COURSE_ENTRY_TOO_FAR"
-            if meta.reacted and not first_retest:
-                return None, "COURSE_USED_LEVEL"
             if sign * (price - entry) <= 0:
                 return None, "COURSE_LEVEL_CROSSED"
-        low, high = structure_bounds(meta)
-        boundary = low if sign > 0 else high
-        protection_source = meta.setup_origin or "structure"
-        rounding = "floor" if sign > 0 else "ceil"
-        if meta.kind == "RANGE" and sign * (entry - round_to_tick(boundary, tick, "nearest")) <= 0:
-            boundary = round_to_tick(entry - sign * 0.50 * atr, tick, rounding)
-            low, high = (boundary, high) if sign > 0 else (low, boundary)
         if is_pp:
             bases = [other.structure for other in levels if other.is_active and other.structure is not None
                      and other.structure.kind in {"STOP_VOLUME", "RANGE"}
@@ -179,8 +247,9 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if distance_fraction > TP2_MAX_FRACTION[tf]:
             return None, "COURSE_TP2_TOO_FAR"
         reward = sign * (tp2 - entry)
-        rr = reward / risk
-        metrics["rr_gross"] = rr
+        cost = _estimated_cost(snapshot, mode)
+        rr = net_reward_risk(entry, stop, tp2, sign, cost)
+        metrics.update(rr_gross=reward / risk, rr_net=rr, cost_pct=cost)
         if rr < TARGET_NET_R:
             return None, "COURSE_RR_BELOW_3"
         target1, tf1, kind1 = min(
@@ -191,6 +260,11 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         tp1 = round_to_tick(target1, tick, rounding)
         if not 0 < sign * (tp1 - entry) < sign * (tp2 - entry):
             return None, "COURSE_INVALID_TP1"
+        opposing_wall = "ask" if sign > 0 else "bid"
+        if any((wall.get("role") == "target_obstacle" or
+                (wall.get("role") is None and wall.get("side") == opposing_wall))
+               and 0 < sign * (wall["price"] - entry) < sign * (tp1 - entry) for wall in orderbook_walls):
+            return None, "COURSE_WALL_BLOCKS_TP1"
         target_distance = abs(tp2 - entry) / atr
         metrics["geometry"] = {
             "value_low": zone.low, "value_high": zone.high, "protective_boundary": boundary,
@@ -199,13 +273,14 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             "tp1_source": {"kind": kind1, "tf": tf1}, "tp1_rr": abs(tp1-entry) / risk,
             "tp2_source": {"kind": target_kind, "tf": target_tf}, "tp2_dist_atr": target_distance,
             "tp2_dist_pct": 100 * distance_fraction,
-            "rr": rr, "swing_extended": tf in {"5m", "15m"} and target_distance > 12,
+            "rr": rr, "rr_gross": metrics["rr_gross"], "cost_pct": cost,
+            "swing_extended": tf in {"5m", "15m"} and target_distance > 12,
             "htf_context": next((item for item in htf if item["direction"]), None),
             "htf_contexts": htf, "entry_revision_ms": meta.entry_revision_ms,
         }
         key = f"v{SIGNAL_LOGIC_VERSION}:{zone.zone_id}:{meta.kind}:{meta.entry_revision_ms or (close if mode == 'next_open' else meta.breakout_at_ms)}"
         plan = SignalPlan(key, snapshot.symbol, STRATEGIES[meta.kind], meta.direction, "PENDING",
-                          close, close, entry, stop, tp1, tp2, 0.0, rr, zone.zone_id, None,
+                          close, close, entry, stop, tp1, tp2, cost, rr, zone.zone_id, None,
                           meta.kind, tf, tf, mode, low, high, atr)
         if tf in {"15m", "1h"} and daily and sign * (daily.close - daily.open) < 0:
             in_wick = (daily.low <= entry < min(daily.open, daily.close) if sign > 0

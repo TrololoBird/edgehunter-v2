@@ -14,7 +14,7 @@ SIGNALS = f"""
            json_extract(s.setup_json,'$.structure_tf') AS structure_tf,
            json_extract(s.setup_json,'$.setup_kind') AS setup_kind,
            s.formed_at_ms,{ADMITTED} AS admitted_at_ms,s.entered_at_ms,s.closed_at_ms,s.reject_reason,
-           s.entry_price,s.sl_price,s.tp1_price,s.tp2_price,s.entry_fill_px,
+           s.entry_price,s.sl_price,s.tp1_price,s.tp2_price,s.entry_fill_px,s.cost_pct,s.rr_net,
            s.tg_published_at_ms,(s.tg_root_msg_id IS NOT NULL) AS published
     FROM signals s
 """
@@ -38,7 +38,11 @@ def geometry(row, *, fill=None):
     sl = row["sl_price"]
     sign = 1 if row["direction"] == "LONG" else -1
     risk = sign * (entry - sl) if entry is not None and sl is not None else 0
+    cost = row.get("cost_pct") or 0.0
+    net_risk = risk / entry + cost if risk > 0 and entry > 0 else None
     return {"entry": entry, "risk_pct": 100 * risk / entry if risk > 0 and entry > 0 else None,
+            "tp2_net_r": ((sign * (row["tp2_price"] - entry) / entry - cost) / net_risk
+                          if net_risk and row["tp2_price"] is not None else None),
             **{key + "_r": sign * (row[key + "_price"] - entry) / risk
                if risk > 0 and row[key + "_price"] is not None else None for key in ("tp1", "tp2")}}
 
@@ -62,7 +66,8 @@ async def read_working_trades(pool, *, signal_id=None, source=None, limit=100, o
     """, (ids, source, source))
     timeline = defaultdict(list)
     for event in events:
-        event["details"] = json.loads(event.pop("details_json") or "null")
+        event["details"] = json.loads(event.pop("payload_json") or "null")
+        event.pop("details_json", None)
         event["reason_ru"] = REJECT_REASONS_RU.get(event["reason"], event["reason"])
         timeline[event["signal_id"], event["source"]].append(event)
     executions = defaultdict(dict)
