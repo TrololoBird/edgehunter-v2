@@ -39,7 +39,13 @@ async def grid_dca(
         item["er"] if item["er"] is not None else 0.0,
         item["symbol"],
     ))
-    return {"mode": mode, "items": items, "count": len(items)}
+    return {
+        "mode": mode,
+        "items": items,
+        "count": len(items),
+        "total_count": len(rows),
+        "latest_as_of_ms": max((row["as_of_ms"] for row in rows), default=None),
+    }
 
 
 @router.get("/grid-dca/episodes")

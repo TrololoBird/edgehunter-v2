@@ -73,3 +73,50 @@
 .anomaly-zone{overflow-wrap:anywhere;text-align:right;white-space:normal}
 #pump-dump-phases .table-wrap{max-width:100%}
 @media(max-width:700px){.liq-row{display:grid;width:100%;grid-template-columns:5.4rem minmax(0,1fr) 5rem;gap:.45rem}}
+
+.snapshot-time { color: var(--muted); font-size: 11px; white-space: nowrap; letter-spacing: normal; }
+.scenario-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 10px;
+  margin-top: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 12px;
+}
+.scenario-strip:empty { display: none; }
+.scenario-strip span { overflow-wrap: anywhere; }
+.scenario-strip button { margin-left: auto; }
+#scenario-detail { scroll-margin-top: 155px; }
+#cvd-window { letter-spacing: normal; }
+.chart-error {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  padding: 12px;
+  border: 1px solid var(--red);
+  border-radius: 8px;
+  color: var(--red);
+  text-align: center;
+}
+.screener-error { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.scalp-filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.scalp-filters label { display: grid; gap: 4px; color: var(--muted); font-size: 11px; }
+.scalp-filters input, .scalp-filters select { min-width: 0; }
+.scalp-mobile { display: none; }
+
+@media (max-width: 700px) {
+  .scalp-filters label { flex: 1 1 135px; }
+  .scalp-desktop { display: none; }
+  .scalp-mobile { display: block; }
+  .scalp-row { border-top: 1px solid var(--border); padding: 5px 0; font-size: 12px; }
+  .scalp-row-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; }
+  .scalp-row-main > :nth-child(even) { text-align: right; }
+  .scalp-row summary { color: var(--muted); cursor: pointer; font-size: 11px; padding: 3px 0; }
+  .scalp-row dl { display: grid; grid-template-columns: auto 1fr; gap: 5px 10px; margin: 3px 0 8px; }
+  .scalp-row dt { color: var(--muted); }
+  .scalp-row dd { margin: 0; text-align: right; }
+}
