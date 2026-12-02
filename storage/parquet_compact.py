@@ -29,9 +29,17 @@ def legacy_ingested_ns(path: Path) -> int:
 
 
 @contextmanager
-def partition_lock(base: Path) -> Iterator[None]:
-    with base.with_suffix(".lock").open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+def partition_lock(base: Path, *, shared: bool = False) -> Iterator[None]:
+    try:
+        handle = base.with_suffix(".lock").open("rb" if shared else "a")
+    except FileNotFoundError:
+        if not shared:
+            raise
+        # Legacy archives may not have a lock file. Readers must not create one.
+        yield
+        return
+    with handle:
+        fcntl.flock(handle, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield
 
 

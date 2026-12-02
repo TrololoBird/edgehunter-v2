@@ -158,3 +158,32 @@ def test_history_recovery_requests_only_missing_closed_candles(tmp_path, candle)
     assert calls == [("BTCUSDT", "1m", 120_000, 180_000)]
     assert [bar.ts_ms for bar in rows] == [60_000, 120_000]
     assert [bar.ts_ms for bar in recovered] == [120_000]
+
+
+def test_reader_waits_for_compaction_in_the_same_partition(tmp_path, candle):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+
+    from storage.parquet_compact import partition_lock
+
+    async def seed():
+        recorder = ParquetRecorder(tmp_path)
+        try:
+            await recorder.record_candles("BTCUSDT", "1m", [candle])
+        finally:
+            await recorder.close()
+
+    asyncio.run(seed())
+    folder = tmp_path / "candles" / "1m" / "1970-01-01"
+    started = threading.Event()
+
+    def read():
+        started.set()
+        return read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 120_000)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with partition_lock(folder / "day.parquet"):
+            result = pool.submit(read)
+            assert started.wait(3)
+            with pytest.raises(TimeoutError):
+                result.result(timeout=.15)
+        assert result.result(timeout=3) == (candle,)

@@ -23,39 +23,50 @@ def _market_rows(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms:
         return None
     candles = timeframe != "flow"
     schema = CANDLES if candles else FLOW
-    first_month = time.strftime("%Y-%m", time.gmtime(start_ms / 1000))
-    last_month = time.strftime("%Y-%m", time.gmtime(end_ms / 1000))
+    first_day = time.strftime("%Y-%m-%d", time.gmtime(start_ms / 1000))
+    last_day = time.strftime("%Y-%m-%d", time.gmtime(end_ms / 1000))
     root_v2 = root / "candles" / timeframe if candles else root / "flow"
-    for attempt in range(2):
-        files = []
+
+    def read_files(files):
+        frames = []
+        for path in sorted(files):
+            frame = pl.scan_parquet(path).filter(
+                (pl.col("symbol") == symbol) & pl.col("ts_ms").is_between(start_ms, end_ms)
+            ).collect()
+            if frame.is_empty():
+                continue
+            if not candles and "perp_cvd" not in frame.columns and "futures_cvd" in frame.columns:
+                frame = frame.rename({"futures_cvd": "perp_cvd"})
+            ingested_ns = legacy_ingested_ns(path) if "ingested_ns" not in frame.columns else 0
+            frames.append(normalized(frame, schema, ingested_ns=ingested_ns))
+        return frames
+
+    def legacy_files():
         for path in (root / symbol / timeframe).glob("*.parquet"):
-            if not first_month <= path.name[:7] <= last_month:
+            if not first_day[:7] <= path.name[:7] <= last_day[:7]:
                 continue
             segment = SEGMENT.fullmatch(path.name)
             if segment and (int(segment[3]) < start_ms or int(segment[2]) > end_ms):
                 continue
-            files.append(path)
-        for day_ms in range(start_ms // 86_400_000 * 86_400_000, end_ms + 1, 86_400_000):
-            date = time.strftime("%Y-%m-%d", time.gmtime(day_ms / 1000))
-            files.extend((root_v2 / date).glob("*.parquet"))
-        frames = []
-        try:
-            for path in sorted(files):
-                frame = pl.scan_parquet(path).filter(
-                    (pl.col("symbol") == symbol) & pl.col("ts_ms").is_between(start_ms, end_ms)
-                ).collect()
-                if frame.is_empty():
-                    continue
-                if not candles and "perp_cvd" not in frame.columns and "futures_cvd" in frame.columns:
-                    frame = frame.rename({"futures_cvd": "perp_cvd"})
-                ingested_ns = legacy_ingested_ns(path) if "ingested_ns" not in frame.columns else 0
-                frames.append(normalized(frame, schema, ingested_ns=ingested_ns))
-        except FileNotFoundError:
-            if attempt == 0:
-                continue
-            raise
-        return merge_rows(frames, candles=candles) if frames else None
-    return None
+            yield path
+
+    try:
+        frames = read_files(legacy_files())
+    except FileNotFoundError:
+        # A legacy compactor publishes the merged file before removing inputs.
+        frames = read_files(legacy_files())
+    for folder in sorted(root_v2.glob("*")):
+        if not first_day <= folder.name <= last_day:
+            continue
+        with partition_lock(folder / "day.parquet", shared=True):
+            try:
+                frames.extend(read_files(folder.glob("*.parquet")))
+            except FileNotFoundError:
+                # An old day without a lock may have been compacted for the
+                # first time between the lock lookup and the directory scan.
+                with partition_lock(folder / "day.parquet", shared=True):
+                    frames.extend(read_files(folder.glob("*.parquet")))
+    return merge_rows(frames, candles=candles) if frames else None
 
 
 def read_closed_candles(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms: int) -> tuple[Candle, ...]:
