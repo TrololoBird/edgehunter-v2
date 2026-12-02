@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only operational smoke check for the root-level EdgeHunter v2 service."""
+"""Read-only operational smoke check for the split EdgeHunter v2 services."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / "data" / "edgehunter_v2_clean.db"
 PARQUET = ROOT / "data" / "parquet"
-SERVICE = "edgehunter-v2.service"
+SERVICES = ("edgehunter-engine.service", "edgehunter-delivery.service")
 BASE_URL = "http://127.0.0.1:8765"
 
 
@@ -37,9 +37,9 @@ def get_json(path: str) -> dict[str, Any]:
         return {"http_status": response.status, "body": payload}
 
 
-def service_report() -> dict[str, Any]:
+def service_report(service_name: str) -> dict[str, Any]:
     properties = ("MainPID", "NRestarts", "ActiveEnterTimestamp", "ActiveState", "SubState")
-    result = {key: systemctl("show", SERVICE, f"--property={key}", "--value") for key in properties}
+    result = {key: systemctl("show", service_name, f"--property={key}", "--value") for key in properties}
     pid = result["MainPID"]
     if pid.isdigit() and int(pid) > 0:
         status_path = Path("/proc") / pid / "status"
@@ -63,6 +63,7 @@ def database_report() -> dict[str, Any]:
     uri = DB.resolve().as_uri() + "?mode=ro"
     connection = sqlite3.connect(uri, uri=True, timeout=5)
     try:
+        connection.execute("PRAGMA query_only=ON")
         tables = {row[0] for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
         )}
@@ -107,8 +108,11 @@ def parquet_report() -> dict[str, Any]:
 
 
 def main() -> None:
-    checks: dict[str, Any] = {"service": service_report(), "database": database_report(),
-                              "parquet": parquet_report()}
+    checks: dict[str, Any] = {
+        "services": {name: service_report(name) for name in SERVICES},
+        "database": database_report(),
+        "parquet": parquet_report(),
+    }
     for name, path in (
         ("health", "/api/health"), ("macro", "/api/macro"),
         ("liquidations_btc", "/api/liquidations?symbol=BTCUSDT"),

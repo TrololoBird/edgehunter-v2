@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fast pre-start gate for the single, root-level EdgeHunter v2 application.
+# Fast pre-start gate for the EdgeHunter v2 engine/delivery application.
 set -eu
 cd "$(dirname "$0")/.."
 PY=${EDGEHUNTER_PYTHON:-.venv/bin/python}

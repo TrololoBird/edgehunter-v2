@@ -30,22 +30,24 @@ Python 3.14 через uv, venv с зависимостями, фаервол (�
 ```bash
 scp config.local.toml root@SERVER:/opt/edgehunter-v2-live/  # локальные настройки
 chown -R edgehunter:edgehunter /opt/edgehunter-v2-live
-systemctl start edgehunter-v2
+systemctl start edgehunter-engine.service edgehunter-delivery.service
 ```
 
-Секреты интеграций задаются в `/etc/edgehunter.env`. Сервис создаёт журнал
-`data/edgehunter_v2_clean.db` и рыночный архив `data/parquet/`.
+Секреты интеграций задаются в `/etc/edgehunter.env`. Движок создаёт журнал
+`data/edgehunter_v2_clean.db` и рыночный архив `data/parquet/`. Актуальный
+чеклист выката и переключения с прежнего монолита `edgehunter-v2.service`
+находится в `deploy/OVERHAUL_ROLLOUT.md`.
 
 ## Работа
 
 | Что | Команда |
 |---|---|
-| статус | `systemctl status edgehunter-v2` |
-| лог в реальном времени | `journalctl -u edgehunter-v2 -f` |
-| перезапуск (корректный, с сохранением) | `systemctl restart edgehunter-v2` |
-| обновление кода | `cd /opt/edgehunter-v2-live && sudo -u edgehunter git pull && systemctl restart edgehunter-v2` |
+| статус | `systemctl status edgehunter-engine edgehunter-delivery` |
+| лог в реальном времени | `journalctl -u edgehunter-engine -u edgehunter-delivery -f` |
+| перезапуск (корректный, с сохранением) | `systemctl restart edgehunter-engine edgehunter-delivery` |
+| обновление кода | `cd /opt/edgehunter-v2-live && sudo -u edgehunter git pull && systemctl restart edgehunter-engine edgehunter-delivery` |
 | дашборд с ноутбука | `ssh -L 8765:127.0.0.1:8765 root@SERVER`, затем открыть http://127.0.0.1:8765 |
-| read-only проверка после перезапуска | `cd /opt/edgehunter-v2-live && .venv/bin/python tools/live_smoke.py` |
+| проверка после выката | `cd /opt/edgehunter-v2-live && .venv/bin/python tools/live_smoke.py` и раздел 4 в `deploy/OVERHAUL_ROLLOUT.md` |
 
 `deploy/setup_server.sh` обновляет код и зависимости, настраивает Caddy и
 перезапускает сервис. Сам сервис слушает только `127.0.0.1:8765`.
@@ -58,7 +60,7 @@ systemctl start edgehunter-v2
 
 ## Компакция Parquet EdgeHunter v2
 
-После обновления и перезапуска `edgehunter-v2.service` установите таймер:
+После обновления и перезапуска `edgehunter-engine.service` и `edgehunter-delivery.service` установите таймер:
 
 ```bash
 sudo install -m 644 deploy/edgehunter-v2-parquet-compact.{service,timer} /etc/systemd/system/
