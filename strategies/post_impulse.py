@@ -7,7 +7,8 @@ import statistics
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
-from core.types import Candle
+from core.types import Candle, MarketSnapshot
+from snapshot.store import TIMEFRAME_MS
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,3 +271,30 @@ def analyze_post_impulse(
         current.volume_regime, current.trend, current_sigma, current_return,
         len(analogs), tuple(results), len(analogs) < 25,
     )
+
+
+def snapshot_post_impulse(snapshot: MarketSnapshot) -> Optional[PostImpulseResult]:
+    bars = snapshot.candles_15m
+    if not bars or snapshot.adv_24h is None:
+        return None
+    volumes = [bar.quote_volume for bar in bars]
+    rvol: list[Optional[float]] = []
+    for index, volume in enumerate(volumes):
+        history = [value for value in volumes[max(0, index - 96):index] if value is not None]
+        base = sum(history) / len(history) if history else None
+        rvol.append(volume / base if volume is not None and base is not None and base > 0 else None)
+    daily = sorted((bar for bar in (snapshot.candles_1d or ())
+                    if bar.ts_ms + TIMEFRAME_MS["1d"] <= snapshot.as_of_ms), key=lambda bar: bar.ts_ms)
+    trends: list[Optional[str]] = []
+    for bar in bars:
+        closed_daily = [row for row in daily if row.ts_ms + TIMEFRAME_MS["1d"] <= bar.ts_ms + 900_000]
+        if len(closed_daily) < 3:
+            trends.append(None)
+            continue
+        closes = [row.close for row in closed_daily[-5:]]
+        mean_close = sum(closes) / len(closes)
+        relative = closes[-1] / mean_close - 1 if mean_close > 0 else 0.0
+        trends.append("UP" if relative > 0.005 else "DOWN" if relative < -0.005 else "SIDE")
+    tier = 1 if snapshot.adv_24h >= 1_000_000_000 else 2 if snapshot.adv_24h >= 100_000_000 else 3
+    return analyze_post_impulse(bars, as_of_ms=snapshot.as_of_ms, bar_interval_ms=900_000,
+                                impulse_bars=4, tier=tier, rvol=rvol, trend_1d=trends)

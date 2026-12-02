@@ -33,6 +33,7 @@ from engine.microstructure import (
     outcome_window,
 )
 from execution.episode_stats import episode_statistics
+from execution.signal_book import _replay_limits
 from snapshot.store import TIMEFRAME_MS
 from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
 from strategies.course import SIGNAL_LOGIC_VERSION, course_decisions
@@ -40,7 +41,7 @@ from strategies.course import STRATEGIES as COURSE_STRATEGIES
 from strategies.course_context import course_admission_context, indicator_context, market_indicator_context
 from strategies.fsm import REJECT_REASONS_RU
 from strategies.market_context import flow_confirmation
-from strategies.post_impulse import analyze_post_impulse
+from strategies.post_impulse import snapshot_post_impulse
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +49,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STATIC = Path(__file__).resolve().parent / "static"
 STAGES = ("FORMING", "PENDING", "IN_TRADE", "OUTCOME", "MISSED", "EXPIRED", "INVALIDATED")
 SCALP_SIGNAL_SELECT = """
-    SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.formed_at_ms,
+    SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.formed_at_ms,s.triggered_at_ms,s.snapshot_ref,
            s.entry_price AS entry,s.sl_price AS sl,s.tp1_price AS tp1,s.tp2_price AS tp2,
            s.zone_id,s.setup_json,s.entry_fill_px,s.cost_pct,s.rr_net,z.low_price,z.high_price,z.side,z.score,
            z.sources_json,z.is_active,z.structure_json
@@ -330,6 +331,9 @@ def create_app(
 
     @app.get("/api/market-venues")
     async def market_venues() -> dict[str, Any]:
+        if projections_only:
+            snapshot = await read_snapshot(pool, "system", "health") or {}
+            return {"venues": snapshot.get("venues", {})}
         venue_stats = getattr(app.state.feed, "venue_stats", None)
         return {"venues": venue_stats() if venue_stats else {}}
 
@@ -393,9 +397,10 @@ def create_app(
             working = (await read_working_trades(pool, signal_id=scenario["signal_id"], limit=1)
                        if scenario and scenario.get("signal_id") else [])
             vst_events = working[0]["sources"].get("bingx_vst", {}).get("events", []) if working else []
+            model_events = working[0]["sources"].get("candle_simulation", {}).get("events", []) if working else []
             payload.update(
                 scenario=scenario, scenario_direction=scenario.get("direction", direction) if scenario else direction,
-                vst_events=vst_events, stale=payload["as_of_ms"] < recent_snapshot_cutoff(_now_ms()),
+                vst_events=vst_events, model_events=model_events, stale=payload["as_of_ms"] < recent_snapshot_cutoff(_now_ms()),
             )
             return payload
         feed_obj = app.state.feed
@@ -549,7 +554,7 @@ def create_app(
         live = feed_obj.live_candle(symbol, timeframe) if feed_obj is not None and hasattr(feed_obj, "live_candle") else None
         if live is not None and (not series or live.ts_ms > series[-1].ts_ms):
             candles_out.append(asdict(live))
-        post_impulse = _post_impulse(snapshot)
+        post_impulse = snapshot_post_impulse(snapshot)
         events = store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms) if store else ()
         working = (await read_working_trades(pool, signal_id=scenario["signal_id"], limit=1)
                    if scenario and scenario.get("signal_id") else [])
@@ -561,6 +566,7 @@ def create_app(
             "universe": universe, "spot_cvd_15m": snapshot.spot_cvd_15m,
             "futures_cvd_15m": snapshot.futures_cvd_15m, "live_candle_1d": snapshot.live_candle_1d,
             "vst_events": vst_events,
+            "model_events": working[0]["sources"].get("candle_simulation", {}).get("events", []) if working else [],
             "symbol": symbol, "timeframe": timeframe, "as_of_ms": snapshot.as_of_ms,
             "source_venue": snapshot.source_venue,
             "price": snapshot.price, "tick_size": snapshot.tick_size,
@@ -653,10 +659,10 @@ def create_app(
         while True:
             try:
                 signals = await pool.fetch_all(SCALP_SIGNAL_SELECT + """
-                    WHERE s.state IN ('FORMING','PENDING','IN_TRADE')
+                    WHERE s.state IN ('FORMING','PENDING','IN_TRADE') AND s.logic_version=?
                     ORDER BY CASE s.state WHEN 'IN_TRADE' THEN 0 WHEN 'PENDING' THEN 1 ELSE 2 END,
                              s.formed_at_ms DESC, s.signal_id
-                """)
+                """, (SIGNAL_LOGIC_VERSION,))
                 setups = {}
                 for row in signals:
                     setups.setdefault(row["symbol"], _scalp_setup(row))
@@ -1031,33 +1037,6 @@ def _now_ms() -> int:
 
 
 
-def _post_impulse(snapshot: MarketSnapshot) -> Any:
-    bars = snapshot.candles_15m
-    if not bars or snapshot.adv_24h is None:
-        return None
-    volumes = [bar.quote_volume for bar in bars]
-    rvol: list[Optional[float]] = []
-    for index, volume in enumerate(volumes):
-        history = [value for value in volumes[max(0, index - 96):index] if value is not None]
-        base = sum(history) / len(history) if history else None
-        rvol.append(volume / base if volume is not None and base is not None and base > 0 else None)
-    daily = sorted((bar for bar in (snapshot.candles_1d or ())
-                    if bar.ts_ms + TIMEFRAME_MS["1d"] <= snapshot.as_of_ms), key=lambda bar: bar.ts_ms)
-    trends: list[Optional[str]] = []
-    for bar in bars:
-        closed_daily = [row for row in daily if row.ts_ms + TIMEFRAME_MS["1d"] <= bar.ts_ms + 900_000]
-        if len(closed_daily) < 3:
-            trends.append(None)
-            continue
-        closes = [row.close for row in closed_daily[-5:]]
-        mean_close = sum(closes) / len(closes)
-        relative = closes[-1] / mean_close - 1 if mean_close > 0 else 0.0
-        trends.append("UP" if relative > 0.005 else "DOWN" if relative < -0.005 else "SIDE")
-    tier = 1 if snapshot.adv_24h >= 1_000_000_000 else 2 if snapshot.adv_24h >= 100_000_000 else 3
-    return analyze_post_impulse(bars, as_of_ms=snapshot.as_of_ms, bar_interval_ms=900_000,
-                                impulse_bars=4, tier=tier, rvol=rvol, trend_1d=trends)
-
-
 def _mean(values: Any) -> Optional[float]:
     finite = [float(value) for value in values if value is not None and math.isfinite(float(value))]
     return sum(finite) / len(finite) if finite else None
@@ -1079,9 +1058,10 @@ def _safe(value: Any) -> Any:
 
 def _scalp_setup(row):
     setup = json.loads(row["setup_json"] or "{}")
+    expires = _replay_limits(row)[0] if setup.get("entry_mode") and setup.get("structure_tf") else None
     return {
         "signal_id": row["signal_id"], "strategy_id": row["strategy_id"],
-        "direction": row["direction"], "state": row["state"],
+        "direction": row["direction"], "state": row["state"], "expires_at_ms": expires,
         "zone": {"zone_id": row["zone_id"], "low": row["low_price"], "high": row["high_price"],
                  "side": row["side"], "score": row["score"], "sources": json.loads(row["sources_json"]),
                  "is_active": bool(row["is_active"]),
@@ -1114,7 +1094,7 @@ async def scalp_projection(fetch_all, now_ms):
         setup = setups.get(coin["symbol"])
         market = coin["coin_state"]
         items.append({
-            "symbol": coin["symbol"], "price": coin["price"], "coin_state": market,
+            "symbol": coin["symbol"], "price": coin["price"], "coin_state": market, "rvol": coin.get("rvol"),
             "setup": setup, "stage": setup["state"] if setup else None,
             "zone_distance_atr": distance_to_zone(coin["price"], coin.get("atr_15m"), setup["zone"]) if setup else None,
             "spot_cvd": market["spot_cvd_15m"], "futures_cvd": market["futures_cvd_15m"],

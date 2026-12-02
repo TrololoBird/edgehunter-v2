@@ -17,8 +17,10 @@ from storage.repos.runtime import CoinAnalysisSnapshot
 from storage.sqlite_repo import SQLiteRepo
 from strategies.course import STRATEGIES as COURSE_STRATEGIES
 from strategies.course import course_decisions
-from strategies.course_context import course_admission_context, indicator_context
+from strategies.course_context import _btc_changes, course_admission_context, indicator_context
 from strategies.diagnostics import record_course_rejection
+from strategies.market_context import flow_confirmation
+from strategies.post_impulse import snapshot_post_impulse
 
 
 async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteRepo,
@@ -50,13 +52,28 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
     state = build_coin_state(snapshot, feed=feed, samples=oi_samples, positions=positions,
                              phase=phase_context, trends=selection.structure_trends, zones=selection.zones,
                              coin_states=coin_states, data_gaps=data_gaps)
+    tags = state.context_tags
+    events = (getattr(external, "macro", {}) or {}).get("macro_calendar") or ()
+    macro_window = any(isinstance(row, dict) and isinstance(row.get("ts_ms"), (int, float))
+                       and -15 * 60_000 <= row["ts_ms"] - snapshot.as_of_ms <= 30 * 60_000 for row in events)
+    state = replace(state, context_tags={**tags, "macro_window": macro_window,
+                                         "btc_change_15m": _btc_changes(snapshot, feed.store)[0]})
+
+    async def publish(decisions):
+        if publish_snapshot is None:
+            return
+        flows = feed.store.flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
+        context = flow_confirmation(snapshot, flows, oi_qty_samples=oi_samples)
+        impulse = await asyncio.to_thread(snapshot_post_impulse, snapshot)
+        await publish_snapshot(CoinAnalysisSnapshot.from_analysis(
+            snapshot, state, selection, decisions, flows, rvol=context.rvol, post_impulse=impulse,
+        ))
+
     if coin_states is not None:
         coin_states.publish(state)
 
     if state.data_gaps:
-        if publish_snapshot is not None:
-            await publish_snapshot(CoinAnalysisSnapshot.from_analysis(snapshot, state, selection, [],
-                feed.store.flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)))
+        await publish([])
         strategies = tuple(dict.fromkeys(COURSE_STRATEGIES.values()))
         return {
             "zone_count": len(selection.zones),
@@ -122,9 +139,7 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
         code = reason or "MATCHED"
         strategy_results[code] += 1
         strategy_results_by_strategy.setdefault(strategy, Counter())[code] += 1
-    if publish_snapshot is not None:
-        await publish_snapshot(CoinAnalysisSnapshot.from_analysis(snapshot, state, selection, snapshot_decisions,
-            feed.store.flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)))
+    await publish(snapshot_decisions)
     return {
         "zone_count": len(selection.zones),
         "structure_levels": selection.structure_levels,

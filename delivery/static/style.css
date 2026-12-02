@@ -120,3 +120,31 @@
   .scalp-row dt { color: var(--muted); }
   .scalp-row dd { margin: 0; text-align: right; }
 }
+
+:root { --purple: #8B5CF6; }
+.terminal-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(285px, 3fr);
+  gap: 16px;
+  margin-top: 12px;
+}
+.terminal-chart, .decision-rail { min-width: 0; }
+.terminal-chart .price-chart { height: 610px; }
+.decision-rail { border-left: 1px solid var(--border); padding-left: 16px; }
+.decision-rail .scenario-strip { margin-top: 0; }
+.decision-rail .scenario-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.decision-rail details { border-top: 1px solid var(--border); padding: 9px 0; }
+.risk-stack { display: grid; gap: 5px; margin: 12px 0; }
+.risk-stack div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.risk-stack span { color: var(--muted); }
+.liq-layer.cex { border-style: dashed; }
+.health-dot { padding: 0; width: 13px; height: 13px; box-shadow: 0 0 0 4px var(--border); }
+.health-dot:focus-visible { outline: 2px solid var(--text); outline-offset: 4px; }
+.copy-level { border: 0; background: none; padding: 1px 0; color: inherit; text-align: left; font-variant-numeric: tabular-nums; }
+#plan-countdown { color: var(--muted); font-size: 12px; }
+summary { cursor: pointer; }
+@media (max-width: 960px) {
+  .terminal-grid { grid-template-columns: minmax(0, 1fr); }
+  .decision-rail { border-left: 0; border-top: 1px solid var(--border); padding: 12px 0 0; }
+  .terminal-chart .price-chart { height: 460px; }
+}

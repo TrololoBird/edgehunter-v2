@@ -1,8 +1,8 @@
 (() => {
   'use strict';
-  const C = { bg: '#0B111B', card: '#131B29', border: '#1E293B', text: '#E6EDF7', muted: '#8A99B2', green: '#10B981', red: '#EF4444', amber: '#F59E0B', blue: '#3B82F6' };
+  const C = { bg: '#0B111B', card: '#131B29', border: '#1E293B', text: '#E6EDF7', muted: '#8A99B2', green: '#10B981', red: '#EF4444', amber: '#F59E0B', blue: '#3B82F6', purple: '#8B5CF6' };
   const $ = (id) => document.getElementById(id);
-  const state = { symbol: 'BTCUSDT', tf: '15m', direction: 'LONG', tab: 'analytics', signalId: null, coin: null, charts: null, allZones: false };
+  const state = { symbol: 'BTCUSDT', tf: '15m', direction: 'LONG', tab: 'terminal', signalId: null, coin: null, charts: null, allZones: false };
   const esc = (value) => String(value ?? '—').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
   const priceRR = (entry, stop, target) => {
     if (![entry, stop, target].every(p => Number.isFinite(p) && p > 0)) return null;
@@ -124,18 +124,20 @@
     if (options.openAnalytics || symbol !== state.symbol) state.signalId = options.signalId || null;
     state.symbol = symbol;
     if (['LONG', 'SHORT'].includes(options.direction)) state.direction = options.direction;
+    if ([...$('timeframe').options].some(option => option.value === options.tf)) state.tf = options.tf;
     syncSymbolControls();
     syncChartControls();
-    if (options.openAnalytics) return activateTab('analytics');
+    if (options.openAnalytics) return activateTab('terminal');
     syncUrl();
     connectWs();
-    if (state.tab === 'analytics') return loadCoin();
-    if (state.tab === 'liquidations') return loadLiq();
+    if (state.tab === 'terminal') return loadCoin();
   }
 
   function restoreUrl() {
     const params = new URLSearchParams(location.search);
-    const tab = [...$('tabs').querySelectorAll('button')].find(button => button.dataset.tab === params.get('tab'));
+    const aliases = {analytics: 'terminal', health: 'system', stats: 'diagnostics', 'scalp-map': 'scanner'};
+    const requested = params.get('tab');
+    const tab = aliases[requested] || requested;
     const symbol = normalizeSymbolInput(params.get('symbol'));
     state.symbol = /^[A-Z0-9]{1,28}USDT$/.test(symbol) ? symbol : 'BTCUSDT';
     state.tf = [...$('timeframe').options].find(option => option.value === params.get('tf'))?.value || '15m';
@@ -144,7 +146,7 @@
     state.signalId = signalId && signalId.length <= 256 ? signalId : null;
     syncSymbolControls();
     syncChartControls();
-    return activateTab(tab?.dataset.tab || 'analytics');
+    return activateTab($(`view-${tab}`) ? tab : 'terminal');
   }
 
   const symBtn = (sym) => `<button type="button" class="sym-link" data-open-symbol="${esc(sym)}">${esc(sym)}</button>`;
@@ -176,17 +178,69 @@
       $('price-chart').innerHTML = '<div class="chart-error" role="alert">Библиотека графиков не загрузилась</div>';
       return;
     }
-    const price = makeChart($('price-chart'), 370, true, false);
-    const oi = makeChart($('oi-chart'), 100, true, true);
-    const cvd = makeChart($('cvd-chart'), 100, true, true, true);
-    if (!price || !oi || !cvd) return;
+    const price = makeChart($('price-chart'), $('price-chart').clientHeight, true);
     const main = price.addSeries(LightweightCharts.CandlestickSeries, {
       upColor: C.green, downColor: C.red, borderVisible: false, wickUpColor: C.green, wickDownColor: C.red,
-    });
-    const oiLine = oi.addSeries(LightweightCharts.LineSeries, { color: C.blue, lineWidth: 2, priceLineVisible: false });
-    const spot = cvd.addSeries(LightweightCharts.LineSeries, { color: C.green, lineWidth: 2, priceLineVisible: false });
-    const futures = cvd.addSeries(LightweightCharts.LineSeries, { color: C.blue, lineWidth: 2, priceLineVisible: false });
-    state.charts = { price, oi, cvd, main, oiLine, spot, futures, zoneLines: [] };
+    }, 0);
+    const flowFormat = { type: 'custom', formatter: fmtUsd };
+    const oiLine = price.addSeries(LightweightCharts.LineSeries,
+      { color: C.blue, lineWidth: 2, priceLineVisible: false, priceFormat: flowFormat, title: 'OI' }, 1);
+    const spot = price.addSeries(LightweightCharts.LineSeries,
+      { color: C.green, lineWidth: 2, priceLineVisible: false, priceFormat: flowFormat, title: 'Spot' }, 2);
+    const futures = price.addSeries(LightweightCharts.LineSeries,
+      { color: C.blue, lineWidth: 2, priceLineVisible: false, priceFormat: flowFormat, title: 'Perp' }, 2);
+    price.panes().forEach((pane, index) => pane.setStretchFactor(index === 0 ? 4 : 1));
+    const zonePrimitive = new CourseZonePrimitive(price, main);
+    main.attachPrimitive(zonePrimitive);
+    state.charts = { price, main, oiLine, spot, futures, zoneLines: [], zonePrimitive };
+  }
+
+  class CourseZonePrimitive {
+    constructor(chart, series) {
+      this.chart = chart;
+      this.series = series;
+      this.zones = [];
+      this.view = { zOrder: () => 'bottom', renderer: () => ({ draw: target => this.draw(target) }) };
+    }
+    attached(param) { this.requestUpdate = param.requestUpdate; }
+    paneViews() { return [this.view]; }
+    setZones(zones, barTimes) {
+      this.zones = zones;
+      this.barTimes = barTimes || [];
+      this.requestUpdate?.();
+    }
+    draw(target) {
+      const scale = this.chart.timeScale();
+      target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+        context.save();
+        for (const zone of this.zones) {
+          const meta = zone.structure || {};
+          const start = this.barTimes.find(time => time >= (meta.started_at_ms ?? 0) / 1000);
+          const x = start == null ? null : scale.timeToCoordinate(start);
+          const top = this.series.priceToCoordinate(zone.high);
+          const bottom = this.series.priceToCoordinate(zone.low);
+          if (x == null || top == null || bottom == null) continue;
+          const left = Math.max(0, x);
+          if (left >= mediaSize.width) continue;
+          const length = mediaSize.width - left;
+          const color = zone.side === 'support' ? C.green : C.red;
+          context.fillStyle = color + '26';
+          context.fillRect(left, Math.min(top, bottom), length, Math.max(1, Math.abs(bottom - top)));
+          context.strokeStyle = color;
+          for (const [level, dashed] of [[meta.poc, false], [meta.wick_low, true], [meta.wick_high, true]]) {
+            if (!Number.isFinite(level)) continue;
+            const y = this.series.priceToCoordinate(level);
+            if (y == null) continue;
+            context.setLineDash(dashed ? [4, 4] : []);
+            context.beginPath();
+            context.moveTo(left, y);
+            context.lineTo(mediaSize.width, y);
+            context.stroke();
+          }
+        }
+        context.restore();
+      });
+    }
   }
 
   let coinRequest = 0;
@@ -195,7 +249,7 @@
     const { symbol, tf, direction, signalId } = state;
     const request = ++coinRequest;
     coinPending = true;
-    const current = () => request === coinRequest && state.tab === 'analytics'
+    const current = () => request === coinRequest && state.tab === 'terminal'
       && state.symbol === symbol && state.tf === tf && state.direction === direction && state.signalId === signalId;
     if (!silent) {
       $('coin-title').textContent = symbol;
@@ -211,9 +265,11 @@
     try {
       const data = await api(`coin?${params}`);
       if (!current()) return;
-      drawCoin(data, { preserveViewport });
+      if (silent && state.coin?.as_of_ms === data.as_of_ms && state.coin?.scenario?.state === data.scenario?.state
+          && state.coin?.scenario?.signal_id === data.scenario?.signal_id) return;
       state.coin = data;
-      if (!silent || data.source_venue !== 'binanceusdm') {
+      drawCoin(data, { preserveViewport });
+      if (data.price != null && data.as_of_ms != null) {
         renderQuote(data.price, data.as_of_ms, data.source_venue && data.source_venue !== 'binanceusdm'
           ? `срез ${data.source_venue}` : 'срез');
       }
@@ -250,30 +306,35 @@
       $(id).textContent = data.as_of_ms ? `срез ${timeWithSeconds.format(data.as_of_ms)} UTC` : '';
     }
     if (ch) {
-      const scales = [ch.price, ch.oi, ch.cvd].map(chart => chart.timeScale());
+      const scale = ch.price.timeScale();
       const sameChart = data.symbol && ch.symbol === data.symbol && ch.timeframe === data.timeframe;
-      const ranges = sameChart && preserveViewport ? scales.map(scale => scale.getVisibleLogicalRange()) : [];
+      const range = sameChart && preserveViewport ? scale.getVisibleLogicalRange() : null;
       const tick = Number(data.tick_size);
       const minMove = tick > 0 && Number.isFinite(tick) ? tick : 0.01;
       const [mantissa, exponent = '0'] = String(minMove).split('e');
       const precision = Math.max(0, (mantissa.split('.')[1]?.length || 0) - Number(exponent));
       ch.main.applyOptions({ priceFormat: { type: 'price', minMove, precision } });
       ch.price.priceScale('right').applyOptions({ autoScale: true });
-      ch.oi.priceScale('right').applyOptions({ autoScale: true });
-      ch.cvd.priceScale('right').applyOptions({ autoScale: true });
       const bars = (data.candles || []).map(b => ({ time: Math.floor(b.ts_ms / 1000), open: b.open, high: b.high, low: b.low, close: b.close }));
       ch.main.setData(bars);
       ch.lastBarTime = bars.at(-1)?.time ?? -Infinity;
       const width = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400, '1w': 604800 }[data.timeframe];
-      const markers = width ? (data.vst_events || []).filter(e =>
-        ['ENTRY_FILLED', 'TP_FILLED', 'POSITION_CLOSED'].includes(e.kind)
-      ).map(e => ({
-        time: Math.floor(e.event_ts_ms / 1000 / width) * width,
-        position: e.kind === 'ENTRY_FILLED' ? 'belowBar' : 'aboveBar',
-        shape: e.kind === 'ENTRY_FILLED' ? 'arrowUp' : 'circle',
-        color: e.kind === 'ENTRY_FILLED' ? C.blue : C.amber,
-        text: `VST ${e.kind === 'ENTRY_FILLED' ? 'Вход' : e.track || 'Выход'} ${fmtPrice(e.price)}`,
-      })).filter(marker => marker.time >= bars[0]?.time && marker.time <= ch.lastBarTime) : [];
+      const barTimes = new Set(bars.map(bar => bar.time));
+      ch.barTimes = [...barTimes];
+      const tradeMarkers = (events, source, color) => events
+        .filter(e => ['ENTRY_FILLED', 'PLAN_ENTERED', 'IN_TRADE', 'TP_FILLED', 'POSITION_CLOSED', 'TRACK_CLOSED'].includes(e.kind))
+        .map(e => {
+          const stamp = Math.floor(e.event_ts_ms / 1000);
+          const entry = ['ENTRY_FILLED', 'PLAN_ENTERED', 'IN_TRADE'].includes(e.kind);
+          const time = ch.barTimes.findLast(value => value <= stamp);
+          return {time, position: entry ? 'belowBar' : 'aboveBar', shape: entry ? 'arrowUp' : 'circle',
+            color, text: `${source} ${entry ? 'Вход' : e.track || 'Выход'} ${fmtPrice(e.price)}`};
+        })
+        .filter(marker => barTimes.has(marker.time));
+      const markers = width ? [
+        ...tradeMarkers(data.model_events || [], 'Модель', C.blue),
+        ...tradeMarkers(data.vst_events || [], 'VST', C.purple),
+      ] : [];
       ch.markers ??= LightweightCharts.createSeriesMarkers(ch.main, []);
       ch.markers.setMarkers(markers.sort((a, b) => a.time - b.time));
       const oi = dedupSeries(data.oi_history ?? flows, 'oi_usd');
@@ -283,10 +344,8 @@
         series.setData(points.map(point => ({ ...point, value: point.value - points[0].value })));
       }
       drawZoneLines(data);
-      scales.forEach((scale, index) => {
-        if (ranges?.[index]) scale.setVisibleLogicalRange(ranges[index]);
-        else if (data.symbol && !sameChart) scale.fitContent();
-      });
+      if (range) scale.setVisibleLogicalRange(range);
+      else if (data.symbol && !sameChart) scale.fitContent();
       ch.symbol = data.symbol;
       ch.timeframe = data.timeframe;
     }
@@ -315,10 +374,52 @@
     drawScenarioStrip(data.scenario, data.scenario_direction, data.timeframe, data.tick_size);
     drawScenario(data.scenario, data.checklist, data.scenario_direction, data.flow_anchor_issues, data.indicator_context, data.tick_size);
     drawLiquidation(data.liquidation, data.coin_state?.liquidation_empty_reason);
+    drawRiskContext(data);
     const impulse = data.post_impulse;
     $('post-impulse').textContent = impulse
       ? `Импульс ${impulse.direction === 'UP' ? 'вверх' : 'вниз'} ${percent(impulse.impulse_return * 100)} (${dateTime(impulse.impulse_ts_ms)}) · аналогов: ${fmt(impulse.analog_count, 0)}${impulse.low_sample_warning ? ' (малая выборка)' : ''}`
       : 'Недостаточно данных для аналогов';
+  }
+
+  function refreshCountdown() {
+    const plan = state.coin?.scenario?.plan;
+    const expires = state.coin?.scenario?.expires_at_ms;
+    if (!plan || !expires || state.coin?.scenario?.state !== 'PENDING') {
+      $('plan-countdown').textContent = '';
+      return;
+    }
+    const remaining = Math.max(0, Math.ceil((expires - Date.now()) / 1000));
+    $('plan-countdown').textContent = remaining ? `до входа ${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')}` : 'Окно истекло';
+  }
+
+  function drawRiskContext(data) {
+    const plan = data.scenario?.plan;
+    const geometry = plan?.geometry ?? plan?.context_snapshot?.geometry ?? {};
+    const tags = data.coin_state?.context_tags || plan?.context_snapshot?.context_tags || {};
+    const trend = data.course_htf ?? data.structure_trends ?? {};
+    const htf = ['1h', '4h', '1d'].map(tf => `${tf} ${trend[tf] === 1 ? '↑' : trend[tf] === -1 ? '↓' : '—'}`).join(' / ');
+    const gap = plan?.entry > 0 && data.price != null ? Math.abs(data.price - plan.entry) : null;
+    const atr = plan?.structure_atr || geometry.structure_atr;
+    const distance = gap == null ? '—' : `${percent(100 * gap / plan.entry)}${atr ? ` / ${fmt(gap / atr, 2)} ATR` : ''}`;
+    const rows = [
+      ['До Entry', distance, false], ['Course HTF', htf, false],
+      ['BTC 15m', tags.btc_change_15m == null ? '—' : percent(tags.btc_change_15m), false],
+      ['Spot / Perp', tags.spot_perp_lead || '—', tags.spot_perp_lead === 'PERP_ONLY'],
+      ['Basis', tags.basis == null ? '—' : percent(100 * tags.basis, 3), tags.basis_warning],
+      ['Funding', tags.funding_window || (tags.funding_8h == null ? '—' : percent(100 * tags.funding_8h, 3)), tags.funding_window],
+      ['1D Wick Trap', geometry.wick_trap_1d ? 'Риск' : '—', geometry.wick_trap_1d],
+      ['Wall', geometry.opposing_wall_warning ? 'Стена у цели' : '—', geometry.opposing_wall_warning],
+      ['Macro', tags.macro_window ? 'Окно события' : '—', tags.macro_window],
+      ['Absorption', fmt(tags.absorption_ratio, 2), false],
+    ];
+    $('risk-context').innerHTML = rows.map(([label, value, warning]) =>
+      `<div><span>${esc(label)}</span><b class="${warning ? 'amber-text' : ''}">${esc(value)}</b></div>`).join('');
+    $('terminal-journal').innerHTML = table(
+      [['Источник','source'],['Событие','kind'],['Цена','price']],
+      [['Модель', data.model_events], ['VST', data.vst_events]].flatMap(([source, events]) =>
+        (events || []).slice(-5).map(event => ({source, kind: event.kind, price: fmtPrice(event.price)}))),
+    );
+    refreshCountdown();
   }
 
   function drawTimeframeContext(data) {
@@ -373,18 +474,7 @@
         price, color, title, lineWidth: 1, lineStyle: style, axisLabelVisible: label,
       }));
     };
-    const drawnLevels = new Set();
-    for (const zone of zones) {
-      const preferred = primary.has(zone);
-      if (!state.allZones && !preferred) continue;
-      const support = zone.side === 'support';
-      const price = zoneLinePrice(zone, data.price);
-      const title = preferred ? formatZoneLabel(zone) : '';
-      const key = `${price}:${zone.side}`;
-      if (drawnLevels.has(key) && !title) continue;
-      drawnLevels.add(key);
-      addLine(price, support ? C.green : C.red, title, 2, preferred);
-    }
+    ch.zonePrimitive.setZones(zones.filter(zone => state.allZones || primary.has(zone)), ch.barTimes);
     const plan = data.scenario?.plan;
     if (plan) [[plan.entry_fill_px ?? plan.entry, C.blue, plan.entry_fill_px == null ? 'Вход' : 'Вход по свече'],
       [plan.sl, C.red, 'SL'], [plan.tp1, C.green, plan.tp1 === plan.tp2 ? 'TP' : 'TP1'],
@@ -445,7 +535,7 @@
     const tp2r = plan.rr_net ?? geometry.rr ?? priceRR(plan.entry, plan.sl, plan.tp2);
     const rrLabel = plan.cost_pct > 0 ? 'Net R:R' : 'R:R';
     const riskText = geometry.risk_pct == null ? '' : `Риск <b>${percent(geometry.risk_pct)}${geometry.risk_atr == null ? '' : ' / ' + fmt(geometry.risk_atr, 2) + ' ATR'}</b> · `;
-    const cancelText = geometry.protective_boundary == null ? '' : `<div>Отмена: 2 тела за <b>${priceText(geometry.protective_boundary)}</b></div>`;
+    const cancelText = plan.setup_kind !== 'RANGE' || geometry.protective_boundary == null ? '' : `<div>Отмена: 2 тела за <b>${priceText(geometry.protective_boundary)}</b></div>`;
     const zone = scenario.zone;
     const linkedZone = zone ? `<div class="muted">Зона сетапа ${priceText(zone.low)}–${priceText(zone.high)}${zone.is_active ? '' : ' · архивная'}</div>` : '';
     const entryLabel = plan.entry_fill_px != null ? 'Вход по свече' :
@@ -480,7 +570,7 @@
         ? `Магниты ${fmtPrice(observed.bottom_magnet?.price)} / ${fmtPrice(observed.top_magnet?.price)}` : null,
       ...(observed.minute_impulses || []).slice(0, 3).map(item => item.kind),
     ].filter(Boolean).map(esc).join(' · ') : '';
-    $('scenario-body').innerHTML = `${linkedZone}${observedLabel ? `<div class="muted">${observedLabel}</div>` : ''}<div class="scenario-grid">${fields.map(([n,v]) => `<div class="scenario-item"><small>${n}</small><b class="price-range">${priceText(v)}</b></div>`).join('')}</div><div>${riskText}${rrLabel} <b class="blue">${fmt(tp2r, 2)}</b></div>${cancelText}${liquidityText ? `<div class="muted">${liquidityText}</div>` : ''}<div class="muted">${Object.entries(checks || {}).map(([k,v]) => `${esc(k)} ${v ? '✓' : '—'}`).join(' · ')}</div>`;
+    $('scenario-body').innerHTML = `${linkedZone}${observedLabel ? `<div class="muted">${observedLabel}</div>` : ''}<div class="scenario-grid">${fields.map(([n,v]) => `<div class="scenario-item"><small>${n}</small><button type="button" class="copy-level" data-copy-level="${esc(priceText(v))}" aria-label="Копировать ${esc(n)}"><b>${priceText(v)}</b></button></div>`).join('')}</div><div>${riskText}${rrLabel} <b class="blue">${fmt(tp2r, 2)}</b></div>${cancelText}${liquidityText ? `<div class="muted">${liquidityText}</div>` : ''}<div class="muted">${Object.entries(checks || {}).map(([k,v]) => `${esc(k)} ${v ? '✓' : '—'}`).join(' · ')}</div>`;
     showCourseIndicators(indicators);
     if (scenario.signal_id) $('scenario-body').insertAdjacentHTML('beforeend', timelineLink(scenario.signal_id));
   }
@@ -692,7 +782,9 @@
     const request = ++scalpRequest;
     const data = await api('scalp-map');
     if (request !== scalpRequest) return;
-    scalpItems = data.items || [];
+    const items = data.items || [];
+    if (JSON.stringify(items) === JSON.stringify(scalpItems)) return;
+    scalpItems = items;
     $('symbol-list').replaceChildren(new Option('Пары', ''), ...scalpItems.map(item => new Option(item.symbol, item.symbol)));
     const list = $('symbol-list');
     list.value = [...list.options].some(option => option.value === state.symbol) ? state.symbol : '';
@@ -706,16 +798,17 @@
     const items = scalpItems.filter(item => (!activeOnly || item.setup)
       && (maxDistance === Infinity || (item.zone_distance_atr != null && item.zone_distance_atr <= maxDistance))
       && item.symbol.includes(query));
+    $('scalp-count').textContent = `${items.length} / ${scalpItems.length} пар`;
     const open = new Set([...$('scalp-content').querySelectorAll('details[open]')].map(item => item.dataset.symbol));
     const rows = items.map(item => ({
       ...item,
       symbol_link: item.setup
-        ? `<button type="button" class="sym-link" data-open-symbol="${esc(item.symbol)}" data-signal-id="${esc(item.setup.signal_id)}" data-signal-direction="${esc(item.setup.direction)}">${esc(item.symbol)}</button>`
+        ? `<button type="button" class="sym-link" data-open-symbol="${esc(item.symbol)}" data-signal-id="${esc(item.setup.signal_id)}" data-signal-direction="${esc(item.setup.direction)}" data-signal-tf="${esc(item.setup.plan.structure_tf)}">${esc(item.symbol)}</button>`
         : symBtn(item.symbol),
       setup_label: item.setup ? `${item.setup.direction} · ${item.setup.strategy_id}` : 'Нет активного сетапа',
       zone: item.setup ? `${formatZoneLabel(item.setup.zone)} · ${fmtPrice(item.setup.zone.low)}–${fmtPrice(item.setup.zone.high)}` : '—',
       next: ({FORMING:'Условия ещё формируются',PENDING:`Ожидает входа ${fmtPrice(item.setup?.plan.entry)}`,IN_TRADE:'Вход зафиксирован'})[item.stage] || '—',
-      price: fmtPrice(item.price),
+      price: fmtPrice(item.price), rvol: fmt(item.rvol, 2), magnet: fmtPrice(item.top_magnet),
       zone_distance_atr: fmt(item.zone_distance_atr, 2),
       spot_cvd: fmtUsd(item.spot_cvd),
       futures_cvd: fmtUsd(item.futures_cvd),
@@ -725,7 +818,7 @@
       $('scalp-content').innerHTML = '<div class="empty">Нет пар по выбранным фильтрам</div>';
       return;
     }
-    const desktop = table([['Пара','symbol_link'],['Цена','price'],['Сетап','setup_label'],['Зона сетапа','zone'],['Дистанция ATR','zone_distance_atr'],['Что дальше','next'],['ΔSpot CVD 15m','spot_cvd'],['ΔFutures CVD 15m','futures_cvd'],['ΔOI Binance 15m, USD','oi_delta'],['Стадия','stage']], rows, new Set(['symbol_link']));
+    const desktop = table([['Пара','symbol_link'],['Цена','price'],['RVOL','rvol'],['Магнит','magnet'],['Сетап','setup_label'],['Зона сетапа','zone'],['Дистанция ATR','zone_distance_atr'],['Что дальше','next'],['ΔSpot CVD 15m','spot_cvd'],['ΔFutures CVD 15m','futures_cvd'],['ΔOI Binance 15m, USD','oi_delta'],['Стадия','stage']], rows, new Set(['symbol_link']));
     const mobile = rows.map(row => `<article class="scalp-row">
       <div class="scalp-row-main">${row.symbol_link}<b>${esc(row.price)}</b>
         <span>${esc(row.setup_label)}</span><span>${row.zone_distance_atr === '—' ? '—' : `${esc(row.zone_distance_atr)} ATR`}</span>
@@ -739,39 +832,6 @@
       </details>
     </article>`).join('');
     $('scalp-content').innerHTML = `<div class="scalp-desktop table-wrap">${desktop}</div><div class="scalp-mobile">${mobile}</div>`;
-  }
-  let liqRequest = 0;
-  async function loadLiq() {
-    const symbol = state.symbol;
-    const request = ++liqRequest;
-    const current = () => request === liqRequest && symbol === state.symbol;
-    $('liq-detail-title').textContent = `Загрузка профиля ${symbol}…`;
-    $('liq-detail-snapshot').textContent = '';
-    $('liq-content').replaceChildren();
-    try {
-      const data = await api(`liquidations?symbol=${encodeURIComponent(symbol)}`);
-      if (!current() || data.symbol !== state.symbol) return;
-      $('liq-detail-title').textContent = data.symbol;
-      $('liq-detail-snapshot').textContent = data.as_of_ms ? `срез ${timeWithSeconds.format(data.as_of_ms)} UTC` : '';
-      $('liq-content').innerHTML = `<div class="stats-grid"><div class="metric-card"><small>Верхний магнит ↑</small><strong>${fmt(data.top_magnet?.price)}</strong></div><div class="metric-card"><small>Нижний магнит ↓</small><strong>${fmt(data.bottom_magnet?.price)}</strong></div><div class="metric-card"><small>Cascade Trigger</small><strong>${fmt(data.cascade_threshold)}</strong></div><div class="metric-card"><small>Корзины</small><strong>${(data.bins||[]).length}</strong></div></div>`;
-      const levels = (data.bins || []).map(x => ({
-        side: x.side, price: fmtPrice(x.price), notional: fmtUsd(x.notional_usd),
-        fact: x.hyperliquid_usd > 0 ? fmtUsd(x.hyperliquid_usd) : '—',
-        cex: x.cex_est_usd > 0 ? fmtUsd(x.cex_est_usd) : '—',
-      }));
-      const events = [...(data.observed_events || [])].sort((a, b) => b.ts_ms - a.ts_ms).map(x => ({
-        time: dateTime(x.ts_ms), venue: x.venue, side: x.side,
-        price: fmtPrice(x.price), notional: fmtUsd(x.notional_usd),
-      }));
-      const columns = [['Сторона', 'side'], ['Цена', 'price'], ['Объём, USD', 'notional']];
-      $('liq-content').insertAdjacentHTML('beforeend',
-        `<h3>Расчётные уровни</h3><div class="table-wrap">${table([...columns, ['Hyperliquid · позиции','fact'], ['CEX · оценка','cex']], levels)}</div>
-         <h3>Наблюдаемые события · ${events.length}</h3><div class="table-wrap event-feed">${table([['Время','time'],['Биржа','venue'], ...columns], events)}</div>`);
-    } catch (error) {
-      if (!current()) return;
-      $('liq-detail-title').textContent = symbol;
-      $('liq-content').innerHTML = `<div class="empty red">Не удалось загрузить профиль ликвидаций: ${esc(error.message)}</div>`;
-    }
   }
   const metricsGrid = entries => entries.map(([label, value]) => `<div class="metric-card"><small>${esc(label)}</small><strong>${esc(value)}</strong></div>`).join('');
   const rate = value => value == null ? '—' : percent(value * 100, 1);
@@ -808,15 +868,17 @@
       ['PnL, VST', fmt(v.realized_pnl_usdt, 2)], ['Доля прибыльных', rate(v.win_rate)],
     ]);
     const rows = Object.entries(data.strategies || {}).map(([strategy, x]) => ({
-      strategy, n: x.n, a: fmt(x.track_a_mean_r, 3), b: fmt(x.track_b_mean_r, 3),
-      ci: x.bca_95_ci?.length === 2 && x.bca_95_ci.every(v => v != null) ? x.bca_95_ci.map(v => fmt(v, 3)).join(' – ') : '—',
-      p: x.p_value > 0 && x.p_value < 0.0001 ? '<0,0001' : fmt(x.p_value, 4),
-      status: x.status, whip: x.be_whipsaw_rate == null ? '—' : percent(x.be_whipsaw_rate * 100, 1),
+      strategy, n: x.n, n_eff: x.n_eff, bounds: `${fmt(x.expectancy_pess, 2)} … ${fmt(x.expectancy_opt, 2)}`,
+      ambiguous: rate(x.ambiguous_rate), a: fmt(x.track_a_mean_r, 2), b: fmt(x.track_b_mean_r, 2),
     }));
-    const context = data.logic_version == null ? '' :
-      `<p>Логика v${esc(data.logic_version)} · Неоднозначных исходов исключено: ${esc(data.excluded_ambiguous ?? 0)}</p>`;
-    $('stats-content').innerHTML = context +
-      table([['Стратегия','strategy'],['N','n'],['A mean R','a'],['B mean R','b'],['BCa 95%','ci'],['p-value','p'],['Вывод','status'],['BE Whipsaw','whip']], rows);
+    const cohorts = data.publication_cohorts || {};
+    $('stats-content').innerHTML = metricsGrid([['PUBLISHED', cohorts.PUBLISHED ?? 0],
+      ['UNPUBLISHED_15M', cohorts.UNPUBLISHED_15M ?? 0], ['N_eff', m.n_eff ?? 0]]) +
+      table([['Стратегия','strategy'],['N','n'],['N_eff','n_eff'],['Ожидание, R','bounds'],
+        ['AMBIGUOUS, %','ambiguous'],['A, R','a'],['B, R','b']], rows);
+    $('failure-matrix').innerHTML = table(
+      [['Стратегия','strategy_id'],['Причина','reason'],['N','n']], data.failure_matrix || [],
+    );
     const points = dedupSeries((data.equity_curve || []).filter(x => x.ts_ms != null), 'r_cumulative');
     $('equity-empty').hidden = points.length > 0;
     $('equity-chart').hidden = !points.length;
@@ -831,9 +893,12 @@
     }
   }
   async function loadHealth() {
-    const [data, exchangeData] = await Promise.all([api('health'), api('market-venues')]);
+    const [data, exchangeData] = await Promise.all([api('health'), state.tab === 'system' ? api('market-venues') : {}]);
     $('health-dot').style.background = data.ok && data.data_quality_ok ? C.green : C.amber;
-    const entries = [['API',data.status],['Данные',data.data_quality_ok == null?'нет фида':data.data_quality_ok?'OK':'проверить'],['RSS MiB',data.rss_bytes == null ? '—' : fmt(data.rss_bytes/1048576,1)],['Аптайм, ч',fmt(data.uptime_sec/3600,2)],['Свежие тикеры',`${data.fresh_tickers ?? 0} / ${data.symbols_loaded ?? 0}`],['Последняя сделка Binance, с',data.binance_trade_age_ms == null ? '—' : fmt(data.binance_trade_age_ms/1000,1)],['WS lag, ms',fmt(data.ws_lag_ms,0)],['WS decode errors',fmt(data.ws_decode_errors,0)],['SQLite WAL',data.sqlite_wal?.mode],['WAL bytes',fmt(data.sqlite_wal?.wal_bytes,0)],['Parquet files',fmt(data.parquet?.files,0)],['WS reconnects',fmt(data.ws_reconnects,0)]];
+    $('health-dot').title = data.ok ? 'Система · OK' : 'Система · требуется проверка';
+    const entries = [['API',data.status], ['Engine PID',data.engine_pid], ['Delivery PID',data.delivery_pid],
+      ['Пропущенные события',data.queue_drops_total], ['Возраст Parquet, с',fmt(data.watchdog?.parquet_flush_age_ms / 1000,1)], ['VST snapshots',data.watchdog?.vst_snapshots],['Данные',data.data_quality_ok == null?'нет фида':data.data_quality_ok?'OK':'проверить'],['RSS MiB',data.rss_bytes == null ? '—' : fmt(data.rss_bytes/1048576,1)],['Аптайм, ч',fmt(data.uptime_sec/3600,2)],['Свежие тикеры',`${data.fresh_tickers ?? 0} / ${data.symbols_loaded ?? 0}`],['Последняя сделка Binance, с',data.binance_trade_age_ms == null ? '—' : fmt(data.binance_trade_age_ms/1000,1)],['WS lag, ms',fmt(data.ws_lag_ms,0)],['WS decode errors',fmt(data.ws_decode_errors,0)],['SQLite WAL',data.sqlite_wal?.mode],['WAL bytes',fmt(data.sqlite_wal?.wal_bytes,0)],['Parquet files',fmt(data.parquet?.files,0)],['WS reconnects',fmt(data.ws_reconnects,0)]];
+    if (state.tab !== 'system') return;
     $('health-content').innerHTML=entries.map(([label,value])=>`<div class="metric-card"><small>${esc(label)}</small><strong>${esc(value)}</strong></div>`).join('');
     const venues = Object.entries(exchangeData.venues || {}).map(([venue, entry]) => ({
       venue, markets: fmt(entry.markets, 0),
@@ -892,7 +957,7 @@
         $('screener-content').innerHTML = `<div class="empty">${message}</div>`;
         return;
       }
-      const headers = [['Symbol','symbol'],['Status','status'],['Direction','direction'],['Hours','hours'],['NATR','natr'],['ER','er'],['ADX','adx'],['OI 24h%','oi'],['Funding','funding'],['Range Pos%','range'],['Warnings / Data','warnings'],['Presets','preset']];
+      const headers = [['Symbol','symbol'],['Status','status'],['Direction','direction'],['Hours','hours'],['NATR','natr'],['ER','er'],['ADX','adx'],['OI 24h%','oi'],['Funding','funding'],['Range Pos%','range'],['Фаза','phase'],['Warnings / Data','warnings'],['Presets','preset']];
       const displayRows = rows.map(x => {
         const statusClass=x.data_status==='STALE'?'insufficient':({BOTH_READY:'ready',GRID_READY:'ready',DCA_READY:'ready',SKIP:'skip',DATA_INSUFFICIENT:'insufficient'})[x.classification]||'skip';
         const dir=x.direction||'NEUTRAL';
@@ -906,7 +971,7 @@
           direction: `<span class="dir-badge ${dirClass}">${esc(dir)}</span>`,
           hours: fmt(x.hours_in_regime,1), natr: fmt(x.natr,2), er: fmt(x.er,3), adx: fmt(x.adx,1),
           oi: x.oi_change_24h_pct == null ? '—' : `${fmt(x.oi_change_24h_pct,2)}${x.oi_basis === 'legacy_notional' ? ' · USD' : ''}`, funding: x.funding_rate == null ? '—' : percent(x.funding_rate * 100, 3),
-          range: fmt(x.range_pos_pct,1), preset,
+          range: fmt(x.range_pos_pct,1), phase: x.metrics?.phase ?? x.phase ?? '—', preset,
           warnings: `${flags.length ? flags.map(flag => `<span class="warning-tag">${esc(flag)}</span>`).join(' ') : '—'}${x.reject_reasons?.length ? `<small class="reject-line">${esc(x.reject_reasons.join(', '))}</small>` : ''}`,
         };
       });
@@ -932,15 +997,11 @@
     document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));
     document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active',v.id===`view-${tab}`));
     try {
-      if(tab==='analytics') await loadCoin();
-      if(tab==='funnel') await loadFunnel();
-      if(tab==='anomalies') await loadAnomalies();
-      if(tab==='pump-dump') await loadPumpDump();
-      if(tab==='scalp-map') await loadScalp();
-      if(tab==='liquidations') await loadLiq();
-      if(tab==='grid-dca') await loadGridDca();
-      if(tab==='stats') await loadStats();
-      if(tab==='health') await loadHealth();
+      if(tab==='terminal') await loadCoin();
+      if(tab==='scanner') await Promise.all([loadScalp(), loadFunnel(), loadAnomalies()]);
+      if(tab==='bots') await Promise.all([loadPumpDump(), loadGridDca()]);
+      if(tab==='diagnostics') await loadStats();
+      if(tab==='system') await loadHealth();
     } catch(error) { console.error(error); }
   }
   let marketWs = null;
@@ -956,8 +1017,6 @@
     ws.onmessage = event => {
       if (marketWs !== ws) return;
       const data=JSON.parse(event.data);
-      $('health-dot').style.background=data.market_data_ok ? C.green : C.amber;
-      $('health-dot').title=`${feedScope} Поток: ${data.market_data_ok ? 'OK' : 'DEGRADED'}${data.ws_lag_ms != null ? ` · WS лаг ${Math.round(data.ws_lag_ms)} мс` : ''}`;
       if(data.type==='market_update' && state.charts && state.coin?.symbol === state.symbol && state.coin.source_venue === 'binanceusdm' && state.coin.timeframe === state.tf && data.candles) {
         const quote = (data.prices || []).find(x=>x.symbol===state.symbol);
         if (quote?.price != null && quote.price_ts_ms != null
@@ -987,10 +1046,19 @@
     ws.onclose = () => {
       if (marketWs !== ws) return;
       marketWs = null;
-      $('health-dot').style.background = C.amber;
       setTimeout(connectWs, 3000);
     };
   }
+  $('health-dot').addEventListener('click', () => activateTab('system'));
+  $('chart-png').addEventListener('click', () => {
+    const canvas = state.charts?.price.takeScreenshot(true, false);
+    if (!canvas) return;
+    const link = document.createElement('a');
+    link.download = `${state.symbol}-${state.tf}.png`;
+    link.href = canvas.toDataURL('image/png');
+    link.click();
+  });
+  setInterval(refreshCountdown, 1000);
   document.querySelectorAll('.tabs button').forEach(button=>button.addEventListener('click',()=>activateTab(button.dataset.tab)));
   $('load-symbol').addEventListener('click', () => selectSymbol($('symbol-input').value));
   $('symbol-input').addEventListener('keydown', event => {
@@ -1035,23 +1103,29 @@
     detail.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   });
   document.addEventListener('click', event => {
+    const copy = event.target.closest('[data-copy-level]');
+    if (copy) {
+      if (navigator.clipboard) navigator.clipboard.writeText(copy.dataset.copyLevel).then(() => {
+        copy.setAttribute('aria-label', 'Скопировано');
+      }).catch(() => {});
+      return;
+    }
     const btn = event.target.closest('[data-open-symbol]');
     if (btn) selectSymbol(btn.dataset.openSymbol, {
-      openAnalytics: true, signalId: btn.dataset.signalId, direction: btn.dataset.signalDirection,
+      openAnalytics: true, signalId: btn.dataset.signalId, direction: btn.dataset.signalDirection, tf: btn.dataset.signalTf,
     });
   });
   window.addEventListener('popstate', restoreUrl);
   restoreUrl();
-  Promise.allSettled([loadMacro(), ...(state.tab === 'health' ? [] : [loadHealth()]), ...(state.tab === 'scalp-map' ? [] : [loadScalp()])]);
+  Promise.allSettled([loadMacro(), ...(state.tab === 'system' ? [] : [loadHealth()]), ...(state.tab === 'scanner' ? [] : [loadScalp()])]);
   setInterval(()=>loadMacro().catch(()=>{}),60000);
   setInterval(()=>{
-    if (state.tab === 'analytics' && !document.hidden && !coinPending) {
+    if (state.tab === 'terminal' && !document.hidden && !coinPending) {
       loadCoin({ silent: true, preserveViewport: true });
     }
-    if(state.tab==='grid-dca')loadGridDca();
-    if(state.tab==='funnel')loadFunnel().catch(()=>{});
-    if(state.tab==='pump-dump')loadPumpDump().catch(()=>{});
-    if(state.tab==='scalp-map')loadScalp().catch(()=>{});
-    if(state.tab==='health')loadHealth().catch(()=>{});
+    if(state.tab==='bots') Promise.allSettled([loadPumpDump(), loadGridDca()]);
+    if(state.tab==='scanner') Promise.allSettled([loadScalp(), loadFunnel(), loadAnomalies()]);
+    loadHealth().catch(()=>{});
+    refreshCountdown();
   },30000);
 })();

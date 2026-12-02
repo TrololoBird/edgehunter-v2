@@ -22,7 +22,7 @@ class CoinAnalysisSnapshot:
     payload_json: str
 
     @classmethod
-    def from_analysis(cls, snapshot, state, selection, decisions, flows=()):
+    def from_analysis(cls, snapshot, state, selection, decisions, flows=(), *, rvol=None, post_impulse=None):
         payload = {
             "symbol": snapshot.symbol,
             "as_of_ms": snapshot.as_of_ms,
@@ -33,7 +33,8 @@ class CoinAnalysisSnapshot:
             "spot_cvd_15m": snapshot.spot_cvd_15m,
             "futures_cvd_15m": snapshot.futures_cvd_15m,
             "live_candle_1d": asdict(snapshot.live_candle_1d) if snapshot.live_candle_1d else None,
-            "flows": [asdict(point) for point in flows[-500:]],
+            "flows": [asdict(point) for point in flows[-500:]], "rvol": rvol,
+            "post_impulse": asdict(post_impulse) if post_impulse is not None else None,
             "source_venue": snapshot.source_venue,
             "coin_state": state.market_context(),
             "structure_trends": selection.structure_trends,

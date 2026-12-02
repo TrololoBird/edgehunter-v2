@@ -69,7 +69,7 @@ class CardRenderer:
             snapshot = data["snapshot"]
             plan = data["plan"]
             tf = plan["setup"]["structure_tf"]
-            candles = closed_series(snapshot, tf, lookback=100)
+            candles = closed_series(snapshot, tf, lookback=90)
             if not candles:
                 raise ValueError(f"Нет закрытых свечей {snapshot.symbol} {tf}")
             structures = data.get("structures")
@@ -103,6 +103,9 @@ class CardRenderer:
             try:
                 if template == "course_plan":
                     self._draw_course(fig, snapshot.symbol, tf, candles, zones, plan, data.get("zone_bounds"))
+                elif data.get("candles"):
+                    self._draw_course(fig, data["symbol"], "4h", data["candles"][-100:],
+                                      data.get("zones", ()), {"direction": "Обзор"})
                 else:
                     ax = fig.add_axes((0.045, 0.07, 0.91, 0.86))
                     ax.set_facecolor(PALETTE["card"])
@@ -133,18 +136,18 @@ class CardRenderer:
     @staticmethod
     def _draw_course(fig, symbol, tf, candles, zones, plan, zone_bounds=None):
         c = PALETTE
-        ax = fig.add_axes((.07, .13, .73, .72), facecolor=c["card"])
+        ax = fig.add_axes((.07, .25, .73, .60), facecolor=c["card"])
         fig.text(.07, .91, f"{symbol} · {tf} · {plan['direction']}", color=c["text"], fontsize=20, weight="bold")
         fig.text(.07, .045, "Закрытые свечи (UTC)     •     SUP — поддержка     •     RES — сопротивление",
                  color=c["muted"], fontsize=10)
         lines = [(label, plan[key], c[color]) for label, key, color in (
             ("Entry", "entry_price", "blue"), ("SL", "sl_price", "red"),
-            ("TP1", "tp1_price", "green"), ("TP2", "tp2_price", "amber"),
+            ("TP1", "tp1_price", "green"), ("TP2", "tp2_price", "green"),
         ) if plan.get(key) is not None]
         saved_zone = _render_bounds(zone_bounds)
         context = (plan.get("setup") or {}).get("context_snapshot") or {}
         geometry = context.get("geometry") or {}
-        boundary = _number(geometry.get("protective_boundary"))
+        boundary = _number(geometry.get("protective_boundary")) if (plan.get("setup") or {}).get("setup_kind") == "RANGE" else None
         rr, risk = _number(plan.get("rr_net")), _number(geometry.get("risk_pct"))
         if rr is not None and risk is not None:
             fig.text(.79, .915, f"R:R {rr:.2f}  |  Risk {risk:.2f}%", color=c["amber"],
@@ -204,6 +207,9 @@ class CardRenderer:
                 ax.axhline(lower, color=color, linewidth=.8, alpha=.65)
             else:
                 ax.axhspan(lower, upper, color=color, alpha=.09)
+            poc = zone.structure.poc
+            if bottom <= poc <= top:
+                ax.axhline(poc, color=color, linewidth=.8, alpha=.7)
             mid = (lower + upper) / 2
             zone_labels.append((mid, 2, f"{'SUP' if support else 'RES'} {zone.structure.timeframe}", color))
         for low, high, label in targets:
@@ -248,8 +254,14 @@ class CardRenderer:
             ax.text(.02, boundary, f"2T Cancel  {boundary:.9g}", color=c["muted"], fontsize=8,
                     transform=ax.get_yaxis_transform(), va="bottom")
         ticks = list(range(0, len(candles), max(1, len(candles) // 5)))
-        ax.set_xticks(ticks, [datetime.fromtimestamp(candles[i].ts_ms / 1000, timezone.utc).strftime("%d.%m %H:%M")
-                             for i in ticks])
+        volume = fig.add_axes((.07, .10, .73, .14), facecolor=c["card"], sharex=ax)
+        volume.bar(range(len(candles)), [bar.quote_volume if bar.quote_volume is not None else bar.volume for bar in candles],
+                   width=.62, color=[c["green"] if bar.close >= bar.open else c["red"] for bar in candles], alpha=.65)
+        volume.set_xticks(ticks, [datetime.fromtimestamp(candles[i].ts_ms / 1000, timezone.utc).strftime("%d.%m %H:%M")
+                                 for i in ticks])
+        volume.set_yticks([])
+        volume.tick_params(colors=c["muted"], labelsize=9)
+        ax.tick_params(labelbottom=False)
         ax.tick_params(colors=c["muted"], labelsize=10.5)
         for spine in ax.spines.values():
             spine.set_color(c["border"])

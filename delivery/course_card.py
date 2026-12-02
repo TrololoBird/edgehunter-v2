@@ -1,11 +1,15 @@
 """Render structural plans and their saved passive context."""
 
+import json
+import os
+from datetime import datetime, timezone
 from decimal import Decimal
 from html import escape
 from math import isfinite
+from urllib.parse import urlencode, urlsplit
 
 from core.math_utils import round_to_tick
-from engine.coin_state import merge_liquidity_pools, pool_role
+from execution.signal_book import _replay_limits
 from strategies.fsm import REJECT_REASONS_RU
 
 
@@ -123,105 +127,69 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=()):
     )
 
 
-def render_course_card(row, *, anomalies=(), tick_size=None):
+def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None):
     setup = row.get("setup") or {}
-    ctx = setup.get("context_snapshot") or {}
-    geometry = ctx.get("geometry") or {}
-    kind = setup.get("setup_kind") or row["strategy_id"]
-    name = escape(SETUPS.get(kind, "Торговый сценарий"))
-    tf = escape(setup.get("structure_tf") or "—")
-    badge = " [HOT · без WS-стакана/деривативов]" if ctx.get("universe") == "hot_degraded" else ""
-    if tf == "5m":
-        badge += " [SCALP 5m]"
-    fill = row.get("entry_fill_px")
-    status = ("🔵 МОДЕЛЬНЫЙ ВХОД УЖЕ ЗАФИКСИРОВАН" if row.get("state") == "IN_TRADE" else
-              "⚡ ВХОД НА ОТКРЫТИИ" if setup.get("entry_mode") == "next_open" else "⏳ ЛИМИТНЫЙ ПЛАН")
-    fill_line = f" · модельный вход {_price(fill)}" if fill is not None else ""
-    rr = geometry.get("rr", row.get("rr_net"))
-    target_rr = f"{rr:.2f}" if rr is not None else "—"
-    rr_label = "Net R:R" if row.get("cost_pct", 0) else "R:R"
-    tp1_rr = geometry.get("tp1_rr")
-    tp1_source = geometry.get("tp1_source") or {}
-    if tp1_source.get("kind") == "1.5R":
-        tp1_label = f"базовый {tp1_rr:.2f}R" if tp1_rr is not None else "базовый 1.5R"
-    else:
-        tp1_label = _source(tp1_source) + (f", {tp1_rr:.2f}R" if tp1_rr is not None else "")
-    extended = ""
-    if geometry.get("swing_extended"):
-        distance = geometry.get("tp2_dist_atr")
-        extended = f" · дальняя цель ({distance:.1f} ATR)" if distance is not None else " · дальняя цель"
-    factors = []
-    for key, label in (("rsi_divergence", "RSI"), ("macd_line_divergence", "MACD линия"),
-                       ("macd_hist_divergence", "MACD гистограмма")):
-        value = ctx.get(key)
-        if value:
-            name_ru = "конвергенция" if value.endswith("bullish") else "дивергенция"
-            factors.append(f"{label}: {'скрытая ' if value.startswith('hidden_') else ''}{name_ru}")
-    if ctx.get("bb_squeeze"):
-        rank = ctx.get("bb_width_percentile")
-        factors.append(f"Сжатие BB (p{rank})" if rank is not None else "Сжатие BB")
-    for key in ctx.get("ma200_confluence", ()):
-        average = "EMA200" if key.startswith("ema") else "SMA200"
-        if "_entry_" in key:
-            factors.append(f"Опора {average} (вход, {ctx[key]:.2f} ATR)")
-        else:
-            anchor = "TP1" if "_tp1_" in key else "TP2"
-            side = "Сопротивление" if row["direction"] == "LONG" else "Поддержка"
-            factors.append(f"{side} / Цель {average} ({anchor}, {ctx[key]:.2f} ATR)")
-    if geometry.get("wick_trap_1d"):
-        factors.append("Контекст 1d: внутри дневной свечи (риск ловушки ТФ)")
-    contexts = geometry.get("htf_contexts") or ([geometry["htf_context"]] if geometry.get("htf_context") else [])
-    htf = " / ".join(f"{item['tf']} {SIDES.get(item['direction'], '—')}" for item in contexts)
-    bounds = setup.get("zone_bounds")
-    low, high = bounds if isinstance(bounds, (list, tuple)) and len(bounds) == 2 else (
-        geometry.get("value_low"), geometry.get("value_high"),
+    context = setup.get("context_snapshot") or {}
+    geometry = context.get("geometry") or {}
+    tags = context.get("context_tags") or {}
+    direction = row["direction"]
+    symbol = str(row["symbol"])[:32]
+    tf = str(setup.get("structure_tf") or "15m")
+    name = SETUPS.get(setup.get("setup_kind"), "Сценарий")
+    mode = "На открытии" if setup.get("entry_mode") == "next_open" else "Лимит"
+    verdict = "Модельный вход" if row.get("state") == "IN_TRADE" else mode
+    expiry = row.get("expires_at_ms")
+    if expiry is None and row.get("formed_at_ms") is not None:
+        expiry, _ = _replay_limits({**row, "setup_json": json.dumps(setup)})
+    until = datetime.fromtimestamp(expiry / 1000, timezone.utc).strftime("%d.%m %H:%M UTC") if expiry else "—"
+    entry = row.get("entry_price")
+    atr = setup.get("structure_atr") or geometry.get("structure_atr")
+    distance = ""
+    if market_price is not None and entry and entry > 0:
+        gap = abs(market_price - entry)
+        distance = f" · до Entry {100 * gap / entry:.2f}%"
+        if atr and atr > 0:
+            distance += f" / {gap / atr:.2f} ATR"
+
+    def level(value):
+        return f"<code>{escape(_pool_price(value, tick_size))}</code>"
+
+    levels = " · ".join(f"{label} {level(row.get(key))}" for label, key in (
+        ("Entry", "entry_price"), ("SL", "sl_price"), ("TP1", "tp1_price"), ("TP2", "tp2_price"),
+    ))
+    risk = geometry.get("risk_pct")
+    rr = row.get("rr_net")
+    risk_line = f"Риск {_percent(risk)} · RR_net {rr:.2f}" if rr is not None else f"Риск {_percent(risk)}"
+    htf = " / ".join(f"{item['tf']} {item.get('direction') or '—'}"
+                     for item in geometry.get("htf_contexts", ()) if item.get("tf") in {"1h", "4h", "1d"})
+    basis = tags.get("basis")
+    funding = tags.get("funding_8h", context.get("funding_8h"))
+    context_line = (
+        f"HTF {htf or '—'} · OI15 {_percent(context.get('oi_chg_15m'), signed=True)}"
+        f" · CVD S/P {_money(context.get('spot_cvd_15m'), signed=True)}/{_money(context.get('futures_cvd_15m'), signed=True)}"
+        f" · Basis {_percent(100 * basis if basis is not None else None)}"
+        f" · F8 {_percent(100 * funding if funding is not None else None)}"
     )
-    protection = escape(SOURCES.get(geometry.get("protection_source"), "—"))
-    boundary = geometry.get("protective_boundary")
-    liquidity = ctx.get("liquidity") or {}
-    signals = []
-    sign = 1 if row["direction"] == "LONG" else -1
-    atr = (geometry.get("stop_buffer") or 0) / (geometry.get("stop_buffer_atr") or .25)
-    tick_size = liquidity.get("tick_size") or tick_size
-    low_text, high_text = _pool_price(low, tick_size), _pool_price(high, tick_size)
-    zone = low_text if low_text == high_text else f"{low_text}–{high_text}"
-    cancellation = f" · Отмена: 2 тела за {_pool_price(boundary, tick_size)}" if boundary is not None else ""
-    risk_pct, risk_atr = geometry.get("risk_pct"), geometry.get("risk_atr")
-    risk = f" · Риск {_percent(risk_pct)} / {risk_atr:.2f} ATR" if risk_pct is not None and risk_atr is not None else ""
-    pool_labels = {"squeeze_to_stop": "Риск сквиза к SL", "stop_sweep": "Риск прокола стопа",
-                   "near_entry": "Пул у входа"}
-    pool_priority = {"stop_sweep": 0, "squeeze_to_stop": 1, "near_entry": 2}
-    pools = []
-    for pool in merge_liquidity_pools(liquidity.get("pools", ()), .25 * atr):
-        role = pool_role(pool, row["entry_price"], row["sl_price"], sign, atr)
-        if role in pool_labels:
-            pools.append((pool_priority[role], -pool["touches"], pool["price"], pool["kind"], role))
-    for _, touches, price, kind, role in sorted(pools)[:2]:
-        signals.append(f"{pool_labels[role]}: {kind} {_pool_price(price, tick_size)} ({-touches} свингов)")
-    stop_side = "bid" if sign > 0 else "ask"
-    for wall in liquidity.get("walls", ()):
-        if len(signals) == 2:
-            break
-        distance = sign * (wall["price"] - row["entry_price"])
-        if wall["side"] == stop_side and distance < 0:
-            role = "Защита"
-        elif wall["side"] != stop_side and distance > 0:
-            role = "Препятствие у цели"
-        else:
-            continue
-        signals.append(f"{role}: {wall['side'].upper()} {_money(wall['notional_usd'])} на {_price(wall['price'])}")
-    liquidity_line = "\n" + "\n".join(signals) if signals else ""
-    body = (
-        f"<b>{escape(row['symbol'])} · {name} · {tf} · {escape(SIDES.get(row['direction'], '—'))}{badge}</b>\n"
-        f"<b>{status}</b>{risk}\n"
-        f"Вход: {_price(row['entry_price'])}{fill_line} · Зона: {zone}\n"
-        f"SL: {_price(row['sl_price'])}{cancellation} · Защита {protection}\n"
-        f"TP1: {_price(row['tp1_price'])} ({tp1_label}) · "
-        f"TP2: {_price(row['tp2_price'])} ({_source(geometry.get('tp2_source'))}, {rr_label} {target_rr}){extended}\n"
-        f"HTF: {escape(htf or '—')}"
-    )
-    summary = with_market_context(body, ctx, include_events=True, anomalies=anomalies)
-    return summary + f"\n<b>Факторы курса</b>\n{' · '.join(factors) or '—'}" + liquidity_line
+    risks = [label for label, active in (
+        ("1D Wick Trap", geometry.get("wick_trap_1d")),
+        ("Wall", geometry.get("opposing_wall_warning")),
+        (tags.get("funding_window") or "Funding", tags.get("funding_window")),
+        ("Macro", tags.get("macro_window")),
+    ) if active]
+    lines = [
+        f"<b>{escape(symbol)} · {escape(tf)} · {escape(direction)} · {name}</b>",
+        f"<b>{verdict}</b> · до {until}{distance}",
+        levels, risk_line, escape(context_line),
+    ]
+    if risks:
+        lines.append("⚠️ " + " · ".join(escape(risk) for risk in risks))
+    origin = os.getenv("EDGEHUNTER_PUBLIC_WEB_URL", "").rstrip("/")
+    parsed = urlsplit(origin)
+    if parsed.scheme == "https" and parsed.netloc and not parsed.username and not parsed.query and not parsed.fragment:
+        query = urlencode({"tab": "terminal", "symbol": symbol, "tf": tf,
+                           "direction": direction, "signal_id": row["signal_id"]})
+        lines.append(f'<a href="{escape(origin + "/?" + query, quote=True)}">Открыть терминал</a>')
+    return "\n".join(lines)
 
 
 def render_trade_event_reply(event):

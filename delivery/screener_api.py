@@ -162,6 +162,7 @@ def _screener_item(row: dict[str, Any], *, age_ms: int = 0,
 
 def _public_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
     return {
+        "phase": metrics.get("phase"),
         "natr": metrics.get("natr"), "er": metrics.get("er"), "adx": metrics.get("adx"),
         "range_pos_pct": metrics.get("range_pos_pct"),
         "oi_change_24h_pct": metrics.get("oi_change_24h_pct"),

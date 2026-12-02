@@ -701,6 +701,7 @@ class EdgeHunterApp:
                     anomalies = await self.repo.recent_card_anomalies(row["symbol"], stamp)
                     metadata = self.feed.store.asset_metadata(row["symbol"])
                     photo = None
+                    snapshot = None
                     try:
                         snapshot = self.feed.store.build_snapshot(row["symbol"], as_of_ms=time.time_ns() // 1_000_000)
                         setup = row.get("setup") or {}
@@ -722,7 +723,10 @@ class EdgeHunterApp:
                     row["setup"] = json.loads(row["setup_json"] or "{}")
                     await self.bot.publish_trade_event(
                         row["signal_id"],
-                        render_course_card(row, anomalies=anomalies, tick_size=metadata.tick_size if metadata else None),
+                        render_course_card(
+                            row, anomalies=anomalies, tick_size=metadata.tick_size if metadata else None,
+                            market_price=snapshot.price if snapshot is not None else None,
+                        ),
                         first=True, photo=photo,
                     )
             except Exception as exc:
@@ -1314,7 +1318,7 @@ class EdgeHunterApp:
                 if stamp - audit.get("as_of_ms", 0) >= 180_000:
                     audit = await audit_runtime(pool.fetch_all, self.feed, self.recorder, self.db_path, stamp)
                 health = {
-                    "watchdog": audit, "engine_pid": os.getpid(), **asdict(self.feed.stats), "as_of_ms": stamp,
+                    "watchdog": audit, "engine_pid": os.getpid(), "venues": self.feed.venue_stats(), **asdict(self.feed.stats), "as_of_ms": stamp,
                     "ok": self._history_ready.is_set() and not self._core_data_gaps("BTCUSDT")
                           and writer["worker_running"] and not writer["retrying"],
                     "queue_drops_total": self.feed.queue_drops_total,
@@ -1529,8 +1533,8 @@ class EdgeHunterApp:
         async def coin4h(symbol: str) -> tuple[bytes, str]:
             snap = await self.feed.on_demand_rest(symbol)
             card = await self.renderer.render("coin4h", {"symbol": snap.symbol,
-                "price": [bar.close for bar in (snap.candles_4h or ())[-120:]],
-                "zones": [], "cost_pct": None, "next": "Срез построен по закрытым 4h свечам"})
+                "candles": closed_series(snap, "4h", lookback=100),
+                "zones": self._level_engine.course_chart_zones(snap, (await asyncio.to_thread(LevelEngine().build, snap)).structure_levels, "4h")})
             return card.png, f"Разбор {snap.symbol} · цена {snap.price if snap.price is not None else '—'}"
 
         async def liq(symbol: str) -> dict[str, Any]:

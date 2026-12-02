@@ -48,8 +48,8 @@ class TelegramDelivery:
         caption = f"Разбор {symbol} · {coin['price']}"
         try:
             png = await self._render("coin4h", {
-                "symbol": symbol, "price": [bar.close for bar in bars],
-                "zones": [zone for zone in coin["zones"] if zone["is_active"]],
+                "symbol": symbol, "candles": bars,
+                "zones": self._zones(coin),
             })
         except (ValueError, TimeoutError):
             return caption
@@ -81,6 +81,11 @@ class TelegramDelivery:
                     logger.warning("Signal publication failed: %s", type(exc).__name__)
             await asyncio.sleep(5)
 
+    @staticmethod
+    def _zones(coin):
+        return [Zone(**{**zone, "structure": StructureLevel(**zone["structure"])})
+                for zone in coin["zones"] if zone.get("is_active") and zone.get("structure")]
+
     async def _publish(self, row, coin, stamp):
         symbol, setup = row["symbol"], row["setup"]
         tf = setup["structure_tf"]
@@ -88,10 +93,7 @@ class TelegramDelivery:
                                        as_of_ms=coin["as_of_ms"], max_items=100)
         snapshot = MarketSnapshot(symbol, coin["as_of_ms"], price=coin["price"], tick_size=coin["tick_size"])
         snapshot = replace(snapshot, **{f"candles_{tf}": bars})
-        zones = [
-            Zone(**{**zone, "structure": StructureLevel(**zone["structure"])})
-            for zone in coin["zones"] if zone["structure"]
-        ]
+        zones = self._zones(coin)
         try:
             photo = await self._render("course_plan", {
                 "snapshot": snapshot, "plan": row, "zone_bounds": setup.get("zone_bounds"), "structures": zones,
@@ -104,7 +106,7 @@ class TelegramDelivery:
             return
         latest["setup"] = json.loads(latest["setup_json"] or "{}")
         anomalies = await self.repo.recent_card_anomalies(symbol, stamp)
-        text = render_course_card(latest, anomalies=anomalies, tick_size=coin["tick_size"])
+        text = render_course_card(latest, anomalies=anomalies, tick_size=coin["tick_size"], market_price=coin["price"])
         await self.bot.publish_trade_event(latest["signal_id"], text, first=True, photo=photo)
 
     async def macro_reminders(self):
