@@ -3,11 +3,9 @@
 from __future__ import annotations
 import asyncio
 import logging
-import polars as pl
 import math
 import time
 from collections import deque
-from core.types import Candle
 from engine.microstructure import (
     MinuteBaseline,
 )
@@ -19,37 +17,17 @@ logger = logging.getLogger(__name__)
 
 
 class GapRecovery:
-    async def signal_candles(self, symbol: str, *, start_ms: int, end_ms: int, history=None) -> SignalCandleWindow:
-        width = TIMEFRAME_MS["1m"]
-        opens = range(start_ms, end_ms, width)
-        if not opens:
-            return SignalCandleWindow()
-        cached = self.store.candles(symbol, "1m", as_of_ms=end_ms, require_taker_buy_quote=False)
-        if history is not None:
-            try:
-                cached = await asyncio.to_thread(
-                    history.window, symbol, "1m", start_ms=start_ms, end_ms=end_ms, memory=cached,
-                )
-            except (OSError, pl.exceptions.PolarsError) as exc:
-                logger.warning("Signal candle archive fallback for %s: %s", symbol, type(exc).__name__)
-        by_open = {c.ts_ms: c for c in cached}
-        missing = set(opens) - by_open.keys()
-        recovered: tuple[Candle, ...] = ()
-        if missing:
-            first, end = min(missing), max(missing) + width
-            chunk_width = 499 * width
-            for chunk_start in range(first, end, chunk_width):
-                chunk_end = min(chunk_start + chunk_width, end)
-                if not any(stamp in missing for stamp in range(chunk_start, chunk_end, width)):
-                    continue
-                rows = await self.transport.binance_klines(
-                    symbol, "1m", limit=(chunk_end - chunk_start) // width,
-                    start_ms=chunk_start, end_ms=chunk_end,
-                )
-                for candle in self._ingest_klines(symbol, "1m", rows, as_of_ms=chunk_end):
-                    by_open[candle.ts_ms] = candle
-            recovered = tuple(by_open[stamp] for stamp in sorted(missing & by_open.keys()))
-        return SignalCandleWindow(tuple(by_open[stamp] for stamp in opens if stamp in by_open), recovered)
+    async def signal_candles(self, symbol: str, *, start_ms: int, end_ms: int, history) -> SignalCandleWindow:
+        async def fetch(symbol, timeframe, start, end):
+            rows = await self.transport.binance_klines(
+                symbol, timeframe, limit=(end - start) // MINUTE_MS, start_ms=start, end_ms=end,
+            )
+            return self._ingest_klines(symbol, timeframe, rows, as_of_ms=end)
+
+        candles, recovered = await history.recover_window(
+            symbol, "1m", start_ms=start_ms, end_ms=end_ms, fetch=fetch,
+        )
+        return SignalCandleWindow(candles, recovered)
 
     def _queue_minute_gap(self, symbol: str, start_ms: int, end_ms: int) -> None:
         previous = self._minute_gaps.get(symbol)

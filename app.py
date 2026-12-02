@@ -1316,7 +1316,12 @@ class EdgeHunterApp:
                 writer = self.recorder.status()
                 readiness = self.feed.core_signal_readiness(stamp)
                 if stamp - audit.get("as_of_ms", 0) >= 180_000:
+                    previous_audit = audit
                     audit = await audit_runtime(pool.fetch_all, self.feed, self.recorder, self.db_path, stamp)
+                    audit["delta"] = {
+                        key: audit[key] - previous_audit[key] if key in previous_audit else None
+                        for key in ("wal_bytes", "vst_snapshots", "queue_drops_total")
+                    }
                 health = {
                     "watchdog": audit, "engine_pid": os.getpid(), "venues": self.feed.venue_stats(), **asdict(self.feed.stats), "as_of_ms": stamp,
                     "ok": self._history_ready.is_set() and not self._core_data_gaps("BTCUSDT")

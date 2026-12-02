@@ -136,3 +136,25 @@ def test_vst_reconciles_legacy_snapshot_with_nonfinite_values(repo):
     with sqlite3.connect(repo.db_path) as db:
         assert db.execute("SELECT count(*) FROM vst_reconcile_snapshots").fetchone() == (1,)
         assert db.execute("SELECT count(*) FROM vst_fills").fetchone() == (1,)
+
+
+def test_history_recovery_requests_only_missing_closed_candles(tmp_path, candle):
+    from snapshot.history_provider import CandleHistoryProvider
+    from snapshot.store import SnapshotStore
+
+    store = SnapshotStore()
+    store.merge_candles("BTCUSDT", "1m", [candle])
+    provider = CandleHistoryProvider(tmp_path, store)
+    calls = []
+
+    async def fetch(symbol, timeframe, start, end):
+        calls.append((symbol, timeframe, start, end))
+        return [replace(candle, ts_ms=start), replace(candle, ts_ms=end)]
+
+    rows, recovered = asyncio.run(provider.recover_window(
+        "BTCUSDT", "1m", start_ms=60_000, end_ms=180_000, fetch=fetch,
+    ))
+
+    assert calls == [("BTCUSDT", "1m", 120_000, 180_000)]
+    assert [bar.ts_ms for bar in rows] == [60_000, 120_000]
+    assert [bar.ts_ms for bar in recovered] == [120_000]
