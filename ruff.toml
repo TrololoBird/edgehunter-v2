@@ -1,5 +1,6 @@
 # The lint gate (deploy/precheck.sh, CI): undefined / unused names and syntax errors fail; bugbear on the bot's code.
 extend-exclude = [".claude", ".venv", "venv"]
+target-version = "py313"
 
 [lint]
 select = ["F", "E9", "B"]

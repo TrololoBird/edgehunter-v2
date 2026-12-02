@@ -51,3 +51,5 @@ graphify-out/
 .serena/
 
 exports/
+
+/audit_docs/
