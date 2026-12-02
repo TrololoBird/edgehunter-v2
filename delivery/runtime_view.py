@@ -1,0 +1,41 @@
+"""Read engine projections without access to market transports."""
+
+import asyncio
+import json
+from dataclasses import asdict
+
+from snapshot.store import TIMEFRAME_MS
+
+
+async def read_snapshot(pool, kind, key):
+    rows = await pool.fetch_all(
+        "SELECT payload_json FROM runtime_snapshots WHERE kind=? AND snapshot_key=?", (kind, key),
+    )
+    return json.loads(rows[0]["payload_json"]) if rows else None
+
+
+async def coin_view(pool, history, symbol, timeframe):
+    payload = await read_snapshot(pool, "coin", symbol)
+    if payload is None:
+        return None
+    stamp = payload["as_of_ms"]
+    candles = await asyncio.to_thread(
+        history.candles, symbol, timeframe, as_of_ms=stamp, max_items=500,
+    )
+    payload.update(
+        timeframe=timeframe,
+        candles=[asdict(bar) for bar in candles],
+        flows=payload.get("flows", ()),
+    )
+    return payload
+
+
+def distance_to_zone(price, atr, zone):
+    low, high = zone.get("low"), zone.get("high")
+    if price is None or not atr or low is None or high is None:
+        return None
+    return max(low - price, 0.0, price - high) / atr
+
+
+def recent_snapshot_cutoff(now_ms):
+    return now_ms - 3 * TIMEFRAME_MS["1m"]

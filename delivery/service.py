@@ -1,0 +1,186 @@
+"""Run the delivery process against journal and projection data only."""
+
+import asyncio
+import json
+import logging
+import time
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from html import escape
+
+import uvicorn
+
+from config import load_runtime_config
+from core.types import MarketSnapshot, StructureLevel, Zone
+from delivery.card_renderer import CardRenderer
+from delivery.course_card import render_course_card, render_trade_event_reply
+from delivery.outbox import dispatch_outbox
+from delivery.runtime_view import read_snapshot, recent_snapshot_cutoff
+from delivery.tg_bot import TelegramBot
+from delivery.web_api import ReadOnlySQLitePool, _normalize_symbol, create_app
+from snapshot.history_provider import CandleHistoryProvider
+from storage.sqlite_repo import SQLiteRepo
+
+logger = logging.getLogger(__name__)
+
+
+class TelegramDelivery:
+    def __init__(self, repo, pool, history, bot, renderer):
+        self.repo, self.pool, self.history = repo, pool, history
+        self.bot, self.renderer = bot, renderer
+        self.render_slots = asyncio.Semaphore(4)
+        bot.command_handlers.update({"coin4h": self.coin4h, "liq": self.liquidations})
+
+    async def _render(self, template, payload):
+        async with self.render_slots:
+            result = await asyncio.wait_for(self.renderer.render(template, payload), timeout=8.0)
+        if len(result.png) > self.renderer.max_bytes:
+            raise ValueError("Telegram card exceeds the configured PNG size")
+        return result.png
+
+    async def coin4h(self, symbol):
+        symbol = _normalize_symbol(symbol)
+        coin = await read_snapshot(self.pool, "coin", symbol)
+        if coin is None:
+            return f"Срез {symbol} пока недоступен"
+        bars = await asyncio.to_thread(self.history.candles, symbol, "4h",
+                                       as_of_ms=coin["as_of_ms"], max_items=100)
+        caption = f"Разбор {symbol} · {coin['price']}"
+        try:
+            png = await self._render("coin4h", {
+                "symbol": symbol, "price": [bar.close for bar in bars],
+                "zones": [zone for zone in coin["zones"] if zone["is_active"]],
+            })
+        except (ValueError, TimeoutError):
+            return caption
+        return png, caption
+
+    async def liquidations(self, symbol):
+        symbol = _normalize_symbol(symbol)
+        coin = await read_snapshot(self.pool, "coin", symbol)
+        if coin is None:
+            return f"Срез {symbol} пока недоступен"
+        levels = coin["liquidation"]
+        return f"{symbol} · верхний магнит {levels.get('top_magnet')} · нижний {levels.get('bottom_magnet')}"
+
+    async def publish_signals(self):
+        while True:
+            stamp = time.time_ns() // 1_000_000
+            projections = await self.pool.fetch_all("""
+                SELECT snapshot_key,payload_json FROM runtime_snapshots
+                WHERE kind='coin' AND as_of_ms>=?
+                    AND json_extract(payload_json,'$.coin_state.data_complete')=1
+            """, (recent_snapshot_cutoff(stamp),))
+            ready = {row["snapshot_key"]: json.loads(row["payload_json"]) for row in projections}
+            for row in await self.repo.unpublished_pending_signals(stamp - 600_000, eligible_symbols=tuple(ready)):
+                try:
+                    await self._publish(row, ready[row["symbol"]], stamp)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Signal publication failed: %s", type(exc).__name__)
+            await asyncio.sleep(5)
+
+    async def _publish(self, row, coin, stamp):
+        symbol, setup = row["symbol"], row["setup"]
+        tf = setup["structure_tf"]
+        bars = await asyncio.to_thread(self.history.candles, symbol, tf,
+                                       as_of_ms=coin["as_of_ms"], max_items=100)
+        snapshot = MarketSnapshot(symbol, coin["as_of_ms"], price=coin["price"], tick_size=coin["tick_size"])
+        snapshot = replace(snapshot, **{f"candles_{tf}": bars})
+        zones = [
+            Zone(**{**zone, "structure": StructureLevel(**zone["structure"])})
+            for zone in coin["zones"] if zone["structure"]
+        ]
+        try:
+            photo = await self._render("course_plan", {
+                "snapshot": snapshot, "plan": row, "zone_bounds": setup.get("zone_bounds"), "structures": zones,
+            })
+        except Exception as exc:
+            logger.info("Card unavailable, sending caption: %s", type(exc).__name__)
+            photo = None
+        latest = await self.repo.get_signal(row["signal_id"])
+        if latest is None or latest["state"] not in {"PENDING", "IN_TRADE"} or latest["tg_root_msg_id"]:
+            return
+        latest["setup"] = json.loads(latest["setup_json"] or "{}")
+        anomalies = await self.repo.recent_card_anomalies(symbol, stamp)
+        text = render_course_card(latest, anomalies=anomalies, tick_size=coin["tick_size"])
+        await self.bot.publish_trade_event(latest["signal_id"], text, first=True, photo=photo)
+
+    async def macro_reminders(self):
+        local = timezone(timedelta(hours=3))
+        while True:
+            stamp = time.time_ns() // 1_000_000
+            for row in await self.repo.due_macro_events(stamp + 15 * 60_000, stamp + 20 * 60_000):
+                now = time.time_ns() // 1_000_000
+                minutes = (row["ts_ms"] - now) // 60_000
+                if minutes < 15:
+                    continue
+                release = datetime.fromtimestamp(row["ts_ms"] / 1000, tz=local).strftime("%H:%M")
+                title = escape(row["event_name"])
+                values = " / ".join(escape(str(row[key])) if row[key] is not None else "—"
+                                    for key in ("forecast", "previous"))
+                message = await self.bot.send(
+                    f"💼 Через {minutes} мин ({release} МСК) · {title} · прогноз / пред. {values}",
+                    topic="Новости и макро / Календарь",
+                )
+                await self.repo.mark_macro_notified(row["event_id"], now, message["message_id"])
+            await asyncio.sleep(30)
+
+    async def followups(self):
+        watermark = await self.repo.get_or_init_followup_watermark(time.time_ns() // 1_000_000)
+        while True:
+            await self.repo.skip_expired_ambiguous_followups(time.time_ns() // 1_000_000)
+            for row in await self.repo.pending_trade_events_for_telegram(watermark):
+                if not await self.repo.claim_trade_followup(row["id"]):
+                    continue
+                result = await self.bot.send_trade_followup(
+                    chat_id=row["tg_chat_id"], topic_id=row["tg_topic_id"], reply_to=row["tg_root_msg_id"],
+                    text=render_trade_event_reply(row),
+                )
+                retry_at = ((time.time_ns() // 1_000_000) + result.retry_after_s * 1000
+                            if result.retry_after_s is not None else None)
+                await self.repo.finish_trade_followup(row["id"], result.status,
+                                                      message_id=result.message_id, retry_at_ms=retry_at)
+            await asyncio.sleep(1)
+
+
+async def serve_delivery(db_path, parquet_path, port):
+    settings = load_runtime_config()
+    repo = SQLiteRepo(db_path)
+    pool = ReadOnlySQLitePool(db_path, size=2)
+    renderer = CardRenderer(workers=4)
+    app = create_app(db_path=db_path, parquet_dir=parquet_path,
+                     initialize_db=False, projections_only=True,
+                     screener_write_token=settings.screener_write_token)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port))
+    tasks = []
+    bot = None
+    await pool.open()
+    try:
+        if settings.telegram_token and settings.telegram_chat_id:
+            bot = TelegramBot(token=settings.telegram_token, chat_id=settings.telegram_chat_id,
+                              topic_ids=settings.telegram_topic_ids, repository=repo)
+            delivery = TelegramDelivery(repo, pool, CandleHistoryProvider(parquet_path), bot, renderer)
+            workers = [bot.run, delivery.publish_signals, delivery.macro_reminders,
+                       lambda: dispatch_outbox(bot, repo)]
+            if settings.telegram_trade_followup_enabled:
+                workers.append(delivery.followups)
+            tasks = [asyncio.create_task(worker()) for worker in workers]
+        web = asyncio.create_task(server.serve())
+        try:
+            done, _ = await asyncio.wait([web, *tasks], return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            server.should_exit = True
+            await web
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if bot is not None:
+            await bot.close()
+        await renderer.close()
+        await pool.close()
+        await repo.close()

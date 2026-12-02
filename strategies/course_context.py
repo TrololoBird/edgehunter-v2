@@ -141,3 +141,15 @@ def _indicator_context(snapshot, tf, direction, entry, tp1=None, tp2=None, struc
                                if value is not None and value <= MA_CONFLUENCE_ATR],
         "ema200_dist_atr": distances["ema200_entry_atr"], "sma200_dist_atr": distances["sma200_entry_atr"],
     }
+
+
+
+def telegram_course_eligible(setup, *, include_scalp=True):
+    context = setup.get("context_snapshot") or {}
+    timeframe = setup.get("structure_tf")
+    if context.get("data_complete") != 1 or (timeframe == "5m" and not include_scalp):
+        return False
+    return timeframe != "15m" or bool(
+        any(context.get(key) is not None for key in ("rsi_divergence", "macd_line_divergence", "macd_hist_divergence"))
+        or context.get("bb_squeeze") == 1 or context.get("ma200_confluence")
+    )

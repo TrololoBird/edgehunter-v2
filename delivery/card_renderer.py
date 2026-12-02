@@ -72,7 +72,9 @@ class CardRenderer:
             candles = closed_series(snapshot, tf, lookback=100)
             if not candles:
                 raise ValueError(f"Нет закрытых свечей {snapshot.symbol} {tf}")
-            structures, _ = course_levels(snapshot)
+            structures = data.get("structures")
+            if structures is None:
+                structures, _ = course_levels(snapshot)
             zones = [zone for zone in structures if TF_RANK[zone.structure.timeframe] >= TF_RANK[tf]
                      and on_active_side(zone, snapshot.price)]
             present = {(zone.structure.timeframe, zone.side) for zone in zones}
@@ -80,7 +82,7 @@ class CardRenderer:
                 if TF_RANK[senior] < TF_RANK[tf]:
                     continue
                 for side in ("support", "resistance"):
-                    if (senior, side) not in present:
+                    if data.get("structures") is None and (senior, side) not in present:
                         zones.extend(senior_display_levels(snapshot, senior, side))
         # Matplotlib global font/cache state is not thread-safe; pool stays bounded at 2.
         with _RENDER_LOCK:

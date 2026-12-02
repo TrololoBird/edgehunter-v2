@@ -1,0 +1,172 @@
+"""SQLite journal repository operations."""
+
+import asyncio
+import json
+import time
+from typing import Any, Optional
+from storage import trade_journal
+
+
+
+class JournalRepository:
+    async def telegram_update_offset(self) -> int:
+        rows = await asyncio.to_thread(
+            self._read_rows, "SELECT value FROM service_state WHERE key='telegram_update_offset'",
+        )
+        return int(rows[0]["value"]) if rows else 0
+
+    async def save_telegram_update_offset(self, offset: int) -> None:
+        def write():
+            with self._connection() as db:
+                db.execute("""
+                    INSERT INTO service_state(key,value) VALUES('telegram_update_offset',?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                    WHERE CAST(excluded.value AS INTEGER)>CAST(service_state.value AS INTEGER)
+                """, (str(offset),))
+        await self._run_write(write)
+
+    async def get_or_init_followup_watermark(self, now_ms: int) -> int:
+        def write():
+            with self._connection() as connection:
+                connection.execute("""
+                    INSERT OR IGNORE INTO service_state (key,value) VALUES ('trade_followup_watermark_ms',?)
+                """, (str(now_ms),))
+                connection.execute("""
+                    UPDATE trade_events SET tg_state='SKIPPED_INFO',tg_retry_at_ms=NULL
+                    WHERE kind NOT IN (SELECT value FROM json_each(?))
+                      AND tg_state IN ('PENDING','RETRY','SENDING','AMBIGUOUS_VERIFY','ROOT_UNAVAILABLE')
+                """, (json.dumps(sorted(trade_journal.TELEGRAM_EVENT_KINDS)),))
+                connection.execute(
+                    "UPDATE trade_events SET tg_state='AMBIGUOUS_VERIFY',tg_retry_at_ms=? WHERE tg_state='SENDING'",
+                    (now_ms + 120_000,),
+                )
+                row = connection.execute("""
+                    SELECT value FROM service_state WHERE key='trade_followup_watermark_ms'
+                """).fetchone()
+                return int(row["value"])
+        return await self._run_write(write)
+
+    async def skip_expired_ambiguous_followups(self, now_ms: int) -> None:
+        def write():
+            with self._connection() as connection:
+                connection.execute("""
+                    UPDATE trade_events SET tg_state='SKIPPED_AMBIGUOUS',tg_retry_at_ms=NULL
+                    WHERE tg_state='AMBIGUOUS_VERIFY'
+                      AND COALESCE(tg_retry_at_ms, event_ts_ms + 120000)<=?
+                """, (now_ms,))
+        await self._run_write(write)
+
+    async def pending_trade_events_for_telegram(self, watermark_ms: int, limit: int = 20) -> list[dict[str, Any]]:
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT e.*,s.symbol,s.direction,s.tg_chat_id,s.tg_topic_id,s.tg_root_msg_id
+            FROM trade_events e JOIN signals s ON s.signal_id=e.signal_id
+            WHERE e.event_ts_ms>=? AND e.kind IN (SELECT value FROM json_each(?))
+              AND e.tg_state IN ('PENDING','RETRY')
+              AND COALESCE(e.tg_retry_at_ms,0)<=?
+              AND s.tg_root_msg_id IS NOT NULL AND s.tg_chat_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM trade_events pause WHERE pause.signal_id=e.signal_id
+                    AND pause.tg_state IN ('AMBIGUOUS_VERIFY','ROOT_UNAVAILABLE','SENDING')
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM trade_events prior
+                  WHERE prior.signal_id=e.signal_id AND prior.event_ts_ms>=?
+                    AND prior.tg_state IN ('PENDING','RETRY')
+                    AND (prior.event_ts_ms,prior.id)<(e.event_ts_ms,e.id)
+              )
+            ORDER BY e.event_ts_ms ASC,e.id ASC LIMIT ?
+        """, (watermark_ms, json.dumps(sorted(trade_journal.TELEGRAM_EVENT_KINDS)),
+              time.time_ns() // 1_000_000, watermark_ms, limit))
+        return [dict(row) for row in rows]
+
+    async def claim_trade_followup(self, event_id: int) -> bool:
+        def write():
+            with self._connection() as connection:
+                changed = connection.execute("""
+                    UPDATE trade_events SET tg_state='SENDING'
+                    WHERE id=? AND tg_state IN ('PENDING','RETRY') AND NOT EXISTS (
+                        SELECT 1 FROM trade_events pause WHERE pause.signal_id=trade_events.signal_id
+                          AND pause.tg_state IN ('AMBIGUOUS_VERIFY','ROOT_UNAVAILABLE','SENDING')
+                    )
+                """, (event_id,))
+                return changed.rowcount == 1
+        return await self._run_write(write)
+
+    async def finish_trade_followup(
+        self, event_id: int, status: str, *, message_id: int | None = None, retry_at_ms: int | None = None,
+    ) -> None:
+        if status == "AMBIGUOUS_VERIFY":
+            retry_at_ms = time.time_ns() // 1_000_000 + 120_000
+        def write():
+            with self._connection() as connection:
+                connection.execute("""
+                    UPDATE trade_events SET tg_state=?,tg_message_id=?,tg_retry_at_ms=?
+                    WHERE id=? AND tg_state='SENDING'
+                """, (status, message_id, retry_at_ms, event_id))
+        await self._run_write(write)
+
+    async def record_trade_events(self, signal_id: str, events, *, source: str = trade_journal.MODEL) -> None:
+        def write():
+            with self._connection() as connection:
+                trade_journal.write_events(connection, signal_id, source, events)
+        await self._run_write(write)
+
+    async def record_ab_outcomes(
+        self,
+        *,
+        signal_id: str,
+        track_a: dict[str, Any],
+        track_b: dict[str, Any],
+        close_signal: bool = False,
+        events=(),
+    ) -> None:
+        """Persist paired track outcomes and the final events in one transaction."""
+        await self._run_write(self._record_ab_outcomes_sync, signal_id, track_a, track_b, close_signal, events)
+
+    def _record_ab_outcomes_sync(
+        self, signal_id: str, track_a: dict[str, Any], track_b: dict[str, Any], close_signal: bool, events,
+    ) -> None:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            trade_journal.sync_model(connection, signal_id, state_event=False)
+            trade_journal.write_events(connection, signal_id, trade_journal.MODEL, events)
+            if close_signal:
+                changed = connection.execute(
+                    "UPDATE signals SET state='OUTCOME', closed_at_ms=? "
+                    "WHERE signal_id=? AND state='IN_TRADE'",
+                    (max(track_a["exit_ts_ms"], track_b["exit_ts_ms"]), signal_id),
+                )
+                if changed.rowcount != 1:
+                    raise ValueError(f"Сигнал не находится в IN_TRADE: {signal_id}")
+                trade_journal.sync_model(connection, signal_id)
+            for track_type, outcome in (
+                ("TRACK_A_BE", track_a),
+                ("TRACK_B_HOLD", track_b),
+            ):
+                connection.execute(
+                    """INSERT INTO trades_outcomes (
+                        signal_id, track_type, exit_ts_ms, exit_price, exit_reason,
+                        pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(signal_id, track_type) DO UPDATE SET
+                        exit_ts_ms=excluded.exit_ts_ms, exit_price=excluded.exit_price,
+                        exit_reason=excluded.exit_reason, pnl_pct_net=excluded.pnl_pct_net,
+                        pnl_r_net=excluded.pnl_r_net, mfe_r=excluded.mfe_r,
+                        mae_r=excluded.mae_r, bingx_order_id=excluded.bingx_order_id""",
+                    (
+                        signal_id, track_type, outcome["exit_ts_ms"], outcome["exit_price"],
+                        outcome["exit_reason"], outcome.get("pnl_pct_net"),
+                        outcome.get("pnl_r_net"), outcome.get("mfe_r"),
+                        outcome.get("mae_r"), outcome.get("bingx_order_id"),
+                    ),
+                )
+
+                trade_journal.write_events(connection, signal_id, trade_journal.MODEL, ({
+                    "kind": "TRACK_CLOSED", "track": track_type, "event_ts_ms": outcome["exit_ts_ms"],
+                    "price": outcome["exit_price"], "reason": outcome["exit_reason"],
+                    "details": {"pnl_r": outcome.get("pnl_r_net"), "mfe_r": outcome.get("mfe_r"),
+                                "mae_r": outcome.get("mae_r")},
+                },))
+
+    async def get_ab_outcome(self, signal_id: str) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_one_sync, "outcomes_ab", "signal_id", signal_id)

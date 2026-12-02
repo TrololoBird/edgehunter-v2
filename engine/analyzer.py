@@ -55,7 +55,8 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
 
     if state.data_gaps:
         if publish_snapshot is not None:
-            await publish_snapshot(CoinAnalysisSnapshot.from_analysis(snapshot, state, selection, []))
+            await publish_snapshot(CoinAnalysisSnapshot.from_analysis(snapshot, state, selection, [],
+                feed.store.flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)))
         strategies = tuple(dict.fromkeys(COURSE_STRATEGIES.values()))
         return {
             "zone_count": len(selection.zones),
@@ -122,7 +123,8 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
         strategy_results[code] += 1
         strategy_results_by_strategy.setdefault(strategy, Counter())[code] += 1
     if publish_snapshot is not None:
-        await publish_snapshot(CoinAnalysisSnapshot.from_analysis(snapshot, state, selection, snapshot_decisions))
+        await publish_snapshot(CoinAnalysisSnapshot.from_analysis(snapshot, state, selection, snapshot_decisions,
+            feed.store.flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)))
     return {
         "zone_count": len(selection.zones),
         "structure_levels": selection.structure_levels,

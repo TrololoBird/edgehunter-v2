@@ -22,12 +22,18 @@ class CoinAnalysisSnapshot:
     payload_json: str
 
     @classmethod
-    def from_analysis(cls, snapshot, state, selection, decisions):
+    def from_analysis(cls, snapshot, state, selection, decisions, flows=()):
         payload = {
             "symbol": snapshot.symbol,
             "as_of_ms": snapshot.as_of_ms,
             "price": snapshot.price,
             "tick_size": snapshot.tick_size,
+            "atr_15m": snapshot.atr_15m,
+            "has_spot_market": snapshot.has_spot_market,
+            "spot_cvd_15m": snapshot.spot_cvd_15m,
+            "futures_cvd_15m": snapshot.futures_cvd_15m,
+            "live_candle_1d": asdict(snapshot.live_candle_1d) if snapshot.live_candle_1d else None,
+            "flows": [asdict(point) for point in flows[-500:]],
             "source_venue": snapshot.source_venue,
             "coin_state": state.market_context(),
             "structure_trends": selection.structure_trends,
@@ -45,3 +51,14 @@ def save(db, kind: str, key: str, as_of_ms: int, payload_json: str) -> None:
             as_of_ms=excluded.as_of_ms,payload_json=excluded.payload_json
         WHERE excluded.as_of_ms>=runtime_snapshots.as_of_ms
     """, (kind, key, as_of_ms, payload_json))
+
+
+OUTBOX_SCHEMA = """
+CREATE TABLE IF NOT EXISTS delivery_outbox (
+    id INTEGER PRIMARY KEY,
+    created_at_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+    state TEXT NOT NULL DEFAULT 'PENDING'
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_outbox_pending ON delivery_outbox(state,id);
+"""

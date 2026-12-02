@@ -1,0 +1,295 @@
+"""Deterministic minute impulse detector."""
+
+from __future__ import annotations
+import math
+from dataclasses import dataclass, replace
+from statistics import median
+from typing import Sequence
+from core.types import Candle
+
+
+SEND_RAW_VOLUME_SPIKE_TO_TELEGRAM = False
+
+
+@dataclass(frozen=True, slots=True)
+class MinuteImpulse:
+    symbol: str
+    ts_ms: int
+    direction: str
+    kind: str
+    price: float
+    turnover: float
+    rvol: float
+    imbalance: float
+    compact_break: bool
+    quote_1m: float | None = None
+    quote_24h: float | None = None
+    trades: int | None = None
+    dp1: float | None = None
+    dp5: float | None = None
+    dp15: float | None = None
+    high: float | None = None
+    low: float | None = None
+    level: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MinuteAlertConfig:
+    min_quote_vol_1m_usdt: float = 150_000
+    min_quote_vol_1m_spike_usdt: float = 250_000
+    min_quote_vol_24h_usdt: float = 10_000_000
+    min_creeping_quote_vol_15m_usdt: float = 150_000
+    min_trades_1m: int = 80
+    min_dp1: float = 0.6
+    min_dp5: float = 1.2
+    min_creeping_dp15: float = 1.2
+    delivery_ttl_ms: int = 120_000
+    send_raw_volume_spike_to_telegram: bool = SEND_RAW_VOLUME_SPIKE_TO_TELEGRAM
+
+
+def minute_delivery_channel(kind, config: MinuteAlertConfig):
+    if kind == "WATCH" and not config.send_raw_volume_spike_to_telegram:
+        return "internal_trigger"
+    return "telegram"
+
+
+ALERT_PRIORITY = {
+    "WATCH": 0, "CREEPING_PUMP": 1, "CREEPING_DUMP": 1,
+    "BREAKOUT": 3,
+}
+
+
+def liquidity_rejection(event, config: MinuteAlertConfig) -> str | None:
+    if event["kind"].startswith("CREEPING_"):
+        adv = event.get("quote_24h")
+        if adv is None:
+            return "missing_quote_24h"
+        if adv < config.min_quote_vol_24h_usdt:
+            return "low_vol_24h"
+        if event["turnover"] < config.min_creeping_quote_vol_15m_usdt:
+            return "low_vol_15m"
+        change = event.get("dp15")
+        if change is None:
+            return "missing_price_history"
+        sign = 1 if event["direction"] == "LONG" else -1
+        return "flat_price" if sign * change < config.min_creeping_dp15 else None
+    minimum = (config.min_quote_vol_1m_spike_usdt if event["kind"] == "WATCH"
+               else config.min_quote_vol_1m_usdt)
+    for metric, threshold, reason in (
+        ("quote_1m", minimum, "low_vol_1m"),
+        ("quote_24h", config.min_quote_vol_24h_usdt, "low_vol_24h"),
+        ("trades", config.min_trades_1m, "low_trades_1m"),
+    ):
+        value = event[metric]
+        if value is None:
+            return f"missing_{metric}"
+        if value < threshold:
+            return reason
+    dp1, dp5 = event["dp1"], event["dp5"]
+    if ((dp1 is not None and abs(dp1) >= config.min_dp1)
+            or (dp5 is not None and abs(dp5) >= config.min_dp5)):
+        return None
+    return "missing_price_history" if dp1 is None or dp5 is None else "flat_price"
+
+
+@dataclass(frozen=True, slots=True)
+class MinuteBaseline:
+    turnover: float
+    high: float
+    low: float
+    recent_high: float
+    recent_low: float
+    end_ms: int
+
+    @classmethod
+    def from_bars(cls, bars):
+        start = next((i + 1 for i in range(len(bars) - 2, -1, -1)
+                      if bars[i + 1].ts_ms - bars[i].ts_ms != 60_000), 0)
+        bars = tuple(bars)[start:]
+        if len(bars) < 45:
+            return None
+        volumes = [b.quote_volume for b in bars]
+        if any(v is None or v < 0 for v in volumes):
+            return None
+        base = median(volumes)
+        if base <= 0:
+            return None
+        recent = bars[-3:]
+        return cls(base, max(b.high for b in bars), min(b.low for b in bars),
+                   max(b.high for b in recent), min(b.low for b in recent), bars[-1].ts_ms + 60_000)
+
+    def evaluate(self, symbol: str, bar: Candle, stamp: int, closed: bool):
+        q, buy = bar.quote_volume, bar.taker_buy_quote
+        if (bar.ts_ms != self.end_ms or not bar.open > 0 or q is None or buy is None
+                or not 0 <= buy <= q or q < max(10_000, 8 * self.turnover)):
+            return None
+        delta = 2 * buy / q - 1
+        move = bar.close / bar.open - 1
+        sign = 1 if move > 0 else -1
+        min_delta = 0.15 if sign == -1 else 0.18
+        if sign * delta < min_delta or sign * move < 0.005:
+            return None
+        direction = "LONG" if sign == 1 else "SHORT"
+        boundary = self.high if sign == 1 else self.low
+        breakout = sign * (bar.close - boundary) > 0
+        min_move = 0.012 if sign == -1 else 0.015
+        confirmed = closed and breakout and sign * move >= min_move and q >= 75_000
+        compact = self.recent_low > 0 and self.recent_high / self.recent_low <= 1.03
+        return MinuteImpulse(symbol, stamp, direction, "BREAKOUT" if confirmed else "WATCH",
+                             bar.close, q, q / self.turnover, delta, compact and breakout, level=boundary)
+
+
+def detect_creeping_impulse(
+    symbol: str,
+    history: Sequence[Candle],
+    bar: Candle,
+    stamp: int,
+    baseline_turnover: float,
+    *,
+    btc_return_15m: float | None = None,
+) -> MinuteImpulse | None:
+    """Detect gradual multi-minute dumps/pumps via winsorized CUSUM + Kaufman ER."""
+    bars = (*history, bar)
+    if len(bars) < 30 or baseline_turnover <= 0 or bar.close <= 0:
+        return None
+    recent = bars[-31:]
+    returns = []
+    for prev, curr in zip(recent, recent[1:]):
+        if prev.close <= 0 or curr.close <= 0 or curr.ts_ms - prev.ts_ms != 60_000:
+            return None
+        returns.append(curr.close / prev.close - 1.0)
+    if len(returns) < 15:
+        return None
+
+    # Winsorized slow EWMA volatility prevents self-blinding during a trend.
+    alpha = 2.0 / 61.0
+    sigma = max(0.0010, median(abs(r) for r in returns[:15]) * 1.2533)
+    s_pos_fast = s_neg_fast = 0.0
+    s_pos_slow = s_neg_slow = 0.0
+    for r in returns:
+        z = max(-3.5, min(3.5, r / sigma))
+        s_pos_fast = max(0.0, s_pos_fast + z - 0.35)
+        s_neg_fast = max(0.0, s_neg_fast - z - 0.35)
+        s_pos_slow = max(0.0, s_pos_slow + z - 0.20)
+        s_neg_slow = max(0.0, s_neg_slow - z - 0.20)
+        sigma = max(0.0010, (1.0 - alpha) * sigma + alpha * 1.2533 * min(abs(r), 3.0 * sigma))
+
+    def _er(window: Sequence[Candle]) -> float:
+        path = abs(window[0].close - window[0].open) + sum(
+            abs(b.close - a.close) for a, b in zip(window, window[1:])
+        )
+        return abs(window[-1].close - window[0].open) / path if path > 0 else 0.0
+
+    w15 = bars[-15:]
+    w30 = bars[-30:]
+    er15, er30 = _er(w15), _er(w30)
+    if any(b.quote_volume is None or b.taker_buy_quote is None
+           or not 0 <= b.taker_buy_quote <= b.quote_volume for b in w15):
+        return None
+    q15 = sum(b.quote_volume for b in w15)
+    buy15 = sum(b.taker_buy_quote for b in w15)
+    if q15 < 150_000:
+        return None
+    rvol15 = (q15 / 15.0) / baseline_turnover
+    if rvol15 < 1.30:
+        return None
+    di15 = (2.0 * buy15 / q15 - 1.0) if q15 > 0 else 0.0
+
+    hi60 = max(b.high for b in bars[-60:])
+    lo60 = min(b.low for b in bars[-60:])
+    prior_open = history[-15].open
+    prior_return = history[-1].close / prior_open - 1.0 if prior_open > 0 else 0.0
+
+    # Check creeping dump (SHORT)
+    red15 = sum(1 for b in w15 if b.close < b.open) / len(w15)
+    red30 = sum(1 for b in w30 if b.close < b.open) / len(w30)
+    dd60 = bar.close / hi60 - 1.0 if hi60 > 0 else 0.0
+    fast_dump = s_neg_fast >= 7.5 and er15 >= 0.42 and red15 >= 0.65
+    slow_dump = s_neg_slow >= 9.5 and er30 >= 0.35 and red30 >= 0.60
+    if (fast_dump or slow_dump) and dd60 <= -0.045 and di15 <= -0.06:
+        if btc_return_15m is not None and (prior_return - btc_return_15m) > -0.020:
+            return None
+        return MinuteImpulse(symbol, stamp, "SHORT", "CREEPING_DUMP", bar.close, q15, rvol15, di15, False)
+
+    # Check creeping pump (LONG)
+    green15 = sum(1 for b in w15 if b.close > b.open) / len(w15)
+    green30 = sum(1 for b in w30 if b.close > b.open) / len(w30)
+    rally60 = bar.close / lo60 - 1.0 if lo60 > 0 else 0.0
+    fast_pump = s_pos_fast >= 7.5 and er15 >= 0.42 and green15 >= 0.65
+    slow_pump = s_pos_slow >= 9.5 and er30 >= 0.35 and green30 >= 0.60
+    if (fast_pump or slow_pump) and rally60 >= 0.045 and di15 >= 0.06:
+        if btc_return_15m is not None and (prior_return - btc_return_15m) < 0.020:
+            return None
+        return MinuteImpulse(symbol, stamp, "LONG", "CREEPING_PUMP", bar.close, q15, rvol15, di15, False)
+
+    return None
+
+
+MINUTE = 60_000
+
+
+MAJOR_MOVE_THRESHOLDS = {"BTCUSDT": (1.0, 1.5), "ETHUSDT": (1.5, 2.0), "SOLUSDT": (2.0, 3.0)}
+
+
+@dataclass(frozen=True, slots=True)
+class MajorMove:
+    minutes: int
+    change_pct: float
+    start_price: float
+    price: float
+    closes_at_ms: int
+
+    @property
+    def direction(self) -> str:
+        return "LONG" if self.change_pct > 0 else "SHORT"
+
+
+def detect_major_moves(symbol: str, bars: Sequence[Candle]) -> tuple[MajorMove, ...]:
+    thresholds = MAJOR_MOVE_THRESHOLDS.get(symbol)
+    if thresholds is None or not bars or not math.isfinite(bars[-1].close) or bars[-1].close <= 0:
+        return ()
+    latest = bars[-1]
+    matches = []
+    for minutes, threshold in zip((15, 30), thresholds, strict=True):
+        window = bars[-minutes:]
+        first = window[0]
+        if (len(window) != minutes or not math.isfinite(first.open) or first.open <= 0
+                or any(bar.ts_ms != latest.ts_ms - (minutes - 1 - i) * MINUTE for i, bar in enumerate(window))):
+            continue
+        change = 100 * (latest.close - first.open) / first.open
+        if abs(change) >= threshold or math.isclose(abs(change), threshold, rel_tol=1e-12):
+            matches.append((abs(change) / threshold, MajorMove(minutes, change, first.open, latest.close,
+                                                                 latest.ts_ms + MINUTE)))
+    return tuple(move for _, move in sorted(matches, key=lambda item: item[0], reverse=True))
+
+
+@dataclass(frozen=True, slots=True)
+class ImpulseWave:
+    direction: str
+    origin_ms: int
+    extreme: float
+    atr: float
+    last_ms: int
+
+
+def observe_impulse_wave(
+    state: ImpulseWave | None, bar: Candle, event: MinuteImpulse | None, atr: float | None,
+) -> tuple[ImpulseWave | None, bool]:
+    """Latch on a qualified close and rearm after an observed ATR retracement or reversal."""
+    stamp = bar.ts_ms + MINUTE
+    if state is not None:
+        if stamp <= state.last_ms:
+            return state, False
+        sign = 1 if state.direction == "LONG" else -1
+        retraced = sign * bar.close <= sign * state.extreme - .5 * state.atr
+        reversed_impulse = event is not None and event.direction != state.direction
+        if not retraced and not reversed_impulse:
+            extreme = max(state.extreme, bar.high) if sign > 0 else min(state.extreme, bar.low)
+            return replace(state, extreme=extreme, last_ms=stamp), False
+        state = None
+        if not reversed_impulse:
+            return None, False
+    if event is None or not atr:
+        return state, False
+    extreme = bar.high if event.direction == "LONG" else bar.low
+    return ImpulseWave(event.direction, stamp, extreme, atr, stamp), True

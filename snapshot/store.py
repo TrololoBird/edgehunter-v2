@@ -647,6 +647,12 @@ class SnapshotStore:
             ))
         return tuple(result)
 
+    def evict_symbol(self, symbol: str) -> None:
+        for name in ("_candles", "_flows", "_oi_flows", "_books", "_book_heads", "_liquidations",
+                     "_liq_heads", "_liq_counts", "_metadata", "_last_market", "_market_aux_ts",
+                     "_flow_cvd_live", "_live_minutes", "_derivatives"):
+            getattr(self, name).pop(symbol, None)
+
     def copy_symbol(self, symbol: str) -> "SnapshotStore":
         """Copy one symbol's rings on their owning thread for worker calculations."""
         result = SnapshotStore()

@@ -19,6 +19,8 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from core.types import MarketSnapshot
+from delivery.runtime_view import coin_view, distance_to_zone, read_snapshot, recent_snapshot_cutoff
+from snapshot.history_provider import CandleHistoryProvider
 from delivery.working_trades import SIGNALS, cohort_filter, model_summary, read_working_trades, vst_summary
 from data.external_feeds import MACRO_SOURCES
 from engine.coin_state import CoinStates, build_coin_state, liquidity_pools
@@ -136,6 +138,7 @@ def create_app(
     screener_snapshot_max_age_ms: int | None = None,
     pump_dump_engine: Any = None,
     initialize_db: bool = True,
+    projections_only: bool = False,
     archive_status: Optional[Callable[[], dict]] = None,
     coin_states: CoinStates | None = None,
 ) -> FastAPI:
@@ -146,6 +149,7 @@ def create_app(
     pool = ReadOnlySQLitePool(db_path, size=2)
     started = time.monotonic()
     parquet_root = Path(parquet_dir if parquet_dir is not None else os.getenv("EDGEHUNTER_PARQUET_DIR", "data/parquet"))
+    history = CandleHistoryProvider(parquet_root)
     wal_path = pool.path.with_name(pool.path.name + "-wal")
 
     async def refresh_health_cache() -> None:
@@ -248,6 +252,15 @@ def create_app(
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
+        if projections_only:
+            payload = await read_snapshot(pool, "system", "health") or {}
+            healthy = bool(payload.get("ok") and payload.get("as_of_ms", 0) >= recent_snapshot_cutoff(_now_ms()))
+            return {
+                **payload, "status": "ok" if healthy else "degraded", "ok": healthy,
+                "data_quality_ok": healthy, "rss_bytes": app.state.health_resources["rss_bytes"],
+                "delivery_pid": os.getpid(),
+                "parquet": {**app.state.health_parquet, "writer": payload.get("parquet_writer")},
+            }
         stats = _feed_stats(app.state.feed)
         journal = app.state.health_journal
         wal_status = str(journal).lower() == "wal"
@@ -330,7 +343,8 @@ def create_app(
     @app.get("/api/macro")
     async def macro() -> dict[str, Any]:
         snap = app.state.external_snapshot
-        data = dict(getattr(snap, "macro", {}) or {})
+        projection = await read_snapshot(pool, "system", "macro") if projections_only else None
+        data = dict(projection["metrics"] if projection else getattr(snap, "macro", {}) or {})
         for key in ("US10Y", "DXY", "USDJPY", "Gold", "Oil", "Nasdaq", "SPY", "VIX", "ETF_flows"):
             data.setdefault(key, None)
         now_ms = int(time.time() * 1000)
@@ -344,8 +358,8 @@ def create_app(
         upcoming = events[0] if events else None
         in_window = bool(upcoming and upcoming["ts_ms"] - 30 * 60_000 <= now_ms <= upcoming["ts_ms"] + 15 * 60_000)
         return _safe({"metrics": data, "sources": MACRO_SOURCES, "calendar": upcoming, "macro_window": in_window,
-                      "as_of_ms": getattr(snap, "as_of_ms", None),
-                      "freshness": getattr(snap, "macro_freshness", {})})
+                      "as_of_ms": projection["as_of_ms"] if projection else getattr(snap, "as_of_ms", None),
+                      "freshness": projection["freshness"] if projection else getattr(snap, "macro_freshness", {})})
 
     level_cache: dict[tuple[Any, ...], Any] = {}
     coin_cache: dict[tuple[str, str, str, str | None], tuple[float, dict[str, Any]]] = {}
@@ -354,6 +368,36 @@ def create_app(
         symbol = _normalize_symbol(symbol)
         if timeframe not in TIMEFRAME_MS:
             raise HTTPException(422, detail="Неизвестный таймфрейм")
+        if projections_only:
+            payload = await coin_view(pool, history, symbol, timeframe)
+            if payload is None:
+                raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
+            if signal_id:
+                rows = await pool.fetch_all(
+                    SCALP_SIGNAL_SELECT + " WHERE s.signal_id=? AND s.symbol=?", (signal_id, symbol),
+                )
+                if not rows:
+                    raise HTTPException(404, detail="Связанный сетап не найден для этой пары")
+            else:
+                rows = await pool.fetch_all(SCALP_SIGNAL_SELECT + """
+                    WHERE s.symbol=? AND s.direction=? AND s.logic_version=?
+                      AND s.state IN ('PENDING','IN_TRADE')
+                    ORDER BY s.formed_at_ms DESC LIMIT 1
+                """, (symbol, direction, SIGNAL_LOGIC_VERSION))
+            scenario = _scalp_setup(rows[0]) if rows else None
+            if scenario is None:
+                decision = next((item for item in payload["structure_decisions"]
+                                 if item["direction"] == direction and item["reject_reason"]), None)
+                if decision:
+                    scenario = {**decision, "reject_reason_ru": REJECT_REASONS_RU.get(decision["reject_reason"])}
+            working = (await read_working_trades(pool, signal_id=scenario["signal_id"], limit=1)
+                       if scenario and scenario.get("signal_id") else [])
+            vst_events = working[0]["sources"].get("bingx_vst", {}).get("events", []) if working else []
+            payload.update(
+                scenario=scenario, scenario_direction=scenario.get("direction", direction) if scenario else direction,
+                vst_events=vst_events, stale=payload["as_of_ms"] < recent_snapshot_cutoff(_now_ms()),
+            )
+            return payload
         feed_obj = app.state.feed
         provider = app.state.snapshot_provider
         if provider is not None:
@@ -638,6 +682,10 @@ def create_app(
 
     @app.get("/api/scalp-map")
     async def scalp_map() -> dict[str, Any]:
+        if projections_only:
+            cached = await read_snapshot(pool, "system", "scalp")
+            if cached is not None:
+                return cached
         return app.state.scalp_cache or {"items": []}
 
     @app.get("/api/pump-dump")
@@ -710,6 +758,11 @@ def create_app(
 
     @app.get("/api/liquidations")
     async def liquidations(symbol: str = "BTCUSDT") -> dict[str, Any]:
+        if projections_only:
+            payload = await read_snapshot(pool, "coin", _normalize_symbol(symbol))
+            if payload is None:
+                raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
+            return {"symbol": payload["symbol"], "as_of_ms": payload["as_of_ms"], **payload["liquidation"]}
         coin_data = await make_coin(symbol, "15m", "LONG")
         return {"symbol": coin_data["symbol"], "as_of_ms": coin_data["as_of_ms"],
                 **coin_data["liquidation"]}
@@ -1034,6 +1087,34 @@ def _scalp_setup(row):
                  "price_rr": abs(row["tp2"] - row["entry"]) / abs(row["entry"] - row["sl"])
                  if all(row.get(key) is not None for key in ("entry", "sl", "tp2")) and row["entry"] != row["sl"] else None},
     }
+
+
+async def scalp_projection(fetch_all, now_ms):
+    rows = await fetch_all(SCALP_SIGNAL_SELECT + """
+        WHERE s.state IN ('FORMING','PENDING','IN_TRADE') AND s.logic_version=?
+        ORDER BY CASE s.state WHEN 'IN_TRADE' THEN 0 WHEN 'PENDING' THEN 1 ELSE 2 END,
+                 s.formed_at_ms DESC,s.signal_id
+    """, (SIGNAL_LOGIC_VERSION,))
+    setups = {}
+    for row in rows:
+        setups.setdefault(row["symbol"], _scalp_setup(row))
+    snapshots = await fetch_all("""
+        SELECT payload_json FROM runtime_snapshots
+        WHERE kind='coin' AND as_of_ms>=? ORDER BY snapshot_key
+    """, (recent_snapshot_cutoff(now_ms),))
+    items = []
+    for row in snapshots:
+        coin = json.loads(row["payload_json"])
+        setup = setups.get(coin["symbol"])
+        market = coin["coin_state"]
+        items.append({
+            "symbol": coin["symbol"], "price": coin["price"], "coin_state": market,
+            "setup": setup, "stage": setup["state"] if setup else None,
+            "zone_distance_atr": distance_to_zone(coin["price"], coin.get("atr_15m"), setup["zone"]) if setup else None,
+            "spot_cvd": market["spot_cvd_15m"], "futures_cvd": market["futures_cvd_15m"],
+            "top_magnet": (market["top_magnet"] or {}).get("price"),
+        })
+    return {"items": items, "as_of_ms": now_ms}
 
 
 def _scalp_item(store, symbol, setup, positions, as_of_ms, oi_samples=(), market=None):

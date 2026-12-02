@@ -1,6 +1,7 @@
 -r requirements.txt
 ruff>=0.17               # ruff check --select F before every restart
 pytest>=8.4,<10
+httpx>=0.28,<1
 pylint>=4.1              # pylint --disable=all --enable=E0601,E0602,E0606
 pip-audit>=2.9
 bandit>=1.8

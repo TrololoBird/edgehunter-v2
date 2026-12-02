@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import logging
@@ -78,7 +79,8 @@ BREAKOUT_SYMBOL_COOLDOWN_MS = 30 * MINUTE
 class EdgeHunterApp:
     def __init__(self, *, db_path: str | Path = DEFAULT_DB_PATH, parquet_path: str | Path = "data/parquet",
                  host: str = "127.0.0.1", port: int = 8765, top_n: int = 70,
-                 minute_alert_config: MinuteAlertConfig | None = None) -> None:
+                 minute_alert_config: MinuteAlertConfig | None = None, mode: str = "all") -> None:
+        self.mode = mode
         self.minute_alert_config = minute_alert_config or MinuteAlertConfig()
         self.db_path, self.parquet_path = Path(db_path), Path(parquet_path)
         self.host, self.port, self.top_n = host, port, top_n
@@ -130,7 +132,7 @@ class EdgeHunterApp:
         self._fatal_error: Exception | None = None
         self._history_ready = asyncio.Event()
         self._external_first_refresh = asyncio.Event()
-        self.pump_dump_engine = PumpDumpEngine(observation_only=True)
+        self.pump_dump_engine = PumpDumpEngine()
 
     def _record_error(self, source: str, exc: Exception, *, symbol: str = "—",
                       as_of_ms: int | None = None, signal_id: str = "—") -> None:
@@ -207,21 +209,28 @@ class EdgeHunterApp:
         self.external_feeds.hyperliquid.transport = self.feed.transport
         await self.external_feeds.__aenter__()
         await self._persist_asset_metadata()
-        self.bot = self._make_telegram()
-        from delivery.web_api import create_app
-        self._refresh_integration_status()
-        web = create_app(db_path=self.db_path, parquet_dir=self.parquet_path, feed=self.feed, external_snapshot=self.external_snapshot,
-                         initialize_db=False, reject_diagnostics=self.reject_diagnostics,
-                         runtime_errors=self._runtime_errors, integrations=self.integrations,
-                         screener_write_token=self.settings.screener_write_token,
-                         screener_snapshot_max_age_ms=2 * self.settings.grid_dca_interval_minutes * 60_000,
-                         pump_dump_engine=self.pump_dump_engine, archive_status=self.recorder.status,
-                         coin_states=self.coin_states)
-        self.web_app = web
-        config = uvicorn.Config(web, host=self.host, port=self.port, log_level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
-        self.server = uvicorn.Server(config)
+        if self.mode == "engine" and self.settings.telegram_chat_id and self.settings.telegram_token:
+            from delivery.outbox import TelegramOutbox
+
+            self.bot = TelegramOutbox(chat_id=self.settings.telegram_chat_id,
+                                      topic_ids=self.settings.telegram_topic_ids, repository=self.repo,
+                                      send_minute_alerts_to_main=self.settings.send_minute_alerts_to_main)
+        if self.mode == "all":
+            self.bot = self._make_telegram()
+            from delivery.web_api import create_app
+            self._refresh_integration_status()
+            web = create_app(db_path=self.db_path, parquet_dir=self.parquet_path, feed=self.feed, external_snapshot=self.external_snapshot,
+                             initialize_db=False, reject_diagnostics=self.reject_diagnostics,
+                             runtime_errors=self._runtime_errors, integrations=self.integrations,
+                             screener_write_token=self.settings.screener_write_token,
+                             screener_snapshot_max_age_ms=2 * self.settings.grid_dca_interval_minutes * 60_000,
+                             pump_dump_engine=self.pump_dump_engine, archive_status=self.recorder.status,
+                             coin_states=self.coin_states)
+            self.web_app = web
+            config = uvicorn.Config(web, host=self.host, port=self.port, log_level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
+            self.server = uvicorn.Server(config)
         self._tasks = [
-            self._start_supervised(self.server.serve, "v2-web", fatal=True),
+            self._start_supervised(self._publish_runtime_system, "v2-runtime-system"),
             self._start_supervised(self.feed.run, "v2-binance-streams", fatal=True),
             self._start_supervised(self._prime_history, "v2-history-prime", restart_on_return=False),
             self._start_supervised(self._phase_closes, "v2-phase-closes"),
@@ -238,14 +247,17 @@ class EdgeHunterApp:
             self._start_supervised(self._signal_lifecycle_loop, "v2-signal-lifecycle"),
             self._start_supervised(self._external_refresh_loop, "v2-external-feeds"),
         ]
+        if self.server is not None:
+            self._tasks.append(self._start_supervised(self.server.serve, "v2-web", fatal=True))
         if self.bot is not None:
             self._tasks.append(self._start_supervised(self._deliver_impulses, "v2-impulse-delivery"))
             self._tasks.append(self._start_supervised(self._major_moves_loop, "v2-major-moves"))
-            self._tasks.append(self._start_supervised(self._macro_reminders_loop, "v2-macro-reminders"))
-            self._tasks.append(self._start_supervised(self.bot.run, "v2-telegram"))
-            self._tasks.append(self._start_supervised(self._deliver_strategy_signals, "v2-signal-delivery"))
-            if self.settings.telegram_trade_followup_enabled:
-                self._tasks.append(self._start_supervised(self._deliver_trade_events, "v2-trade-followup"))
+            if self.mode == "all":
+                self._tasks.append(self._start_supervised(self._macro_reminders_loop, "v2-macro-reminders"))
+                self._tasks.append(self._start_supervised(self.bot.run, "v2-telegram"))
+                self._tasks.append(self._start_supervised(self._deliver_strategy_signals, "v2-signal-delivery"))
+                if self.settings.telegram_trade_followup_enabled:
+                    self._tasks.append(self._start_supervised(self._deliver_trade_events, "v2-trade-followup"))
         if self._vst_status["enabled"]:
             self._tasks.append(self._start_supervised(self._bingx_vst_loop, "v2-bingx-vst"))
         if self.settings.grid_dca_enabled:
@@ -1217,6 +1229,45 @@ class EdgeHunterApp:
             except TimeoutError:
                 pass
 
+    async def _publish_runtime_system(self) -> None:
+        from delivery.web_api import ReadOnlySQLitePool, scalp_projection
+        from engine.watchdog import audit_runtime
+
+        pool = ReadOnlySQLitePool(self.db_path, size=1)
+        await pool.open()
+        audit = {}
+        try:
+            while not self._stop.is_set():
+                stamp = time.time_ns() // 1_000_000
+                writer = self.recorder.status()
+                readiness = self.feed.core_signal_readiness(stamp)
+                if stamp - audit.get("as_of_ms", 0) >= 180_000:
+                    audit = await audit_runtime(pool.fetch_all, self.feed, self.recorder, self.db_path, stamp)
+                health = {
+                    "watchdog": audit, "engine_pid": os.getpid(), **asdict(self.feed.stats), "as_of_ms": stamp,
+                    "ok": self._history_ready.is_set() and not self._core_data_gaps("BTCUSDT")
+                          and writer["worker_running"] and not writer["retrying"],
+                    "queue_drops_total": self.feed.queue_drops_total,
+                    "course_core_count": readiness[1],
+                    "ready_core_count": readiness[0],
+                    "parquet_writer": writer,
+                    "runtime_errors": dict(self._runtime_errors),
+                }
+                await self.repo.publish_runtime_snapshot("system", "health", stamp, json.dumps(health, allow_nan=False))
+                macro = self.external_snapshot
+                if macro is not None:
+                    payload = {"as_of_ms": macro.as_of_ms, "metrics": macro.macro, "freshness": macro.macro_freshness}
+                    await self.repo.publish_runtime_snapshot("system", "macro", macro.as_of_ms,
+                                                             json.dumps(payload, allow_nan=False))
+                scalp = await scalp_projection(pool.fetch_all, stamp)
+                await self.repo.publish_runtime_snapshot("system", "scalp", stamp, json.dumps(scalp, allow_nan=False))
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=30)
+                except TimeoutError:
+                    pass
+        finally:
+            await pool.close()
+
     async def _publish_coin_snapshot(self, snapshot) -> None:
         await self.repo.publish_runtime_snapshot("coin", snapshot.symbol, snapshot.as_of_ms, snapshot.payload_json)
 
@@ -1428,8 +1479,18 @@ class EdgeHunterApp:
                            repository=self.repo, command_handlers={"coin4h": coin4h, "liq": liq})
 
 
-async def _run() -> None:
+async def _run(mode: str) -> None:
+    if mode == "delivery":
+        from delivery.service import serve_delivery
+
+        await serve_delivery(
+            os.getenv("EDGEHUNTER_V2_DB", str(DEFAULT_DB_PATH)),
+            os.getenv("EDGEHUNTER_PARQUET_DIR", "data/parquet"),
+            int(os.getenv("EDGEHUNTER_V2_PORT", "8765")),
+        )
+        return
     service = EdgeHunterApp(
+        mode=mode,
         db_path=os.getenv("EDGEHUNTER_V2_DB", str(DEFAULT_DB_PATH)),
         parquet_path=os.getenv("EDGEHUNTER_PARQUET_DIR", "data/parquet"),
         host="127.0.0.1", port=int(os.getenv("EDGEHUNTER_V2_PORT", "8765")),
@@ -1461,7 +1522,9 @@ def main() -> None:
         uvloop.install()
     except ImportError:
         pass
-    asyncio.run(_run())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=("all", "engine", "delivery"), default="all")
+    asyncio.run(_run(parser.parse_args().mode))
 
 
 if __name__ == "__main__":

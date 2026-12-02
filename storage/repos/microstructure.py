@@ -1,0 +1,331 @@
+"""SQLite microstructure repository operations."""
+
+import asyncio
+import json
+import time
+from dataclasses import asdict
+from typing import Any, Optional
+from core.types import AnomalyEvent
+from storage.repos.json_values import _json_value
+
+
+
+class MicrostructureRepository:
+    async def major_move_cooldowns(self) -> dict[tuple[str, str], int]:
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT key,value FROM service_state WHERE key GLOB 'major_move:*'
+        """)
+        return {(symbol, direction): int(value) for key, value in rows
+                for _, symbol, direction in (key.split(":"),)}
+
+    async def mark_major_move_delivered(self, symbol: str, direction: str, stamp: int) -> None:
+        def write():
+            with self._connection() as db:
+                db.execute("""
+                    INSERT INTO service_state (key,value) VALUES (?,?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """, (f"major_move:{symbol}:{direction}", str(stamp)))
+        await self._run_write(write)
+
+    async def recent_card_anomalies(self, symbol: str, as_of_ms: int) -> list[dict[str, Any]]:
+        rows = await asyncio.to_thread(self._read_rows, """
+            WITH ranked AS (
+                SELECT kind, z_score, ts_ms,
+                       ROW_NUMBER() OVER (PARTITION BY kind ORDER BY ts_ms DESC, rowid DESC) AS ordinal
+                FROM microstructure_events
+                WHERE family='anomaly' AND symbol=? AND ts_ms BETWEEN ? AND ?
+                  AND kind IN ('price_z', 'oi_qty_5m_z') AND z_score IS NOT NULL
+                  AND COALESCE(json_extract(context_json, '$.evaluated_ms'), ts_ms)<=?
+            )
+            SELECT kind, z_score, ts_ms FROM ranked WHERE ordinal=1 ORDER BY ts_ms DESC, kind
+        """, (symbol, as_of_ms - 30 * 60_000, as_of_ms, as_of_ms))
+        return [dict(row) for row in rows]
+
+    async def recent_course_events(self, symbol: str, as_of_ms: int) -> tuple[list[dict], list[dict]]:
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT kind,ts_ms,z_score,NULL AS direction,NULL AS level_tf
+            FROM microstructure_events
+            WHERE symbol=:symbol AND family='anomaly' AND kind IN ('price_z','oi_qty_5m_z')
+              AND ts_ms BETWEEN :half_hour AND :stamp AND z_score IS NOT NULL
+              AND COALESCE(evaluated_ms,json_extract(context_json,'$.evaluated_ms'),ts_ms)<=:stamp
+            UNION ALL
+            SELECT json_extract(event_json,'$.kind'),event_ms,NULL,
+                   json_extract(event_json,'$.direction'),json_extract(event_json,'$.level_tf')
+            FROM breakout_zone_watch
+            WHERE symbol=:symbol AND event_ms BETWEEN :hour AND :stamp
+              AND observed_ms<=:stamp
+              AND json_extract(event_json,'$.level_tf') IN ('1h','4h')
+              AND json_extract(event_json,'$.kind') IN ('RECLAIMED','DISPLACED')
+        """, {"symbol": symbol, "stamp": as_of_ms, "half_hour": as_of_ms - 1_800_000,
+              "hour": as_of_ms - 3_600_000})
+        return ([dict(row) for row in rows if row["level_tf"] is None],
+                [dict(row) for row in rows if row["level_tf"] is not None])
+
+    async def write_anomaly(self, event: AnomalyEvent) -> None:
+        await self._run_write(self._write_anomaly_sync, event)
+
+    def _write_anomaly_sync(self, event: AnomalyEvent) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO microstructure_events (
+                       family,event_id,symbol,ts_ms,kind,z_score,value_usd,near_zone_id,near_zone_label,
+                       in_zone,zone_distance_atr,context_json
+                   ) VALUES ('anomaly', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(event_id) DO UPDATE SET symbol=excluded.symbol, ts_ms=excluded.ts_ms,
+                   kind=excluded.kind, z_score=excluded.z_score, value_usd=excluded.value_usd,
+                   near_zone_id=excluded.near_zone_id, near_zone_label=excluded.near_zone_label,
+                   in_zone=excluded.in_zone, zone_distance_atr=excluded.zone_distance_atr,
+                   context_json=excluded.context_json
+                   WHERE microstructure_events.context_json IS NULL""",
+                (
+                    event.event_id, event.symbol, event.ts_ms, event.kind, event.z_score,
+                    event.value_usd, event.near_zone_id, event.near_zone_label,
+                    None if event.in_zone is None else int(event.in_zone), event.zone_distance_atr,
+                    json.dumps(event.context) if event.context is not None else None,
+                ),
+            )
+
+    async def minute_alert_rows(self, since_ms, *, delivered=False):
+        def read():
+            with self._connection() as db:
+                if delivered:
+                    rows = db.execute("""SELECT * FROM minute_alert_candidates WHERE delivered_ms>=?
+                                         ORDER BY delivered_ms,id""", (since_ms,))
+                else:
+                    rows = db.execute("""SELECT * FROM minute_alert_candidates WHERE received_ms>=?
+                                         AND delivered_ms IS NULL AND reject_reason IS NULL AND delivery_channel='telegram'
+                                         ORDER BY received_ms,id""", (since_ms,))
+                return [json.loads(row["payload"]) | {
+                    key: row[key] for key in ("id", "received_ms", "delivered_ms")
+                } for row in rows]
+        return await asyncio.to_thread(read)
+
+    async def finish_minute_alert(self, row, *, reason=None, delivered_ms=None):
+        def write():
+            with self._connection() as db:
+                db.execute("""UPDATE minute_alert_candidates SET reject_reason=?, delivered_ms=?, payload=?
+                              WHERE id=? AND delivered_ms IS NULL AND reject_reason IS NULL""",
+                           (reason, delivered_ms, json.dumps(row), row["id"]))
+                if delivered_ms is not None:
+                    db.execute("""UPDATE microstructure_events SET delivered_ms=?
+                                  WHERE family='minute' AND symbol=? AND direction=? AND ts_ms=? AND kind=?
+                                    AND delivered_ms IS NULL""",
+                               (delivered_ms, row["symbol"], row["direction"], row["ts_ms"], row["kind"]))
+        await self._run_write(write)
+
+    async def load_minute_waves(self):
+        rows = await asyncio.to_thread(self._read_rows, "SELECT symbol,state_json FROM minute_impulse_waves")
+        return {row["symbol"]: json.loads(row["state_json"]) for row in rows}
+
+    async def save_minute_batch(self, symbol, wave, wave_changed, candidates, received_ms, evaluated_ms, oi15):
+        def write():
+            with self._connection() as db:
+                if wave_changed:
+                    if wave is None:
+                        db.execute("DELETE FROM minute_impulse_waves WHERE symbol=?", (symbol,))
+                    else:
+                        db.execute("""INSERT INTO minute_impulse_waves(symbol,state_json) VALUES (?,?)
+                                      ON CONFLICT(symbol) DO UPDATE SET state_json=excluded.state_json""",
+                                   (symbol, json.dumps(asdict(wave), allow_nan=False)))
+                for event, observed, reason, channel, episode in candidates:
+                    if observed:
+                        cursor = db.execute("""
+                            INSERT OR IGNORE INTO microstructure_events
+                            (family,symbol,direction,ts_ms,kind,episode_ms,price,turnover,rvol,imbalance,
+                             oi15,received_ms,evaluated_ms)
+                            VALUES ('minute',?,?,?,?,?,?,?,?,?,?,?,?)
+                        """, (symbol, event.direction, event.ts_ms, event.kind, episode, event.price,
+                              event.turnover, event.rvol, event.imbalance, oi15, received_ms, evaluated_ms))
+                        if not cursor.rowcount:
+                            continue
+                    payload = asdict(event) | {"raw_kind": event.kind, "evaluated_ms": evaluated_ms,
+                                               "oi15": oi15, "episode_ms": episode, "wave_fsm": True}
+                    db.execute("""
+                        INSERT INTO minute_alert_candidates
+                        (symbol,direction,ts_ms,received_ms,payload,reject_reason,delivery_channel)
+                        VALUES (?,?,?,?,?,?,?)
+                    """, (symbol, event.direction, event.ts_ms, received_ms,
+                          json.dumps(payload, allow_nan=False), reason, channel))
+        await self._run_write(write)
+
+    async def load_zone_watches(self, symbol):
+        return await asyncio.to_thread(self._read_rows,
+            "SELECT zone_id,status,state_json FROM breakout_zone_watch WHERE symbol=?", (symbol,))
+
+    async def archived_zone_ids(self, symbol, zone_ids):
+        if not zone_ids:
+            return set()
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT z.zone_id FROM json_each(?) AS ids
+            JOIN breakout_zone_latches z ON z.symbol=? AND z.zone_id=ids.value
+        """, (json.dumps(zone_ids), symbol))
+        return {row["zone_id"] for row in rows}
+
+    async def save_zone_watches(self, rows, observed_ms, retired):
+        def write():
+            with self._connection() as db:
+                db.executemany("""DELETE FROM breakout_zone_watch
+                                  WHERE symbol=? AND zone_id=? AND status IN ('INTACT','SWEEP_PENDING')""", retired)
+                db.executemany("""
+                    INSERT INTO breakout_zone_watch
+                        (symbol,zone_id,status,state_json,event_ms,observed_ms,event_json,delivery_reason)
+                    SELECT ?,?,?,?,?,?,?,?
+                    WHERE NOT EXISTS (SELECT 1 FROM breakout_zone_latches WHERE symbol=? AND zone_id=?)
+                    ON CONFLICT(symbol,zone_id) DO UPDATE SET status=excluded.status,
+                        state_json=excluded.state_json, event_ms=excluded.event_ms,
+                        observed_ms=excluded.observed_ms, event_json=excluded.event_json,
+                        delivery_reason=excluded.delivery_reason
+                    WHERE breakout_zone_watch.status IN ('INTACT','SWEEP_PENDING')
+                """, [(state.symbol, state.zone_id, state.status, json.dumps(asdict(state), allow_nan=False),
+                       event.ts_ms if event else None,
+                       observed_ms if event else state.last_ms if state.status == "COMPLETED" else None,
+                       json.dumps(asdict(event), allow_nan=False) if event else None,
+                       "sweep_expired" if state.status == "COMPLETED" else None, state.symbol, state.zone_id)
+                      for state, event in rows])
+        await self._run_write(write)
+
+    async def prune_zone_watches(self, cutoff_ms, allowed_tfs):
+        def write():
+            with self._connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("""
+                    DELETE FROM breakout_zone_watch
+                    WHERE status IN ('INTACT','SWEEP_PENDING')
+                      AND COALESCE(json_extract(state_json, '$.tf'), '') NOT IN (SELECT value FROM json_each(?))
+                """, (json.dumps(sorted(allowed_tfs)),))
+                db.execute("""
+                    UPDATE breakout_zone_watch
+                    SET status='COMPLETED', delivery_reason='sweep_expired',
+                        observed_ms=json_extract(state_json, '$.last_ms'),
+                        state_json=json_set(state_json, '$.status', 'COMPLETED')
+                    WHERE status='SWEEP_PENDING'
+                      AND json_extract(state_json, '$.sweep_deadline_ms') IS NULL
+                """)
+                rows = [tuple(row) for row in db.execute("""
+                    SELECT symbol,zone_id FROM breakout_zone_watch
+                    WHERE status IN ('COMPLETED','BROKEN')
+                      AND COALESCE(delivered_ms, observed_ms, event_ms) < ?
+                """, (cutoff_ms,))]
+                db.executemany("INSERT OR IGNORE INTO breakout_zone_latches VALUES (?,?)", rows)
+                db.executemany("DELETE FROM breakout_zone_watch WHERE symbol=? AND zone_id=?", rows)
+                return rows
+        return await self._run_write(write)
+
+    async def pending_zone_alerts(self):
+        return await asyncio.to_thread(self._read_rows, """
+            SELECT symbol,zone_id,event_ms,COALESCE(observed_ms,event_ms) AS observed_ms,event_json
+            FROM breakout_zone_watch WHERE status IN ('RECLAIMED','DISPLACED')
+            ORDER BY COALESCE(observed_ms,event_ms),event_ms,symbol,zone_id
+        """)
+
+    async def recently_delivered_zone_symbols(self, since_ms):
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT DISTINCT symbol FROM breakout_zone_watch WHERE delivered_ms>?
+        """, (since_ms,))
+        return {row["symbol"] for row in rows}
+
+    async def finish_zone_alerts(self, outcomes):
+        def write():
+            with self._connection() as db:
+                db.executemany("""
+                    UPDATE breakout_zone_watch SET
+                        status=CASE status WHEN 'RECLAIMED' THEN 'COMPLETED' ELSE 'BROKEN' END,
+                        delivered_ms=?,delivery_reason=?
+                    WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
+                """, [(delivered, reason, symbol, zone_id) for (symbol, zone_id), delivered, reason in outcomes])
+        await self._run_write(write)
+
+    async def save_pump_dump_state(self, signal: Any, state: dict[str, Any], config_hash: str) -> None:
+        await self._run_write(self._save_pump_dump_sync, signal, state, config_hash)
+
+    async def load_pump_dump_state(self, config_hash: str, since_ms: int) -> tuple[list, list]:
+        return await asyncio.to_thread(self._load_pump_dump_state_sync, config_hash, since_ms)
+
+    def _load_pump_dump_state_sync(self, config_hash: str, since_ms: int) -> tuple[list, list]:
+        with self._connection() as connection:
+            states = connection.execute(
+                "SELECT state_json FROM pump_dump_state WHERE config_hash = ?", (config_hash,),
+            ).fetchall()
+            cooldowns = connection.execute(
+                """SELECT symbol, signal_type, MAX(ts_ms) AS ts_ms FROM pump_dump_signals
+                   WHERE ts_ms >= ? GROUP BY symbol, signal_type""", (since_ms,),
+            ).fetchall()
+            return [json.loads(row[0]) for row in states], [dict(row) for row in cooldowns]
+
+    def _save_pump_dump_sync(self, signal: Any, state: Optional[dict[str, Any]], config_hash: Optional[str]) -> None:
+        with self._connection() as connection:
+            if state is not None:
+                connection.execute(
+                    """INSERT INTO pump_dump_state(symbol, config_hash, state_json) VALUES (?, ?, ?)
+                       ON CONFLICT(symbol) DO UPDATE SET config_hash=excluded.config_hash,
+                       state_json=excluded.state_json""",
+                    (state["symbol"], config_hash, json.dumps(state, allow_nan=False)),
+                )
+            if signal is None:
+                return
+            connection.execute(
+                """INSERT OR IGNORE INTO microstructure_events (
+                    family,signal_id,ts_ms,symbol,signal_type,direction,prev_state,phase,config_hash,
+                    soft_score,price_last,bid1,ask1,is_perp_only,pump_pct_from_base,vwap_dist_pct,
+                    poc_dist_pct,mss_level,rvol_15m,vol_z_15m,eff_ratio,upper_wick,oi_coin,oi_usd,
+                    oi_chg_15m,oi_chg_1h,oi_chg_4h,funding_8h_norm,funding_interval_h,
+                    funding_window_tag,perp_norm_delta_15m,spot_norm_delta_15m,liq_short_5m_usd,
+                    liq_long_5m_usd,top_pos_ls_ratio,global_acc_ls_ratio,spread_bps,obi_20,lvi_bid,
+                    rules_json,invalidated_by_signal_id,entry_price,sl_price,tp1_price,tp2_price,rr_net,detected_ms
+                ) VALUES ('phase',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    signal.signal_id, int(signal.ts_ms), signal.symbol, signal.signal_type,
+                    signal.direction, signal.prev_state, signal.phase, signal.config_hash,
+                    int(signal.soft_score), float(signal.price_last), signal.bid1, signal.ask1,
+                    int(bool(signal.is_perp_only)), float(signal.pump_pct_from_base),
+                    signal.vwap_dist_pct, signal.poc_dist_pct, signal.mss_level,
+                    float(signal.rvol_15m), float(signal.vol_z_15m), float(signal.eff_ratio),
+                    float(signal.upper_wick), signal.oi_coin, signal.oi_usd, signal.oi_chg_15m,
+                    signal.oi_chg_1h, signal.oi_chg_4h, signal.funding_8h_norm,
+                    signal.funding_interval_h, signal.funding_window_tag,
+                    signal.perp_norm_delta_15m, signal.spot_norm_delta_15m,
+                    float(signal.liq_short_5m_usd), float(signal.liq_long_5m_usd),
+                    signal.top_pos_ls_ratio, signal.global_acc_ls_ratio, signal.spread_bps,
+                    signal.obi_20, signal.lvi_bid, _json_value(list(signal.rules_matched), "[]"),
+                    signal.invalidated_by_signal_id, signal.entry_price, signal.sl_price,
+                    signal.tp1_price, signal.tp2_price, signal.rr_net, time.time_ns() // 1_000_000,
+                ),
+            )
+
+    async def pending_pump_dump_signals(self, *, since_ms: int) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._pending_pump_dump_signals_sync, since_ms)
+
+    def _pending_pump_dump_signals_sync(self, since_ms: int) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT s.signal_id,s.ts_ms,s.symbol,s.direction,s.entry_price,s.sl_price,s.tp1_price,s.config_hash,
+                          GROUP_CONCAT(o.horizon) AS done_horizons
+                   FROM pump_dump_signals s
+                   LEFT JOIN pump_dump_outcomes o ON o.signal_id = s.signal_id
+                   WHERE s.ts_ms >= ? AND s.direction IN ('LONG','SHORT')
+                   GROUP BY s.signal_id HAVING COUNT(o.horizon) < 4""",
+                (since_ms,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    async def record_pump_dump_outcome(
+        self, signal_id: str, horizon: str, evaluated_at_ms: int,
+        entry_price: float, mfe_pct: float, mae_pct: float, ret_close_pct: float, failure_tag: str,
+    ) -> None:
+        await self._run_write(
+            self._record_pump_dump_outcome_sync,
+            signal_id, horizon, evaluated_at_ms, entry_price, mfe_pct, mae_pct, ret_close_pct, failure_tag,
+        )
+
+    def _record_pump_dump_outcome_sync(
+        self, signal_id: str, horizon: str, evaluated_at_ms: int,
+        entry_price: float, mfe_pct: float, mae_pct: float, ret_close_pct: float, failure_tag: str,
+    ) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT OR IGNORE INTO pump_dump_outcomes (
+                    signal_id,horizon,evaluated_at_ms,entry_price,mfe_pct,mae_pct,ret_close_pct,failure_tag
+                ) VALUES (?,?,?,?,?,?,?,?)""",
+                (signal_id, horizon, int(evaluated_at_ms), float(entry_price),
+                 float(mfe_pct), float(mae_pct), float(ret_close_pct), failure_tag),
+            )

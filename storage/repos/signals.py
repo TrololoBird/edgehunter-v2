@@ -1,0 +1,337 @@
+"""SQLite signals repository operations."""
+
+import asyncio
+import json
+import sqlite3
+from dataclasses import asdict
+from typing import Any, Optional
+from core.types import SignalPlan, Zone
+from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
+from snapshot.store import TIMEFRAME_MS
+from storage import trade_journal
+from strategies.course import SIGNAL_LOGIC_VERSION
+from strategies.course_context import telegram_course_eligible
+
+
+SIGNAL_STATES = frozenset(
+    {"WATCHING", "FORMING", "PENDING", "IN_TRADE", "OUTCOME", "MISSED", "EXPIRED", "INVALIDATED"}
+)
+
+_ALLOWED_TRANSITIONS = {
+    "WATCHING": {"FORMING", "EXPIRED", "INVALIDATED"},
+    "FORMING": {"PENDING", "EXPIRED", "INVALIDATED"},
+    "PENDING": {"IN_TRADE", "MISSED", "EXPIRED", "INVALIDATED"},
+    "IN_TRADE": {"OUTCOME"},
+    "OUTCOME": set(),
+    "MISSED": set(),
+    "EXPIRED": set(),
+    "INVALIDATED": set(),
+}
+
+
+class SignalsRepository:
+    async def upsert_zone(self, zone: Zone) -> None:
+        await self._run_write(self._upsert_zone_sync, zone)
+
+    def _upsert_zone_sync(self, zone: Zone) -> None:
+        with self._connection() as connection:
+            self._upsert_zone_row(connection, zone)
+
+    @staticmethod
+    def _upsert_zone_row(connection: sqlite3.Connection, zone: Zone) -> None:
+        connection.execute(
+            """INSERT INTO zones (
+                  zone_id,symbol,low_price,high_price,side,score,sources_json,tags_json,
+                  touches,extreme_ts,confirmed_at,is_active,structure_json
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(zone_id) DO UPDATE SET symbol=excluded.symbol,
+               low_price=excluded.low_price, high_price=excluded.high_price,
+               side=excluded.side, score=excluded.score, sources_json=excluded.sources_json,
+               tags_json=excluded.tags_json, touches=excluded.touches,
+               extreme_ts=excluded.extreme_ts, confirmed_at=excluded.confirmed_at,
+               is_active=excluded.is_active, structure_json=excluded.structure_json""",
+            (
+                zone.zone_id, zone.symbol, zone.low, zone.high, zone.side, zone.score,
+                json.dumps(zone.sources), json.dumps(zone.tags), zone.touches,
+                zone.extreme_ts, zone.confirmed_at, int(zone.is_active),
+                json.dumps(asdict(zone.structure)) if zone.structure is not None else None,
+            ),
+        )
+
+    async def replace_active_zones(self, symbol: str, zones: tuple[Zone, ...]) -> None:
+        if any(zone.symbol != symbol for zone in zones):
+            raise ValueError("Все зоны должны относиться к указанному symbol")
+        await self._run_write(self._replace_active_zones_sync, symbol, zones)
+
+    def _replace_active_zones_sync(self, symbol: str, zones: tuple[Zone, ...]) -> None:
+        with self._connection() as connection:
+            zone_ids = tuple(zone.zone_id for zone in zones if zone.is_active)
+            if zone_ids:
+                placeholders = ",".join("?" for _ in zone_ids)
+                connection.execute(
+                    f"UPDATE zones SET is_active=0 WHERE symbol=? AND is_active=1 "
+                    f"AND zone_id NOT IN ({placeholders})",
+                    (symbol, *zone_ids),
+                )
+            else:
+                connection.execute("UPDATE zones SET is_active=0 WHERE symbol=? AND is_active=1", (symbol,))
+            for zone in zones:
+                self._upsert_zone_row(connection, zone)
+
+    async def get_zone(self, zone_id: str) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_one_sync, "zones", "zone_id", zone_id)
+
+    async def admit_signal(self, zone: Zone, plan: SignalPlan, as_of_ms: int, context=None) -> Optional[str]:
+        return await self._run_write(self._admit_signal_sync, zone, plan, as_of_ms, context)
+
+    def _admit_signal_sync(self, zone: Zone, plan: SignalPlan, as_of_ms: int, context=None) -> Optional[str]:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            reason = self._signal_blocker(connection, zone, plan)
+            if reason is not None:
+                connection.rollback()
+                return reason
+            self._upsert_zone_row(connection, zone)
+            version = SIGNAL_LOGIC_VERSION if plan.setup_kind else 3
+            snapshot = None
+            if plan.setup_kind:
+                snapshot = context() if context is not None else {}
+                if snapshot.get("data_complete") is not True or snapshot.get("data_gaps"):
+                    connection.rollback()
+                    return "DATA_DEGRADED"
+                events = [dict(row) for row in connection.execute(
+                    RECENT_MICROSTRUCTURE, (plan.symbol, as_of_ms - 3_600_000, as_of_ms, as_of_ms))]
+                snapshot["microstructure_events"] = events
+                snapshot["breakout_watch"] = [row for row in events if row["family"] == "breakout"]
+                snapshot["minute_impulses"] = [row for row in events if row["family"] == "minute"]
+            self._insert_signal_row(connection, plan, None, None, None, None, f"as_of_ms:{as_of_ms}",
+                                    version, snapshot, (zone.low, zone.high))
+            return None
+
+    async def signal_blocker(self, zone: Zone, plan: SignalPlan) -> Optional[str]:
+        return await asyncio.to_thread(self._signal_blocker_sync, zone, plan)
+
+    def _signal_blocker_sync(self, zone: Zone, plan: SignalPlan) -> Optional[str]:
+        with self._connection() as connection:
+            return self._signal_blocker(connection, zone, plan)
+
+    @staticmethod
+    def _signal_blocker(connection, zone: Zone, plan: SignalPlan) -> Optional[str]:
+        if connection.execute("SELECT 1 FROM signals WHERE signal_id=?", (plan.signal_id,)).fetchone():
+            return "SIGNAL_ALREADY_EXISTS"
+        if plan.setup_kind:
+            width = TIMEFRAME_MS.get(plan.structure_tf)
+            if plan.structure_atr and width and connection.execute("""
+                SELECT 1 FROM signals
+                WHERE symbol=? AND direction=? AND logic_version=?
+                  AND formed_at_ms BETWEEN ? AND ? AND ABS(entry_price-?)<=?
+                  AND json_extract(setup_json,'$.setup_kind')=?
+                  AND json_extract(setup_json,'$.structure_tf')=? LIMIT 1
+            """, (plan.symbol, plan.direction, SIGNAL_LOGIC_VERSION, plan.formed_at_ms - 4 * width,
+                  plan.formed_at_ms, plan.entry, .25 * plan.structure_atr, plan.setup_kind, plan.structure_tf)).fetchone():
+                return "COURSE_DUPLICATE_LEVEL"
+            if connection.execute(
+                "SELECT 1 FROM signals WHERE symbol=? AND state IN ('PENDING','IN_TRADE') LIMIT 1",
+                (plan.symbol,),
+            ).fetchone():
+                return "COURSE_ACTIVE_SYMBOL"
+            last_use = connection.execute(
+                "SELECT MAX(activated_at_ms) FROM signal_zone_uses u JOIN signals s USING(signal_id) WHERE u.symbol=? AND u.zone_id=? AND s.entered_at_ms IS NOT NULL",
+                (plan.symbol, zone.zone_id),
+            ).fetchone()[0]
+            if last_use is not None and (
+                not plan.setup_kind.endswith("_REENTRY") or (plan.triggered_at_ms or 0) <= last_use
+            ):
+                return "ZONE_ALREADY_TRADED"
+            return None
+        if connection.execute(
+            "SELECT 1 FROM signals WHERE symbol=? AND direction<>? AND state IN ('PENDING','IN_TRADE') LIMIT 1",
+            (plan.symbol, plan.direction),
+        ).fetchone():
+            return "ACTIVE_DIRECTION_CONFLICT"
+        last_use = connection.execute("""
+            SELECT MAX(activated_at_ms) FROM signal_zone_uses u JOIN signals s USING(signal_id)
+            WHERE u.symbol=? AND s.entered_at_ms IS NOT NULL
+              AND (u.zone_id=? OR (u.low_price<=? AND u.high_price>=?))
+        """, (plan.symbol, zone.zone_id, zone.high, zone.low)).fetchone()[0]
+        stamp = zone.structure_confirmed_at
+        if last_use is not None and not (stamp is not None and last_use < stamp <= plan.formed_at_ms):
+            return "ZONE_ALREADY_TRADED"
+        return None
+
+    @staticmethod
+    def _insert_signal_row(connection, plan, entered, closed, topic, root, snapshot, logic_version=None, context=None, zone_bounds=None) -> None:
+        setup = None
+        if plan.setup_kind:
+            setup = json.dumps({
+                **{field: getattr(plan, field) for field in (
+                    "setup_kind", "structure_tf", "trigger_tf", "entry_mode", "invalidation_low", "invalidation_high",
+                    "structure_atr",
+                )},
+                "context_snapshot": context or {}, "zone_bounds": zone_bounds,
+            }, allow_nan=False)
+            logic_version = SIGNAL_LOGIC_VERSION
+        connection.execute(
+            """INSERT INTO signals (
+                signal_id, symbol, strategy_id, direction, state, formed_at_ms,
+                triggered_at_ms, entered_at_ms, closed_at_ms, entry_price, sl_price,
+                tp1_price, tp2_price, cost_pct, rr_net, zone_id, tg_topic_id,
+                tg_root_msg_id, reject_reason, snapshot_ref, logic_version, setup_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                plan.signal_id, plan.symbol, plan.strategy_id, plan.direction, plan.state,
+                plan.formed_at_ms, plan.triggered_at_ms, entered, closed, plan.entry,
+                plan.sl, plan.tp1, plan.tp2, plan.cost_pct, plan.rr_net, plan.zone_id,
+                topic, root, plan.reject_reason, snapshot, logic_version, setup,
+            ),
+        )
+
+        trade_journal.sync_model(connection, plan.signal_id)
+
+    async def update_signal_state(
+        self,
+        signal_id: str,
+        new_state: str,
+        *,
+        triggered_at_ms: Optional[int] = None,
+        entered_at_ms: Optional[int] = None,
+        closed_at_ms: Optional[int] = None,
+        entry_fill_px: Optional[float] = None,
+        reject_reason: str | None = None,
+        event_details: dict[str, Any] | None = None,
+    ) -> None:
+        if new_state not in SIGNAL_STATES:
+            raise ValueError(f"Неизвестное состояние сигнала: {new_state}")
+        await self._run_write(
+            self._update_signal_state_sync,
+            signal_id,
+            new_state,
+            triggered_at_ms,
+            entered_at_ms,
+            closed_at_ms,
+            entry_fill_px,
+            reject_reason,
+            event_details,
+        )
+
+    def _update_signal_state_sync(self, signal_id: str, new_state: str, triggered: Optional[int], entered: Optional[int], closed: Optional[int],
+                                  entry_fill_px: Optional[float] = None, reject_reason: str | None = None,
+                                  event_details: dict[str, Any] | None = None) -> None:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT state FROM signals WHERE signal_id=?", (signal_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Сигнал не найден: {signal_id}")
+            old_state = row["state"]
+            if new_state != old_state and new_state not in _ALLOWED_TRANSITIONS[old_state]:
+                raise ValueError(f"Недопустимый переход состояния: {old_state} → {new_state}")
+            connection.execute(
+                """UPDATE signals SET state=?,
+                   triggered_at_ms=COALESCE(?, triggered_at_ms),
+                   entered_at_ms=COALESCE(?, entered_at_ms),
+                   closed_at_ms=COALESCE(?, closed_at_ms),
+                   entry_fill_px=COALESCE(entry_fill_px, ?),
+                   reject_reason=COALESCE(?, reject_reason)
+                   WHERE signal_id=?""",
+                (new_state, triggered, entered, closed, entry_fill_px, reject_reason, signal_id),
+            )
+            if new_state == "IN_TRADE":
+                connection.execute("""
+                    INSERT OR IGNORE INTO signal_zone_uses
+                    SELECT s.signal_id,s.symbol,s.zone_id,
+                           COALESCE(json_extract(s.setup_json, '$.zone_bounds[0]'),z.low_price),
+                           COALESCE(json_extract(s.setup_json, '$.zone_bounds[1]'),z.high_price),s.entered_at_ms
+                    FROM signals s JOIN zones z USING(zone_id)
+                    WHERE s.signal_id=? AND s.entered_at_ms IS NOT NULL
+                      AND (s.setup_json IS NOT NULL OR s.strategy_id IN ('SFP_REVERSAL','TREND_BREAKOUT'))
+                """, (signal_id,))
+
+            trade_journal.sync_model(connection, signal_id, state_event=new_state != old_state, details=event_details)
+
+    async def active_signals(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._active_signals_sync)
+
+    def _active_signals_sync(self) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            return [dict(row) for row in connection.execute(
+                "SELECT * FROM signals WHERE state IN ('PENDING', 'IN_TRADE') ORDER BY formed_at_ms"
+            )]
+
+    async def pending_course_signal(self, symbol: str, kinds: tuple[str, ...]) -> Optional[dict[str, Any]]:
+        def read():
+            with self._connection() as connection:
+                row = connection.execute(
+                    """SELECT * FROM signals WHERE symbol=? AND state='PENDING' AND logic_version=?
+                       AND json_extract(setup_json,'$.setup_kind') IN (SELECT value FROM json_each(?))
+                       LIMIT 1""", (symbol, SIGNAL_LOGIC_VERSION, json.dumps(kinds)),
+                ).fetchone()
+                return dict(row) if row else None
+        return await asyncio.to_thread(read)
+
+    async def invalidate_degraded_unpublished_course(self, symbol: str, stamp: int) -> int:
+        def write():
+            with self._connection() as db:
+                changed = db.execute("""
+                    UPDATE signals SET state='INVALIDATED',closed_at_ms=?,reject_reason='DATA_DEGRADED'
+                    WHERE symbol=? AND logic_version=? AND state='PENDING' AND entered_at_ms IS NULL
+                      AND tg_root_msg_id IS NULL
+                      AND json_extract(setup_json,'$.context_snapshot.data_complete')=0
+                    RETURNING signal_id
+                """, (stamp, symbol, SIGNAL_LOGIC_VERSION)).fetchall()
+                for row in changed:
+                    trade_journal.sync_model(db, row["signal_id"])
+                return len(changed)
+        return await self._run_write(write)
+
+    async def invalidate_pending_course(self, signal_id: str, *, cutoff: int, reason: str) -> None:
+        def write():
+            with self._connection() as connection:
+                changed = connection.execute(
+                    """UPDATE signals SET state='INVALIDATED', closed_at_ms=?, reject_reason=?
+                       WHERE signal_id=? AND state='PENDING' AND logic_version=?""",
+                    (cutoff, reason, signal_id, SIGNAL_LOGIC_VERSION),
+                )
+                if changed.rowcount:
+                    trade_journal.sync_model(connection, signal_id)
+        await self._run_write(write)
+
+    async def unpublished_pending_signals(self, since_ms: int, include_scalp: bool = True, *,
+                                          eligible_symbols: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
+        def read():
+            with self._connection() as connection:
+                rows = [dict(row) for row in connection.execute(
+                    """SELECT signal_id,symbol,strategy_id,direction,entry_price,sl_price,tp1_price,tp2_price,setup_json,state,entry_fill_px,rr_net
+                       FROM signals WHERE tg_root_msg_id IS NULL AND state IN ('PENDING','IN_TRADE')
+                       AND MAX(formed_at_ms, COALESCE(CAST(SUBSTR(snapshot_ref, 10) AS INTEGER), 0)) >= ?
+                       AND entry_price IS NOT NULL AND sl_price IS NOT NULL AND tp1_price IS NOT NULL
+                       AND logic_version=?
+                       AND (? IS NULL OR symbol IN (SELECT value FROM json_each(?)))
+                       ORDER BY CASE json_extract(setup_json,'$.structure_tf')
+                                    WHEN '4h' THEN 0 WHEN '1h' THEN 1 ELSE 2 END,
+                                formed_at_ms""", (since_ms, SIGNAL_LOGIC_VERSION,
+                           eligible, eligible),
+                )]
+                result = []
+                for row in rows:
+                    row["setup"] = json.loads(row.pop("setup_json") or "{}")
+                    if telegram_course_eligible(row["setup"], include_scalp=include_scalp):
+                        result.append(row)
+                        if len(result) >= 10:
+                            break
+                return result
+        eligible = json.dumps(eligible_symbols) if eligible_symbols is not None else None
+        return await asyncio.to_thread(read)
+
+    async def get_signal(self, signal_id: str) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_one_sync, "signals", "signal_id", signal_id)
+
+    async def set_signal_telegram_root(
+        self, signal_id: str, topic_id: int | None, message_id: int, *, chat_id: str, published_at_ms: int,
+    ) -> None:
+        def write():
+            with self._connection() as connection:
+                connection.execute("""
+                    UPDATE signals SET tg_topic_id=?,tg_root_msg_id=?,tg_chat_id=?,tg_published_at_ms=?
+                    WHERE signal_id=? AND tg_root_msg_id IS NULL
+                """, (topic_id, message_id, chat_id, published_at_ms, signal_id))
+        await self._run_write(write)

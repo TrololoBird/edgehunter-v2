@@ -20,7 +20,10 @@ from pathlib import Path
 
 app, staging = map(Path, sys.argv[1:])
 key = "EDGEHUNTER_V2_DB"
-service = "edgehunter-v2.service"
+engine_active = subprocess.run(
+    ["systemctl", "is-active", "--quiet", "edgehunter-engine.service"], check=False,
+).returncode == 0
+service = "edgehunter-engine.service" if engine_active else "edgehunter-v2.service"
 
 def service_property(name):
     return subprocess.check_output(

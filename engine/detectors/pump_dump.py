@@ -1,0 +1,857 @@
+"""Deterministic pump dump detector."""
+
+from __future__ import annotations
+import hashlib
+import json
+import math
+from dataclasses import asdict, dataclass, field
+from typing import Any, Optional, Sequence
+import numpy as np
+from core.types import Candle, MarketSnapshot
+from snapshot.store import TIMEFRAME_MS, LiquidationPoint
+
+
+OUTCOME_HORIZONS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "24h": 86_400_000}
+
+
+@dataclass(frozen=True, slots=True)
+class PumpDumpConfig:
+    """Calibratable thresholds for deterministic pump/dump phase detection."""
+
+    bb_len: int = 20
+    bb_mult: float = 2.0
+    kc_len: int = 20
+    kc_mult: float = 1.5
+    atr_pct_len: int = 100
+    atr_pct_max: float = 25.0
+    min_comp_bars: int = 12
+    vol_len: int = 48
+    rvol_ignition: float = 4.0
+    vol_z_ignition: float = 3.0
+    rvol_climax: float = 7.5
+    vol_z_climax: float = 3.8
+    perp_norm_delta_min: float = 0.10
+    oi_chg_4h_comp_pct: float = 12.0
+    oi_chg_15m_ign_pct: float = 4.0
+    oi_chg_15m_exhaust_pct: float = -3.0
+    funding_8h_shakeout: float = -0.0008
+    funding_8h_reload: float = -0.0010
+    pre_funding_sec: int = 1800
+    post_funding_sec: int = 900
+    min_pump_pct: float = 35.0
+    shakeout_min_pct: float = 8.0
+    shakeout_max_pct: float = 22.0
+    upper_wick_min: float = 0.45
+    eff_max: float = 0.30
+    swing_left: int = 3
+    swing_right: int = 2
+    spread_bps_warn: float = 25.0
+    lvi_bid_warn: float = 0.35
+    cooldown_compression_ms: int = 4 * 3600_000
+    cooldown_ignition_ms: int = 2 * 3600_000
+    cooldown_shakeout_ms: int = 3600_000
+    cooldown_climax_ms: int = 1800_000
+    cooldown_dump_ms: int = 2 * 3600_000
+    standalone_dump_pct: float = 8.0
+    min_liquidation_turnover_fraction: float = 0.0001
+    calculation_version: int = 5
+
+    @property
+    def config_hash(self) -> str:
+        payload = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass(frozen=True, slots=True)
+class PumpDumpFeatures:
+    symbol: str
+    as_of_ms: int
+    price_last: float
+    bid1: Optional[float]
+    ask1: Optional[float]
+    is_perp_only: bool
+    comp_count: int
+    range_high: Optional[float]
+    range_low: Optional[float]
+    range_mid: Optional[float]
+    rvol_15m: float
+    vol_z_15m: float
+    eff_ratio: float
+    upper_wick: float
+    oi_coin: Optional[float]
+    oi_usd: Optional[float]
+    oi_chg_15m: Optional[float]
+    oi_chg_1h: Optional[float]
+    oi_chg_4h: Optional[float]
+    funding_raw: Optional[float]
+    funding_8h_norm: Optional[float]
+    funding_interval_h: float
+    funding_window_tag: str
+    sec_to_funding: Optional[int]
+    perp_norm_delta_15m: Optional[float]
+    spot_norm_delta_15m: Optional[float]
+    liq_short_5m_usd: float
+    liq_long_5m_usd: float
+    top_pos_ls_ratio: Optional[float]
+    global_acc_ls_ratio: Optional[float]
+    spread_bps: Optional[float]
+    obi_20: Optional[float]
+    lvi_bid: Optional[float]
+    last_closed_15m: Candle
+    piv_low: Optional[float]
+    piv_high: Optional[float]
+    quote_volume_5m: Optional[float] = None
+    compression_started_at_ms: Optional[int] = None
+    impulse_24h: tuple[Candle, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PumpDumpSignal:
+    signal_id: str
+    ts_ms: int
+    symbol: str
+    signal_type: str
+    direction: str
+    prev_state: str
+    phase: str
+    config_hash: str
+    soft_score: int
+    price_last: float
+    bid1: Optional[float]
+    ask1: Optional[float]
+    is_perp_only: bool
+    pump_pct_from_base: float
+    vwap_dist_pct: Optional[float]
+    poc_dist_pct: Optional[float]
+    mss_level: Optional[float]
+    rvol_15m: float
+    vol_z_15m: float
+    eff_ratio: float
+    upper_wick: float
+    oi_coin: Optional[float]
+    oi_usd: Optional[float]
+    oi_chg_15m: Optional[float]
+    oi_chg_1h: Optional[float]
+    oi_chg_4h: Optional[float]
+    funding_8h_norm: Optional[float]
+    funding_interval_h: float
+    funding_window_tag: str
+    perp_norm_delta_15m: Optional[float]
+    spot_norm_delta_15m: Optional[float]
+    liq_short_5m_usd: float
+    liq_long_5m_usd: float
+    top_pos_ls_ratio: Optional[float]
+    global_acc_ls_ratio: Optional[float]
+    spread_bps: Optional[float]
+    obi_20: Optional[float]
+    lvi_bid: Optional[float]
+    rules_matched: tuple[str, ...]
+    invalidated_by_signal_id: Optional[str] = None
+    entry_price: float = 0.0
+    sl_price: Optional[float] = None
+    tp1_price: Optional[float] = None
+    tp2_price: Optional[float] = None
+    rr_net: Optional[float] = None
+
+
+@dataclass(slots=True)
+class SymbolPumpDumpState:
+    symbol: str
+    phase: str = "NEUTRAL"
+    base_price: Optional[float] = None
+    range_high: Optional[float] = None
+    range_low: Optional[float] = None
+    impulse_high: Optional[float] = None
+    last_protected_hl: Optional[float] = None
+    cum_pv: float = 0.0
+    cum_v: float = 0.0
+    imp_vwap: Optional[float] = None
+    imp_poc: Optional[float] = None
+    poc_bars: list[tuple[float, float, float]] = field(default_factory=list)
+    last_bar_ts_ms: int = 0
+    last_close: Optional[float] = None
+    ignition_bars: int = 0
+    dump_bars: int = 0
+    last_dump_signal_id: Optional[str] = None
+    last_climax_high: Optional[float] = None
+    compression_notified_start_ms: Optional[int] = None
+    cooldowns: dict[str, int] = field(default_factory=dict)
+    bid_depth_history: list[float] = field(default_factory=list)
+
+    @property
+    def move_pct(self) -> Optional[float]:
+        reference = self.impulse_high or self.last_close
+        return (reference / self.base_price - 1) * 100 if reference and self.base_price else None
+
+
+def _closed_bars(candles: Optional[Sequence[Candle]], tf_ms: int, as_of_ms: int) -> list[Candle]:
+    if not candles:
+        return []
+    return [c for c in candles if c.ts_ms + tf_ms <= as_of_ms]
+
+
+def _compression_stats(bars: Sequence[Candle], cfg: PumpDumpConfig) -> tuple[int, Optional[float], Optional[float], Optional[float]]:
+    n = len(bars)
+    need = max(cfg.bb_len, cfg.kc_len, 15) + 5
+    if n < need:
+        return 0, None, None, None
+    closes = np.array([b.close for b in bars], dtype=np.float64)
+    highs = np.array([b.high for b in bars], dtype=np.float64)
+    lows = np.array([b.low for b in bars], dtype=np.float64)
+    prev_closes = np.roll(closes, 1)
+    prev_closes[0] = closes[0]
+    tr = np.maximum(highs - lows, np.maximum(np.abs(highs - prev_closes), np.abs(lows - prev_closes)))
+
+    # Rolling ATR(14) / close for percentile rank
+    atr14 = np.convolve(tr, np.ones(14) / 14.0, mode="full")[:n]
+    natr_arr = np.where(closes > 0, atr14 / closes, 0.0)
+
+    comp_count = 0
+    start = max(cfg.bb_len, cfg.kc_len, 14)
+    for idx in range(n - 1, start - 1, -1):
+        bb_win = closes[idx - cfg.bb_len + 1: idx + 1]
+        bb_mid = float(np.mean(bb_win))
+        bb_std = float(np.std(bb_win))
+        bb_upper = bb_mid + cfg.bb_mult * bb_std
+        bb_lower = bb_mid - cfg.bb_mult * bb_std
+
+        kc_mid = float(np.mean(closes[idx - cfg.kc_len + 1: idx + 1]))
+        kc_atr = float(np.mean(tr[idx - cfg.kc_len + 1: idx + 1]))
+        kc_upper = kc_mid + cfg.kc_mult * kc_atr
+        kc_lower = kc_mid - cfg.kc_mult * kc_atr
+
+        win_start = max(14, idx - cfg.atr_pct_len + 1)
+        hist_natr = natr_arr[win_start: idx + 1]
+        pct_rank = float(np.sum(hist_natr <= natr_arr[idx])) / max(1, len(hist_natr)) * 100.0
+        is_sq = (bb_upper < kc_upper and bb_lower > kc_lower) or (pct_rank <= cfg.atr_pct_max)
+        if not is_sq:
+            break
+        comp_count += 1
+    if comp_count < cfg.min_comp_bars:
+        return comp_count, None, None, None
+    window = bars[-comp_count:]
+    r_high = max(b.high for b in window)
+    r_low = min(b.low for b in window)
+    return comp_count, r_high, r_low, (r_high + r_low) / 2.0
+
+
+def _rvol_and_z(bars: Sequence[Candle], vol_len: int) -> tuple[float, float]:
+    if len(bars) < 10:
+        return 1.0, 0.0
+    qvols = [b.quote_volume if b.quote_volume is not None else b.volume * b.close for b in bars[-(vol_len + 1):]]
+    if len(qvols) < 5:
+        return 1.0, 0.0
+    cur = max(0.0, float(qvols[-1]))
+    hist = np.array([max(0.0, float(v)) for v in qvols[:-1]], dtype=np.float64)
+    med = float(np.median(hist))
+    rvol = cur / med if med > 0 else 1.0
+    log_hist = np.log1p(hist)
+    std = max(float(np.std(log_hist)), 1e-9)
+    vol_z = (math.log1p(cur) - float(np.mean(log_hist))) / std
+    return rvol, vol_z
+
+
+def quantity_oi_deltas(
+    samples: Sequence[tuple[int, float]], as_of_ms: int,
+) -> tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+    points = [(ts, qty) for ts, qty in samples if ts <= as_of_ms and math.isfinite(qty) and qty > 0]
+    if not points or as_of_ms - points[-1][0] > 300_000:
+        return None, None, None, None
+    latest_ts, latest_qty = points[-1]
+
+    def change(lookback_ms: int) -> Optional[float]:
+        target = latest_ts - lookback_ms
+        for ts, qty in reversed(points):
+            if ts <= target:
+                return (latest_qty / qty - 1) * 100 if target - ts <= 300_000 else None
+        return None
+
+    return latest_qty, change(900_000), change(3_600_000), change(14_400_000)
+
+
+def _norm_deltas(
+    spot_flow: Sequence[tuple[int, float, float]], last_bar: Candle,
+) -> tuple[Optional[float], Optional[float]]:
+    start_ms = last_bar.ts_ms
+    end_ms = start_ms + TIMEFRAME_MS["15m"]
+    qvol = last_bar.quote_volume
+    buy = last_bar.taker_buy_quote
+    perp = 2 * buy / qvol - 1 if qvol and buy is not None and 0 <= buy <= qvol else None
+    start = next((p for p in reversed(spot_flow) if start_ms - 60_000 <= p[0] <= start_ms), None)
+    end = next((p for p in reversed(spot_flow) if end_ms - 60_000 <= p[0] <= end_ms), None)
+    if start is None or end is None:
+        return perp, None
+    turnover = end[2] - start[2]
+    return perp, (end[1] - start[1]) / turnover if turnover > 0 else None
+
+
+def _confirmed_pivots(bars: Sequence[Candle], left: int, right: int) -> tuple[Optional[float], Optional[float]]:
+    if len(bars) < left + right + 1:
+        return None, None
+    idx = len(bars) - 1 - right
+    window = bars[idx - left: idx + right + 1]
+    pivot = bars[idx]
+    piv_low = pivot.low if pivot.low == min(b.low for b in window) else None
+    piv_high = pivot.high if pivot.high == max(b.high for b in window) else None
+    return piv_low, piv_high
+
+
+def _bar_notional(bar: Candle) -> float:
+    quote = bar.quote_volume
+    if quote is not None and bar.low * bar.volume <= quote <= bar.high * bar.volume:
+        return quote
+    return (bar.high + bar.low + bar.close) / 3 * bar.volume
+
+
+def _impulse_poc(bars: Sequence[tuple[float, float, float]], bins_n: int = 24) -> Optional[float]:
+    if not bars:
+        return None
+    lo = min(low for low, _, _ in bars)
+    hi = max(high for _, high, _ in bars)
+    if hi <= lo:
+        return lo
+    edges = np.linspace(lo, hi, bins_n + 1)
+    buckets = np.zeros(bins_n)
+    for low, high, volume in bars:
+        if high <= low:
+            idx = min(bins_n - 1, max(0, int(np.searchsorted(edges, low, side="right")) - 1))
+            buckets[idx] += volume
+        else:
+            overlaps = np.maximum(0, np.minimum(edges[1:], high) - np.maximum(edges[:-1], low))
+            buckets += volume * overlaps / (high - low)
+    if not buckets.any():
+        return None
+    best = int(np.argmax(buckets))
+    return float((edges[best] + edges[best + 1]) / 2)
+
+
+def compute_pump_dump_features(
+    snapshot: MarketSnapshot,
+    spot_flow: Sequence[tuple[int, float, float]],
+    liquidations: Sequence[LiquidationPoint],
+    *,
+    derivatives: Optional[dict[str, Any]] = None,
+    oi_samples: Sequence[tuple[int, float]] = (),
+    state: Optional[SymbolPumpDumpState] = None,
+    cfg: PumpDumpConfig = PumpDumpConfig(),
+    compression_stats: Optional[tuple[int, Optional[float], Optional[float], Optional[float]]] = None,
+    oi_as_of_ms: int | None = None,
+) -> Optional[PumpDumpFeatures]:
+    as_of_ms = snapshot.as_of_ms
+    bars_15m = _closed_bars(snapshot.candles_15m, TIMEFRAME_MS["15m"], as_of_ms)
+    bars_1h = _closed_bars(snapshot.candles_1h, TIMEFRAME_MS["1h"], as_of_ms)
+    if len(bars_15m) < 15 or snapshot.price is None or snapshot.price <= 0:
+        return None
+
+    last_15m = bars_15m[-1]
+    if as_of_ms - last_15m.ts_ms >= 2 * TIMEFRAME_MS["15m"]:
+        return None
+    comp_source = bars_1h
+    comp_count, r_high, r_low, r_mid = (
+        compression_stats if compression_stats is not None else _compression_stats(comp_source, cfg)
+    )
+    rvol_15m, vol_z_15m = _rvol_and_z(bars_15m, cfg.vol_len)
+
+    span = max(last_15m.high - last_15m.low, 1e-12)
+    eff_ratio = abs(last_15m.close - last_15m.open) / span
+    upper_wick = max(0.0, last_15m.high - max(last_15m.open, last_15m.close)) / span
+
+    candle_close_ms = last_15m.ts_ms + TIMEFRAME_MS["15m"]
+    oi_coin, oi_15m, oi_1h, oi_4h = quantity_oi_deltas(oi_samples, min(oi_as_of_ms, as_of_ms) if oi_as_of_ms is not None else candle_close_ms)
+    venue = (derivatives or {}).get("venues", {}).get("binanceusdm", {})
+    funding_ts = venue.get("funding_observed_at_ms")
+    fresh_funding = (funding_ts is not None
+                     and 0 <= as_of_ms - funding_ts <= venue.get("funding_max_age_ms", 300_000))
+    interval_h = venue.get("funding_hours") if fresh_funding else None
+    f_raw = venue.get("funding") if fresh_funding else None
+    f_8h = f_raw * 8 / interval_h if f_raw is not None and interval_h else None
+    next_funding_ms = venue.get("next_funding_ms") if fresh_funding else None
+    sec_to_fund = None
+    win_tag = "UNKNOWN"
+    if interval_h and next_funding_ms:
+        period_ms = round(interval_h * 3_600_000)
+        if next_funding_ms - period_ms <= as_of_ms <= next_funding_ms + cfg.post_funding_sec * 1000:
+            if as_of_ms >= next_funding_ms:
+                win_tag = "POST_15M"
+                sec_to_fund = (next_funding_ms + period_ms - as_of_ms) // 1000
+            else:
+                sec_to_fund = (next_funding_ms - as_of_ms) // 1000
+                sec_since = (as_of_ms - (next_funding_ms - period_ms)) // 1000
+                win_tag = ("PRE_30M" if sec_to_fund <= cfg.pre_funding_sec else
+                           "POST_15M" if sec_since <= cfg.post_funding_sec else "NORMAL")
+    perp_norm, spot_norm = _norm_deltas(spot_flow, last_15m)
+
+    # Compare observed Binance liquidations and Binance turnover in the same closed window.
+    end = last_15m.ts_ms + TIMEFRAME_MS["15m"]
+    begin = end - TIMEFRAME_MS["5m"]
+    minute = TIMEFRAME_MS["1m"]
+    recent = {b.ts_ms: b.quote_volume for b in snapshot.candles_1m or () if begin <= b.ts_ms < end}
+    volumes = [recent.get(ts) for ts in range(begin, end, minute)]
+    quote_volume_5m = sum(volumes) if all(v is not None and v >= 0 for v in volumes) else None
+    liq_short_5m = sum(p.notional_usd for p in liquidations
+                       if p.venue == "binanceusdm" and begin <= p.ts_ms < end and p.side == "short")
+    liq_long_5m = sum(p.notional_usd for p in liquidations
+                      if p.venue == "binanceusdm" and begin <= p.ts_ms < end and p.side == "long")
+
+    # L1 / L2 Orderbook
+    bid1 = float(snapshot.bids[0][0]) if snapshot.bids else None
+    ask1 = float(snapshot.asks[0][0]) if snapshot.asks else None
+    spread_bps: Optional[float] = None
+    obi_20: Optional[float] = None
+    lvi_bid: Optional[float] = None
+    if bid1 and ask1 and bid1 > 0 and ask1 >= bid1:
+        mid = (bid1 + ask1) / 2.0
+        spread_bps = (ask1 - bid1) / mid * 10_000.0
+    if snapshot.bids and snapshot.asks:
+        v_bid = sum(px * qty for px, qty in snapshot.bids[:20] if px > 0 and qty > 0)
+        v_ask = sum(px * qty for px, qty in snapshot.asks[:20] if px > 0 and qty > 0)
+        if v_bid + v_ask > 0:
+            obi_20 = (v_bid - v_ask) / (v_bid + v_ask)
+        if state is not None and v_bid > 0:
+            state.bid_depth_history.append(v_bid)
+            if len(state.bid_depth_history) > 60:
+                del state.bid_depth_history[:-60]
+            if len(state.bid_depth_history) >= 5:
+                med_bid = float(np.median(np.array(state.bid_depth_history, dtype=np.float64)))
+                if med_bid > 0:
+                    lvi_bid = v_bid / med_bid
+
+    piv_low, piv_high = _confirmed_pivots(bars_15m, cfg.swing_left, cfg.swing_right)
+    return PumpDumpFeatures(
+        symbol=snapshot.symbol,
+        as_of_ms=as_of_ms,
+        price_last=snapshot.price,
+        bid1=bid1,
+        ask1=ask1,
+        is_perp_only=snapshot.has_spot_market is False,
+        comp_count=comp_count,
+        compression_started_at_ms=comp_source[-comp_count].ts_ms if 0 < comp_count <= len(comp_source) else None,
+        range_high=r_high,
+        range_low=r_low,
+        range_mid=r_mid,
+        rvol_15m=rvol_15m,
+        vol_z_15m=vol_z_15m,
+        eff_ratio=eff_ratio,
+        upper_wick=upper_wick,
+        oi_coin=oi_coin,
+        oi_usd=venue.get("oi_usd") if oi_coin is not None else None,
+        oi_chg_15m=oi_15m,
+        oi_chg_1h=oi_1h,
+        oi_chg_4h=oi_4h,
+        funding_raw=f_raw,
+        funding_8h_norm=f_8h,
+        funding_interval_h=interval_h or 0,
+        funding_window_tag=win_tag,
+        sec_to_funding=sec_to_fund,
+        perp_norm_delta_15m=perp_norm,
+        spot_norm_delta_15m=spot_norm,
+        liq_short_5m_usd=liq_short_5m,
+        liq_long_5m_usd=liq_long_5m,
+        top_pos_ls_ratio=snapshot.top_ratio,
+        global_acc_ls_ratio=snapshot.ls_global,
+        spread_bps=spread_bps,
+        obi_20=obi_20,
+        lvi_bid=lvi_bid,
+        last_closed_15m=last_15m,
+        piv_low=piv_low,
+        piv_high=piv_high,
+        quote_volume_5m=quote_volume_5m,
+        impulse_24h=tuple(bars_15m[-96:]),
+    )
+
+
+class PumpDumpEngine:
+    """Per-symbol deterministic state machine emitting pump/squeeze/dump signals."""
+
+    def __init__(self, config: PumpDumpConfig = PumpDumpConfig()) -> None:
+        self.config = config
+        self.states: dict[str, SymbolPumpDumpState] = {}
+
+    def get_state(self, symbol: str) -> SymbolPumpDumpState:
+        if symbol not in self.states:
+            self.states[symbol] = SymbolPumpDumpState(symbol=symbol)
+        return self.states[symbol]
+
+    def evaluate(
+        self,
+        snapshot: MarketSnapshot,
+        spot_flow: Sequence[tuple[int, float, float]],
+        liquidations: Sequence[LiquidationPoint],
+        *,
+        derivatives: Optional[dict[str, Any]] = None,
+        oi_samples: Sequence[tuple[int, float]] = (),
+        oi_as_of_ms: int | None = None,
+    ) -> Optional[PumpDumpSignal]:
+        st = self.get_state(snapshot.symbol)
+        feat = compute_pump_dump_features(
+            snapshot, spot_flow, liquidations, derivatives=derivatives, oi_samples=oi_samples, state=st, cfg=self.config,
+            oi_as_of_ms=oi_as_of_ms,
+        )
+        return self.evaluate_features(snapshot.symbol, snapshot.as_of_ms, feat)
+
+    def evaluate_features(
+        self, symbol: str, as_of_ms: int, feat: Optional[PumpDumpFeatures],
+    ) -> Optional[PumpDumpSignal]:
+        """Advance one symbol using features observed at the given decision time."""
+        st = self.get_state(symbol)
+        if feat is None:
+            if as_of_ms - st.last_bar_ts_ms >= 2 * TIMEFRAME_MS["15m"]:
+                self.reset_phase(st)
+            return None
+        if feat.symbol != symbol or feat.as_of_ms != as_of_ms:
+            raise ValueError("Несовпадение символа или времени признаков Pump/Dump")
+
+        bar = feat.last_closed_15m
+        is_new_bar = bar.ts_ms > st.last_bar_ts_ms
+        if is_new_bar:
+            if st.last_bar_ts_ms and bar.ts_ms - st.last_bar_ts_ms > TIMEFRAME_MS["15m"]:
+                self.reset_phase(st)
+            st.last_bar_ts_ms = bar.ts_ms
+            st.last_close = bar.close
+            if st.phase in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX"}:
+                volume = bar.volume
+                st.cum_pv += _bar_notional(bar)
+                st.cum_v += volume
+                if st.cum_v > 0:
+                    st.imp_vwap = st.cum_pv / st.cum_v
+                st.poc_bars.append((bar.low, bar.high, volume))
+                if len(st.poc_bars) > 120:
+                    del st.poc_bars[:-120]
+                st.imp_poc = _impulse_poc(st.poc_bars)
+                if (feat.piv_low is not None and feat.piv_low > (st.last_protected_hl or 0)
+                        and feat.piv_low < bar.close):
+                    st.last_protected_hl = feat.piv_low
+                if st.impulse_high is None or bar.high > st.impulse_high:
+                    st.impulse_high = bar.high
+                if st.phase == "IGNITION":
+                    st.ignition_bars += 1
+            elif st.phase == "DUMP":
+                st.dump_bars += 1
+
+        if not is_new_bar:
+            return None
+
+        cfg = self.config
+        prev_state = st.phase
+        base = st.base_price or feat.range_mid or bar.close
+        pump_pct = ((st.impulse_high or bar.close) - base) / base * 100.0 if base > 0 else 0.0
+
+        if st.phase == "COMPRESSION" and (
+            feat.comp_count < cfg.min_comp_bars or bar.close < (st.range_low or 0)
+        ):
+            broke_up = st.range_high is not None and bar.close > st.range_high
+            if not broke_up:
+                self.reset_phase(st)
+
+        if (st.phase == "NEUTRAL" and feat.impulse_24h
+                and (feat.rvol_15m >= 2 or (feat.oi_chg_4h or 0) >= 10)):
+            window = feat.impulse_24h
+            trough_index = min(range(len(window)), key=lambda i: window[i].low)
+            impulse = window[trough_index:]
+            low = impulse[0].low
+            volume = sum(item.volume for item in impulse)
+            notional = sum(_bar_notional(item) for item in impulse)
+            if low > 0 and feat.price_last >= 1.30 * low and volume > 0 and feat.price_last > notional / volume:
+                st.phase = "EXPANSION"
+                st.base_price = low
+                st.impulse_high = max(item.high for item in impulse)
+                st.last_protected_hl = feat.piv_low if feat.piv_low and low < feat.piv_low < bar.close else low
+                st.cum_pv, st.cum_v = notional, volume
+                st.imp_vwap = notional / volume
+                st.poc_bars = [(item.low, item.high, item.volume) for item in impulse]
+                st.imp_poc = _impulse_poc(st.poc_bars)
+                return self._emit(st, feat, "ORGANIC_OR_RESTART_EXPANSION", "LONG", prev_state, 2,
+                                  ("WINDOW_MOVE_30PCT", "ABOVE_IMPULSE_VWAP"))
+
+        # 1. NEUTRAL -> COMPRESSION
+        if st.phase == "NEUTRAL" and prev_state == "NEUTRAL" and feat.comp_count >= cfg.min_comp_bars and feat.range_high and feat.range_low:
+            if feat.range_low <= bar.close <= feat.range_high:
+                st.phase = "COMPRESSION"
+                st.range_high = feat.range_high
+                st.range_low = feat.range_low
+                st.base_price = feat.range_mid
+                st.impulse_high = None
+        compression_id = feat.compression_started_at_ms if feat.compression_started_at_ms is not None else 0
+        if feat.comp_count < cfg.min_comp_bars:
+            st.compression_notified_start_ms = None
+        if (st.phase == "COMPRESSION" and st.compression_notified_start_ms is None
+                and st.range_high and st.range_low and st.range_low <= bar.close <= st.range_high
+                and (feat.oi_chg_4h or 0.0) >= cfg.oi_chg_4h_comp_pct):
+            st.compression_notified_start_ms = compression_id
+            return self._emit(st, feat, "PRE_PUMP_COMPRESSION", "NEUTRAL", prev_state, 2,
+                              ("VOLATILITY_COMPRESSION", "BINANCE_OI_4H_ACCUM"))
+
+        # 2. SHORT RELOAD invalidation from DUMP -> EXPANSION
+        if st.phase == "DUMP" and st.imp_vwap and st.impulse_high:
+            if (bar.close > st.imp_vwap and bar.close > st.impulse_high
+                    and (feat.funding_8h_norm or 0.0) <= cfg.funding_8h_reload
+                    and (feat.oi_chg_15m or 0.0) > 0):
+                inv_id = st.last_dump_signal_id
+                st.phase = "EXPANSION"
+                st.impulse_high = bar.high
+                st.last_protected_hl = feat.piv_low or st.last_protected_hl
+                return self._emit(st, feat, "SIGNAL_INVALIDATED_SHORT_RELOAD", "LONG", prev_state, 3, ("RECLAIM_VWAP", "NEW_HIGH", "NEG_FUNDING"), invalidated_by=inv_id)
+
+        # 3. COMPRESSION -> IGNITION
+        if st.phase == "COMPRESSION":
+            broke_range = st.range_high is not None and bar.close > st.range_high
+            vol_ok = feat.rvol_15m >= cfg.rvol_ignition or feat.vol_z_15m >= cfg.vol_z_ignition
+            delta_ok = (feat.perp_norm_delta_15m or 0.0) > cfg.perp_norm_delta_min
+            oi_ok = feat.oi_chg_15m is not None and feat.oi_chg_15m >= cfg.oi_chg_15m_ign_pct
+            pre_fund_blocked = feat.funding_window_tag == "PRE_30M" and (feat.funding_8h_norm or 0.0) <= -0.0015
+            if broke_range and vol_ok and delta_ok and oi_ok and not pre_fund_blocked:
+                st.phase = "IGNITION"
+                st.base_price = st.base_price or bar.open
+                st.impulse_high = bar.high
+                st.last_protected_hl = st.range_low or feat.piv_low or bar.low
+                volume = bar.volume
+                st.cum_pv = _bar_notional(bar)
+                st.cum_v = volume
+                st.imp_vwap = st.cum_pv / volume if volume > 0 else None
+                st.poc_bars = [(bar.low, bar.high, volume)]
+                st.imp_poc = _impulse_poc(st.poc_bars)
+                st.ignition_bars = 0
+                if self._cooldown_ok(st, "PUMP_IGNITION", feat.as_of_ms, cfg.cooldown_ignition_ms):
+                    rules = ["BREAK_RANGE", "RVOL_IGNITION" if feat.rvol_15m >= cfg.rvol_ignition else "VOL_Z_IGNITION", "POS_TAKER_DELTA", "BINANCE_OI_15M_RISE"]
+                    if feat.liq_short_5m_usd > 0:
+                        rules.append("LIQ_SHORT_OBSERVED")
+                    if (feat.obi_20 or 0.0) > 0.15:
+                        rules.append("OBI_BULL")
+                    return self._emit(st, feat, "PUMP_IGNITION", "LONG", prev_state, len(rules), tuple(rules))
+                return None
+            if broke_range:
+                self.reset_phase(st)
+
+        # 4. IGNITION -> EXPANSION or false breakout -> NEUTRAL
+        if st.phase == "IGNITION":
+            if st.range_high and bar.close < st.range_high and st.ignition_bars <= 3:
+                self.reset_phase(st)
+            elif st.imp_vwap and bar.close > st.imp_vwap and (st.ignition_bars >= 2 or bar.high >= (st.impulse_high or 0.0)):
+                st.phase = "EXPANSION"
+
+        # 5. EXPANSION <-> SHAKEOUT
+        if st.phase == "EXPANSION" and st.impulse_high and st.imp_vwap and st.last_protected_hl:
+            pullback_pct = (st.impulse_high - bar.low) / st.impulse_high * 100.0
+            if (cfg.shakeout_min_pct <= pullback_pct <= cfg.shakeout_max_pct
+                    and bar.close >= st.imp_vwap * 0.99
+                    and bar.close > st.last_protected_hl
+                    and (feat.funding_8h_norm or 0.0) <= cfg.funding_8h_shakeout
+                    and (feat.perp_norm_delta_15m or 0.0) > cfg.perp_norm_delta_min):
+                st.phase = "SHAKEOUT"
+                if self._cooldown_ok(st, "SHAKEOUT_CONTINUATION", feat.as_of_ms, cfg.cooldown_shakeout_ms):
+                    return self._emit(st, feat, "SHAKEOUT_CONTINUATION", "LONG", prev_state, 3, ("HOLD_VWAP", "HOLD_HL", "NEG_FUNDING"))
+        elif st.phase == "SHAKEOUT":
+            if bar.close > (st.imp_vwap or 0.0) and (feat.perp_norm_delta_15m or 0.0) > 0 and feat.rvol_15m >= 1.8:
+                st.phase = "EXPANSION"
+
+        # 6. EXPANSION / SHAKEOUT -> CLIMAX
+        if st.phase in {"EXPANSION", "SHAKEOUT"} and pump_pct >= cfg.min_pump_pct:
+            climax_bar = (feat.rvol_15m >= cfg.rvol_climax or feat.vol_z_15m >= cfg.vol_z_climax) and (
+                (feat.upper_wick >= cfg.upper_wick_min and feat.eff_ratio <= cfg.eff_max)
+                or (bar.close < bar.open and bar.high >= (st.impulse_high or bar.high))
+            )
+            confirm_rules: list[str] = []
+            if (feat.oi_chg_15m or 0.0) <= cfg.oi_chg_15m_exhaust_pct:
+                confirm_rules.append("OI_EXHAUSTION")
+            if feat.spot_norm_delta_15m is not None and feat.spot_norm_delta_15m < -0.10 and (feat.perp_norm_delta_15m or 0.0) > 0.10:
+                confirm_rules.append("SPOT_PERP_CVD_DIV")
+            if feat.lvi_bid is not None and feat.lvi_bid < cfg.lvi_bid_warn:
+                confirm_rules.append("EMPTY_BOOK_LVI")
+            if feat.spread_bps is not None and feat.spread_bps > cfg.spread_bps_warn:
+                confirm_rules.append("WIDE_SPREAD")
+            if climax_bar and confirm_rules:
+                st.phase = "CLIMAX"
+                new_high_override = st.last_climax_high is not None and bar.high >= st.last_climax_high * 1.03
+                if new_high_override or self._cooldown_ok(st, "CLIMAX_WARNING", feat.as_of_ms, cfg.cooldown_climax_ms):
+                    st.last_climax_high = bar.high
+                    return self._emit(st, feat, "CLIMAX_WARNING", "SHORT", prev_state, 1 + len(confirm_rules), ("CLIMAX_VOLUME_REVERSAL", *confirm_rules))
+
+        oi_exhausted = feat.oi_chg_15m is not None and feat.oi_chg_15m <= cfg.oi_chg_15m_exhaust_pct
+        net_long_liquidations = feat.liq_long_5m_usd - feat.liq_short_5m_usd
+        liquidation_confirmed = bool(
+            feat.quote_volume_5m and net_long_liquidations >=
+            feat.quote_volume_5m * cfg.min_liquidation_turnover_fraction
+        )
+        # 7. CLIMAX / EXPANSION -> DUMP
+        if st.phase in {"CLIMAX", "EXPANSION", "SHAKEOUT"} and pump_pct >= cfg.min_pump_pct and st.last_protected_hl and st.imp_vwap:
+            mss_bear = bar.close < st.last_protected_hl and bar.close < st.imp_vwap
+            delta_bear = (feat.perp_norm_delta_15m or 0.0) < -0.12
+            oi_or_liq_bear = oi_exhausted or liquidation_confirmed
+            post_fund_defer = feat.funding_window_tag == "POST_15M" and (feat.funding_8h_norm or 0.0) <= -0.0025
+            if mss_bear and delta_bear and oi_or_liq_bear and not post_fund_defer:
+                st.phase = "DUMP"
+                st.dump_bars = 0
+                if self._cooldown_ok(st, "DUMP_CONFIRMATION", feat.as_of_ms, cfg.cooldown_dump_ms):
+                    rules = ["MSS_BEAR", "NEG_DELTA", "OI_EXHAUSTION" if oi_exhausted else "OBSERVED_LIQ_TURNOVER"]
+                    if feat.lvi_bid is not None and feat.lvi_bid < cfg.lvi_bid_warn:
+                        rules.append("SLIPPAGE_WARN")
+                    sig = self._emit(st, feat, "DUMP_CONFIRMATION", "SHORT", prev_state, len(rules), tuple(rules))
+                    st.last_dump_signal_id = sig.signal_id
+                    return sig
+
+        # Standalone selloff from an established range or a neutral market.
+        drop_pct = (bar.open - bar.close) / bar.open * 100 if bar.open > 0 else 0
+        if (prev_state in {"NEUTRAL", "COMPRESSION"} and st.phase in {"NEUTRAL", "COMPRESSION"}
+                and drop_pct >= cfg.standalone_dump_pct
+                and (feat.rvol_15m >= cfg.rvol_ignition or feat.vol_z_15m >= cfg.vol_z_ignition)
+                and (feat.perp_norm_delta_15m or 0) < -0.12
+                and (oi_exhausted or liquidation_confirmed)
+                and not (feat.funding_window_tag == "POST_15M" and (feat.funding_8h_norm or 0) <= -0.0025)):
+            self.reset_phase(st)
+            st.phase = "DUMP"
+            st.base_price = bar.open
+            if self._cooldown_ok(st, "DUMP_CONFIRMATION", feat.as_of_ms, cfg.cooldown_dump_ms):
+                rules = ("STANDALONE_SELLOFF", "VOLUME_SPIKE", "NEG_TAKER_DELTA",
+                         "OI_EXHAUSTION" if oi_exhausted else "OBSERVED_LIQ_TURNOVER")
+                sig = self._emit(st, feat, "DUMP_CONFIRMATION", "SHORT", prev_state, len(rules), rules)
+                st.last_dump_signal_id = sig.signal_id
+                return sig
+
+        if (st.phase in {"EXPANSION", "SHAKEOUT", "CLIMAX"} and
+                ((st.base_price and bar.close <= st.base_price) or
+                 (st.last_protected_hl and bar.close < st.last_protected_hl
+                  and pump_pct < cfg.min_pump_pct))):
+            self.reset_phase(st)
+
+        if prev_state == "IGNITION" and st.phase == "EXPANSION":
+            return self._emit(st, feat, "PUMP_EXPANSION", "LONG", prev_state, 2, ("HOLD_VWAP", "EXPANSION_CONFIRMED"))
+
+        # 8. DUMP -> NEUTRAL
+        if st.phase == "DUMP":
+            retrace = ((st.impulse_high - bar.close) / (st.impulse_high - base)
+                       if st.impulse_high and st.impulse_high > base > 0 else 0)
+            if retrace >= 0.75 or st.dump_bars > 100 or (not st.impulse_high and bar.close >= base):
+                self.reset_phase(st)
+
+        return None
+
+    @staticmethod
+    def reset_phase(st: SymbolPumpDumpState) -> None:
+        fresh = SymbolPumpDumpState(st.symbol)
+        for name in ("phase", "base_price", "range_high", "range_low", "impulse_high",
+                     "last_protected_hl", "cum_pv", "cum_v", "imp_vwap", "imp_poc",
+                     "poc_bars", "ignition_bars", "dump_bars", "last_dump_signal_id", "last_climax_high"):
+            setattr(st, name, getattr(fresh, name))
+
+    @staticmethod
+    def _cooldown_ok(st: SymbolPumpDumpState, signal_type: str, now_ms: int, cooldown_ms: int) -> bool:
+        last = st.cooldowns.get(signal_type)
+        return last is None or now_ms - last >= cooldown_ms
+
+    def _emit(
+        self,
+        st: SymbolPumpDumpState,
+        feat: PumpDumpFeatures,
+        signal_type: str,
+        direction: str,
+        prev_state: str,
+        soft_score: int,
+        rules: tuple[str, ...],
+        *,
+        invalidated_by: Optional[str] = None,
+    ) -> PumpDumpSignal:
+        st.cooldowns[signal_type] = feat.as_of_ms
+        pump_pct = st.move_pct or 0.0
+        vwap_dist = ((feat.price_last - st.imp_vwap) / st.imp_vwap * 100.0) if st.imp_vwap else None
+        poc_dist = ((feat.price_last - st.imp_poc) / st.imp_poc * 100.0) if st.imp_poc else None
+        entry_px = feat.price_last
+        sl_px = tp1_px = tp2_px = rr_net = None
+        return PumpDumpSignal(
+            signal_id=f"{feat.symbol}:{signal_type}:{feat.as_of_ms}",
+            ts_ms=feat.as_of_ms,
+            symbol=feat.symbol,
+            signal_type=signal_type,
+            direction=direction,
+            prev_state=prev_state,
+            phase=st.phase,
+            config_hash=self.config.config_hash,
+            soft_score=soft_score,
+            price_last=feat.price_last,
+            bid1=feat.bid1,
+            ask1=feat.ask1,
+            is_perp_only=feat.is_perp_only,
+            pump_pct_from_base=pump_pct,
+            vwap_dist_pct=vwap_dist,
+            poc_dist_pct=poc_dist,
+            mss_level=st.last_protected_hl,
+            rvol_15m=feat.rvol_15m,
+            vol_z_15m=feat.vol_z_15m,
+            eff_ratio=feat.eff_ratio,
+            upper_wick=feat.upper_wick,
+            oi_coin=feat.oi_coin,
+            oi_usd=feat.oi_usd,
+            oi_chg_15m=feat.oi_chg_15m,
+            oi_chg_1h=feat.oi_chg_1h,
+            oi_chg_4h=feat.oi_chg_4h,
+            funding_8h_norm=feat.funding_8h_norm,
+            funding_interval_h=feat.funding_interval_h,
+            funding_window_tag=feat.funding_window_tag,
+            perp_norm_delta_15m=feat.perp_norm_delta_15m,
+            spot_norm_delta_15m=feat.spot_norm_delta_15m,
+            liq_short_5m_usd=feat.liq_short_5m_usd,
+            liq_long_5m_usd=feat.liq_long_5m_usd,
+            top_pos_ls_ratio=feat.top_pos_ls_ratio,
+            global_acc_ls_ratio=feat.global_acc_ls_ratio,
+            spread_bps=feat.spread_bps,
+            obi_20=feat.obi_20,
+            lvi_bid=feat.lvi_bid,
+            rules_matched=rules,
+            invalidated_by_signal_id=invalidated_by,
+            entry_price=entry_px,
+            sl_price=sl_px,
+            tp1_price=tp1_px,
+            tp2_price=tp2_px,
+            rr_net=rr_net,
+        )
+
+
+def outcome_window(ts_ms: int, horizon_ms: int, *, legacy: bool = False) -> tuple[int, int]:
+    minute = TIMEFRAME_MS["1m"]
+    start = (ts_ms + minute - 1) // minute * minute
+    end = (ts_ms + horizon_ms) // minute * minute if legacy else start + horizon_ms
+    return start, end
+
+
+def evaluate_outcome_horizon(
+    *,
+    direction: str,
+    entry_price: float,
+    candles_1m: Sequence[Candle],
+    ts_ms: int,
+    horizon_ms: int,
+    sl_price: Optional[float] = None,
+    tp1_price: Optional[float] = None,
+    legacy_window: bool = False,
+) -> Optional[tuple[float, float, float, str]]:
+    """Use all complete one-minute bars strictly inside the evaluation window."""
+    minute = TIMEFRAME_MS["1m"]
+    start, end = outcome_window(ts_ms, horizon_ms, legacy=legacy_window)
+    if entry_price <= 0 or direction not in {"LONG", "SHORT"} or start >= end:
+        return None
+    bars = {c.ts_ms: c for c in candles_1m if start <= c.ts_ms < end}
+    if any(ts not in bars for ts in range(start, end, minute)):
+        return None
+    window = [bars[ts] for ts in range(start, end, minute)]
+    hi = max(entry_price, max(c.high for c in window))
+    lo = min(entry_price, min(c.low for c in window))
+    close = window[-1].close
+    long = direction == "LONG"
+    mfe = ((hi - entry_price) if long else (entry_price - lo)) / entry_price * 100
+    mae = ((lo - entry_price) if long else (entry_price - hi)) / entry_price * 100
+    ret = (close - entry_price) / entry_price * (100 if long else -100)
+
+    tag = "NO_LEVELS" if sl_price is None or tp1_price is None else "NO_EXIT_IN_WINDOW"
+    if sl_price is not None and tp1_price is not None:
+        for bar in window:
+            stop = bar.low <= sl_price if long else bar.high >= sl_price
+            target = bar.high >= tp1_price if long else bar.low <= tp1_price
+            if stop and target:
+                tag = "AMBIGUOUS_SL_TP1"
+            elif stop:
+                tag = "SL_FIRST"
+            elif target:
+                tag = "TP1_FIRST"
+            else:
+                continue
+            break
+    return mfe, mae, ret, tag
