@@ -124,3 +124,23 @@ def test_post_dump_stabilization_blocks_until_cooled_and_held():
     assert peak_natr is not None and peak_natr > 0
     assert dump_low == 82.0
     assert bars_since == 7
+
+
+def test_grid_tiers_neutral_breakout_risk_and_re_ignition_ban():
+    tier_a = classify_metrics(_metrics(natr=3.5, er=0.15, adx=18.0, range_pos_pct=50.0))
+    assert tier_a.grid_tier == "GRID_TIER_A"
+    assert tier_a.size_mult == 1.0
+    assert "NEUTRAL_BREAKOUT_RISK" not in tier_a.warning_flags
+
+    tier_b = classify_metrics(_metrics(natr=6.2, er=0.28, adx=23.5, range_pos_pct=70.0))
+    assert tier_b.grid_tier == "GRID_TIER_B"
+    assert tier_b.size_mult == 0.5
+    assert "NEUTRAL_BREAKOUT_RISK" in tier_b.warning_flags
+
+    re_ign = classify_metrics(_metrics(pump_dump_tags=("RE_IGNITION_WATCH",)))
+    assert re_ign.classification == "SKIP"
+    assert "RE_IGNITION_WATCH" in re_ign.reject_reasons
+
+    bleed = classify_metrics(_metrics(phase="POST_PUMP_BLEED"))
+    assert bleed.classification == "SKIP"
+    assert "POST_PUMP_BLEED" in bleed.reject_reasons

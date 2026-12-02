@@ -104,6 +104,12 @@ class PumpDumpFeatures:
     compression_started_at_ms: Optional[int] = None
     impulse_24h: tuple[Candle, ...] = ()
     adv_24h: float | None = None
+    oi_chg_24h: Optional[float] = None
+    change_24h_pct: Optional[float] = None
+    basis: Optional[float] = None
+    btc_move_1h_pct: Optional[float] = None
+    closed_4h_bars: tuple[Candle, ...] = ()
+    mss_bear_5m_15m: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +182,14 @@ class SymbolPumpDumpState:
     dump_low_price: Optional[float] = None
     dump_last_low_ts_ms: Optional[int] = None
     dump_peak_natr: Optional[float] = None
+    peak_oi_coin: Optional[float] = None
+    fuel_state: Optional[str] = None
+    pump_character: Optional[str] = None
+    tags: list[str] = field(default_factory=list)
+    recent_signal_ts: list[int] = field(default_factory=list)
+    had_expansion_or_dump_ts: Optional[int] = None
+    climax_watch_high: Optional[float] = None
+    last_basis: Optional[float] = None
     ignition_bars: int = 0
     dump_bars: int = 0
     last_dump_signal_id: Optional[str] = None
@@ -275,6 +289,18 @@ def quantity_oi_deltas(
     return latest_qty, change(900_000), change(3_600_000), change(14_400_000)
 
 
+def _oi_change_24h(samples: Sequence[tuple[int, float]], as_of_ms: int) -> Optional[float]:
+    points = [(ts, qty) for ts, qty in samples if ts <= as_of_ms and math.isfinite(qty) and qty > 0]
+    if not points or as_of_ms - points[-1][0] > 300_000:
+        return None
+    latest_ts, latest_qty = points[-1]
+    target = latest_ts - 86_400_000
+    for ts, qty in reversed(points):
+        if ts <= target:
+            return (latest_qty / qty - 1) * 100 if target - ts <= 14_400_000 else None
+    return None
+
+
 def _norm_deltas(
     spot_flow: Sequence[tuple[int, float, float]], last_bar: Candle,
 ) -> tuple[Optional[float], Optional[float]]:
@@ -363,8 +389,22 @@ def compute_pump_dump_features(
     upper_wick = max(0.0, last_15m.high - max(last_15m.open, last_15m.close)) / span
 
     candle_close_ms = last_15m.ts_ms + TIMEFRAME_MS["15m"]
-    oi_coin, oi_15m, oi_1h, oi_4h = quantity_oi_deltas(oi_samples, min(oi_as_of_ms, as_of_ms) if oi_as_of_ms is not None else candle_close_ms)
+    oi_ref_ms = min(oi_as_of_ms, as_of_ms) if oi_as_of_ms is not None else candle_close_ms
+    oi_coin, oi_15m, oi_1h, oi_4h = quantity_oi_deltas(oi_samples, oi_ref_ms)
+    oi_24h = _oi_change_24h(oi_samples, oi_ref_ms)
     venue = (derivatives or {}).get("venues", {}).get("binanceusdm", {})
+    mark_px, index_px = venue.get("mark_price"), venue.get("index_price")
+    basis = ((float(mark_px) - float(index_px)) / float(index_px)
+             if isinstance(mark_px, (int, float)) and isinstance(index_px, (int, float)) and index_px > 0 else None)
+    bars_4h = tuple(_closed_bars(snapshot.candles_4h, TIMEFRAME_MS["4h"], as_of_ms))
+    bars_96 = bars_15m[-96:]
+    change_24h = ((bars_96[-1].close - bars_96[0].open) / bars_96[0].open * 100.0
+                  if bars_96 and bars_96[0].open > 0 else None)
+    bars_5m = _closed_bars(snapshot.candles_5m, TIMEFRAME_MS["5m"], as_of_ms)
+    mss_bear = bool(state and state.last_protected_hl and (
+        last_15m.close < state.last_protected_hl
+        or (bars_5m and bars_5m[-1].close < state.last_protected_hl)
+    ))
     funding_ts = venue.get("funding_observed_at_ms")
     fresh_funding = (funding_ts is not None
                      and 0 <= as_of_ms - funding_ts <= venue.get("funding_max_age_ms", 300_000))
@@ -463,6 +503,9 @@ def compute_pump_dump_features(
         piv_high=piv_high,
         quote_volume_5m=quote_volume_5m,
         impulse_24h=tuple(bars_15m[-96:]), adv_24h=snapshot.adv_24h,
+        oi_chg_24h=oi_24h, change_24h_pct=change_24h, basis=basis,
+        btc_move_1h_pct=(derivatives or {}).get("btc_move_1h_pct"),
+        closed_4h_bars=bars_4h, mss_bear_5m_15m=mss_bear,
     )
 
 
@@ -548,6 +591,60 @@ class PumpDumpEngine:
         base = st.base_price or feat.range_mid or bar.close
         min_pump_pct = 18.0 if (feat.adv_24h or 0) >= 200_000_000 else cfg.min_pump_pct
         pump_pct = ((st.impulse_high or bar.close) - base) / base * 100.0 if base > 0 else 0.0
+        st.recent_signal_ts = [ts for ts in st.recent_signal_ts if feat.as_of_ms - ts <= 86_400_000]
+        if st.phase in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX"} and feat.oi_coin:
+            st.peak_oi_coin = max(st.peak_oi_coin or 0.0, feat.oi_coin)
+        if st.phase in {"EXPANSION", "DUMP"}:
+            st.had_expansion_or_dump_ts = feat.as_of_ms
+
+        oi_held = (
+            (feat.oi_chg_15m is not None and feat.oi_chg_15m >= -1.0)
+            or (feat.oi_chg_1h is not None and feat.oi_chg_1h >= 0.0)
+        )
+        squeeze_fuel = (
+            feat.funding_8h_norm is not None
+            and feat.funding_8h_norm <= -0.0005
+            and oi_held
+        )
+        fuel_exhausted = (
+            feat.funding_8h_norm is not None
+            and (abs(feat.funding_8h_norm) <= 0.0001 or feat.funding_8h_norm > 0.0005)
+            and (feat.oi_chg_15m is not None and feat.oi_chg_15m < 0.0)
+            and ((feat.spot_norm_delta_15m or 0.0) < 0.0 or (feat.perp_norm_delta_15m or 0.0) < 0.0)
+        )
+        st.fuel_state = (
+            "SQUEEZE_FUEL_ACTIVE" if squeeze_fuel else
+            "FUEL_EXHAUSTED" if fuel_exhausted else None
+        )
+        late_meatgrinder = (
+            feat.change_24h_pct is not None and feat.change_24h_pct >= 20.0
+            and feat.oi_chg_24h is not None and feat.oi_chg_24h >= 50.0
+        )
+        re_ignition_watch = (
+            st.had_expansion_or_dump_ts is not None
+            and feat.as_of_ms - st.had_expansion_or_dump_ts <= 14 * 86_400_000
+            and st.phase in {"NEUTRAL", "COMPRESSION", "SHAKEOUT", "DUMP"}
+            and (feat.oi_chg_4h or 0.0) > 5.0
+            and feat.funding_8h_norm is not None and feat.funding_8h_norm < -0.0002
+            and (st.last_protected_hl is None or bar.close >= st.last_protected_hl)
+        )
+        tags: list[str] = []
+        if st.fuel_state:
+            tags.append(st.fuel_state)
+        if late_meatgrinder:
+            tags.append("LATE_OI_MEATGRINDER")
+        if re_ignition_watch:
+            tags.append("RE_IGNITION_WATCH")
+        if st.pump_character:
+            tags.append(st.pump_character)
+        if st.phase == "CLIMAX":
+            tags.append("CLIMAX_SHORT_WATCH")
+        if st.phase == "POST_PUMP_BLEED":
+            tags.append("POST_PUMP_BLEED")
+        st.tags = tags
+        prior_basis = st.last_basis
+        if feat.basis is not None:
+            st.last_basis = feat.basis
 
         if st.phase == "COMPRESSION" and (
             feat.comp_count < cfg.min_comp_bars or bar.close < (st.range_low or 0)
@@ -566,6 +663,14 @@ class PumpDumpEngine:
             notional = sum(_bar_notional(item) for item in impulse)
             if low > 0 and feat.price_last >= (1 + min_pump_pct / 100) * low and volume > 0 and feat.price_last > notional / volume:
                 st.phase = "EXPANSION"
+                st.had_expansion_or_dump_ts = feat.as_of_ms
+                st.pump_character = (
+                    "STRUCTURAL_PUMP"
+                    if feat.comp_count >= cfg.min_comp_bars or (feat.btc_move_1h_pct is not None and feat.btc_move_1h_pct >= 0.8)
+                    else "UNSUPPORTED_PUMP"
+                )
+                if st.pump_character not in st.tags:
+                    st.tags.append(st.pump_character)
                 st.base_price = low
                 st.impulse_high = max(item.high for item in impulse)
                 st.last_protected_hl = feat.piv_low if feat.piv_low and low < feat.piv_low < bar.close else low
@@ -614,6 +719,12 @@ class PumpDumpEngine:
             pre_fund_blocked = feat.funding_window_tag == "PRE_30M" and (feat.funding_8h_norm or 0.0) <= -0.0015
             if broke_range and vol_ok and delta_ok and oi_ok and not pre_fund_blocked:
                 st.phase = "IGNITION"
+                st.pump_character = "STRUCTURAL_PUMP"
+                if "STRUCTURAL_PUMP" not in st.tags:
+                    st.tags.append("STRUCTURAL_PUMP")
+                if len(st.recent_signal_ts) <= 1 and (feat.oi_chg_15m or 0.0) >= 5.0 and not late_meatgrinder:
+                    if "EARLY_IGNITION" not in st.tags:
+                        st.tags.append("EARLY_IGNITION")
                 st.base_price = st.base_price or bar.open
                 st.impulse_high = bar.high
                 st.last_protected_hl = st.range_low or feat.piv_low or bar.low
@@ -645,14 +756,18 @@ class PumpDumpEngine:
         # 5. EXPANSION <-> SHAKEOUT
         if st.phase == "EXPANSION" and st.impulse_high and st.imp_vwap and st.last_protected_hl:
             pullback_pct = (st.impulse_high - bar.low) / st.impulse_high * 100.0
-            if (cfg.shakeout_min_pct <= pullback_pct <= cfg.shakeout_max_pct
-                    and bar.close >= st.imp_vwap * 0.99
-                    and bar.close > st.last_protected_hl
+            max_shakeout = 30.0 if squeeze_fuel else cfg.shakeout_max_pct
+            if (cfg.shakeout_min_pct <= pullback_pct <= max_shakeout
+                    and (squeeze_fuel or bar.close >= st.imp_vwap * 0.99)
+                    and (squeeze_fuel or bar.close > st.last_protected_hl)
                     and (feat.funding_8h_norm or 0.0) <= cfg.funding_8h_shakeout
-                    and (feat.perp_norm_delta_15m or 0.0) > cfg.perp_norm_delta_min):
+                    and (squeeze_fuel or (feat.perp_norm_delta_15m or 0.0) > cfg.perp_norm_delta_min)):
                 st.phase = "SHAKEOUT"
                 if self._cooldown_ok(st, "SHAKEOUT_CONTINUATION", feat.as_of_ms, cfg.cooldown_shakeout_ms):
-                    return self._emit(st, feat, "SHAKEOUT_CONTINUATION", "LONG", prev_state, 3, ("HOLD_VWAP", "HOLD_HL", "NEG_FUNDING"))
+                    shake_rules = ["HOLD_VWAP", "HOLD_HL", "NEG_FUNDING"]
+                    if squeeze_fuel:
+                        shake_rules.append("SQUEEZE_FUEL_ACTIVE")
+                    return self._emit(st, feat, "SHAKEOUT_CONTINUATION", "LONG", prev_state, len(shake_rules), tuple(shake_rules))
         elif st.phase == "SHAKEOUT":
             if bar.close > (st.imp_vwap or 0.0) and (feat.perp_norm_delta_15m or 0.0) > 0 and feat.rvol_15m >= 1.8:
                 st.phase = "EXPANSION"
@@ -672,8 +787,15 @@ class PumpDumpEngine:
                 confirm_rules.append("EMPTY_BOOK_LVI")
             if feat.spread_bps is not None and feat.spread_bps > cfg.spread_bps_warn:
                 confirm_rules.append("WIDE_SPREAD")
+            if feat.basis is not None and (
+                feat.basis >= 0.0020
+                or (prior_basis is not None and prior_basis >= 0.0015 and abs(feat.basis) <= 0.0003)
+            ):
+                confirm_rules.append("EXTREME_BASIS")
             if climax_bar and confirm_rules:
                 st.phase = "CLIMAX"
+                if "CLIMAX_SHORT_WATCH" not in st.tags:
+                    st.tags.append("CLIMAX_SHORT_WATCH")
                 new_high_override = st.last_climax_high is not None and bar.high >= st.last_climax_high * 1.03
                 if new_high_override or self._cooldown_ok(st, "CLIMAX_WARNING", feat.as_of_ms, cfg.cooldown_climax_ms):
                     st.last_climax_high = bar.high
@@ -685,22 +807,37 @@ class PumpDumpEngine:
             feat.quote_volume_5m and net_long_liquidations >=
             feat.quote_volume_5m * cfg.min_liquidation_turnover_fraction
         )
-        # 7. CLIMAX / EXPANSION -> DUMP
+        # 7. CLIMAX / EXPANSION -> DUMP (blocked while SQUEEZE_FUEL_ACTIVE or RE_IGNITION_WATCH or green candle)
         if st.phase in {"CLIMAX", "EXPANSION", "SHAKEOUT"} and pump_pct >= min_pump_pct and st.last_protected_hl and st.imp_vwap:
-            mss_bear = bar.close < st.last_protected_hl and bar.close < st.imp_vwap
+            mss_bear = (bar.close < st.last_protected_hl and bar.close < st.imp_vwap) or feat.mss_bear_5m_15m
             delta_bear = (feat.perp_norm_delta_15m or 0.0) < -0.12
             oi_or_liq_bear = oi_exhausted or liquidation_confirmed
             post_fund_defer = feat.funding_window_tag == "POST_15M" and (feat.funding_8h_norm or 0.0) <= -0.0025
-            if mss_bear and delta_bear and oi_or_liq_bear and not post_fund_defer:
+            short_banned = squeeze_fuel or re_ignition_watch or bar.close >= bar.open
+            if mss_bear and delta_bear and oi_or_liq_bear and not post_fund_defer and not short_banned:
                 st.phase = "DUMP"
+                st.had_expansion_or_dump_ts = feat.as_of_ms
                 st.dump_bars = 0
                 if self._cooldown_ok(st, "DUMP_CONFIRMATION", feat.as_of_ms, cfg.cooldown_dump_ms):
-                    rules = ["MSS_BEAR", "NEG_DELTA", "OI_EXHAUSTION" if oi_exhausted else "OBSERVED_LIQ_TURNOVER"]
+                    rules = ["SHORT_TRIGGER", "MSS_BEAR", "NEG_DELTA", "OI_EXHAUSTION" if oi_exhausted else "OBSERVED_LIQ_TURNOVER"]
                     if feat.lvi_bid is not None and feat.lvi_bid < cfg.lvi_bid_warn:
                         rules.append("SLIPPAGE_WARN")
                     sig = self._emit(st, feat, "DUMP_CONFIRMATION", "SHORT", prev_state, len(rules), tuple(rules))
                     st.last_dump_signal_id = sig.signal_id
                     return sig
+
+        # POST_PUMP_BLEED: 4h close below support + OI dropped >= 40% from peak + fading volume
+        if (st.phase in {"EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP"}
+                and st.peak_oi_coin and feat.oi_coin and feat.oi_coin <= 0.60 * st.peak_oi_coin
+                and feat.rvol_15m < 1.5 and st.last_protected_hl is not None
+                and ((feat.closed_4h_bars and feat.closed_4h_bars[-1].close < st.last_protected_hl)
+                     or bar.close < st.last_protected_hl)):
+            st.phase = "POST_PUMP_BLEED"
+            if "POST_PUMP_BLEED" not in st.tags:
+                st.tags.append("POST_PUMP_BLEED")
+            if self._cooldown_ok(st, "POST_PUMP_BLEED", feat.as_of_ms, cfg.cooldown_dump_ms):
+                return self._emit(st, feat, "POST_PUMP_BLEED", "SHORT", prev_state, 3,
+                                  ("BLEED_4H_BREAK", "OI_DROP_40PCT", "FADING_VOLUME"))
 
         # Standalone selloff from an established range or a neutral market.
         drop_pct = (bar.open - bar.close) / bar.open * 100 if bar.open > 0 else 0
@@ -764,6 +901,9 @@ class PumpDumpEngine:
         invalidated_by: Optional[str] = None,
     ) -> PumpDumpSignal:
         st.cooldowns[signal_type] = feat.as_of_ms
+        st.recent_signal_ts.append(feat.as_of_ms)
+        extra_notice = ("REGIME_NOTICE",) if signal_type == "ORGANIC_OR_RESTART_EXPANSION" else ()
+        merged_rules = tuple(dict.fromkeys([*rules, *extra_notice, *st.tags]))
         pump_pct = st.move_pct or 0.0
         vwap_dist = ((feat.price_last - st.imp_vwap) / st.imp_vwap * 100.0) if st.imp_vwap else None
         poc_dist = ((feat.price_last - st.imp_poc) / st.imp_poc * 100.0) if st.imp_poc else None
@@ -808,7 +948,7 @@ class PumpDumpEngine:
             spread_bps=feat.spread_bps,
             obi_20=feat.obi_20,
             lvi_bid=feat.lvi_bid,
-            rules_matched=(*rules, "REGIME_NOTICE") if signal_type == "ORGANIC_OR_RESTART_EXPANSION" else rules,
+            rules_matched=merged_rules,
             invalidated_by_signal_id=invalidated_by,
             entry_price=entry_px,
             sl_price=sl_px,

@@ -764,7 +764,10 @@
       const compPhases = allPhases.filter(p => p.phase === 'COMPRESSION');
       $('pump-dump-meta').textContent = `Активных движений: ${activePhases.length} · Сжатие: ${compPhases.length} · Показано ${(data.signals||[]).length} из ${data.total_signals ?? (data.signals||[]).length}`;
       const cardsHtml = activePhases.length
-        ? `<div class="stats-grid" style="margin-bottom:12px">${activePhases.map(p => `<div class="metric-card"><small>${symBtn(p.symbol)} · ${esc(p.phase)}</small><strong>${percent(p.pump_pct,1)}</strong><div class="muted">VWAP ≈ ${fmtPrice(p.imp_vwap)} · POC ≈ ${fmtPrice(p.imp_poc)}</div></div>`).join('')}</div>`
+        ? `<div class="stats-grid" style="margin-bottom:12px">${activePhases.map(p => {
+            const tags = [...new Set([...(p.tags || []), ...(p.fuel_state ? [p.fuel_state] : []), ...(p.pump_character ? [p.pump_character] : [])])];
+            return `<div class="metric-card"><small>${symBtn(p.symbol)} · ${esc(p.phase)}</small><strong>${percent(p.pump_pct,1)}</strong><div class="muted">VWAP ≈ ${fmtPrice(p.imp_vwap)} · POC ≈ ${fmtPrice(p.imp_poc)}</div>${tags.length ? `<div class="muted">${tags.map(t => `<span class="warning-tag">${esc(t)}</span>`).join(' ')}</div>` : ''}</div>`;
+          }).join('')}</div>`
         : '';
       const compHtml = compPhases.length
         ? `<div class="comp-bar"><span>Сжатие (${compPhases.length}):</span>${compPhases.map(p => `<span class="comp-pill">${symBtn(p.symbol)} <span>${fmtPrice(p.range_low)}–${fmtPrice(p.range_high)}</span></span>`).join('')}</div>`
@@ -821,7 +824,7 @@
         return {
           ts: new Date(x.ts_ms).toLocaleString('ru-RU'),
           symbol: symBtn(x.symbol),
-          type: `${x.signal_type} (${x.direction})${x.legacy ? ' · прежняя методика' : ''}`,
+          type: `${x.signal_type} (${x.direction})${x.legacy ? ' · прежняя методика' : ''}${(x.rules_matched || []).length ? `<small class="reject-line">${esc(x.rules_matched.join(', '))}</small>` : ''}`,
           price: fmtPrice(x.price_last),
           plan: (x.observation_only || x.signal_type === 'PRE_PUMP_COMPRESSION') ? 'Наблюдение' : x.sl_price ? `${fmtPrice(x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP1 ${fmtPrice(x.tp1_price)} / TP2 ${fmtPrice(x.tp2_price)} (${fmt(priceRR(x.entry_price, x.sl_price, x.tp2_price), 2)}R)` : '—',
           pump: percent(x.pump_pct_from_base, 1),
@@ -1060,7 +1063,8 @@
         const statusClass=x.data_status==='STALE'?'insufficient':({BOTH_READY:'ready',GRID_READY:'ready',DCA_READY:'ready',SKIP:'skip',DATA_INSUFFICIENT:'insufficient'})[x.classification]||'skip';
         const dir=x.direction||'NEUTRAL';
         const dirClass=({LONG:'long',SHORT:'short',NEUTRAL:'neutral'})[dir]||'neutral';
-        const flags=[...(x.warning_flags||[]),...(x.data_status&&x.data_status!=='OK'?[x.data_status]:[])];
+        const tierTag = x.grid_tier ? `${x.grid_tier}${x.size_mult != null ? ` (${fmt(x.size_mult, 1)}x)` : ''}` : null;
+        const flags=[...(tierTag ? [tierTag] : []), ...(x.warning_flags||[]),...(x.data_status&&x.data_status!=='OK'?[x.data_status]:[])];
         const hasPresets=x.classification!=='SKIP'&&(x.grid_preset||x.dca_preset);
         const preset=hasPresets?`<details data-symbol="${esc(x.symbol)}"${expanded.has(x.symbol) ? ' open' : ''}><summary>Показать</summary><div class="preset-lines">${x.grid_preset?`<div><b>Grid</b> ${esc(renderGridPreset(x.grid_preset))}</div>`:''}${x.dca_preset?`<div><b>DCA</b> ${esc(renderDcaPreset(x.dca_preset))}</div>`:''}</div></details>`:'—';
         return {

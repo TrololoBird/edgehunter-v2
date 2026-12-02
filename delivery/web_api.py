@@ -741,6 +741,8 @@ def create_app(
                         "impulse_high": st.impulse_high, "imp_vwap": st.imp_vwap,
                         "imp_poc": st.imp_poc, "mss_level": st.last_protected_hl,
                         "pump_pct": st.move_pct, "last_bar_ts_ms": st.last_bar_ts_ms,
+                        "tags": list(st.tags), "fuel_state": st.fuel_state,
+                        "pump_character": st.pump_character,
                     })
         if projections_only:
             rows = await pool.fetch_all("""
@@ -754,8 +756,9 @@ def create_app(
                     phases.append({
                         "symbol": row["symbol"], **{key: state.get(key) for key in (
                             "phase", "base_price", "range_low", "range_high", "impulse_high",
-                            "imp_vwap", "imp_poc", "last_bar_ts_ms",
-                        )}, "pump_pct": state.get("move_pct"), "mss_level": state.get("last_protected_hl"),
+                            "imp_vwap", "imp_poc", "last_bar_ts_ms", "fuel_state", "pump_character",
+                        )}, "tags": state.get("tags") or [],
+                        "pump_pct": state.get("move_pct"), "mss_level": state.get("last_protected_hl"),
                     })
             if rows and len({row["config_hash"] for row in rows}) == 1:
                 config_hash = rows[0]["config_hash"]
@@ -779,6 +782,11 @@ def create_app(
             sig["outcomes"] = by_sig.get(sig["signal_id"], {})
             sig["legacy"] = config_hash is not None and sig["config_hash"] != config_hash
             sig["observation_only"] = sig["sl_price"] is None
+            raw_rules = sig.get("rules_matched_json")
+            try:
+                sig["rules_matched"] = json.loads(raw_rules) if isinstance(raw_rules, str) and raw_rules else []
+            except ValueError:
+                sig["rules_matched"] = []
             sig["outcome_end_ms"] = {
                 label: outcome_window(sig["ts_ms"], duration, legacy=sig["legacy"])[1]
                 for label, duration in OUTCOME_HORIZONS.items()

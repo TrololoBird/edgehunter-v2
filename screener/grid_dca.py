@@ -103,6 +103,7 @@ class ScreenerMetrics:
     dump_peak_natr_4h: Optional[float] = None
     dump_low_price: Optional[float] = None
     bars_since_dump_low: Optional[int] = None
+    pump_dump_tags: tuple[str, ...] = ()
 
 
 RANGE_POS_BOUNDS: dict[str, tuple[float, float]] = {
@@ -187,6 +188,8 @@ class ScreenerResult:
     grid_preset: Optional[GridPreset]
     dca_preset: Optional[DcaPreset]
     direction: str = "NEUTRAL"
+    grid_tier: Optional[str] = None
+    size_mult: Optional[float] = None
 
 
 def classify_direction(metrics: ScreenerMetrics) -> str:
@@ -300,9 +303,12 @@ def classify_metrics(
     regime = None
     if metrics.funding_hours == 1:
         regime = "FUNDING_1H_CAP"
-    elif (metrics.phase in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP"}
+    elif (metrics.phase in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP", "POST_PUMP_BLEED"}
+          or "RE_IGNITION_WATCH" in metrics.pump_dump_tags
           or abs(metrics.change_24h_pct or 0) >= 25 or abs(metrics.funding_8h or 0) >= 0.0008):
-        regime = "PUMP_DUMP_REGIME"
+        regime = "RE_IGNITION_WATCH" if "RE_IGNITION_WATCH" in metrics.pump_dump_tags else (
+            "POST_PUMP_BLEED" if metrics.phase == "POST_PUMP_BLEED" else "PUMP_DUMP_REGIME"
+        )
     if regime:
         return ScreenerResult(metrics.asset_key, metrics.as_of_ms, "SKIP", tuple(warnings), (regime,), None, None)
 
@@ -348,12 +354,21 @@ def classify_metrics(
     natr, er, adx, range_pos = metrics.natr, metrics.er, metrics.adx, metrics.range_pos_pct
     assert natr is not None and er is not None and adx is not None and range_pos is not None
     direction = classify_direction(metrics)
+    if direction == "NEUTRAL" and (
+        range_pos < 32.0 or range_pos > 68.0 or metrics.max_wick_pct >= 3.5
+    ):
+        warnings.append("NEUTRAL_BREAKOUT_RISK")
     range_pos_ok = _range_pos_in_bounds(direction, range_pos)
     post_dump_ok = _post_dump_stabilized(metrics, natr, config)
+    bleed_or_reign = (
+        "RE_IGNITION_WATCH" in metrics.pump_dump_tags
+        or "POST_PUMP_BLEED" in metrics.pump_dump_tags
+        or metrics.phase == "POST_PUMP_BLEED"
+    )
     grid_ok = (
         2.0 <= natr <= 7.0 and er <= 0.30 and adx <= 25.0
         and abs(funding) <= 0.0003 and abs(oi) <= 15.0
-        and range_pos_ok and post_dump_ok
+        and range_pos_ok and post_dump_ok and not bleed_or_reign
     )
     dca_ok = (
         2.5 <= natr <= 9.0 and er <= 0.45 and adx <= 30.0
@@ -416,8 +431,14 @@ def classify_metrics(
             extra.append("POST_DUMP_COOLING")
         if extra:
             reasons = tuple(dict.fromkeys(extra))
+    grid_tier: Optional[str] = None
+    size_mult: Optional[float] = None
+    if grid_preset is not None:
+        tier_a = 2.5 <= natr <= 5.5 and er <= 0.25 and adx <= 22.0
+        grid_tier = "GRID_TIER_A" if tier_a else "GRID_TIER_B"
+        size_mult = 1.0 if tier_a else 0.5
     return ScreenerResult(metrics.asset_key, metrics.as_of_ms, classification, tuple(warnings),
-                          reasons, grid_preset, dca_preset, direction)
+                          reasons, grid_preset, dca_preset, direction, grid_tier, size_mult)
 
 
 def _rejected_conditions(metrics: ScreenerMetrics, config: ScreenerConfig = ScreenerConfig()) -> list[str]:
@@ -577,6 +598,8 @@ class GridDcaScreener:
         )
         feature_rows = {row["symbol"]: row for row in features.to_dicts()}
         phases = await self.repository.pump_dump_phases()
+        tags_loader = getattr(self.repository, "pump_dump_tags", None)
+        pd_tags = await tags_loader() if callable(tags_loader) else {}
         metrics: list[ScreenerMetrics] = []
         results: list[ScreenerResult] = []
         database_rows: list[dict[str, object]] = []
@@ -624,6 +647,7 @@ class GridDcaScreener:
                 dump_peak_natr_4h=dump_peak_natr,
                 dump_low_price=(_scaled_price(dump_low, price_scale) if dump_low is not None else None),
                 bars_since_dump_low=bars_since_dump,
+                pump_dump_tags=tuple(pd_tags.get(pair.binance_symbol, ())),
             )
             result = classify_metrics(snapshot_metrics, self.config)
             metrics.append(snapshot_metrics)
@@ -756,6 +780,9 @@ def _screener_db_row(metrics: ScreenerMetrics, result: ScreenerResult) -> dict[s
         "classification": result.classification,
         "direction": result.direction,
         "warning_flags": result.warning_flags, "reject_reasons": result.reject_reasons,
-        "metrics": {**asdict(metrics), "oi_basis": "binance_quantity"}, "grid_preset": result.grid_preset,
+        "metrics": {
+            **asdict(metrics), "oi_basis": "binance_quantity",
+            "grid_tier": result.grid_tier, "size_mult": result.size_mult,
+        }, "grid_preset": result.grid_preset,
         "dca_preset": result.dca_preset, "updated_at_ms": metrics.as_of_ms,
     }

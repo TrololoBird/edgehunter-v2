@@ -244,6 +244,23 @@ class MicrostructureRepository:
         )
         return {row["symbol"]: row["phase"] for row in rows if row["phase"] is not None}
 
+    async def pump_dump_tags(self) -> dict[str, tuple[str, ...]]:
+        rows = await asyncio.to_thread(
+            self._read_rows, "SELECT symbol,json_extract(state_json,'$.tags') AS tags_json FROM pump_dump_state",
+        )
+        result: dict[str, tuple[str, ...]] = {}
+        for row in rows:
+            raw = row["tags_json"]
+            if not raw:
+                continue
+            try:
+                parsed = json.loads(raw) if isinstance(raw, str) else raw
+            except (ValueError, TypeError):
+                continue
+            if isinstance(parsed, list) and parsed:
+                result[row["symbol"]] = tuple(str(item) for item in parsed)
+        return result
+
     async def load_pump_dump_state(self, config_hash: str, since_ms: int) -> tuple[list, list]:
         return await asyncio.to_thread(self._load_pump_dump_state_sync, config_hash, since_ms)
 

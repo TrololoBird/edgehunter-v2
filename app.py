@@ -1204,11 +1204,17 @@ class EdgeHunterApp:
                     elif self.bot is not None:
                         f8 = f"{pd_sig.funding_8h_norm * 100:.3f}%" if pd_sig.funding_8h_norm is not None else "—"
                         oi15 = f"{pd_sig.oi_chg_15m:+.2f}%" if pd_sig.oi_chg_15m is not None else "—"
+                        pd_tags = [tag for tag in pd_sig.rules_matched if tag in {
+                            "EARLY_IGNITION", "LATE_OI_MEATGRINDER", "SQUEEZE_FUEL_ACTIVE",
+                            "FUEL_EXHAUSTED", "RE_IGNITION_WATCH", "POST_PUMP_BLEED",
+                            "UNSUPPORTED_PUMP", "STRUCTURAL_PUMP", "CLIMAX_SHORT_WATCH", "SHORT_TRIGGER",
+                        }]
+                        tag_line = f"\nРежим: {escape(' · '.join(pd_tags))}" if pd_tags else ""
                         msg = (
                             f"<b>{pd_sig.symbol} · {pd_sig.signal_type}</b> ({pd_sig.direction})\n"
                             f"Наблюдение · цена {pd_sig.price_last:.6g}\n"
                             f"Движение: {pd_sig.pump_pct_from_base:+.1f}% · RVOL: {pd_sig.rvol_15m:.2f} · ΔOI Binance 15m: {oi15} · F8h: {f8}\n"
-                            f"Score: {pd_sig.soft_score} · Funding window: {pd_sig.funding_window_tag}"
+                            f"Score: {pd_sig.soft_score} · Funding window: {pd_sig.funding_window_tag}{tag_line}"
                         )
                         await self._deliver_market_event(symbol, msg, allow_hot=True)
             except Exception as exc:

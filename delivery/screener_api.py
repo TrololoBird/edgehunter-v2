@@ -170,6 +170,9 @@ def _public_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
         "funding_rate": metrics.get("bingx_funding_rate"),
         "volume_24h_usdt": metrics.get("volume_24h_usdt"),
         "spread_pct": metrics.get("spread_pct"),
+        "grid_tier": metrics.get("grid_tier"),
+        "size_mult": metrics.get("size_mult"),
+        "pump_dump_tags": metrics.get("pump_dump_tags") or [],
     }
 
 
