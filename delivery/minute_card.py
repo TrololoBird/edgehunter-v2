@@ -29,7 +29,7 @@ def render_zone_breakout_card(symbol, item, tick_size):
     title = f"{ZONE_LABELS[item['kind']]} {side}"
     if item["kind"] == "RECLAIMED":
         title += " (SFP)"
-    body = (f"<b>{escape(symbol)} · {title}</b> {escape(item['level_tf'])}"
+    body = (f"<b>{escape(symbol)} · WATCH · {title}</b> {escape(item['level_tf'])}"
             f" {_tick_price(item['support'], tick_size)} · закрытие {_tick_price(item['price'], tick_size)}")
     if item["sweep_extreme"] is not None:
         body += f" · Сквиз до {_tick_price(item['sweep_extreme'], tick_size)}"

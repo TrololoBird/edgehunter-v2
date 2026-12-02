@@ -25,6 +25,11 @@ _HTML_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9]*)(?:\s[^>]*)?>")
 _HTML_VOID_TAGS = {"br", "hr", "img", "meta", "input", "source", "area", "base", "embed", "link", "param", "track", "wbr"}
 
 
+def caption_units(text: str) -> int:
+    visible = html.unescape(_HTML_TAG_RE.sub("", text))
+    return len(visible.encode("utf-16-le")) // 2
+
+
 @dataclass(frozen=True, slots=True)
 class FollowupResult:
     status: str
@@ -82,7 +87,7 @@ class TelegramBot:
         if limit < 1:
             return ""
         caption = cls._close_html(caption)
-        if len(caption) <= limit:
+        if caption_units(caption) <= limit:
             return caption
         prefix = caption[:max(0, limit - 1)]
         while True:
@@ -250,12 +255,12 @@ class TelegramBot:
             signal = await self.repository.get_signal(signal_id)
             root = signal.get("tg_root_msg_id") if signal else None
         text = self._close_html(text)
-        split = photo is not None and len(text) > 1024
+        split = photo is not None and caption_units(text) > 1024
         if photo is None:
             result = await self.send(text, topic=topic, reply_to=root)
         else:
             summary, marker, details = text.partition("<b>Факторы курса</b>")
-            compact = split and bool(marker) and len(summary.rstrip()) <= 1024
+            compact = split and bool(marker) and caption_units(summary.rstrip()) <= 1024
             if not split:
                 caption = text
             elif compact:

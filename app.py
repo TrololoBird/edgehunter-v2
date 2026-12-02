@@ -1333,6 +1333,18 @@ class EdgeHunterApp:
                     "ready_core_count": readiness[0],
                     "parquet_writer": writer,
                     "runtime_errors": dict(self._runtime_errors),
+                    "universe": {key: value for key, value in self.feed.universe_status().items()
+                                 if key.endswith("_count")},
+                    "minute_status": self.feed.minute_status(),
+                    "binance_trade_age_ms": (max(0, stamp - self.feed.last_binance_trade_ms)
+                                             if self.feed.last_binance_trade_ms else None),
+                    "integrations": {
+                        "telegram": {"enabled": bool(self.settings.telegram_token and self.settings.telegram_chat_id),
+                                     "trade_followup_enabled": self.settings.telegram_trade_followup_enabled},
+                        "bingx_vst": {key: self._vst_status.get(key) for key in (
+                            "enabled", "authenticated", "last_reconcile_ms", "open_positions_count", "open_orders_count",
+                        )},
+                    },
                 }
                 await self.repo.publish_runtime_snapshot("system", "health", stamp, json.dumps(health, allow_nan=False))
                 macro = self.external_snapshot
@@ -1537,12 +1549,19 @@ class EdgeHunterApp:
             return None
         assert self.feed is not None
 
-        async def coin4h(symbol: str) -> tuple[bytes, str]:
+        async def coin4h(symbol: str) -> tuple[bytes, str] | str:
             snap = await self.feed.on_demand_rest(symbol)
-            card = await self.renderer.render("coin4h", {"symbol": snap.symbol,
-                "candles": closed_series(snap, "4h", lookback=100),
-                "zones": self._level_engine.course_chart_zones(snap, (await asyncio.to_thread(LevelEngine().build, snap)).structure_levels, "4h")})
-            return card.png, f"Разбор {snap.symbol} · цена {snap.price if snap.price is not None else '—'}"
+            caption = f"Разбор {snap.symbol} · цена {snap.price if snap.price is not None else '—'}"
+            try:
+                async with asyncio.timeout(8):
+                    selection = await asyncio.to_thread(LevelEngine().build, snap)
+                    card = await self.renderer.render("coin4h", {
+                        "symbol": snap.symbol, "candles": closed_series(snap, "4h", lookback=100),
+                        "zones": self._level_engine.course_chart_zones(snap, selection.structure_levels, "4h"),
+                    })
+            except (ValueError, TimeoutError):
+                return caption
+            return card.png, caption
 
         async def liq(symbol: str) -> dict[str, Any]:
             snap = await self.feed.on_demand_rest(symbol)

@@ -22,7 +22,7 @@ class CoinAnalysisSnapshot:
     payload_json: str
 
     @classmethod
-    def from_analysis(cls, snapshot, state, selection, decisions, flows=(), *, rvol=None, post_impulse=None):
+    def from_analysis(cls, snapshot, state, selection, decisions, flows=(), *, rvol=None, post_impulse=None, market=None):
         payload = {
             "symbol": snapshot.symbol,
             "as_of_ms": snapshot.as_of_ms,
@@ -41,6 +41,7 @@ class CoinAnalysisSnapshot:
             "zones": [asdict(zone) for zone in selection.structure_levels],
             "liquidation": asdict(state.liquidation),
             "structure_decisions": decisions,
+            **(market or {}),
         }
         return cls(snapshot.symbol, snapshot.as_of_ms, json.dumps(payload, allow_nan=False))
 

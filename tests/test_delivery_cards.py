@@ -50,3 +50,26 @@ def test_coin4h_renders_candles(candle):
         assert len(result.png) <= renderer.max_bytes
 
     asyncio.run(exercise())
+
+
+def test_prizrak_card_contains_conservative_and_refined_levels(monkeypatch):
+    monkeypatch.setenv("EDGEHUNTER_PUBLIC_WEB_URL", "https://terminal.example")
+    row = {
+        "signal_id": "synthetic-short-4h", "symbol": "SOLUSDT", "direction": "SHORT", "state": "PENDING",
+        "formed_at_ms": 60_000, "triggered_at_ms": 60_000, "entry_price": 100, "sl_price": 103,
+        "tp1_price": 95, "tp2_price": 87, "rr_net": 4,
+        "setup": {"setup_kind": "POC", "structure_tf": "4h", "entry_mode": "limit",
+                  "context_snapshot": {
+                      "geometry": {"freshness": "DOUBLE_TRAP", "sniper_confluence": {"tf": "15m"},
+                                   "base_on_base": {"sl": 104}, "mtf_refined_entry": {"entry": 101, "sl": 103, "rr_net": 6}},
+                      "context_tags": {"weekend_cme_closed": True, "funding_window": "PRE_30M",
+                                       "macro_window": True, "course_htf": {"4h": -1}},
+                  }},
+    }
+    parser = CaptionParser()
+    parser.feed(render_course_card(row, tick_size=.01, market_price=99))
+    visible = "".join(parser.visible)
+    assert len(visible.encode("utf-16-le")) // 2 <= 750
+    assert all(term in visible for term in ("DOUBLE_TRAP", "SNIPER", "MTF Entry", "BASE_ON_BASE SL", "CME"))
+    assert "CALL" not in visible
+    assert parser.links and "direction=SHORT" in parser.links[0]

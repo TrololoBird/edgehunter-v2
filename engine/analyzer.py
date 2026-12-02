@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import Any
 
 from core.math_utils import round_to_tick
@@ -23,6 +23,7 @@ from strategies.course_context import (
 from strategies.diagnostics import record_course_rejection
 from strategies.market_context import flow_confirmation
 from strategies.post_impulse import snapshot_post_impulse
+from snapshot.store import TIMEFRAME_MS
 
 
 async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteRepo,
@@ -78,8 +79,20 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
         flows = feed.store.flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
         context = flow_confirmation(snapshot, flows, oi_qty_samples=oi_samples)
         impulse = await asyncio.to_thread(snapshot_post_impulse, snapshot)
+        bid, ask = (snapshot.bids or ((0, 0),))[0][0], (snapshot.asks or ((0, 0),))[0][0]
+        spread = 20_000 * (ask - bid) / (ask + bid) if 0 < bid <= ask else None
+        live = {tf: asdict(bar) for tf in TIMEFRAME_MS if (bar := feed.live_candle(snapshot.symbol, tf)) is not None
+                and bar.ts_ms <= snapshot.as_of_ms < bar.ts_ms + TIMEFRAME_MS[tf]}
+        market = {
+            "spread_bps": spread, "derivatives": derivatives, "live_candles": live,
+            "price_ts_ms": snapshot.price_ts_ms, "flow_anchor_issues": context.anchor_issues,
+            "latest_anomaly": asdict(max(anomalies, key=lambda item: item.ts_ms)) if anomalies else None,
+            "checklist": {"price": snapshot.price is not None, "atr": snapshot.atr_15m is not None,
+                          "orderbook": spread is not None, "oi": context.oi_change_pct is not None},
+            "universe": {"symbol_contour": state.universe},
+        }
         await publish_snapshot(CoinAnalysisSnapshot.from_analysis(
-            snapshot, state, selection, decisions, flows, rvol=context.rvol, post_impulse=impulse,
+            snapshot, state, selection, decisions, flows, rvol=context.rvol, post_impulse=impulse, market=market,
         ))
 
     if state.data_gaps:

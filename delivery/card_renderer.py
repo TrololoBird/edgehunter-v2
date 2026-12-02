@@ -8,6 +8,7 @@ import gc
 import io
 import math
 import threading
+from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -49,6 +50,7 @@ class RenderedCard:
 
 class CardRenderer:
     def __init__(self, *, workers: int = 2, max_bytes: int = 180_000) -> None:
+        self._slots = asyncio.Semaphore(min(workers, 4))
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="v2-card")
         self.max_bytes = max_bytes
         self._render_count = 0
@@ -58,8 +60,21 @@ class CardRenderer:
     async def render(self, template: str, data: Mapping[str, Any]) -> RenderedCard:
         if template not in TEMPLATES:
             raise ValueError(f"Неизвестный шаблон карточки: {template}")
+        await self._slots.acquire()
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._pool, self._render_sync, template, dict(data))
+        try:
+            job = loop.run_in_executor(self._pool, self._render_sync, template, dict(data))
+        except BaseException:
+            self._slots.release()
+            raise
+
+        def release(future):
+            self._slots.release()
+            if not future.cancelled():
+                future.exception()
+
+        job.add_done_callback(release)
+        return await asyncio.shield(job)
 
     async def close(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
@@ -84,7 +99,13 @@ class CardRenderer:
                 for side in ("support", "resistance"):
                     if data.get("structures") is None and (senior, side) not in present:
                         zones.extend(senior_display_levels(snapshot, senior, side))
-        # Matplotlib global font/cache state is not thread-safe; pool stays bounded at 2.
+        else:
+            candles = data.get("candles", ())[-100:]
+            if not candles:
+                raise ValueError("Нет закрытых свечей 4h")
+            zones = [zone for zone in data.get("zones", ()) if zone.structure is not None
+                     and TF_RANK.get(zone.structure.timeframe, -1) >= TF_RANK["4h"] and zone.is_active]
+        # Matplotlib's global font/cache state requires serialized rendering.
         with _RENDER_LOCK:
             width, height = (1200, 900) if template == "coin4h" else (1200, 675)
             # Export dimensions are 2x the 600x337.5 logical card (or 600x450).
@@ -103,14 +124,8 @@ class CardRenderer:
             try:
                 if template == "course_plan":
                     self._draw_course(fig, snapshot.symbol, tf, candles, zones, plan, data.get("zone_bounds"))
-                elif data.get("candles"):
-                    self._draw_course(fig, data["symbol"], "4h", data["candles"][-100:],
-                                      data.get("zones", ()), {"direction": "Обзор"})
                 else:
-                    ax = fig.add_axes((0.045, 0.07, 0.91, 0.86))
-                    ax.set_facecolor(PALETTE["card"])
-                    ax.set_xlim(0, 100); ax.set_ylim(0, 100); ax.axis("off")
-                    self._draw_coin4h(ax, data)
+                    self._draw_course(fig, data["symbol"], "4h", candles, zones, {"direction": "Обзор"})
                 canvas.draw()
                 pixels = canvas.buffer_rgba()
                 image = Image.frombytes("RGBA", canvas.get_width_height(), pixels).convert("RGB")
@@ -119,6 +134,8 @@ class CardRenderer:
                 # the 100-card soak bounded while remaining compact for Telegram.
                 image.save(output, format="PNG", optimize=False, compress_level=4)
                 payload = output.getvalue()
+                if len(payload) > self.max_bytes:
+                    raise ValueError("Telegram card exceeds the configured PNG size")
                 return RenderedCard(template, payload, width, height)
             finally:
                 fig.clear()
@@ -147,6 +164,12 @@ class CardRenderer:
         saved_zone = _render_bounds(zone_bounds)
         context = (plan.get("setup") or {}).get("context_snapshot") or {}
         geometry = context.get("geometry") or {}
+        for label, value, color in (
+            ("MTF Entry", (geometry.get("mtf_refined_entry") or {}).get("entry"), c["blue"]),
+            ("Защ. SL", (geometry.get("base_on_base") or {}).get("sl"), c["red"]),
+        ):
+            if value is not None:
+                lines.append((label, value, color))
         boundary = _number(geometry.get("protective_boundary")) if (plan.get("setup") or {}).get("setup_kind") == "RANGE" else None
         rr, risk = _number(plan.get("rr_net")), _number(geometry.get("risk_pct"))
         if rr is not None and risk is not None:
@@ -196,22 +219,30 @@ class CardRenderer:
             else:
                 ax.axhspan(zone_low, zone_high, color=color, alpha=.13)
             zone_labels.append(((zone_low + zone_high) / 2, 0, f"ПЛАН {tf}", color))
+        times = [bar.ts_ms for bar in candles]
         for zone in zones:
+            first = bisect_left(times, zone.structure.started_at_ms)
+            if first >= len(times):
+                continue
             bounds = visible((zone.low, zone.high))
             if bounds is None:
                 continue
             lower, upper = bounds
             support = zone.side == "support"
-            color = c["green"] if support else c["red"]
+            tag = zone.structure.freshness
+            color = c["amber"] if tag == "WEAKENED" else c["muted"] if tag == "USED" else c["green" if support else "red"]
             if lower == upper:
-                ax.axhline(lower, color=color, linewidth=.8, alpha=.65)
+                ax.hlines(lower, first, len(candles), color=color, linewidth=.8, alpha=.65)
             else:
-                ax.axhspan(lower, upper, color=color, alpha=.09)
+                ax.add_patch(Rectangle((first, lower), len(candles) - first, upper - lower,
+                                       facecolor=color, edgecolor="none", alpha=.13))
             poc = zone.structure.poc
             if bottom <= poc <= top:
-                ax.axhline(poc, color=color, linewidth=.8, alpha=.7)
-            mid = (lower + upper) / 2
-            zone_labels.append((mid, 2, f"{'SUP' if support else 'RES'} {zone.structure.timeframe}", color))
+                ax.hlines(poc, first, len(candles), color=color, linewidth=.8, alpha=.7)
+            for wick in (zone.structure.wick_low, zone.structure.wick_high):
+                if wick is not None and bottom <= wick <= top:
+                    ax.hlines(wick, first, len(candles), color=color, linewidth=.65, linestyle=":", alpha=.7)
+            zone_labels.append(((lower + upper) / 2, 2, f"{'SUP' if support else 'RES'} {zone.structure.timeframe}", color))
         for low, high, label in targets:
             bounds = visible((low, high))
             if bounds is None:
@@ -245,7 +276,7 @@ class CardRenderer:
             fraction = (price - bottom) / (top - bottom)
             position = min(max(fraction, last + .065), .98 - .065 * (len(lines) - index - 1))
             last = position
-            ax.axhline(price, color=color, linewidth=1.25, linestyle="--")
+            ax.axhline(price, color=color, linewidth=1.25, linestyle="--" if label.startswith(("TP", "MTF")) else "-")
             ax.annotate(f"{label}  {price:.9g}", xy=(1, fraction), xytext=(1.027, position),
                         xycoords="axes fraction", textcoords="axes fraction", color=color,
                         fontsize=11, va="center", arrowprops={"arrowstyle": "-", "color": color})
@@ -265,41 +296,6 @@ class CardRenderer:
         ax.tick_params(colors=c["muted"], labelsize=10.5)
         for spine in ax.spines.values():
             spine.set_color(c["border"])
-
-    def _draw_coin4h(self, ax: Any, data: Mapping[str, Any]) -> None:
-        c = PALETTE
-        ax.text(3, 94, "РАЗБОР 4H", color=c["muted"], fontsize=12, weight="bold")
-        ax.text(3, 84, str(data.get("symbol", "—")), color=c["text"], fontsize=24, weight="bold")
-        ax.plot((3, 97), (79, 79), color=c["border"], linewidth=1)
-        levels = data.get("zones", ()) or ()
-        prices = _series(data.get("close_4h", data.get("price")))
-        if prices:
-            xs = [5 + j * 41 / max(1, len(prices) - 1) for j in range(len(prices))]
-            ys = [31 + ((v - min(prices)) / (max(prices) - min(prices) or 1)) * 38 for v in prices]
-            ax.plot(xs, ys, color=c["blue"], linewidth=1.4)
-        for i, zone in enumerate(levels[:5]):
-            y = 69 - i * 8
-            ax.text(55, y, f"Зона {_display(zone.get('low'))}–{_display(zone.get('high'))} · score {_display(zone.get('score'))}", color=c["text"], fontsize=8)
-        hist = data.get("liq_bins", ()) or ()
-        peak = max((float(item.get("notional_usd") or 0) for item in hist), default=1) or 1
-        for i, item in enumerate(hist[:6]):
-            y = 38 - i * 5
-            width = min(30, 30 * float(item.get("notional_usd") or 0) / peak)
-            ax.barh(y, width, left=62, height=2.5, color=c["blue"])
-            ax.text(94, y, _display(item.get("price")), color=c["muted"], fontsize=6, ha="right")
-        ax.text(5, 12, f"Издержки {_display(data.get('cost_pct'))} · Что дальше? {_display(data.get('next'))}", color=c["amber"], fontsize=9)
-
-
-def _display(value: Any) -> str:
-    if value is None:
-        return "—"
-    return str(value)
-
-
-def _series(value: Any) -> list[float]:
-    if not isinstance(value, (list, tuple)):
-        return []
-    return [float(item) for item in value if isinstance(item, (int, float))]
 
 
 def _number(value: Any) -> Optional[float]:

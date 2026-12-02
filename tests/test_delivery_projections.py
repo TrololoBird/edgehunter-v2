@@ -65,3 +65,49 @@ def test_outbox_claims_each_intent_once(repo):
         assert await repo.claim_delivery() is None
 
     asyncio.run(exercise())
+
+
+def test_delivery_preserves_failure_links_and_legacy_chart_zones(tmp_path, repo, plan):
+    import sqlite3
+    from dataclasses import replace
+
+    from core.types import StructureLevel, Zone
+
+    plan = replace(plan, setup_kind="POC", structure_tf="15m", entry_mode="limit", zone_id="current")
+    structure = StructureLevel("15m", "POC", "LONG", 0, 60_000, 95, 104, 100, 99, 101, 4, .7, "fixture")
+    zone = Zone("current", plan.symbol, 99, 101, "support", 1, (), (), 0, 0, 60_000, True, 60_000, structure)
+
+    async def exercise():
+        await repo.admit_signal(zone, plan, 60_000, lambda: {"data_complete": True})
+        await repo.upsert_zone(replace(zone, zone_id="archived", is_active=False,
+                                       structure=replace(structure, kind="TRIANGLE")))
+        outcome = {"exit_ts_ms": 120_000, "exit_price": 90, "exit_reason": "AMBIGUOUS_SL", "pnl_r_net": -1}
+        await repo.record_ab_outcomes(signal_id=plan.signal_id, track_a=outcome, track_b=outcome)
+        with sqlite3.connect(repo.db_path) as db:
+            outcome_id, = db.execute(
+                "SELECT id FROM trades_outcomes WHERE track_type='TRACK_B_HOLD'",
+            ).fetchone()
+        await repo.save_outcome_tags(outcome_id, ["SL_BY_BTC_SHOCK"])
+        await repo.publish_runtime_snapshot(
+            "coin", plan.symbol, 120_000,
+            json.dumps({"symbol": plan.symbol, "as_of_ms": 120_000, "price": 103, "zones": [],
+                        "structure_decisions": [], "derivatives": {"oi_usd": 10_000}, "liquidation": {"bins": []}}),
+        )
+        app = create_app(db_path=repo.db_path, parquet_dir=tmp_path / "archive",
+                         initialize_db=False, projections_only=True)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                coin = await client.get("/api/coin", params={"symbol": plan.symbol, "signal_id": plan.signal_id})
+                assert coin.status_code == 200
+                assert coin.json()["zones"][0]["legacy"] is True
+                assert coin.json()["zones"][0]["structure"]["kind"] == "TRIANGLE"
+                stats = (await client.get("/api/stats")).json()
+                assert stats["calendar_cohorts"]["WEEKDAY"]["ambiguous_rate"] == 1
+                assert stats["calendar_cohorts"]["WEEKEND"]["n"] == 0
+                assert stats["failure_matrix"][0]["trades"] == [
+                    {"signal_id": plan.signal_id, "symbol": plan.symbol, "direction": "LONG", "tf": "15m"}
+                ]
+                derivatives = (await client.get("/api/market-derivatives")).json()
+                assert derivatives["aggregate"] == {"oi_usd": 10_000}
+
+    asyncio.run(exercise())

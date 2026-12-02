@@ -148,3 +148,13 @@ summary { cursor: pointer; }
   .decision-rail { border-left: 0; border-top: 1px solid var(--border); padding: 12px 0 0; }
   .terminal-chart .price-chart { height: 460px; }
 }
+
+.copy-level.blue { color: var(--blue); }
+.copy-level.green { color: var(--green); }
+.copy-level.red { color: var(--red); }
+.scalp-chips { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: .65rem; }
+.scalp-chips button { border-radius: 999px; padding: .35rem .7rem; font-size: .72rem; }
+.scalp-chips button[aria-pressed="true"] { border-color: var(--blue); color: var(--blue); }
+.scalp-chips button[data-setup-chip="WATCH"][aria-pressed="true"] { border-color: var(--amber); color: var(--amber); }
+#scanner-anomalies { scroll-margin-top: 11rem; }
+#course-indicators { font-size: .76rem; color: var(--muted); margin-top: .35rem; }

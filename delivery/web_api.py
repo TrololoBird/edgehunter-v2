@@ -261,6 +261,8 @@ def create_app(
                 **payload, "status": "ok" if healthy else "degraded", "ok": healthy,
                 "data_quality_ok": healthy, "rss_bytes": app.state.health_resources["rss_bytes"],
                 "delivery_pid": os.getpid(),
+                "uptime_sec": round(time.monotonic() - started, 3),
+                "sqlite_wal": {"mode": app.state.health_journal, "wal_bytes": app.state.health_resources["wal_bytes"]},
                 "parquet": {**app.state.health_parquet, "writer": payload.get("parquet_writer")},
             }
         stats = _feed_stats(app.state.feed)
@@ -341,8 +343,15 @@ def create_app(
     @app.get("/api/market-derivatives")
     async def market_derivatives(symbol: str = "BTCUSDT") -> dict[str, Any]:
         symbol = _normalize_symbol(symbol)
-        store = getattr(app.state.feed, "store", None)
-        data = store.derivatives(symbol, as_of_ms=_now_ms()) if store is not None else None
+        if projections_only:
+            rows = await pool.fetch_all(
+                "SELECT json_extract(payload_json,'$.derivatives') AS data FROM runtime_snapshots "
+                "WHERE kind='coin' AND snapshot_key=?", (symbol,),
+            )
+            data = json.loads(rows[0]["data"]) if rows and rows[0]["data"] else None
+        else:
+            store = getattr(app.state.feed, "store", None)
+            data = store.derivatives(symbol, as_of_ms=_now_ms()) if store is not None else None
         return _safe({"symbol": symbol, "aggregate": data})
 
     @app.get("/api/macro")
@@ -377,6 +386,20 @@ def create_app(
             payload = await coin_view(pool, history, symbol, timeframe)
             if payload is None:
                 raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
+            history_zones = await pool.fetch_all("""
+                SELECT zone_id,low_price AS low,high_price AS high,side,score,sources_json,
+                       confirmed_at,structure_json FROM zones
+                WHERE symbol=? AND json_valid(structure_json)
+                  AND json_extract(structure_json,'$.kind') IN ('TRIANGLE','FLAG','WEDGE')
+                ORDER BY confirmed_at DESC,zone_id LIMIT 24
+            """, (symbol,))
+            existing = {zone["zone_id"] for zone in payload["zones"]}
+            for zone in history_zones:
+                if zone["zone_id"] not in existing:
+                    zone["structure"] = json.loads(zone.pop("structure_json"))
+                    zone["sources"] = json.loads(zone.pop("sources_json"))
+                    zone["legacy"] = True
+                    payload["zones"].append(zone)
             if signal_id:
                 rows = await pool.fetch_all(
                     SCALP_SIGNAL_SELECT + " WHERE s.signal_id=? AND s.symbol=?", (signal_id, symbol),
@@ -395,6 +418,13 @@ def create_app(
                                  if item["direction"] == direction and item["reject_reason"]), None)
                 if decision:
                     scenario = {**decision, "reject_reason_ru": REJECT_REASONS_RU.get(decision["reject_reason"])}
+            plan = (scenario or {}).get("plan") or {}
+            saved = plan.get("context_snapshot") or {}
+            if "rsi14" in saved:
+                payload["indicator_context"] = {
+                    key: value for key, value in saved.items()
+                    if key.startswith(("rsi", "macd", "bb_", "ema", "sma", "ma200"))
+                } | {"timeframe": plan.get("structure_tf"), "anchor": "entry"}
             working = (await read_working_trades(pool, signal_id=scenario["signal_id"], limit=1)
                        if scenario and scenario.get("signal_id") else [])
             vst_events = working[0]["sources"].get("bingx_vst", {}).get("events", []) if working else []
@@ -712,6 +742,23 @@ def create_app(
                         "imp_poc": st.imp_poc, "mss_level": st.last_protected_hl,
                         "pump_pct": st.move_pct, "last_bar_ts_ms": st.last_bar_ts_ms,
                     })
+        if projections_only:
+            rows = await pool.fetch_all("""
+                SELECT symbol,config_hash,state_json FROM pump_dump_state
+                WHERE json_extract(state_json,'$.last_bar_ts_ms') >= ?
+                ORDER BY symbol
+            """, (now_ms - 2 * TIMEFRAME_MS["15m"],))
+            for row in rows:
+                state = json.loads(row["state_json"])
+                if state["phase"] != "NEUTRAL":
+                    phases.append({
+                        "symbol": row["symbol"], **{key: state.get(key) for key in (
+                            "phase", "base_price", "range_low", "range_high", "impulse_high",
+                            "imp_vwap", "imp_poc", "last_bar_ts_ms",
+                        )}, "pump_pct": state.get("move_pct"), "mss_level": state.get("last_protected_hl"),
+                    })
+            if rows and len({row["config_hash"] for row in rows}) == 1:
+                config_hash = rows[0]["config_hash"]
         signals = await app.state.read_pool.fetch_all(
             "SELECT * FROM pump_dump_signals ORDER BY ts_ms DESC, signal_id DESC LIMIT 100"
         )
@@ -746,7 +793,8 @@ def create_app(
         )
         for row in breakout_updates:
             row["evidence"] = json.loads(row.pop("evidence_json"))
-        minute_status = getattr(app.state.feed, "minute_status", lambda: {})()
+        minute_status = ((await read_snapshot(pool, "system", "health") or {}).get("minute_status", {})
+                         if projections_only else getattr(app.state.feed, "minute_status", lambda: {})())
         delivery = await app.state.read_pool.fetch_all(
             """SELECT COALESCE(SUM(delivery_channel='telegram' AND delivered_ms IS NULL
                                    AND reject_reason IS NULL), 0) AS pending,
@@ -764,14 +812,18 @@ def create_app(
 
     @app.get("/api/liquidations")
     async def liquidations(symbol: str = "BTCUSDT") -> dict[str, Any]:
-        if projections_only:
-            payload = await read_snapshot(pool, "coin", _normalize_symbol(symbol))
-            if payload is None:
-                raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
-            return {"symbol": payload["symbol"], "as_of_ms": payload["as_of_ms"], **payload["liquidation"]}
-        coin_data = await make_coin(symbol, "15m", "LONG")
-        return {"symbol": coin_data["symbol"], "as_of_ms": coin_data["as_of_ms"],
-                **coin_data["liquidation"]}
+        symbol = _normalize_symbol(symbol)
+        if not projections_only:
+            market = coin_states.get(symbol, _now_ms(), max_age_ms=180_000)
+            if market is not None:
+                return _safe({"symbol": symbol, "as_of_ms": market.as_of_ms, **asdict(market.liquidation)})
+        rows = await pool.fetch_all("""
+            SELECT as_of_ms,json_extract(payload_json,'$.liquidation') AS data
+            FROM runtime_snapshots WHERE kind='coin' AND snapshot_key=?
+        """, (symbol,))
+        if not rows or not rows[0]["data"]:
+            raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
+        return {"symbol": symbol, "as_of_ms": rows[0]["as_of_ms"], **json.loads(rows[0]["data"])}
 
     @app.get("/api/working-trades")
     async def working_trades(
@@ -845,9 +897,16 @@ def create_app(
                 WHERE e.source='candle_simulation' AND e.kind='MISSED' AND s.state='MISSED' AND {where}
             """, params),
             pool.fetch_all(f"""
-                SELECT s.strategy_id,tag.value AS reason,COUNT(*) AS n
-                FROM trades_outcomes o JOIN signals s USING(signal_id),json_each(o.diagnostic_tags_json) tag
-                WHERE {where} GROUP BY s.strategy_id,tag.value ORDER BY s.strategy_id,tag.value
+                WITH ranked AS (
+                    SELECT s.strategy_id,tag.value AS reason,s.signal_id,s.symbol,s.direction,
+                           json_extract(s.setup_json,'$.structure_tf') AS tf,
+                           COUNT(*) OVER (PARTITION BY s.strategy_id,tag.value) AS n,
+                           ROW_NUMBER() OVER (PARTITION BY s.strategy_id,tag.value
+                               ORDER BY COALESCE(s.closed_at_ms,s.formed_at_ms) DESC,s.signal_id) AS rank
+                    FROM trades_outcomes o JOIN signals s USING(signal_id),json_each(o.diagnostic_tags_json) tag
+                    WHERE {where}
+                )
+                SELECT * FROM ranked WHERE rank <= 5 ORDER BY strategy_id,reason,rank
             """, params),
         )
         outcomes = all_outcomes
@@ -898,6 +957,12 @@ def create_app(
              "track_b_mean_r": _mean(row["track_b_r"] for row in rows)}
             for (version, strategy, side), rows in by_version.items()
         ]
+        failure_matrix = {}
+        for row in failures:
+            item = failure_matrix.setdefault((row["strategy_id"], row["reason"]), {
+                "strategy_id": row["strategy_id"], "reason": row["reason"], "n": row["n"], "trades": [],
+            })
+            item["trades"].append({key: row[key] for key in ("signal_id", "symbol", "direction", "tf")})
         return _safe({"strategies": strategy_stats, "strategy_cohorts": cohorts, "equity_curve": equity,
                       "logic_version": version, "excluded_ambiguous": 0, "publication_cohorts": publication,
                       "calendar_cohorts": calendar_cohorts,
@@ -905,7 +970,7 @@ def create_app(
                       "outcomes_source": "candle_simulation",
                       "paired_tracks": {"count": len(outcomes), "methods": "overlap episodes and deterministic bounds",
                                         "be_whipsaw_rate": sum(int(row.get("be_whipsaw_flag") or 0) for row in outcomes) / len(outcomes) if outcomes else None},
-                      "bingx_vst": vst, "failure_matrix": failures,
+                      "bingx_vst": vst, "failure_matrix": list(failure_matrix.values()),
                       "reject_summary": diagnostics})
 
     @app.websocket("/ws/live")
@@ -930,7 +995,24 @@ def create_app(
                 payload: dict[str, Any] = {"type": "heartbeat", "as_of_ms": now_ms,
                                            "market_data_ok": market_ok,
                                            "ws_messages": count, "ws_lag_ms": stats.get("latest_ws_delay_ms")}
-                if feed_obj is not None and count != previous_messages:
+                if projections_only:
+                    rows = await pool.fetch_all("""
+                        SELECT as_of_ms,json_extract(payload_json,'$.price') AS price,
+                               json_extract(payload_json,'$.price_ts_ms') AS price_ts_ms,
+                               json_extract(payload_json,'$.live_candles.' || ?) AS candle
+                        FROM runtime_snapshots WHERE kind='coin' AND snapshot_key=? AND as_of_ms>?
+                    """, (timeframe, symbol, previous_context_ms))
+                    if rows:
+                        coin = rows[0]
+                        previous_context_ms = coin["as_of_ms"]
+                        payload.update(type="market_update", prices=[{
+                            "symbol": symbol, "price": coin["price"], "price_ts_ms": coin["price_ts_ms"],
+                        }], candles=[])
+                        if coin["candle"]:
+                            payload["candles"].append({
+                                "symbol": symbol, "timeframe": timeframe, **json.loads(coin["candle"]),
+                            })
+                elif feed_obj is not None and count != previous_messages:
                     payload["type"] = "market_update"
                     payload["candles"] = []
                     if symbol in feed_obj.symbols or symbol in getattr(feed_obj, "hot_symbols", ()):
@@ -1100,10 +1182,21 @@ async def scalp_projection(fetch_all, now_ms):
         coin = json.loads(row["payload_json"])
         setup = setups.get(coin["symbol"])
         market = coin["coin_state"]
+        watch = None
+        if setup is None:
+            zone_by_id = {zone["zone_id"]: zone for zone in coin.get("zones", ())}
+            for decision in coin.get("structure_decisions", ()):
+                if decision.get("reject_reason") == "COURSE_WATCH_CONFIRMATION":
+                    zone = zone_by_id.get(decision["zone_id"])
+                    if zone:
+                        watch = {"direction": decision["direction"], "zone": zone}
+                        break
+        zone = setup["zone"] if setup else (watch or {}).get("zone")
         items.append({
             "symbol": coin["symbol"], "price": coin["price"], "coin_state": market, "rvol": coin.get("rvol"),
-            "setup": setup, "stage": setup["state"] if setup else None,
-            "zone_distance_atr": distance_to_zone(coin["price"], coin.get("atr_15m"), setup["zone"]) if setup else None,
+            "setup": setup, "watch": watch, "stage": setup["state"] if setup else "WATCH" if watch else None,
+            "latest_anomaly": coin.get("latest_anomaly"),
+            "zone_distance_atr": distance_to_zone(coin["price"], coin.get("atr_15m"), zone) if zone else None,
             "spot_cvd": market["spot_cvd_15m"], "futures_cvd": market["futures_cvd_15m"],
             "top_magnet": (market["top_magnet"] or {}).get("price"),
         })

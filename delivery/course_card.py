@@ -9,6 +9,7 @@ from math import isfinite
 from urllib.parse import urlencode, urlsplit
 
 from core.math_utils import round_to_tick
+from delivery.tg_bot import caption_units
 from execution.signal_book import _replay_limits
 from strategies.fsm import REJECT_REASONS_RU
 
@@ -57,6 +58,8 @@ def _percent(value, *, signed=False):
         return "—"
     if abs(value) < .005:
         return "0.00%"
+    if abs(value) >= 1_000_000:
+        return f"{value:+.4g}%" if signed else f"{value:.4g}%"
     return f"{value:+.2f}%" if signed else f"{value:.2f}%"
 
 
@@ -68,7 +71,7 @@ def _pool_price(value, tick_size):
     if value is None or tick_size is None or not isfinite(tick_size) or tick_size <= 0:
         return _price(value)
     decimals = max(0, -Decimal(str(tick_size)).normalize().as_tuple().exponent)
-    return f"{round_to_tick(value, tick_size):.{decimals}f}"
+    return f"{round_to_tick(value, tick_size):.{decimals}f}" if decimals <= 16 else _price(value)
 
 
 def _money(value, *, signed=False):
@@ -132,9 +135,10 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None):
     context = setup.get("context_snapshot") or {}
     geometry = context.get("geometry") or {}
     tags = context.get("context_tags") or {}
-    direction = row["direction"]
+    direction = row["direction"] if row["direction"] in SIDES else "—"
     symbol = str(row["symbol"])[:32]
-    tf = str(setup.get("structure_tf") or "15m")
+    tf = setup.get("structure_tf")
+    tf = tf if tf in {"15m", "1h", "4h", "5m"} else "15m"
     name = SETUPS.get(setup.get("setup_kind"), "Сценарий")
     mode = "На открытии" if setup.get("entry_mode") == "next_open" else "Лимит"
     verdict = "Модельный вход" if row.get("state") == "IN_TRADE" else mode
@@ -147,40 +151,75 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None):
     distance = ""
     if market_price is not None and entry and entry > 0:
         gap = abs(market_price - entry)
-        distance = f" · до Entry {100 * gap / entry:.2f}%"
+        distance = f" · до Entry {_percent(100 * gap / entry)}"
         if atr and atr > 0:
-            distance += f" / {gap / atr:.2f} ATR"
+            atr_gap = gap / atr
+            distance += f" / {atr_gap:.2f} ATR" if atr_gap < 1_000_000 else f" / {atr_gap:.4g} ATR"
 
     def level(value):
-        return f"<code>{escape(_pool_price(value, tick_size))}</code>"
+        text = _pool_price(value, tick_size) if value is not None and isfinite(value) else "—"
+        return f"<code>{escape(text if len(text) <= 22 else _price(value))}</code>"
 
     levels = " · ".join(f"{label} {level(row.get(key))}" for label, key in (
         ("Entry", "entry_price"), ("SL", "sl_price"), ("TP1", "tp1_price"), ("TP2", "tp2_price"),
     ))
     risk = geometry.get("risk_pct")
     rr = row.get("rr_net")
-    risk_line = f"Риск {_percent(risk)} · RR_net {rr:.2f}" if rr is not None else f"Риск {_percent(risk)}"
-    htf = " / ".join(f"{item['tf']} {item.get('direction') or '—'}"
-                     for item in geometry.get("htf_contexts", ()) if item.get("tf") in {"1h", "4h", "1d"})
+    rr_text = f"{rr:.4g}" if rr is not None and isfinite(rr) else "—"
+    risk_line = f"Риск {_percent(risk)} · RR_net {rr_text}"
+    trend = tags.get("course_htf") or {}
+    saved = {item["tf"]: item["direction"] for item in (geometry.get("htf_contexts") or ())
+             if item.get("tf") and item.get("direction") in SIDES}
+    htf = " / ".join(f"{frame} {saved.get(frame) or {1: '↑', -1: '↓'}.get(trend.get(frame), '—')}"
+                     for frame in ("1h", "4h", "1d") if frame in trend or frame in saved)
+    freshness = {"WEAKENED": "WATCH", "FRESH": "FRESH", "DOUBLE_TRAP": "DOUBLE_TRAP"}.get(geometry.get("freshness"))
+    verdict = " · ".join(filter(None, (verdict, freshness, "SNIPER" if geometry.get("sniper_confluence") else None)))
+    refined = geometry.get("mtf_refined_entry") or {}
+    backup = geometry.get("base_on_base") or {}
+    alternative = []
+    if refined.get("entry") is not None and refined.get("sl") is not None:
+        rr_alt = refined.get("rr_net")
+        suffix = f" · RR {rr_alt:.4g}" if rr_alt is not None and isfinite(rr_alt) else ""
+        alternative.append(f"MTF Entry {level(refined['entry'])} / SL {level(refined['sl'])}{suffix}")
+    if backup.get("sl") is not None:
+        alternative.append(f"BASE_ON_BASE SL {level(backup['sl'])}")
     basis = tags.get("basis")
     funding = tags.get("funding_8h", context.get("funding_8h"))
     context_line = (
-        f"HTF {htf or '—'} · OI15 {_percent(context.get('oi_chg_15m'), signed=True)}"
+        f"Course HTF {htf or '—'} · OI15 {_percent(context.get('oi_chg_15m'), signed=True)}"
         f" · CVD S/P {_money(context.get('spot_cvd_15m'), signed=True)}/{_money(context.get('futures_cvd_15m'), signed=True)}"
         f" · Basis {_percent(100 * basis if basis is not None else None)}"
         f" · F8 {_percent(100 * funding if funding is not None else None)}"
     )
+    if (tags.get("daily_keltner") or {}).get("touched") and direction == "LONG":
+        context_line += " · 1D Keltner ↓"
+    lead = tags.get("spot_perp_lead")
+    if lead in {"SPOT_LEAD", "PERP_ONLY"}:
+        context_line += f" · {lead}"
+    absorption = tags.get("absorption_ratio")
+    if absorption is not None and isfinite(absorption):
+        context_line += f" · Abs {absorption:.3g}"
+    breadth = tags.get("core_breadth") or {}
+    if breadth.get("covered"):
+        context_line += (
+            f" · CORE S/R {_percent(breadth.get('support_pct'))}/{_percent(breadth.get('resistance_pct'))}"
+        )
     risks = [label for label, active in (
         ("1D Wick Trap", geometry.get("wick_trap_1d")),
         ("Wall", geometry.get("opposing_wall_warning")),
-        (tags.get("funding_window") or "Funding", tags.get("funding_window")),
+        ("Funding " + str(tags["funding_window"]) if tags.get("funding_window") in {"PRE_30M", "POST_15M"}
+         else "Funding", tags.get("funding_window")),
+        ("CME", tags.get("weekend_cme_closed")),
         ("Macro", tags.get("macro_window")),
+        ("Basis", tags.get("basis_warning")),
     ) if active]
     lines = [
         f"<b>{escape(symbol)} · {escape(tf)} · {escape(direction)} · {name}</b>",
         f"<b>{verdict}</b> · до {until}{distance}",
-        levels, risk_line, escape(context_line),
+        levels, risk_line, *alternative, escape(context_line),
     ]
+    if caption_units("\n".join(lines)) > 668:
+        lines[-1] = escape(" · ".join(context_line.split(" · ")[:6]))
     if risks:
         lines.append("⚠️ " + " · ".join(escape(risk) for risk in risks))
     origin = os.getenv("EDGEHUNTER_PUBLIC_WEB_URL", "").rstrip("/")
@@ -189,7 +228,12 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None):
         query = urlencode({"tab": "terminal", "symbol": symbol, "tf": tf,
                            "direction": direction, "signal_id": row["signal_id"]})
         lines.append(f'<a href="{escape(origin + "/?" + query, quote=True)}">Открыть терминал</a>')
-    return "\n".join(lines)
+    caption = "\n".join(lines)
+    if caption_units(caption) > 750:
+        index = 4 + len(alternative)
+        lines.pop(index)
+        caption = "\n".join(lines)
+    return caption
 
 
 def render_trade_event_reply(event):

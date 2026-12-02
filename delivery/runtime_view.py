@@ -22,9 +22,13 @@ async def coin_view(pool, history, symbol, timeframe):
     candles = await asyncio.to_thread(
         history.candles, symbol, timeframe, as_of_ms=stamp, max_items=500,
     )
+    rows = [asdict(bar) for bar in candles]
+    live = payload.pop("live_candles", {}).get(timeframe)
+    if live is not None and (not rows or live["ts_ms"] > rows[-1]["ts_ms"]):
+        rows.append(live)
     payload.update(
         timeframe=timeframe,
-        candles=[asdict(bar) for bar in candles],
+        candles=rows,
         flows=payload.get("flows", ()),
     )
     return payload

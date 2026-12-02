@@ -32,11 +32,9 @@ class TelegramDelivery:
         bot.command_handlers.update({"coin4h": self.coin4h, "liq": self.liquidations})
 
     async def _render(self, template, payload):
-        async with self.render_slots:
-            result = await asyncio.wait_for(self.renderer.render(template, payload), timeout=8.0)
-        if len(result.png) > self.renderer.max_bytes:
-            raise ValueError("Telegram card exceeds the configured PNG size")
-        return result.png
+        async with asyncio.timeout(8.0):
+            async with self.render_slots:
+                return (await self.renderer.render(template, payload)).png
 
     async def coin4h(self, symbol):
         symbol = _normalize_symbol(symbol)
@@ -51,7 +49,8 @@ class TelegramDelivery:
                 "symbol": symbol, "candles": bars,
                 "zones": self._zones(coin),
             })
-        except (ValueError, TimeoutError):
+        except Exception as exc:
+            logger.info("4h card unavailable, sending caption: %s", type(exc).__name__)
             return caption
         return png, caption
 
@@ -93,8 +92,8 @@ class TelegramDelivery:
                                        as_of_ms=coin["as_of_ms"], max_items=100)
         snapshot = MarketSnapshot(symbol, coin["as_of_ms"], price=coin["price"], tick_size=coin["tick_size"])
         snapshot = replace(snapshot, **{f"candles_{tf}": bars})
-        zones = self._zones(coin)
         try:
+            zones = self._zones(coin)
             photo = await self._render("course_plan", {
                 "snapshot": snapshot, "plan": row, "zone_bounds": setup.get("zone_bounds"), "structures": zones,
             })
