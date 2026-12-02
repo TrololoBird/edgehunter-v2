@@ -6,6 +6,7 @@ import json
 import math
 from typing import Any, Optional
 from storage import trade_journal
+from storage.repos.json_values import _finite_json
 from strategies.course import SIGNAL_LOGIC_VERSION
 
 
@@ -18,7 +19,7 @@ def _positive_number(value: Any) -> Optional[float]:
 
 def _canonical_vst_snapshot(*collections):
     return tuple("[" + ",".join(sorted(
-        json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False) for row in rows
+        json.dumps(_finite_json(row), sort_keys=True, separators=(",", ":"), allow_nan=False) for row in rows
     )) + "]" for rows in collections)
 
 def _snapshot_digest(documents):

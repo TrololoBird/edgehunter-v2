@@ -118,3 +118,21 @@ def test_runtime_snapshot_rejects_older_publications(repo):
         assert db.execute("SELECT as_of_ms,json_extract(payload_json,'$.price') FROM runtime_snapshots").fetchone() == (
             100, 15,
         )
+
+
+def test_vst_reconciles_legacy_snapshot_with_nonfinite_values(repo):
+    stamp = 4 * 86_400_000
+    with sqlite3.connect(repo.db_path) as db:
+        db.execute(
+            "INSERT INTO vst_reconcile_snapshots "
+            "(observed_at_ms,positions_json,open_orders_json,orders_count,fills_count) VALUES (?,?,?,?,?)",
+            (stamp, '[{"size":NaN}]', '[]', 0, 0),
+        )
+    fill = {"fill_id": "new-fill", "order_id": "synthetic-order", "symbol": "BTC-USDT", "side": "BUY",
+            "ts_ms": stamp + 1, "price": 100, "qty": 1, "pnl": None, "fee": -0.05, "raw": {}}
+
+    asyncio.run(repo.save_vst_snapshot(stamp + 1, [{"size": float("inf")}], [], 0, [fill]))
+
+    with sqlite3.connect(repo.db_path) as db:
+        assert db.execute("SELECT count(*) FROM vst_reconcile_snapshots").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM vst_fills").fetchone() == (1,)
