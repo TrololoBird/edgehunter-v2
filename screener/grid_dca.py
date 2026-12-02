@@ -13,7 +13,7 @@ from typing import Optional, Sequence
 import polars as pl
 
 from screener.indicators import calculate_indicators
-from screener.presets import DcaPreset, GridPreset, build_dca_preset, build_grid_preset
+from screener.presets import DcaPreset, GridPreset, build_dca_preset, evaluate_grid_preset
 from screener.public_feeds import (
     BinanceOpenInterestPoint,
     BinancePublicFeed,
@@ -48,6 +48,10 @@ class ScreenerConfig:
     oi_baseline_tolerance_ms: int = 8 * 60 * 60 * 1000
     funding_max_age_ms: int = 8 * 60 * 60 * 1000
     high_wick_spike_pct: float = 6.0
+    maker_fee_pct: float = 0.02
+    range_pad_ratio: float = 0.03
+    post_dump_min_bars: int = 6
+    post_dump_natr_cool_ratio: float = 0.60
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +100,81 @@ class ScreenerMetrics:
     funding_hours: Optional[float] = None
     phase: Optional[str] = None
     funding_8h: Optional[float] = None
+    dump_peak_natr_4h: Optional[float] = None
+    dump_low_price: Optional[float] = None
+    bars_since_dump_low: Optional[int] = None
+
+
+RANGE_POS_BOUNDS: dict[str, tuple[float, float]] = {
+    "NEUTRAL": (25.0, 75.0),
+    "LONG": (15.0, 45.0),
+    "SHORT": (55.0, 85.0),
+}
+
+
+def _range_pos_in_bounds(direction: str, range_pos: float) -> bool:
+    low, high = RANGE_POS_BOUNDS.get(direction, RANGE_POS_BOUNDS["NEUTRAL"])
+    return low <= range_pos <= high
+
+
+def _post_dump_stabilized(metrics: ScreenerMetrics, natr: float, config: ScreenerConfig) -> bool:
+    if metrics.dump_peak_natr_4h is None and metrics.bars_since_dump_low is None:
+        return True
+    bars_ok = (metrics.bars_since_dump_low is not None
+               and metrics.bars_since_dump_low >= config.post_dump_min_bars)
+    natr_ok = (metrics.dump_peak_natr_4h is None
+               or natr <= config.post_dump_natr_cool_ratio * metrics.dump_peak_natr_4h)
+    return bars_ok and natr_ok
+
+
+def detect_post_dump_state(
+    bars_4h: Sequence[dict[str, object]],
+    *,
+    lookback_bars: int = 42,
+    atr_period: int = 14,
+) -> tuple[Optional[float], Optional[float], Optional[int]]:
+    """Detect recent 4h selloffs and return (peak_natr_4h, dump_low, bars_since_low)."""
+    ordered = sorted(bars_4h, key=lambda row: int(row["ts_ms"]))
+    if len(ordered) < atr_period + 2:
+        return None, None, None
+    natrs: list[Optional[float]] = [None] * len(ordered)
+    trs: list[float] = []
+    prev_atr = 0.0
+    for idx in range(1, len(ordered)):
+        cur, prev = ordered[idx], ordered[idx - 1]
+        tr = max(float(cur["high"]) - float(cur["low"]),
+                 abs(float(cur["high"]) - float(prev["close"])),
+                 abs(float(cur["low"]) - float(prev["close"])))
+        trs.append(tr)
+        if len(trs) == atr_period:
+            prev_atr = sum(trs) / atr_period
+        elif len(trs) > atr_period:
+            prev_atr = prev_atr + (tr - prev_atr) / atr_period
+        else:
+            continue
+        close = float(cur["close"])
+        if close > 0:
+            natrs[idx] = prev_atr / close * 100.0
+    start = max(0, len(ordered) - lookback_bars)
+    recent = ordered[start:]
+    recent_natrs = natrs[start:]
+    peak_high = float(recent[0]["high"])
+    dump_start: Optional[int] = None
+    for idx, bar in enumerate(recent):
+        o, h, l, c = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
+        peak_high = max(peak_high, h)
+        drawdown = (peak_high - l) / peak_high if peak_high > 0 else 0.0
+        bar_drop = (o - c) / o if o > 0 else 0.0
+        if drawdown >= 0.15 or bar_drop >= 0.08:
+            dump_start = idx if dump_start is None else min(dump_start, idx)
+    if dump_start is None:
+        return None, None, None
+    dump_low = min(float(bar["low"]) for bar in recent[dump_start:])
+    last_low_idx = max(idx for idx in range(dump_start, len(recent)) if float(recent[idx]["low"]) == dump_low)
+    bars_since_low = (len(recent) - 1) - last_low_idx
+    valid_natrs = [val for val in recent_natrs[dump_start:] if val is not None]
+    peak_natr = max(valid_natrs) if valid_natrs else None
+    return peak_natr, dump_low, bars_since_low
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,17 +348,17 @@ def classify_metrics(
     natr, er, adx, range_pos = metrics.natr, metrics.er, metrics.adx, metrics.range_pos_pct
     assert natr is not None and er is not None and adx is not None and range_pos is not None
     direction = classify_direction(metrics)
-    dca_side = "SHORT" if direction == "SHORT" else "LONG"
+    range_pos_ok = _range_pos_in_bounds(direction, range_pos)
+    post_dump_ok = _post_dump_stabilized(metrics, natr, config)
     grid_ok = (
         2.0 <= natr <= 7.0 and er <= 0.30 and adx <= 25.0
         and abs(funding) <= 0.0003 and abs(oi) <= 15.0
-        and 20.0 <= range_pos <= 80.0
+        and range_pos_ok and post_dump_ok
     )
-    dca_range_ok = range_pos <= 80.0 if dca_side == "LONG" else range_pos >= 20.0
     dca_ok = (
         2.5 <= natr <= 9.0 and er <= 0.45 and adx <= 30.0
         and abs(funding) <= 0.0005 and abs(oi) <= 20.0
-        and dca_range_ok
+        and range_pos_ok
     )
     if grid_ok and dca_ok:
         classification = "BOTH_READY"
@@ -290,17 +369,25 @@ def classify_metrics(
     else:
         classification = "SKIP"
 
-    grid_preset = build_grid_preset(
-        close=metrics.close, atr=metrics.atr, natr=natr,
-        range_low=metrics.range_low, range_high=metrics.range_high,
-        tick_size=metrics.bingx_tick_size,
-        min_notional_usdt=metrics.bingx_min_notional_usdt,
-        bingx_max_leverage=metrics.bingx_max_leverage,
-        max_leverage_cap=config.max_leverage_cap,
-        min_qty=metrics.bingx_min_qty,
-        contract_size=metrics.bingx_contract_size,
-        direction=direction,
-    ) if classification in {"BOTH_READY", "GRID_READY"} else None
+    grid_preset: Optional[GridPreset] = None
+    grid_preset_reasons: tuple[str, ...] = ()
+    if classification in {"BOTH_READY", "GRID_READY"}:
+        grid_preset, grid_preset_reasons = evaluate_grid_preset(
+            close=metrics.close, atr=metrics.atr, natr=natr,
+            range_low=metrics.range_low, range_high=metrics.range_high,
+            tick_size=metrics.bingx_tick_size,
+            min_notional_usdt=metrics.bingx_min_notional_usdt,
+            bingx_max_leverage=metrics.bingx_max_leverage,
+            max_leverage_cap=config.max_leverage_cap,
+            min_qty=metrics.bingx_min_qty,
+            contract_size=metrics.bingx_contract_size,
+            direction=direction,
+            spread_pct=float(metrics.spread_pct),
+            maker_fee_pct=config.maker_fee_pct,
+            range_pad_ratio=config.range_pad_ratio,
+        )
+        if grid_preset is None:
+            classification = "DCA_READY" if dca_ok else "SKIP"
     dca_preset = build_dca_preset(
         natr=natr, min_notional_usdt=metrics.bingx_min_notional_usdt,
         bingx_max_leverage=metrics.bingx_max_leverage,
@@ -313,7 +400,6 @@ def classify_metrics(
         contract_size=metrics.bingx_contract_size,
     ) if classification in {"BOTH_READY", "DCA_READY"} else None
     absent = tuple(name for name, required, value in (
-        ("GRID_PRESET", classification in {"BOTH_READY", "GRID_READY"}, grid_preset),
         ("DCA_PRESET", classification in {"BOTH_READY", "DCA_READY"}, dca_preset),
     ) if required and value is None)
     if absent:
@@ -323,15 +409,22 @@ def classify_metrics(
 
     reasons: tuple[str, ...] = ()
     if classification == "SKIP":
-        reasons = tuple(_rejected_conditions(metrics))
+        reasons = tuple(dict.fromkeys([*_rejected_conditions(metrics, config), *grid_preset_reasons]))
+    else:
+        extra = [*grid_preset_reasons]
+        if not post_dump_ok:
+            extra.append("POST_DUMP_COOLING")
+        if extra:
+            reasons = tuple(dict.fromkeys(extra))
     return ScreenerResult(metrics.asset_key, metrics.as_of_ms, classification, tuple(warnings),
                           reasons, grid_preset, dca_preset, direction)
 
 
-def _rejected_conditions(metrics: ScreenerMetrics) -> list[str]:
+def _rejected_conditions(metrics: ScreenerMetrics, config: ScreenerConfig = ScreenerConfig()) -> list[str]:
     reasons: list[str] = []
     natr, er, adx, range_pos = metrics.natr, metrics.er, metrics.adx, metrics.range_pos_pct
     funding, oi = metrics.bingx_funding_rate, metrics.oi_change_24h_pct
+    direction = classify_direction(metrics)
     if natr is not None and not 2.0 <= natr <= 7.0:
         reasons.append("GRID_NATR")
     if er is not None and er > 0.30:
@@ -342,8 +435,10 @@ def _rejected_conditions(metrics: ScreenerMetrics) -> list[str]:
         reasons.append("GRID_FUNDING")
     if oi is not None and abs(oi) > 15.0:
         reasons.append("GRID_OI_CHANGE")
-    if range_pos is not None and not 20.0 <= range_pos <= 80.0:
-        reasons.append("GRID_RANGE_POSITION")
+    if range_pos is not None and not _range_pos_in_bounds(direction, range_pos):
+        reasons.append("RANGE_POS_OUT_OF_BOUNDS")
+    if natr is not None and not _post_dump_stabilized(metrics, natr, config):
+        reasons.append("POST_DUMP_COOLING")
     if natr is not None and not 2.5 <= natr <= 9.0:
         reasons.append("DCA_NATR")
     if er is not None and er > 0.45:
@@ -354,10 +449,6 @@ def _rejected_conditions(metrics: ScreenerMetrics) -> list[str]:
         reasons.append("DCA_FUNDING")
     if oi is not None and abs(oi) > 20.0:
         reasons.append("DCA_OI_CHANGE")
-    if range_pos is not None:
-        dca_side = "SHORT" if classify_direction(metrics) == "SHORT" else "LONG"
-        if (dca_side == "LONG" and range_pos > 80.0) or (dca_side == "SHORT" and range_pos < 20.0):
-            reasons.append("DCA_RANGE_EXTREME")
     return reasons
 
 
@@ -497,6 +588,7 @@ class GridDcaScreener:
             funding = funding_rates.get(asset)
             feature = feature_rows.get(pair.binance_symbol, {})
             price_scale = pair.price_scale_to_bingx
+            dump_peak_natr, dump_low, bars_since_dump = detect_post_dump_state(rows_by_asset.get(asset, ()))
             oi = calculate_oi_change_24h(
                 oi_histories.get(asset, ()), as_of_ms=as_of_ms,
                 max_age_ms=self.config.oi_max_age_ms,
@@ -529,6 +621,9 @@ class GridDcaScreener:
                 funding_hours=float(funding.interval_hours) if funding and funding.interval_hours else None,
                 funding_8h=(float(funding.rate * 8 / funding.interval_hours)
                             if funding and funding.rate is not None and funding.interval_hours else None),
+                dump_peak_natr_4h=dump_peak_natr,
+                dump_low_price=(_scaled_price(dump_low, price_scale) if dump_low is not None else None),
+                bars_since_dump_low=bars_since_dump,
             )
             result = classify_metrics(snapshot_metrics, self.config)
             metrics.append(snapshot_metrics)

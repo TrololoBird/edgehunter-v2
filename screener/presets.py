@@ -48,7 +48,7 @@ def round_price_to_tick(price: float | Decimal, tick_size: float | Decimal, *, m
     return units * tick_decimal
 
 
-def build_grid_preset(
+def evaluate_grid_preset(
     *,
     close: float,
     atr: float,
@@ -62,31 +62,47 @@ def build_grid_preset(
     min_qty: Optional[Decimal] = None,
     contract_size: Optional[Decimal] = None,
     direction: str = "NEUTRAL",
-) -> Optional[GridPreset]:
+    spread_pct: float = 0.0,
+    maker_fee_pct: float = 0.02,
+    range_pad_ratio: float = 0.03,
+) -> tuple[Optional[GridPreset], tuple[str, ...]]:
+    """Build a GridPreset with padded bounds, structural SL, and fee-aware step floor."""
     if tick_size is None or not _finite_positive(close) or not _finite_positive(atr):
-        return None
+        return None, ("GRID_INVALID_GEOMETRY",)
     if not _finite_positive(range_low) or not _finite_positive(range_high) or range_high <= range_low:
-        return None
+        return None, ("GRID_INVALID_GEOMETRY",)
     if not math.isfinite(natr) or natr < 0 or max_leverage_cap < 1:
-        return None
+        return None, ("GRID_INVALID_GEOMETRY",)
+    if not math.isfinite(spread_pct) or spread_pct < 0 or not math.isfinite(maker_fee_pct) or maker_fee_pct < 0:
+        return None, ("GRID_INVALID_GEOMETRY",)
+
+    range_width = range_high - range_low
+    sl_buffer = max(atr, 0.12 * range_width)
+    sl_lower = round_price_to_tick(Decimal(str(range_low - sl_buffer)), tick_size, mode="floor")
+    sl_upper = round_price_to_tick(Decimal(str(range_high + sl_buffer)), tick_size, mode="ceil")
+    if sl_lower <= 0 or range_low <= 1.5 * atr:
+        return None, ("GRID_SL_INVALID",)
+
+    pad_ratio = _clip(range_pad_ratio, 0.02, 0.05)
+    padded_low = range_low + pad_ratio * range_width
+    padded_high = range_high - pad_ratio * range_width
+    if padded_low <= 0 or padded_high <= padded_low:
+        return None, ("GRID_INVALID_GEOMETRY",)
 
     close_decimal = Decimal(str(close))
-    atr_decimal = Decimal(str(atr))
-    range_low_decimal = Decimal(str(range_low))
-    range_high_decimal = Decimal(str(range_high))
-    lower = round_price_to_tick(range_low_decimal, tick_size, mode="floor")
-    upper = round_price_to_tick(range_high_decimal, tick_size, mode="ceil")
-    sl_lower = round_price_to_tick(range_low_decimal - atr_decimal, tick_size, mode="floor")
-    sl_upper = round_price_to_tick(range_high_decimal + atr_decimal, tick_size, mode="ceil")
-    if sl_lower <= 0 or range_low <= 1.5 * atr or lower <= 0 or upper <= lower:
-        return None
+    lower = round_price_to_tick(padded_low, tick_size, mode="floor")
+    upper = round_price_to_tick(padded_high, tick_size, mode="ceil")
+    if lower <= 0 or upper <= lower:
+        return None, ("GRID_INVALID_GEOMETRY",)
 
-    raw_step_pct = _clip(natr * 0.20, 0.5, 2.0)
-    levels = math.floor(math.log(float(upper / lower)) / math.log(1.0 + raw_step_pct / 100.0))
-    levels = max(10, min(100, levels))
+    min_step_pct = max(0.40, 3.0 * (2.0 * maker_fee_pct + spread_pct))
+    max_levels = math.floor(math.log(float(upper / lower)) / math.log(1.0 + min_step_pct / 100.0))
+    if max_levels < 15:
+        return None, ("GRID_RANGE_TOO_NARROW_FOR_STEP",)
+    levels = min(40, max_levels)
     step_pct = (float(upper / lower) ** (1.0 / levels) - 1.0) * 100.0
-    if not math.isfinite(step_pct) or step_pct <= 0.12:
-        return None
+    if not math.isfinite(step_pct) or step_pct < min_step_pct - 1e-9:
+        return None, ("GRID_RANGE_TOO_NARROW_FOR_STEP",)
 
     max_distance = float(max(abs(close_decimal - sl_lower), abs(sl_upper - close_decimal)) / close_decimal)
     leverage_ceiling = _leverage_ceiling(max_leverage_cap, bingx_max_leverage)
@@ -101,7 +117,35 @@ def build_grid_preset(
     deposit = (Decimal(levels) * min_order / Decimal(leverage) * Decimal("1.25"))
     side = direction if direction in {"LONG", "SHORT"} else "NEUTRAL"
     return GridPreset(lower, upper, sl_lower, sl_upper, step_pct, levels,
-                      leverage, deposit.quantize(Decimal("0.01")), side)
+                      leverage, deposit.quantize(Decimal("0.01")), side), ()
+
+
+def build_grid_preset(
+    *,
+    close: float,
+    atr: float,
+    natr: float,
+    range_low: float,
+    range_high: float,
+    tick_size: Optional[Decimal],
+    min_notional_usdt: Optional[Decimal],
+    bingx_max_leverage: Optional[Decimal],
+    max_leverage_cap: int = 5,
+    min_qty: Optional[Decimal] = None,
+    contract_size: Optional[Decimal] = None,
+    direction: str = "NEUTRAL",
+    spread_pct: float = 0.0,
+    maker_fee_pct: float = 0.02,
+    range_pad_ratio: float = 0.03,
+) -> Optional[GridPreset]:
+    preset, _ = evaluate_grid_preset(
+        close=close, atr=atr, natr=natr, range_low=range_low, range_high=range_high,
+        tick_size=tick_size, min_notional_usdt=min_notional_usdt,
+        bingx_max_leverage=bingx_max_leverage, max_leverage_cap=max_leverage_cap,
+        min_qty=min_qty, contract_size=contract_size, direction=direction,
+        spread_pct=spread_pct, maker_fee_pct=maker_fee_pct, range_pad_ratio=range_pad_ratio,
+    )
+    return preset
 
 
 def build_dca_preset(

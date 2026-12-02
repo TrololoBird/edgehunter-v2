@@ -173,6 +173,9 @@ class SymbolPumpDumpState:
     poc_bars: list[tuple[float, float, float]] = field(default_factory=list)
     last_bar_ts_ms: int = 0
     last_close: Optional[float] = None
+    dump_low_price: Optional[float] = None
+    dump_last_low_ts_ms: Optional[int] = None
+    dump_peak_natr: Optional[float] = None
     ignition_bars: int = 0
     dump_bars: int = 0
     last_dump_signal_id: Optional[str] = None
@@ -530,6 +533,12 @@ class PumpDumpEngine:
                     st.ignition_bars += 1
             elif st.phase == "DUMP":
                 st.dump_bars += 1
+                if st.dump_low_price is None or bar.low <= st.dump_low_price:
+                    st.dump_low_price = bar.low
+                    st.dump_last_low_ts_ms = bar.ts_ms
+                bar_natr = (bar.high - bar.low) / bar.close * 100.0 if bar.close > 0 else 0.0
+                if st.dump_peak_natr is None or bar_natr > st.dump_peak_natr:
+                    st.dump_peak_natr = bar_natr
 
         if not is_new_bar:
             return None
