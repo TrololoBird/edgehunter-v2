@@ -102,11 +102,16 @@ def write_events(db, signal_id, source, events):
     db.executemany("""
         INSERT OR IGNORE INTO trade_events
             (signal_id,source,kind,track,event_ts_ms,price,qty,reason,details_json,tg_state)
-        VALUES (?,?,?,?,?,?,?,?,?,?)
-    """, [(signal_id, source, item["kind"], item.get("track", ""), item["event_ts_ms"],
-           item.get("price"), item.get("qty"), item.get("reason"),
-           json.dumps(item["details"], allow_nan=False) if item.get("details") is not None else None,
-           "PENDING" if item["kind"] in TELEGRAM_EVENT_KINDS else "SKIPPED_INFO")
+        SELECT :signal_id,:source,:kind,:track,:stamp,:price,:qty,:reason,:details,:tg_state
+        WHERE :source<>'candle_simulation' OR :kind NOT IN ('TP_TOUCHED','TP1_PARTIAL') OR NOT EXISTS (
+            SELECT 1 FROM trade_events
+            WHERE signal_id=:signal_id AND source=:source AND kind=:kind AND track=:track
+        )
+    """, [{"signal_id": signal_id, "source": source, "kind": item["kind"],
+           "track": item.get("track", ""), "stamp": item["event_ts_ms"],
+           "price": item.get("price"), "qty": item.get("qty"), "reason": item.get("reason"),
+           "details": json.dumps(item["details"], allow_nan=False) if item.get("details") is not None else None,
+           "tg_state": "PENDING" if item["kind"] in TELEGRAM_EVENT_KINDS else "SKIPPED_INFO"}
           for item in events])
 
 

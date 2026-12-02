@@ -22,13 +22,11 @@ from typing import Any, Optional
 os.environ.setdefault("POLARS_MAX_THREADS", "2")
 os.environ.setdefault("_RJEM_MALLOC_CONF", "dirty_decay_ms:500,muzzy_decay_ms:0")
 
-import uvicorn
 
 from config import TOPICS, VST_BASE_URL, load_runtime_config
 from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
-from data.live_touch_tracker import needs_intraminute_order, validated_path
+from data.live_touch_tracker import may_touch_plan, needs_intraminute_order, validated_path
 from data.market_feed import MarketFeed, put_drop_oldest
-from delivery.card_renderer import CardRenderer
 from delivery.course_card import render_course_card, render_trade_event_reply, with_market_context
 from delivery.minute_card import render_minute_card, render_zone_breakout_card
 from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot
@@ -106,7 +104,7 @@ class EdgeHunterApp:
             "last_sync_ms": None, "open_positions_count": None,
             "last_error": None if vst_credentials else "VST_CREDENTIALS_MISSING",
         }
-        self.renderer = CardRenderer(workers=2)
+        self.renderer = None
         self.web_app: Any = None
         self._stop = asyncio.Event()
         self._symbol_locks: dict[str, asyncio.Lock] = {}
@@ -115,7 +113,7 @@ class EdgeHunterApp:
         self._queued_candle: dict[tuple[str, str], int] = {}
         self._queued_flow: dict[str, int] = {}
         self._process_start_ms = time.time_ns() // 1_000_000
-        self._historical_paths: dict[tuple[str, int], tuple] = {}
+        self._historical_paths: dict[tuple[str, int, float, float, float, float], tuple] = {}
         self._last_analyzed = 0.0
         self._last_pump_archive_check = None
         self._phase_waiting_oi: dict[str, tuple[int, dict[str, Any], tuple[bool, bool]]] = {}
@@ -219,8 +217,13 @@ class EdgeHunterApp:
                                       topic_ids=self.settings.telegram_topic_ids, repository=self.repo,
                                       send_minute_alerts_to_main=self.settings.send_minute_alerts_to_main)
         if self.mode == "all":
-            self.bot = self._make_telegram()
+            import uvicorn
+
+            from delivery.card_renderer import CardRenderer
             from delivery.web_api import create_app
+
+            self.renderer = CardRenderer(workers=2)
+            self.bot = self._make_telegram()
             self._refresh_integration_status()
             web = create_app(db_path=self.db_path, parquet_dir=self.parquet_path, feed=self.feed, external_snapshot=self.external_snapshot,
                              initialize_db=False, reject_diagnostics=self.reject_diagnostics,
@@ -313,7 +316,8 @@ class EdgeHunterApp:
             self._record_error("parquet_close_timeout", TimeoutError("Parquet flush and close exceeded 20 seconds"))
         except Exception as exc:
             self._record_error("parquet_close", exc)
-        await self.renderer.close()
+        if self.renderer is not None:
+            await self.renderer.close()
         await self.repo.close()
 
     async def _grid_dca_after_history(self) -> None:
@@ -539,24 +543,28 @@ class EdgeHunterApp:
         symbol = row["symbol"]
         paths = {}
         for bar in candles:
-            if not needs_intraminute_order(row, bar):
+            if not may_touch_plan(row, bar):
                 continue
-            path = self.feed.trade_touches.path(symbol, bar)
-            age = now - bar.ts_ms
-            if not path and 0 < age < 48 * 3_600_000 and (
-                bar.ts_ms < self._process_start_ms or symbol not in self.feed.symbols
-            ):
-                key = symbol, bar.ts_ms
-                if key not in self._historical_paths:
+            key = symbol, bar.ts_ms, bar.open, bar.high, bar.low, bar.close
+            path = self._historical_paths.get(key)
+            if path is None:
+                live = self.feed.trade_touches.path(symbol, bar)
+                age = now - bar.ts_ms
+                if not live and needs_intraminute_order(row, bar) and 0 < age < 48 * 3_600_000 and (
+                    bar.ts_ms < self._process_start_ms or symbol not in self.feed.symbols
+                ):
                     try:
                         trades = await self.feed.transport.binance_minute_trades(symbol, bar.ts_ms)
+                        path = validated_path(bar, trades)
                     except Exception as exc:
                         self._record_error("agg_trade_replay", exc, symbol=symbol)
                         continue
+                elif live:
+                    path = live
+                if path is not None:
                     if len(self._historical_paths) >= 128:
                         self._historical_paths.pop(next(iter(self._historical_paths)))
-                    self._historical_paths[key] = validated_path(bar, trades)
-                path = self._historical_paths[key]
+                    self._historical_paths[key] = path
             if path:
                 paths[bar.ts_ms] = path
         return paths
@@ -689,6 +697,7 @@ class EdgeHunterApp:
                 self._record_error("minute_impulse", exc, symbol=symbol, as_of_ms=evaluated)
 
     async def _deliver_strategy_signals(self) -> None:
+        assert self.renderer is not None
         assert self.bot is not None
         assert self.feed is not None
         await self._history_ready.wait()
@@ -1547,7 +1556,7 @@ class EdgeHunterApp:
         chat_id = self.settings.telegram_chat_id
         if not token or not chat_id:
             return None
-        assert self.feed is not None
+        assert self.feed is not None and self.renderer is not None
 
         async def coin4h(symbol: str) -> tuple[bytes, str] | str:
             snap = await self.feed.on_demand_rest(symbol)

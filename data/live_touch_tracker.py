@@ -53,6 +53,19 @@ class ActiveTradeTouchTracker:
         return validated_path(candle, trades) if len(trades) <= _PATH_LIMIT else ()
 
 
+def may_touch_plan(row, candle):
+    entry, sl, tp1, tp2 = (row.get(key) for key in ("entry_price", "sl_price", "tp1_price", "tp2_price"))
+    if any(level is None for level in (entry, sl, tp1, tp2)):
+        return False
+    sign = 1 if row["direction"] == "LONG" else -1
+    worst = candle.low if sign > 0 else candle.high
+    best = candle.high if sign > 0 else candle.low
+    fill = row.get("entry_fill_px") or entry
+    adverse = (entry if row["state"] == "PENDING" else
+               fill * (1 + sign * (row.get("cost_pct") or 0)))
+    return sign * (worst - adverse) <= 0 or sign * (best - tp1) >= 0
+
+
 def needs_intraminute_order(row, candle):
     levels = (row.get("entry_price"), row.get("sl_price"), row.get("tp1_price"), row.get("tp2_price"))
     if any(price is None for price in levels):

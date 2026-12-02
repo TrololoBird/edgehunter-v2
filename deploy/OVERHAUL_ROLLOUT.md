@@ -1,22 +1,25 @@
 # Ручной выкат EdgeHunter v2
 
-Команды рассчитаны на VPS, где текущий сервис работает из `/opt/edgehunter-v2-live`. Ветка модернизации проверяется в отдельном worktree. Перед выкатом нужен локальный доступ к backup и консоли VPS.
+Рабочий каталог VPS — `/opt/edgehunter-v2-live`. Развёртывание использует существующие SQLite и Parquet. На сервере с уже установленной парой engine/delivery достаточно сверить ревизию, обновить отличающиеся юниты и перезапустить процессы вручную.
 
-## 1. Проверить ревизию и сохранить журналы
+## 1. Проверить ревизию
 
 ```bash
 live=/opt/edgehunter-v2-live
-ref=refactor/edgehunter-v2-overhaul
-git -C "$live" status --short --untracked-files=no
-git -C "$live" merge-base --is-ancestor HEAD "$ref"
-git -C "$live" log -1 --oneline "$ref"
-sudo systemctl start edgehunter-backup.service
-sudo systemctl show edgehunter-backup.service -p Result -p ExecMainStatus
+cd "$live"
+git status --short --untracked-files=no
+git log -1 --oneline
+.venv/bin/python3 -m compileall -q .
+.venv/bin/ruff check .
+.venv/bin/pytest -q
+bash deploy/precheck.sh
 ```
 
-Продолжайте после чистого статуса отслеживаемых файлов, успешной проверки ancestry и результата backup `success`. Сохраните отдельную копию Parquet или снимок файловой системы, если нужен полный откат архива.
+Если checkout отстаёт от проверенной ветки, выполните `git merge --ff-only refactor/edgehunter-v2-overhaul`. Проверьте, что отслеживаемые файлы чисты и HEAD указывает на согласованный коммит. Существующие планы прежней версии сохраняют цены и продолжают replay. Диагностика по умолчанию выбирает новую версию. Параметр `logic_version=all` включает предыдущие.
 
-## 2. Настроить аутентификацию Caddy
+## 2. Настроить Caddy
+
+Если у сайта ещё нет `basic_auth`, сгенерируйте хеш по запросу пароля и добавьте его в существующий блок сайта перед `reverse_proxy`.
 
 ```bash
 sudo caddy hash-password
@@ -25,62 +28,104 @@ sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 sudo systemctl reload caddy
 ```
 
-В блок существующего сайта перед `reverse_proxy` добавьте указанное ниже. Замените `BCRYPT_HASH` выводом команды `caddy hash-password`. Пароль вводится по запросу. Не помещайте значения в репозиторий.
-
 ```caddyfile
 basic_auth {
     edgehunter BCRYPT_HASH
 }
 ```
 
-Для Telegram deep link через `sudoedit /etc/edgehunter.env` добавьте `EDGEHUNTER_PUBLIC_WEB_URL` с HTTPS origin этого сайта. Endpoint Caddy остаётся на прежнем локальном порту доставки.
+Замените `BCRYPT_HASH` результатом команды. Оставьте upstream `localhost:8765`. Для кнопки перехода из Telegram укажите HTTPS origin сайта в `EDGEHUNTER_PUBLIC_WEB_URL` через `sudoedit /etc/edgehunter.env`. Файл окружения и хеш хранятся на VPS.
 
-## 3. Остановить монолит и запустить новую пару
+## 3. Переключить или обновить процессы
+
+При первом переходе с монолита остановите и отключите его фактический юнит. На VPS с уже установленной парой старый юнит должен быть неактивен.
 
 ```bash
-sudo systemctl stop edgehunter-v2.service edgehunter-v2-parquet-compact.timer
-sudo systemctl stop edgehunter-v2-parquet-compact.service
-git -C "$live" merge --ff-only "$ref"
+sudo systemctl stop edgehunter-v2.service
+sudo systemctl disable edgehunter-v2.service
+```
+
+Затем установите пару и последовательно запустите новую версию.
+
+```bash
+sudo systemctl stop edgehunter-delivery.service
+sudo systemctl stop edgehunter-engine.service
 sudo install -m 0644 "$live/deploy/edgehunter-engine.service" /etc/systemd/system/edgehunter-engine.service
 sudo install -m 0644 "$live/deploy/edgehunter-delivery.service" /etc/systemd/system/edgehunter-delivery.service
 sudo systemctl daemon-reload
-sudo systemctl disable edgehunter-v2.service
-sudo systemctl enable --now edgehunter-engine.service edgehunter-delivery.service
-sudo systemctl start edgehunter-v2-parquet-compact.timer
+sudo systemctl enable edgehunter-engine.service edgehunter-delivery.service
+sudo systemctl start edgehunter-engine.service
+sudo systemctl start edgehunter-delivery.service
+systemctl is-active edgehunter-engine.service edgehunter-delivery.service
 ```
 
-Farside сохранён. Его таймер и deploy precheck остаются активными. SQLite выполняет миграции в движке. Delivery использует ту же БД и читает рыночные снимки через read-only соединения. Миграция Parquet идёт при естественной записи новых файлов, reader поддерживает старый формат.
+На первой установке пропустите две команды остановки split-юнитов. Существующие таймеры Farside и компакции остаются на своих местах. Текущий статус бэкапов сохраняется. При необходимости перед выкладкой задайте `EDGEHUNTER_COURSE_STOP_BUFFER_FRACTION` в диапазоне `0.10–0.20`. По умолчанию используется `0.15`.
 
-## 4. Проверить read-only
+## 4. Пять проверок после прогрева
+
+**1. Состояние двух процессов и RSS.**
 
 ```bash
-sudo systemctl show edgehunter-engine.service edgehunter-delivery.service -p ActiveState -p MainPID -p MemoryCurrent
-sudo journalctl -u edgehunter-engine.service -u edgehunter-delivery.service -b --since '15 minutes ago' --no-pager -g 'Parquet hydrate skipped|Binance|v2-.*failed'
-curl -fsS http://localhost:8765/api/health | "$live/.venv/bin/python3" -m json.tool
+systemctl show edgehunter-engine.service edgehunter-delivery.service \
+  -p Id -p ActiveState -p SubState -p MainPID -p NRestarts
+ps -o pid,rss,comm -p "$(systemctl show -p MainPID --value edgehunter-engine.service),$(systemctl show -p MainPID --value edgehunter-delivery.service)"
+```
+
+**2. Ошибки гидратации и состояние WS с запуска движка.**
+
+```bash
+stamp=$(systemctl show edgehunter-engine.service -p ActiveEnterTimestamp --value)
+sudo journalctl -u edgehunter-engine.service --since "$stamp" --no-pager -o cat |
+  awk '/Parquet hydrate skipped/{p++} /Traceback/{t++} END{print "hydrate_skipped",p+0,"traceback",t+0}'
+```
+
+**3. Ответы шести маршрутов и время запросов.**
+
+```bash
 for route in coin scalp-map liquidations macro stats health; do
-  curl -fsS -o /dev/null -w "$route %{http_code} %{time_total}s\n" "http://localhost:8765/api/$route"
+  curl -fsS --max-time 10 -o /dev/null -w "$route %{http_code} %{time_total}s\n" "http://localhost:8765/api/$route"
 done
-"$live/.venv/bin/python3" - "$live/data/edgehunter_v2_clean.db" <<'PY'
+```
+
+**4. CORE, WebSocket движка и watchdog.**
+
+```bash
+curl -fsS http://localhost:8765/api/health | "$live/.venv/bin/python3" -c '
+import json, sys
+p = json.load(sys.stdin)
+for key in ("status", "ready_core_count", "course_core_count", "ws_connections", "ws_messages", "queue_drops_total", "watchdog"):
+    print(key, p.get(key))
+'
+```
+
+После прогрева ожидаются `ok`, живой поток WS, свежий flush и нулевые пропуски якорей за час. Сравните `ws_messages` в двух запросах с интервалом больше 30 секунд.
+
+**5. Дедупликация снимков VST в SQLite.**
+
+```bash
+since_ms=$(($(date -d "$stamp" +%s) * 1000))
+"$live/.venv/bin/python3" - "$live/data/edgehunter_v2_clean.db" "$since_ms" <<'PY'
 import sqlite3
 import sys
 from pathlib import Path
 
 with sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True) as db:
     db.execute("PRAGMA query_only=ON")
-    print(db.execute("""
-        WITH recent AS (
-          SELECT observed_at_ms,positions_json,open_orders_json
-          FROM vst_reconcile_snapshots ORDER BY id DESC LIMIT 2000
-        ), ordered AS (
+    samples, duplicates = db.execute("""
+        WITH ordered AS (
           SELECT *, lag(observed_at_ms) OVER w AS previous_ms,
-                 lag(positions_json) OVER w AS previous_positions,
-                 lag(open_orders_json) OVER w AS previous_orders
-          FROM recent WINDOW w AS (ORDER BY observed_at_ms)
+                   lag(positions_json) OVER w AS previous_positions,
+                   lag(open_orders_json) OVER w AS previous_orders
+          FROM vst_reconcile_snapshots
+          WHERE observed_at_ms >= ?
+          WINDOW w AS (ORDER BY id)
         )
-        SELECT count(*) FROM ordered WHERE observed_at_ms - previous_ms < 300000
-          AND positions_json=previous_positions AND open_orders_json=previous_orders
-    """).fetchone()[0])
+        SELECT count(*), COALESCE(SUM(observed_at_ms - previous_ms < 300000
+              AND positions_json=previous_positions AND open_orders_json=previous_orders), 0)
+        FROM ordered
+    """, (int(sys.argv[2]),)).fetchone()
+    print("samples", samples, "premature_duplicates", duplicates)
 PY
 ```
 
-После прогрева в health должны быть два PID, свежий flush и живой WS движка. Смотрите журнал нового запуска на отсутствие `Parquet hydrate skipped`. Для проверки дедупликации замените окно запроса на время нового запуска, если в последних строках остаются докатные снимки. Одинаковый payload спустя 300 секунд является штатным heartbeat.
+Проверке дедупликации нужны минимум два снимка. Одинаковый payload спустя 300 секунд является штатным heartbeat.

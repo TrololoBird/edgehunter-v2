@@ -84,3 +84,30 @@ def test_senior_pending_supersedes_unfilled_lower_tf(repo, plan):
         assert (await repo.get_signal(high.signal_id))["state"] == "PENDING"
 
     asyncio.run(exercise())
+
+
+def test_intraminute_touch_timestamps_and_replay_window(repo, plan, candle):
+    import sqlite3
+
+    from execution.signal_book import signal_replay_window
+
+    plan = replace(plan, zone_id="precise", setup_kind="POC", structure_tf="15m",
+                   entry_mode="limit", sl=95, tp1=105, tp2=130)
+    zone = Zone("precise", plan.symbol, 99, 105, "support", 1, (), (), 0, 0, 0, True)
+    path = {60_000: ((60_001, 101), (60_200, 99), (61_500, 105), (61_700, 103))}
+
+    async def exercise():
+        assert await repo.admit_signal(zone, plan, 60_000, lambda: {"data_complete": True}) is None
+        book = SignalBook(repo)
+        await book.replay_active(await repo.get_signal(plan.signal_id), [candle], as_of_ms=120_000, trade_paths=path)
+        row = await repo.get_signal(plan.signal_id)
+        assert row["entered_at_ms"] == 60_200
+        assert signal_replay_window(row, 120_000) == (60_000, 120_000)
+        await book.replay_active(row, [candle], as_of_ms=120_000, trade_paths=path)
+
+    asyncio.run(exercise())
+    with sqlite3.connect(repo.db_path) as connection:
+        assert connection.execute("""
+            SELECT kind,event_ts_ms FROM trade_events
+            WHERE kind IN ('ENTRY_FILLED','TP_TOUCHED','TP1_PARTIAL') ORDER BY kind,event_ts_ms
+        """).fetchall() == [("ENTRY_FILLED", 60_200), ("TP1_PARTIAL", 61_500), ("TP_TOUCHED", 61_500)]
