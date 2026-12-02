@@ -485,6 +485,7 @@ class GridDcaScreener:
             calculate_indicators, frame, as_of_ms=as_of_ms,
         )
         feature_rows = {row["symbol"]: row for row in features.to_dicts()}
+        phases = await self.repository.pump_dump_phases()
         metrics: list[ScreenerMetrics] = []
         results: list[ScreenerResult] = []
         database_rows: list[dict[str, object]] = []
@@ -522,6 +523,7 @@ class GridDcaScreener:
                 ema21=_scaled_price(feature.get("ema21"), price_scale),
                 bingx_min_qty=spec.min_qty if spec else None,
                 bingx_contract_size=spec.contract_size if spec else None,
+                phase=phases.get(pair.binance_symbol),
                 change_24h_pct=(float(ticker.change_24h_pct)
                                 if ticker and ticker.change_24h_pct is not None else None),
                 funding_hours=float(funding.interval_hours) if funding and funding.interval_hours else None,

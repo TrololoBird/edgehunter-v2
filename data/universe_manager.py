@@ -96,6 +96,13 @@ class UniverseManager:
             number(market["limits"]["cost"].get("min")), volume, now_ms(),
             spot_flag))
 
+    def maximum_leverage(self, symbol):
+        instrument = self.transport.instruments.get(BINANCE, {}).get(symbol)
+        if instrument is None:
+            return None
+        market = self.transport.clients[BINANCE].market(instrument.symbol)
+        return number(((market.get("limits") or {}).get("leverage") or {}).get("max"))
+
     def evict_idle_symbols(self):
         active = set(self.symbols) | self.hot_symbols.keys() | self.minute_symbols.keys()
         now = time.monotonic()

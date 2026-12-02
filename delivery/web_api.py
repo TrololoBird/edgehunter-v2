@@ -32,14 +32,14 @@ from engine.microstructure import (
     detect_market_anomalies,
     outcome_window,
 )
-from execution.signal_book import evaluate_ab
+from execution.episode_stats import episode_statistics
 from snapshot.store import TIMEFRAME_MS
 from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
 from strategies.course import SIGNAL_LOGIC_VERSION, course_decisions
 from strategies.course import STRATEGIES as COURSE_STRATEGIES
 from strategies.course_context import course_admission_context, indicator_context, market_indicator_context
 from strategies.fsm import REJECT_REASONS_RU
-from strategies.market_context import flow_confirmation, htf_regime
+from strategies.market_context import flow_confirmation
 from strategies.post_impulse import analyze_post_impulse
 
 logger = logging.getLogger(__name__)
@@ -468,7 +468,6 @@ def create_app(
         store = getattr(feed_obj, "store", None) if not is_fallback else None
         oi_history = store.oi_points(symbol, as_of_ms=snapshot.as_of_ms) if store else ()
         flow = flow_confirmation(snapshot, flows, oi_qty_samples=samples, tolerance_ms=180_000)
-        regime = htf_regime(snapshot)
         factors = None
         factor_tf, factor_anchor = timeframe, "market"
         if signal_id is not None:
@@ -569,7 +568,7 @@ def create_app(
             "is_hot": symbol in (getattr(feed, "hot_symbols", None) or {}),
             "candles": candles_out,
             "zones": [asdict(zone) for zone in chart_zones], "zone_diagnostics": asdict(selection),
-            "scenario": scenario, "scenario_direction": direction, "htf_regime": asdict(regime),
+            "scenario": scenario, "scenario_direction": direction, "course_htf": selection.structure_trends,
             "indicator_context": {**factors, "timeframe": factor_tf, "anchor": factor_anchor},
             "signal_logic_version": SIGNAL_LOGIC_VERSION, "structure_decisions": decisions,
             "structure_price_source": snapshot.source_venue,
@@ -816,10 +815,10 @@ def create_app(
         if source == "bingx_vst":
             return _safe({"source": source, "logic_version": version, "since_ms": cutoff,
                           "cohort_summary": vst, "bingx_vst": vst})
-        plans, all_outcomes, hit_rows, missed_gaps = await asyncio.gather(
+        plans, all_outcomes, hit_rows, missed_gaps, failures = await asyncio.gather(
             pool.fetch_all(SIGNALS + f" WHERE {where}", params),
             pool.fetch_all(f"""
-                SELECT o.*,s.strategy_id,s.direction,s.logic_version
+                SELECT o.*,s.strategy_id,s.direction,s.logic_version,s.entered_at_ms,s.closed_at_ms,s.rr_net
                 FROM outcomes_ab o JOIN signals s USING(signal_id)
                 WHERE {where} ORDER BY COALESCE(o.track_b_exit_ts_ms,o.track_a_exit_ts_ms),s.signal_id
             """, params),
@@ -838,14 +837,22 @@ def create_app(
                 FROM trade_events e JOIN signals s USING(signal_id)
                 WHERE e.source='candle_simulation' AND e.kind='MISSED' AND s.state='MISSED' AND {where}
             """, params),
+            pool.fetch_all(f"""
+                SELECT s.strategy_id,tag.value AS reason,COUNT(*) AS n
+                FROM trades_outcomes o JOIN signals s USING(signal_id),json_each(o.diagnostic_tags_json) tag
+                WHERE {where} GROUP BY s.strategy_id,tag.value ORDER BY s.strategy_id,tag.value
+            """, params),
         )
-        def unambiguous(row):
-            return not any((row.get(key) or "").startswith("AMBIGUOUS_")
-                           for key in ("track_a_exit_reason", "track_b_exit_reason"))
-
-        clean = outcomes = [row for row in all_outcomes if unambiguous(row)]
-        excluded_ambiguous = len(all_outcomes) - len(outcomes)
-        summary = {**model_summary(plans, outcomes, {row["signal_id"]: row for row in hit_rows}), **missed_gaps[0]}
+        outcomes = all_outcomes
+        episode_stats = episode_statistics(outcomes)
+        summary = {**model_summary(plans, outcomes, {row["signal_id"]: row for row in hit_rows}),
+                   **missed_gaps[0], **episode_stats}
+        publication = {"PUBLISHED": 0, "UNPUBLISHED_15M": 0}
+        for plan in plans:
+            if plan["published"]:
+                publication["PUBLISHED"] += 1
+            elif plan.get("structure_tf") == "15m":
+                publication["UNPUBLISHED_15M"] += 1
         by_strategy: dict[str, list[dict[str, Any]]] = {strategy: [] for strategy in STRATEGIES}
         equity = []
         running = 0.0
@@ -859,19 +866,18 @@ def create_app(
         for strategy, rows in by_strategy.items():
             deltas = [row["track_b_r"] - row["track_a_r"] for row in rows
                       if row.get("track_a_r") is not None and row.get("track_b_r") is not None]
-            verdict = await asyncio.to_thread(evaluate_ab, deltas, resamples=2000 if deltas else 1)
             whipsaws = sum(int(row.get("be_whipsaw_flag") or 0) for row in rows)
-            strategy_stats[strategy] = {"n": len(rows), "track_a_mean_r": _mean(row.get("track_a_r") for row in rows),
+            strategy_stats[strategy] = {**episode_statistics(rows),
+                "track_a_mean_r": _mean(row.get("track_a_r") for row in rows),
                 "track_b_mean_r": _mean(row.get("track_b_r") for row in rows),
-                "delta_mean": verdict.delta_mean, "bca_95_ci": [verdict.ci_low, verdict.ci_high],
-                "p_value": verdict.p_value, "status": verdict.status,
+                "delta_mean": _mean(deltas),
                 "be_whipsaw_rate": whipsaws / len(rows) if rows else None,
                 "mfe_r_mean": _mean(row.get("mfe_r") for row in rows),
                 "mae_r_mean": _mean(row.get("mae_r") for row in rows)}
         diagnostics = (app.state.reject_diagnostics.snapshot(as_of_ms=_now_ms())
                        if app.state.reject_diagnostics is not None else None)
         by_version = {}
-        for row in clean:
+        for row in outcomes:
             key = row["logic_version"], row["strategy_id"], row["direction"]
             by_version.setdefault(key, []).append(row)
         cohorts = [
@@ -881,12 +887,12 @@ def create_app(
             for (version, strategy, side), rows in by_version.items()
         ]
         return _safe({"strategies": strategy_stats, "strategy_cohorts": cohorts, "equity_curve": equity,
-                      "logic_version": version, "excluded_ambiguous": excluded_ambiguous,
+                      "logic_version": version, "excluded_ambiguous": 0, "publication_cohorts": publication,
                       "cohort_summary": summary, "since_ms": cutoff, "source": "candle_simulation",
                       "outcomes_source": "candle_simulation",
-                      "paired_tracks": {"count": len(outcomes), "bca": "95%", "methods": "paired BCa bootstrap + sign-flip permutation",
+                      "paired_tracks": {"count": len(outcomes), "methods": "overlap episodes and deterministic bounds",
                                         "be_whipsaw_rate": sum(int(row.get("be_whipsaw_flag") or 0) for row in outcomes) / len(outcomes) if outcomes else None},
-                      "bingx_vst": vst,
+                      "bingx_vst": vst, "failure_matrix": failures,
                       "reject_summary": diagnostics})
 
     @app.websocket("/ws/live")
@@ -1032,7 +1038,7 @@ def _post_impulse(snapshot: MarketSnapshot) -> Any:
     volumes = [bar.quote_volume for bar in bars]
     rvol: list[Optional[float]] = []
     for index, volume in enumerate(volumes):
-        history = [value for value in volumes[max(0, index - 20):index] if value is not None]
+        history = [value for value in volumes[max(0, index - 96):index] if value is not None]
         base = sum(history) / len(history) if history else None
         rvol.append(volume / base if volume is not None and base is not None and base > 0 else None)
     daily = sorted((bar for bar in (snapshot.candles_1d or ())

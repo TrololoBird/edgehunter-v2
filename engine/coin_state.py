@@ -1,6 +1,6 @@
 """Shared read model for closed structure and live liquidity observations."""
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from statistics import median
 
 from engine.course_structure import atr14, closed_series, confirmed_pivots
@@ -33,6 +33,7 @@ class CoinState:
     structure_trends: dict
     active_zones: tuple
     minute_impulses: tuple[dict, ...] = ()
+    context_tags: dict = field(default_factory=dict)
 
     def market_context(self) -> dict:
         magnets = self.liquidation
@@ -45,7 +46,7 @@ class CoinState:
             "top_magnet": asdict(magnets.top_magnet) if magnets.top_magnet else None,
             "bottom_magnet": asdict(magnets.bottom_magnet) if magnets.bottom_magnet else None,
             "liquidation_empty_reason": self.liquidation_empty_reason,
-            "minute_impulses": self.minute_impulses,
+            "minute_impulses": self.minute_impulses, "context_tags": self.context_tags,
         }
 
 
@@ -114,7 +115,8 @@ class CoinStates:
 
 
 def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=None, zones=(), coin_states=None, data_gaps=None):
-    cex = cex_input_from_binance_quantity(snapshot, samples)
+    leverage = getattr(feed, "maximum_leverage", lambda _: None)(snapshot.symbol)
+    cex = cex_input_from_binance_quantity(snapshot, samples, max_leverage=leverage)
     liq = LiquidationMapEngine().build(
         as_of_ms=snapshot.as_of_ms, reference_price=snapshot.price, hyperliquid_positions=positions,
         cex=cex, tick_size=snapshot.tick_size, atr_1h=snapshot.atr_1h, symbol=snapshot.symbol,
@@ -145,7 +147,40 @@ def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=N
         activity(snapshot.symbol, snapshot.as_of_ms) if activity else None,
         snapshot.spot_cvd_15m, snapshot.futures_cvd_15m, quantity_oi_deltas(samples, snapshot.as_of_ms)[1],
         liq, empty, walls, dict(trends or {}), tuple(z for z in zones if z.is_active),
+        context_tags=_context_tags(snapshot, feed, zones, walls),
     )
+
+
+def _context_tags(snapshot, feed, zones, walls):
+    symbol, stamp = snapshot.symbol, snapshot.as_of_ms
+    mark = getattr(feed, "breakout_mark_index", lambda *_: None)(symbol, stamp)
+    basis = (mark["mark"] - mark["index"]) / mark["index"] if mark and mark["index"] > 0 else None
+    store = getattr(feed, "store", None)
+    derivatives = store.derivatives(symbol, as_of_ms=stamp) if store is not None else None
+    binance = ((derivatives or {}).get("venues") or {}).get("binanceusdm", {})
+    funding = (derivatives or {}).get("funding_8h")
+    next_funding, interval = binance.get("next_funding_ms"), binance.get("funding_hours")
+    funding_window = None
+    if funding is not None and abs(funding) >= 0.0003 and next_funding and interval:
+        previous = next_funding - interval * 3_600_000
+        if 0 <= next_funding - stamp <= 30 * 60_000:
+            funding_window = "PRE_30M"
+        elif 0 <= stamp - previous <= 15 * 60_000:
+            funding_window = "POST_15M"
+    spot, perp = snapshot.spot_cvd_15m, snapshot.futures_cvd_15m
+    cvd_lead = ("SPOT_LEAD" if spot * perp > 0 else "PERP_ONLY") if spot is not None and perp not in (None, 0) else None
+    absorption = None
+    bars = closed_series(snapshot, "1m", lookback=21)
+    if len(bars) == 21:
+        bar = bars[-1]
+        volume = bar.quote_volume
+        baseline = [item.quote_volume for item in bars[:-1] if item.quote_volume is not None]
+        if (volume is not None and baseline and median(baseline) > 0 and bar.high > bar.low
+                and any(zone.is_active and bar.low <= zone.high and bar.high >= zone.low for zone in zones)):
+            absorption = volume / median(baseline) * (1 - min(1.0, abs(bar.close - bar.open) / (bar.high - bar.low)))
+    return {"basis": basis, "basis_warning": abs(basis) >= 0.0015 if basis is not None else None,
+            "spot_perp_lead": cvd_lead, "funding_window": funding_window, "funding_8h": funding,
+            "absorption_ratio": absorption, "wall_age_s": max((wall.get("age_s") or 0 for wall in walls), default=None)}
 
 
 def _walls(snapshot, book, first_seen):

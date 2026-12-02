@@ -200,29 +200,26 @@ def detect_creeping_impulse(
     prior_open = history[-15].open
     prior_return = history[-1].close / prior_open - 1.0 if prior_open > 0 else 0.0
 
-    # Check creeping dump (SHORT)
-    red15 = sum(1 for b in w15 if b.close < b.open) / len(w15)
-    red30 = sum(1 for b in w30 if b.close < b.open) / len(w30)
-    dd60 = bar.close / hi60 - 1.0 if hi60 > 0 else 0.0
-    fast_dump = s_neg_fast >= 7.5 and er15 >= 0.42 and red15 >= 0.65
-    slow_dump = s_neg_slow >= 9.5 and er30 >= 0.35 and red30 >= 0.60
-    if (fast_dump or slow_dump) and dd60 <= -0.045 and di15 <= -0.06:
-        if btc_return_15m is not None and (prior_return - btc_return_15m) > -0.020:
-            return None
-        return MinuteImpulse(symbol, stamp, "SHORT", "CREEPING_DUMP", bar.close, q15, rvol15, di15, False)
+    threshold = max(0.015, 10 * sigma)
+    relative = prior_return - btc_return_15m if btc_return_15m is not None else None
+    choices = []
+    for direction, sign, extreme, fast, slow in (
+        ("SHORT", -1, hi60, s_neg_fast, s_neg_slow),
+        ("LONG", 1, lo60, s_pos_fast, s_pos_slow),
+    ):
+        ratio15 = sum(sign * (b.close - b.open) > 0 for b in w15) / len(w15)
+        ratio30 = sum(sign * (b.close - b.open) > 0 for b in w30) / len(w30)
+        impulse = (fast >= 7.5 and er15 >= .42 and ratio15 >= .65
+                   or slow >= 9.5 and er30 >= .35 and ratio30 >= .60)
+        if (impulse and extreme > 0 and sign * (bar.close / extreme - 1) >= threshold
+                and sign * di15 >= .06 and (relative is None or sign * relative >= .02)):
+            choices.append((max(fast, slow), direction))
+    if not choices:
+        return None
+    _, direction = max(choices)
+    kind = "CREEPING_DUMP" if direction == "SHORT" else "CREEPING_PUMP"
+    return MinuteImpulse(symbol, stamp, direction, kind, bar.close, q15, rvol15, di15, False)
 
-    # Check creeping pump (LONG)
-    green15 = sum(1 for b in w15 if b.close > b.open) / len(w15)
-    green30 = sum(1 for b in w30 if b.close > b.open) / len(w30)
-    rally60 = bar.close / lo60 - 1.0 if lo60 > 0 else 0.0
-    fast_pump = s_pos_fast >= 7.5 and er15 >= 0.42 and green15 >= 0.65
-    slow_pump = s_pos_slow >= 9.5 and er30 >= 0.35 and green30 >= 0.60
-    if (fast_pump or slow_pump) and rally60 >= 0.045 and di15 >= 0.06:
-        if btc_return_15m is not None and (prior_return - btc_return_15m) < 0.020:
-            return None
-        return MinuteImpulse(symbol, stamp, "LONG", "CREEPING_PUMP", bar.close, q15, rvol15, di15, False)
-
-    return None
 
 
 MINUTE = 60_000

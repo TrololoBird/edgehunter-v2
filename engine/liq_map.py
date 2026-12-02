@@ -32,9 +32,10 @@ class CexEstimateInput:
         (5.0, 0.20), (10.0, 0.30), (20.0, 0.30), (50.0, 0.20),
     )
     maintenance_margin_pct: float = 0.005
+    max_leverage: float | None = None
 
 
-def cex_input_from_binance_quantity(snapshot, samples):
+def cex_input_from_binance_quantity(snapshot, samples, *, max_leverage=None):
     bars = snapshot.candles_15m or ()
     if not bars or not snapshot.price:
         return None
@@ -47,7 +48,7 @@ def cex_input_from_binance_quantity(snapshot, samples):
     (_, before), (_, after) = points
     return CexEstimateInput(
         (after - before) * bars[-1].close, bars[-1].close, snapshot.as_of_ms, end,
-        tuple(snapshot.candles_1m), 60_000,
+        tuple(snapshot.candles_1m), 60_000, max_leverage=max_leverage,
     )
 
 
@@ -219,7 +220,9 @@ class LiquidationMapEngine:
             or not math.isfinite(source.reference_price)
         ):
             return None
-        total_weight = sum(weight for _, weight in source.leverage_grid)
+        leverage_grid = tuple((leverage, weight) for leverage, weight in source.leverage_grid
+                              if source.max_leverage is None or leverage <= source.max_leverage)
+        total_weight = sum(weight for _, weight in leverage_grid)
         if total_weight <= 0 or any(leverage <= 1 or weight < 0 for leverage, weight in source.leverage_grid):
             raise ValueError("Некорректная сетка плеч")
         if source.oi_delta_usd <= 0:
@@ -228,7 +231,7 @@ class LiquidationMapEngine:
             )
         bins = []
         burned = 0
-        for leverage, weight in source.leverage_grid:
+        for leverage, weight in leverage_grid:
             if weight == 0:
                 continue
             allocated = source.oi_delta_usd * weight / total_weight / 2

@@ -17,14 +17,16 @@ from storage.parquet_recorder import read_closed_candles  # noqa: E402
 MINUTE = 60_000
 STRATEGY_SQL = """
 SELECT s.signal_id, s.symbol, s.strategy_id AS kind, s.direction,
-       s.triggered_at_ms AS ts_ms, s.sl_price, s.tp1_price, 100.0*o.pnl_pct_net AS reported
+       s.triggered_at_ms AS ts_ms, s.sl_price, s.entered_at_ms, s.entry_fill_px,
+       COALESCE(json_extract(s.setup_json,'$.entry_mode'),'limit') AS entry_mode, s.tp1_price, 100.0*o.pnl_pct_net AS reported
 FROM signals AS s
 LEFT JOIN trades_outcomes AS o ON s.signal_id=o.signal_id AND o.track_type='TRACK_B_HOLD'
 WHERE s.formed_at_ms>=? AND s.formed_at_ms<?
 """
 PUMP_SQL = """
 SELECT s.signal_id, s.symbol, s.signal_type AS kind, s.direction,
-       s.ts_ms, s.sl_price, s.tp1_price, o.ret_close_pct AS reported
+       s.ts_ms, s.sl_price, s.tp1_price, o.ret_close_pct AS reported,
+       NULL AS entered_at_ms,NULL AS entry_fill_px,'next_open' AS entry_mode
 FROM pump_dump_signals AS s
 LEFT JOIN pump_dump_outcomes AS o ON s.signal_id=o.signal_id AND o.horizon='1h'
 WHERE s.ts_ms>=? AND s.ts_ms<?
@@ -36,12 +38,12 @@ WHERE ts_ms>=? AND ts_ms<?
 """
 
 
-def replay_trade(candles, direction, stop, target, start, horizon):
+def replay_trade(candles, direction, stop, target, start, horizon, *, recorded_fill=None):
     by_timestamp = {bar.ts_ms: bar for bar in candles}
     first = by_timestamp.get(start)
     if first is None:
         return None, "missing_entry_candle"
-    entry = first.open
+    entry = recorded_fill if recorded_fill is not None else first.open
     sign = 1 if direction == "LONG" else -1
     if not (entry > 0 and sign * (entry - stop) > 0 and sign * (target - entry) > 0):
         return None, "entry_outside_levels"
@@ -73,12 +75,13 @@ def audit(db_path, parquet_path, end, horizon_minutes):
     examples = defaultdict(list)
     skipped = Counter()
     with sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True) as db:
+        db.execute("PRAGMA query_only=ON")
         db.row_factory = sqlite3.Row
         for row in db.execute(MINUTE_SQL, (start, end)):
             skipped["minute/no_recorded_tp_sl", row["kind"]] += 1
         for source, sql in (("strategy_track_b", STRATEGY_SQL), ("pump_dump_1h_close", PUMP_SQL)):
             for row in db.execute(sql, (start, end)):
-                kind = f"{source}/{row['kind']}"
+                kind = f"{source}/{row['entry_mode']}/{row['kind']}"
                 if row["ts_ms"] is None or row["direction"] not in {"LONG", "SHORT"}:
                     skipped[kind, "missing_trigger_or_side"] += 1
                     continue
@@ -90,8 +93,19 @@ def audit(db_path, parquet_path, end, horizon_minutes):
                     continue
                 signal_candle = (row["ts_ms"] - 1) // MINUTE * MINUTE
                 entry = signal_candle + MINUTE
-                candles = read_closed_candles(parquet_path, row["symbol"], "1m", signal_candle, min(entry + horizon, end))
-                result, reason = replay_trade(candles, row["direction"], row["sl_price"], row["tp1_price"], entry, horizon)
+                fill = None
+                if row["entry_mode"] == "limit":
+                    if row["entered_at_ms"] is None or row["entry_fill_px"] is None:
+                        skipped[kind, "unknown_limit_fill"] += 1
+                        continue
+                    entry = row["entered_at_ms"] // MINUTE * MINUTE
+                    fill = row["entry_fill_px"]
+                candles = read_closed_candles(
+                    parquet_path, row["symbol"], "1m", min(signal_candle, entry), min(entry + horizon, end),
+                )
+                result, reason = replay_trade(
+                    candles, row["direction"], row["sl_price"], row["tp1_price"], entry, horizon, recorded_fill=fill,
+                )
                 if result is None:
                     skipped[kind, reason] += 1
                     continue

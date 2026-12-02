@@ -389,7 +389,7 @@
     if (plan) [[plan.entry_fill_px ?? plan.entry, C.blue, plan.entry_fill_px == null ? 'Вход' : 'Вход по свече'],
       [plan.sl, C.red, 'SL'], [plan.tp1, C.green, plan.tp1 === plan.tp2 ? 'TP' : 'TP1'],
       ...(plan.tp1 === plan.tp2 ? [] : [[plan.tp2, C.green, 'TP2']]),
-      [(plan.geometry ?? plan.context_snapshot?.geometry)?.protective_boundary, C.muted, '2T Cancel']].forEach(([price, color, title]) => {
+      [plan.setup_kind === 'RANGE' ? (plan.geometry ?? plan.context_snapshot?.geometry)?.protective_boundary : undefined, C.muted, '2T Cancel']].forEach(([price, color, title]) => {
       addLine(price, color, title, 0, true, true);
     });
     ch.main.applyOptions({ autoscaleInfoProvider: (original) => {

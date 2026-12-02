@@ -61,12 +61,16 @@ def _replay_limits(row: dict[str, Any]) -> tuple[int, int]:
     return expiry, min(12 * tf, TIMEFRAME_MS["1d"])
 
 
+
+def _entered_at_open(row):
+    return (row.get("logic_version") or 0) >= 12 and _setup(row).get("entry_mode") == "next_open"
+
 def signal_replay_window(row: dict[str, Any], as_of_ms: int) -> tuple[int, int]:
     """Return the bounded interval of minute opens needed to reconstruct this signal."""
     expiry, trade_ttl = _replay_limits(row)
     if row["state"] == "IN_TRADE":
         entered = row["entered_at_ms"]
-        start = entered - MINUTE_MS
+        start = entered if _entered_at_open(row) else entered - MINUTE_MS
         deadline = entered + trade_ttl
     else:
         activated = _activation_ms(row)
@@ -139,7 +143,7 @@ class SignalBook:
         self._trades: dict[str, _Trade] = {}
 
     async def replay_active(
-        self, row: dict[str, Any], candles: Sequence[Candle], *, as_of_ms: int
+        self, row: dict[str, Any], candles: Sequence[Candle], *, as_of_ms: int, trade_paths=None
     ) -> None:
         """Reconstruct an active signal from a contiguous, causal sequence of closed bars."""
         plan = SignalPlan(
@@ -155,6 +159,7 @@ class SignalBook:
             return
         expires, ttl = _replay_limits(row)
         entered = row["entered_at_ms"]
+        entry_at_open = _entered_at_open(row)
         fill = row.get("entry_fill_px") or plan.entry
         cursor = start
         long_side = plan.direction == "LONG"
@@ -167,6 +172,7 @@ class SignalBook:
                 if candle.ts_ms != cursor or cursor >= end:
                     break
                 close = cursor + MINUTE_MS
+                path = (trade_paths or {}).get(cursor, ())
                 if entered is None:
                     if close > expires:
                         break
@@ -195,6 +201,13 @@ class SignalBook:
                             reason = "MISSED_OPEN_RR_BELOW_3"
                         else:
                             hit_entry, fill = True, candle.open
+                    if path and reason is None and not at_open and hit_entry:
+                        index = next((i for i, (_, price) in enumerate(path) if sign * (price - plan.entry) <= 0), None)
+                        before_entry = path[:index] if index is not None else path
+                        if any(sign * (price - plan.tp1) >= 0 for _, price in before_entry):
+                            reason = "MISSED_TP1_BEFORE_ENTRY"
+                        else:
+                            path = path[index:] if index is not None else ()
                     if plan.entry_mode == "limit":
                         closest = candle.open if reason and reason.startswith("MISSED_OPEN_") else (
                             candle.low if long_side else candle.high
@@ -213,14 +226,18 @@ class SignalBook:
                         )
                         return
                     if hit_entry:
-                        self._open_replayed_trade(plan, close, fill, ttl)
+                        entered = candle.ts_ms if entry_at_open else close
+                        self._open_replayed_trade(plan, entered, fill, ttl)
                         kwargs = {"entry_fill_px": fill} if plan.setup_kind else {}
-                        await self.repository.update_signal_state(plan.signal_id, "IN_TRADE", entered_at_ms=close, **kwargs)
-                        entered = close
+                        await self.repository.update_signal_state(plan.signal_id, "IN_TRADE", entered_at_ms=entered, **kwargs)
                 elif plan.signal_id not in self._trades:
                     self._open_replayed_trade(plan, entered, fill, ttl)
                 if entered is not None:
-                    if close == entered and (not plan.setup_kind or (
+                    entry_bar = candle.ts_ms == entered if entry_at_open else close == entered
+                    if entry_bar and path and plan.entry_mode == "limit":
+                        index = next((i for i, (_, price) in enumerate(path) if sign * (price - plan.entry) <= 0), None)
+                        path = path[index:] if index is not None else ()
+                    if entry_bar and not path and (not plan.setup_kind or (
                         plan.entry_mode == "limit" and (
                             candle.open > plan.entry if long_side else candle.open < plan.entry
                         )
@@ -237,7 +254,7 @@ class SignalBook:
                         )
                     outcome = await self.on_closed_candle(
                         plan.signal_id, candle, as_of_ms=as_of_ms, close_signal=True,
-                        entry_bar=close == entered,
+                        entry_bar=entry_bar, trade_path=path,
                     )
                     if outcome is not None:
                         return
@@ -290,7 +307,7 @@ class SignalBook:
 
     async def on_closed_candle(
         self, signal_id: str, candle: Candle, *, as_of_ms: int,
-        close_signal: bool = False, entry_bar: bool = False,
+        close_signal: bool = False, entry_bar: bool = False, trade_path=(),
     ) -> Optional[dict[str, Any]]:
         trade = self._trades.get(signal_id)
         if trade is None:
@@ -316,13 +333,23 @@ class SignalBook:
             if track.outcome is not None:
                 continue
             saw_tp1 = track.tp1_seen
-            self._advance_track(trade, track, candle, close_ts)
+            if trade_path:
+                for instant, price in trade_path:
+                    tick = Candle(instant, price, price, price, price, 0.0)
+                    self._advance_track(trade, track, tick, instant)
+                    if track.outcome is not None:
+                        break
+                if track.outcome is None:
+                    close_tick = Candle(close_ts, candle.close, candle.close, candle.close, candle.close, 0.0)
+                    self._advance_track(trade, track, close_tick, close_ts)
+            else:
+                self._advance_track(trade, track, candle, close_ts)
             if track.track_type == "TRACK_A_BE" and not saw_tp1 and track.tp1_seen:
                 events.append({"kind": "TP1_PARTIAL", "track": track.track_type, "event_ts_ms": close_ts,
                                "price": trade.plan.tp1, "details": {"fraction": 0.5, "ambiguous": track.ambiguous}})
             if track.outcome is not None:
                 outcome = track.outcome
-                events.append({"kind": "TRACK_CLOSED", "track": track.track_type, "event_ts_ms": close_ts,
+                events.append({"kind": "TRACK_CLOSED", "track": track.track_type, "event_ts_ms": outcome.exit_ts_ms,
                                "price": outcome.exit_price, "reason": outcome.exit_reason,
                                "details": {"pnl_r": outcome.pnl_r_net, "mfe_r": outcome.mfe_r, "mae_r": outcome.mae_r}})
         if all(track.outcome is not None for track in trade.tracks.values()):
@@ -403,7 +430,7 @@ class SignalBook:
             if open_through_target and target == tp2:
                 self._finish_leg(trade, track, track.remaining, tp2, "TP2", ts_ms)
                 return
-            if trade.invalidated_at_ms is not None and trade.invalidated_at_ms < ts_ms:
+            if plan.setup_kind == "RANGE" and trade.invalidated_at_ms is not None and trade.invalidated_at_ms < ts_ms:
                 if not stop_touched and candle.low <= trade.be_price <= candle.high and not tp1_touched:
                     self._finish_leg(trade, track, track.remaining, trade.be_price, "STRUCTURE_BE", ts_ms)
                     return

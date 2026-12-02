@@ -353,6 +353,27 @@ class MultiExchangeTransport:
         return await self.rest("binanceusdm", "fapiPublicGetKlines", params,
                                interactive=interactive, weight=weight)
 
+    async def binance_minute_trades(self, symbol: str, start_ms: int):
+        stop_ms = start_ms + 60_000
+        base = {"symbol": symbol, "limit": 1000}
+        query = {**base, "startTime": start_ms, "endTime": stop_ms - 1}
+        trades = []
+        last_id = None
+        for _ in range(32):
+            page = await self.rest("binanceusdm", "fapiPublicGetAggTrades", query, weight=20)
+            for row in page:
+                stamp, agg_id = int(row["T"]), int(row["a"])
+                if start_ms <= stamp < stop_ms:
+                    trades.append((stamp, agg_id, float(row["p"])))
+            if len(page) < 1000 or int(page[-1]["T"]) >= stop_ms:
+                return trades
+            newest = int(page[-1]["a"])
+            if last_id is not None and newest <= last_id:
+                return []
+            last_id = newest
+            query = {**base, "fromId": newest + 1}
+        return []
+
     async def positions(self, address: str) -> list[dict[str, Any]]:
         return await self.rest("hyperliquid", "fetch_positions", None, {"user": address}, weight=2)
 

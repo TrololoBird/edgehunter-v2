@@ -238,6 +238,12 @@ class MicrostructureRepository:
     async def save_pump_dump_state(self, signal: Any, state: dict[str, Any], config_hash: str) -> None:
         await self._run_write(self._save_pump_dump_sync, signal, state, config_hash)
 
+    async def pump_dump_phases(self) -> dict[str, str]:
+        rows = await asyncio.to_thread(
+            self._read_rows, "SELECT symbol,json_extract(state_json,'$.phase') AS phase FROM pump_dump_state",
+        )
+        return {row["symbol"]: row["phase"] for row in rows if row["phase"] is not None}
+
     async def load_pump_dump_state(self, config_hash: str, since_ms: int) -> tuple[list, list]:
         return await asyncio.to_thread(self._load_pump_dump_state_sync, config_hash, since_ms)
 
@@ -291,6 +297,12 @@ class MicrostructureRepository:
                     signal.tp1_price, signal.tp2_price, signal.rr_net, time.time_ns() // 1_000_000,
                 ),
             )
+
+            if signal.bar_close_ms is not None:
+                connection.execute("""
+                    UPDATE microstructure_events SET bar_close_ms=?,lag_move_pct=?
+                    WHERE family='phase' AND signal_id=?
+                """, (signal.bar_close_ms, signal.lag_move_pct, signal.signal_id))
 
     async def pending_pump_dump_signals(self, *, since_ms: int) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._pending_pump_dump_signals_sync, since_ms)

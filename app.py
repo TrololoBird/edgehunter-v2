@@ -26,6 +26,7 @@ import uvicorn
 
 from config import TOPICS, VST_BASE_URL, load_runtime_config
 from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
+from data.live_touch_tracker import needs_intraminute_order, validated_path
 from data.market_feed import MarketFeed, put_drop_oldest
 from delivery.card_renderer import CardRenderer
 from delivery.course_card import render_course_card, render_trade_event_reply, with_market_context
@@ -113,6 +114,8 @@ class EdgeHunterApp:
         self._tasks: list[asyncio.Task[Any]] = []
         self._queued_candle: dict[tuple[str, str], int] = {}
         self._queued_flow: dict[str, int] = {}
+        self._process_start_ms = time.time_ns() // 1_000_000
+        self._historical_paths: dict[tuple[str, int], tuple] = {}
         self._last_analyzed = 0.0
         self._last_pump_archive_check = None
         self._phase_waiting_oi: dict[str, tuple[int, dict[str, Any], tuple[bool, bool]]] = {}
@@ -246,6 +249,7 @@ class EdgeHunterApp:
             self._start_supervised(self._archive_loop, "v2-parquet-archive"),
             self._start_supervised(self._signal_lifecycle_loop, "v2-signal-lifecycle"),
             self._start_supervised(self._external_refresh_loop, "v2-external-feeds"),
+            self._start_supervised(self._diagnose_outcomes, "v2-outcome-diagnostics"),
         ]
         if self.server is not None:
             self._tasks.append(self._start_supervised(self.server.serve, "v2-web", fatal=True))
@@ -487,7 +491,9 @@ class EdgeHunterApp:
         while not self._stop.is_set():
             try:
                 now_ms = time.time_ns() // 1_000_000
-                for row in await self.repo.active_signals():
+                active = await self.repo.active_signals()
+                self.feed.trade_touches.set_active(row["symbol"] for row in active)
+                for row in active:
                     try:
                         await self._replay_signal(row, now_ms)
                     except Exception as exc:
@@ -512,6 +518,7 @@ class EdgeHunterApp:
             except Exception as exc:
                 self._record_error("signal_backfill_archive", exc, symbol=row["symbol"],
                                    as_of_ms=now_ms, signal_id=row["signal_id"])
+        paths = await self._resolve_replay_paths(row, window.candles)
         async with self._symbol_lock(row["symbol"]):
             current = await self.repo.get_signal(row["signal_id"])
             version_fields = ("state", "entered_at_ms", "triggered_at_ms", "snapshot_ref", "setup_json")
@@ -519,13 +526,40 @@ class EdgeHunterApp:
                 return False
             if needs_live_gate and self._core_data_gaps(row["symbol"]):
                 return False
-            await self._signal_book.replay_active(current, window.candles, as_of_ms=now_ms)
+            await self._signal_book.replay_active(current, window.candles, as_of_ms=now_ms, trade_paths=paths)
             complete = tuple(bar.ts_ms for bar in window.candles) == tuple(range(start, end, MINUTE))
             if complete and invalidate_reason is not None:
                 await self.repo.invalidate_pending_course(
                     row["signal_id"], cutoff=now_ms, reason=invalidate_reason,
                 )
             return complete
+
+    async def _resolve_replay_paths(self, row, candles):
+        now = time.time_ns() // 1_000_000
+        symbol = row["symbol"]
+        paths = {}
+        for bar in candles:
+            if not needs_intraminute_order(row, bar):
+                continue
+            path = self.feed.trade_touches.path(symbol, bar)
+            age = now - bar.ts_ms
+            if not path and 0 < age < 48 * 3_600_000 and (
+                bar.ts_ms < self._process_start_ms or symbol not in self.feed.symbols
+            ):
+                key = symbol, bar.ts_ms
+                if key not in self._historical_paths:
+                    try:
+                        trades = await self.feed.transport.binance_minute_trades(symbol, bar.ts_ms)
+                    except Exception as exc:
+                        self._record_error("agg_trade_replay", exc, symbol=symbol)
+                        continue
+                    if len(self._historical_paths) >= 128:
+                        self._historical_paths.pop(next(iter(self._historical_paths)))
+                    self._historical_paths[key] = validated_path(bar, trades)
+                path = self._historical_paths[key]
+            if path:
+                paths[bar.ts_ms] = path
+        return paths
 
     async def _retire_course_pending(self, snapshot, decisions, levels):
         old = await self.repo.pending_course_signal(snapshot.symbol, COURSE_ADMITTED_KINDS)
@@ -556,7 +590,10 @@ class EdgeHunterApp:
     async def _admit_course(self, zone, plan, as_of_ms, context):
         if self._core_data_gaps(plan.symbol):
             return "DATA_DEGRADED"
-        return await self.repo.admit_signal(zone, plan, as_of_ms, context)
+        reason = await self.repo.admit_signal(zone, plan, as_of_ms, context)
+        if reason is None:
+            self.feed.trade_touches.activate(plan.symbol)
+        return reason
 
     def _symbol_lock(self, symbol):
         return self._symbol_locks.setdefault(symbol, asyncio.Lock())
@@ -890,6 +927,8 @@ class EdgeHunterApp:
         frames = {}
         atr_values = {}
         evidence = {}
+        if any(state.status == "SWEEP_PENDING" for state in watches.values()):
+            await self.feed.minute_alert_oi(symbol)
         samples = self.feed.pump_dump_oi(symbol)
         changes = []
         retired = []
@@ -932,13 +971,13 @@ class EdgeHunterApp:
                                                       if bar.ts_ms + TIMEFRAME_MS[state.tf] <= before_ms))
                 atr = atr_values.get(atr_key) if zone_close is not None else state.sweep_atr or atr_values[atr_key]
                 if minute is None:
-                    volume, oi_outlier, cvd_outlier = False, False, False
+                    volume, oi_qty, cvd_outlier = False, None, False
                 else:
                     if stamp not in evidence:
                         evidence[stamp] = breakout_evidence(minute, minutes[max(0, index - 60):index], samples)
-                    volume, oi_outlier, cvd_outlier = evidence[stamp]
+                    volume, oi_qty, cvd_outlier = evidence[stamp]
                 state, terminal = observe_breakout(
-                    state, minute, atr=atr, volume_spike=volume, oi_anomaly=oi_outlier, cvd_anomaly=cvd_outlier,
+                    state, minute, atr=atr, volume_spike=volume, oi_qty=oi_qty, cvd_anomaly=cvd_outlier,
                     zone_close=zone_close,
                 )
                 if state.status in TERMINAL_ZONE_STATES:
@@ -1120,7 +1159,9 @@ class EdgeHunterApp:
                         if state.last_dump_signal_id == pd_sig.signal_id:
                             state.last_dump_signal_id = signal_id
                         state.cooldowns[pd_sig.signal_type] = now_ms
-                        pd_sig = replace(pd_sig, signal_id=signal_id, ts_ms=now_ms,
+                        lag = (snapshot.price / bars[-1].close - 1) * 100 if snapshot.price and bars[-1].close > 0 else None
+                        pd_sig = replace(pd_sig, signal_id=signal_id, ts_ms=now_ms, bar_close_ms=anchor,
+                                         lag_move_pct=lag,
                                          rules_matched=(*pd_sig.rules_matched, "LATE_BINANCE_OI"))
                     if pd_sig is not None or (state.phase, state.last_bar_ts_ms) != (
                         previous["phase"], previous["last_bar_ts_ms"],
@@ -1202,6 +1243,7 @@ class EdgeHunterApp:
                         result = await analyze_market(snapshot, self.feed, self.external_snapshot,
                             self.repo,
                             phase_context={"phase": phase.phase, "pump_pct": phase.move_pct,
+                                           "reversal_short_oi_gate": self.settings.reversal_short_oi_gate,
                                            **self.feed.pump_regime(symbol)},
                             admit_course=self._admit_course, retire_pending=self._retire_course_pending,
                             coin_states=self.coin_states, level_engine=self._level_engine,
@@ -1226,6 +1268,34 @@ class EdgeHunterApp:
                         self._record_error("pump_dump_outcomes", exc)
             try:
                 await asyncio.wait_for(self._strategy_pending.wait(), timeout=2.0)
+            except TimeoutError:
+                pass
+
+    async def _diagnose_outcomes(self) -> None:
+        from execution.outcome_diagnostics import classify_outcome, diagnosis_deadline
+
+        while not self._stop.is_set():
+            now = time.time_ns() // 1_000_000
+            for row in await self.repo.pending_outcome_diagnostics(now):
+                anchor = ((row["exit_ts_ms"] - 1) // MINUTE) * MINUTE
+                bars = await asyncio.to_thread(
+                    read_closed_candles, self.parquet_path, row["symbol"], "1m", anchor,
+                    max(anchor + MINUTE, diagnosis_deadline(row)),
+                )
+                btc = await asyncio.to_thread(
+                    read_closed_candles, self.parquet_path, "BTCUSDT", "1m", anchor - 14 * MINUTE, anchor + MINUTE,
+                )
+                await self.repo.save_outcome_tags(row["id"], classify_outcome(row, bars, btc))
+            for row in await self.repo.pending_missed_diagnostics(now):
+                interval = TIMEFRAME_MS.get(row["structure_tf"], TIMEFRAME_MS["15m"])
+                start = (row["closed_at_ms"] + MINUTE - 1) // MINUTE * MINUTE
+                end = min(now, start + min(12 * interval, TIMEFRAME_MS["1d"]))
+                bars = await asyncio.to_thread(read_closed_candles, self.parquet_path, row["symbol"], "1m", start, end)
+                sign = 1 if row["direction"] == "LONG" else -1
+                touched = any(sign * ((bar.high if sign > 0 else bar.low) - row["tp1_price"]) >= 0 for bar in bars)
+                await self.repo.save_missed_tags(row["id"], ["MISSED_BY_TICKS"] if touched else [])
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=180)
             except TimeoutError:
                 pass
 

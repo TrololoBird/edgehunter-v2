@@ -144,12 +144,18 @@ def _indicator_context(snapshot, tf, direction, entry, tp1=None, tp2=None, struc
 
 
 
-def telegram_course_eligible(setup, *, include_scalp=True):
+def telegram_course_eligible(setup, *, direction, strategy_id, include_scalp=True):
     context = setup.get("context_snapshot") or {}
     timeframe = setup.get("structure_tf")
     if context.get("data_complete") != 1 or (timeframe == "5m" and not include_scalp):
         return False
-    return timeframe != "15m" or bool(
-        any(context.get(key) is not None for key in ("rsi_divergence", "macd_line_divergence", "macd_hist_divergence"))
-        or context.get("bb_squeeze") == 1 or context.get("ma200_confluence")
-    )
+    if timeframe != "15m":
+        return True
+    expected = "bullish" if direction == "LONG" else "bearish"
+    for field in ("rsi_divergence", "macd_line_divergence", "macd_hist_divergence"):
+        divergence = context.get(field)
+        if not isinstance(divergence, str):
+            continue
+        if expected in divergence.lower() and (strategy_id != "TREND_BREAKOUT" or "hidden" in divergence.lower()):
+            return True
+    return bool(context.get("bb_squeeze") == 1)

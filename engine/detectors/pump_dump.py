@@ -103,6 +103,7 @@ class PumpDumpFeatures:
     quote_volume_5m: Optional[float] = None
     compression_started_at_ms: Optional[int] = None
     impulse_24h: tuple[Candle, ...] = ()
+    adv_24h: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +153,8 @@ class PumpDumpSignal:
     tp1_price: Optional[float] = None
     tp2_price: Optional[float] = None
     rr_net: Optional[float] = None
+    bar_close_ms: int | None = None
+    lag_move_pct: float | None = None
 
 
 @dataclass(slots=True)
@@ -408,13 +411,13 @@ def compute_pump_dump_features(
         if v_bid + v_ask > 0:
             obi_20 = (v_bid - v_ask) / (v_bid + v_ask)
         if state is not None and v_bid > 0:
-            state.bid_depth_history.append(v_bid)
-            if len(state.bid_depth_history) > 60:
-                del state.bid_depth_history[:-60]
-            if len(state.bid_depth_history) >= 5:
+            if len(state.bid_depth_history) >= 12:
                 med_bid = float(np.median(np.array(state.bid_depth_history, dtype=np.float64)))
                 if med_bid > 0:
                     lvi_bid = v_bid / med_bid
+            state.bid_depth_history.append(v_bid)
+            if len(state.bid_depth_history) > 60:
+                del state.bid_depth_history[:-60]
 
     piv_low, piv_high = _confirmed_pivots(bars_15m, cfg.swing_left, cfg.swing_right)
     return PumpDumpFeatures(
@@ -456,7 +459,7 @@ def compute_pump_dump_features(
         piv_low=piv_low,
         piv_high=piv_high,
         quote_volume_5m=quote_volume_5m,
-        impulse_24h=tuple(bars_15m[-96:]),
+        impulse_24h=tuple(bars_15m[-96:]), adv_24h=snapshot.adv_24h,
     )
 
 
@@ -534,6 +537,7 @@ class PumpDumpEngine:
         cfg = self.config
         prev_state = st.phase
         base = st.base_price or feat.range_mid or bar.close
+        min_pump_pct = 18.0 if (feat.adv_24h or 0) >= 200_000_000 else cfg.min_pump_pct
         pump_pct = ((st.impulse_high or bar.close) - base) / base * 100.0 if base > 0 else 0.0
 
         if st.phase == "COMPRESSION" and (
@@ -551,7 +555,7 @@ class PumpDumpEngine:
             low = impulse[0].low
             volume = sum(item.volume for item in impulse)
             notional = sum(_bar_notional(item) for item in impulse)
-            if low > 0 and feat.price_last >= 1.30 * low and volume > 0 and feat.price_last > notional / volume:
+            if low > 0 and feat.price_last >= (1 + min_pump_pct / 100) * low and volume > 0 and feat.price_last > notional / volume:
                 st.phase = "EXPANSION"
                 st.base_price = low
                 st.impulse_high = max(item.high for item in impulse)
@@ -645,7 +649,7 @@ class PumpDumpEngine:
                 st.phase = "EXPANSION"
 
         # 6. EXPANSION / SHAKEOUT -> CLIMAX
-        if st.phase in {"EXPANSION", "SHAKEOUT"} and pump_pct >= cfg.min_pump_pct:
+        if st.phase in {"EXPANSION", "SHAKEOUT"} and pump_pct >= min_pump_pct:
             climax_bar = (feat.rvol_15m >= cfg.rvol_climax or feat.vol_z_15m >= cfg.vol_z_climax) and (
                 (feat.upper_wick >= cfg.upper_wick_min and feat.eff_ratio <= cfg.eff_max)
                 or (bar.close < bar.open and bar.high >= (st.impulse_high or bar.high))
@@ -673,7 +677,7 @@ class PumpDumpEngine:
             feat.quote_volume_5m * cfg.min_liquidation_turnover_fraction
         )
         # 7. CLIMAX / EXPANSION -> DUMP
-        if st.phase in {"CLIMAX", "EXPANSION", "SHAKEOUT"} and pump_pct >= cfg.min_pump_pct and st.last_protected_hl and st.imp_vwap:
+        if st.phase in {"CLIMAX", "EXPANSION", "SHAKEOUT"} and pump_pct >= min_pump_pct and st.last_protected_hl and st.imp_vwap:
             mss_bear = bar.close < st.last_protected_hl and bar.close < st.imp_vwap
             delta_bear = (feat.perp_norm_delta_15m or 0.0) < -0.12
             oi_or_liq_bear = oi_exhausted or liquidation_confirmed
@@ -710,7 +714,7 @@ class PumpDumpEngine:
         if (st.phase in {"EXPANSION", "SHAKEOUT", "CLIMAX"} and
                 ((st.base_price and bar.close <= st.base_price) or
                  (st.last_protected_hl and bar.close < st.last_protected_hl
-                  and pump_pct < cfg.min_pump_pct))):
+                  and pump_pct < min_pump_pct))):
             self.reset_phase(st)
 
         if prev_state == "IGNITION" and st.phase == "EXPANSION":
@@ -795,7 +799,7 @@ class PumpDumpEngine:
             spread_bps=feat.spread_bps,
             obi_20=feat.obi_20,
             lvi_bid=feat.lvi_bid,
-            rules_matched=rules,
+            rules_matched=(*rules, "REGIME_NOTICE") if signal_type == "ORGANIC_OR_RESTART_EXPANSION" else rules,
             invalidated_by_signal_id=invalidated_by,
             entry_price=entry_px,
             sl_price=sl_px,

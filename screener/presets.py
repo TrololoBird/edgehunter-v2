@@ -78,7 +78,7 @@ def build_grid_preset(
     upper = round_price_to_tick(range_high_decimal, tick_size, mode="ceil")
     sl_lower = round_price_to_tick(range_low_decimal - atr_decimal, tick_size, mode="floor")
     sl_upper = round_price_to_tick(range_high_decimal + atr_decimal, tick_size, mode="ceil")
-    if lower <= 0 or upper <= lower:
+    if sl_lower <= 0 or range_low <= 1.5 * atr or lower <= 0 or upper <= lower:
         return None
 
     raw_step_pct = _clip(natr * 0.20, 0.5, 2.0)
@@ -139,7 +139,7 @@ def build_dca_preset(
     )
     if side == "SHORT":
         adverse_move = (1.0 + step_pct / 100.0) ** max_additions - 1.0
-        buffer_mult = max(Decimal("1.50"), Decimal(str(round(1.35 + adverse_move, 2))))
+        buffer_mult = max(Decimal("1.50"), Decimal(str(round(1.50 + adverse_move, 2))))
     else:
         buffer_mult = Decimal("1.35")
     deposit = total_notional / Decimal(leverage) * buffer_mult

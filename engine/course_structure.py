@@ -50,6 +50,8 @@ def confirmed_pivots(bars: tuple[Candle, ...]) -> tuple[Pivot, ...]:
         left, right = bars[i - PIVOT_RIGHT:i], bars[i + 1:i + PIVOT_RIGHT + 1]
         high = bar.high > max(c.high for c in left) and bar.high >= max(c.high for c in right)
         low = bar.low < min(c.low for c in left) and bar.low <= min(c.low for c in right)
+        if high and low:
+            high, low = bar.close < bar.open, bar.close > bar.open
         if high != low:
             result.append(Pivot(i, 1 if high else -1, bar))
     return tuple(result)
@@ -87,20 +89,33 @@ def fixed_profile(bars: tuple[Candle, ...], low: float, high: float) -> tuple[fl
     if width <= 0:
         return None
     weights = [0.0] * 48
+    def allocate(left, right, value):
+        start, end = max(low, left), min(high, right)
+        if end < start or value <= 0:
+            return
+        first, last = min(47, int((start - low) / width)), min(47, int((end - low) / width))
+        if start == end:
+            weights[first] += value
+            return
+        for index in range(first, last + 1):
+            overlap = min(end, low + (index + 1) * width) - max(start, low + index * width)
+            weights[index] += value * max(0, overlap) / (end - start)
+
     for bar in bars:
         if not math.isfinite(bar.volume) or bar.volume < 0:
             return None
-        start, end = max(low, bar.low), min(high, bar.high)
-        if end < start:
-            continue
-        first = min(47, int((start - low) / width))
-        last = min(47, int((end - low) / width))
-        if start == end:
-            weights[first] += bar.volume
+        lower, upper = sorted((bar.open, bar.close))
+        allocate(lower, upper, .70 * bar.volume)
+        tails = (lower - bar.low) + (bar.high - upper)
+        if tails > 0:
+            allocate(bar.low, lower, .30 * bar.volume * (lower - bar.low) / tails)
+            allocate(upper, bar.high, .30 * bar.volume * (bar.high - upper) / tails)
         else:
-            for i in range(first, last + 1):
-                overlap = min(end, low + (i + 1) * width) - max(start, low + i * width)
-                weights[i] += bar.volume * max(0, overlap) / (end - start)
+            allocate(lower, upper, .30 * bar.volume)
+    return _profile_levels(weights, low, width)
+
+
+def _profile_levels(weights, low, width):
     total = sum(weights)
     if total <= 0:
         return None
@@ -114,6 +129,24 @@ def fixed_profile(bars: tuple[Candle, ...], low: float, high: float) -> tuple[fl
             right += 1
             share += weights[right]
     return low + (peak + .5) * width, low + left * width, low + (right + 1) * width, share / total
+
+
+def base_profile(bars, low, high, width_ms, minutes):
+    width = (high - low) / 48
+    if width <= 0:
+        return None
+    timestamps = range(bars[0].ts_ms, bars[-1].ts_ms + width_ms, 60_000)
+    if len(timestamps) <= len(minutes) and all(stamp in minutes for stamp in timestamps):
+        weights = [0.0] * 48
+        for stamp in timestamps:
+            bar = minutes[stamp]
+            location = (bar.high + bar.low + bar.close) / 3
+            if low <= location <= high:
+                weights[min(47, int((location - low) / width))] += bar.quote_volume
+        if result := _profile_levels(weights, low, width):
+            return result, "typical_price_1m_quote_volume"
+    fallback = fixed_profile(bars, low, high)
+    return (fallback, "body70_wicks30") if fallback is not None else None
 
 
 def _two_bodies(a: Candle, b: Candle, boundary: float, sign: int) -> bool:
@@ -224,7 +257,7 @@ def _poc_zones(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign
 
 
 def range_levels(snapshot: MarketSnapshot, tf: str, bars: tuple[Candle, ...],
-                 pivots: tuple[Pivot, ...], dominant) -> list[Zone]:
+                 pivots: tuple[Pivot, ...], dominant, minutes=None) -> list[Zone]:
     levels = []
     ranges: list[Zone] = []
     used = set()
@@ -280,12 +313,12 @@ def range_levels(snapshot: MarketSnapshot, tf: str, bars: tuple[Candle, ...],
                 full_base = bars[start : j - 1]
                 full_low = min(bar.low for bar in full_base)
                 full_high = max(bar.high for bar in full_base)
-                if j not in used and (profile := fixed_profile(full_base, full_low, full_high)):
+                if j not in used and (result := base_profile(full_base, full_low, full_high, width, minutes or {})):
                     used.add(j)
-                    poc, val, vah, share = profile
+                    (poc, val, vah, share), method = result
                     meta = StructureLevel(tf, "POC", "LONG" if sign > 0 else "SHORT",
                                           full_base[0].ts_ms, bars[j].ts_ms + width, full_low, full_high,
-                                          poc, val, vah, count, share, "fixed_ohlcv_profile")
+                                          poc, val, vah, count, share, method)
                     levels.extend(_poc_zones(snapshot.symbol, meta, bars[j+1:], sign, bars[:j+1]))
                 break
             break
@@ -410,7 +443,7 @@ def figure_levels(symbol: str, tf: str, bars: tuple[Candle, ...], pivots: tuple[
 
 
 def stop_volume_levels(symbol: str, tf: str, bars: tuple[Candle, ...],
-                       parents: list[Zone]) -> list[Zone]:
+                       parents: list[Zone], minutes=None) -> list[Zone]:
     width = TIMEFRAME_MS[tf]
     if len(bars) < 56:
         return []
@@ -422,7 +455,9 @@ def stop_volume_levels(symbol: str, tf: str, bars: tuple[Candle, ...],
     used = set()
     for j in range(55, len(bars)):
         a, b = bars[j-1:j+1]
-        for count in range(4, min(20, j - 51) + 1):
+        counts = sorted(range(4, min(20, j - 51) + 1), reverse=True,
+                        key=lambda size: sum(row.volume for row in bars[j-1-size:j-1]) / size)
+        for count in counts:
             end = j - 1
             start = end - count
             base = bars[start:end]
@@ -461,14 +496,17 @@ def stop_volume_levels(symbol: str, tf: str, bars: tuple[Candle, ...],
             if parent is None:
                 continue
             reference = median(bar.volume for bar in bars[start-50:start])
-            if reference <= 0 or sum(bar.volume for bar in base) / count <= reference:
+            if reference <= 0 or not (
+                median(bar.volume for bar in base) >= reference
+                or sum(bar.volume > 1.5 * reference for bar in base) >= 2
+            ):
                 continue
-            profile = fixed_profile(base, low, high)
+            profile = base_profile(base, low, high, width, minutes or {})
             if profile is None:
                 continue
-            poc, val, vah, share = profile
+            (poc, val, vah, share), method = profile
             meta = StructureLevel(tf, "STOP_VOLUME", direction, base[0].ts_ms, b.ts_ms + width,
-                                  low, high, poc, val, vah, count, share, "fixed_ohlcv_profile",
+                                  low, high, poc, val, vah, count, share, method,
                                   parent_zone_id=parent.zone_id, setup_origin=kind)
             levels.extend(_poc_zones(symbol, meta, bars[j+1:], sign, bars[:j+1]))
             used.add((base[0].ts_ms, direction))
@@ -477,6 +515,11 @@ def stop_volume_levels(symbol: str, tf: str, bars: tuple[Candle, ...],
 
 def course_levels(snapshot: MarketSnapshot) -> tuple[list[Zone], dict[str, int]]:
     rows = {tf: closed_series(snapshot, tf) for tf in STRUCTURE_TFS}
+    minutes = {
+        bar.ts_ms: bar for bar in snapshot.candles_1m or ()
+        if bar.quote_volume is not None and math.isfinite(bar.quote_volume) and bar.quote_volume >= 0
+        and bar.ts_ms + 60_000 <= snapshot.as_of_ms
+    }
     pivots = {tf: confirmed_pivots(bars) for tf, bars in rows.items()}
     trends = {tf: structural_trend(points, rows[tf]) for tf, points in pivots.items()}
     levels = []
@@ -489,14 +532,14 @@ def course_levels(snapshot: MarketSnapshot) -> tuple[list[Zone], dict[str, int]]
         def dominant(stamp):
             return next((trend for other in senior_timeframes(tf)
                          if (trend := historical_trend(other, stamp))), 0)
-        levels.extend(range_levels(snapshot, tf, rows[tf], pivots[tf], dominant))
+        levels.extend(range_levels(snapshot, tf, rows[tf], pivots[tf], dominant, minutes))
         levels.extend(reversal_levels(snapshot.symbol, tf, rows[tf], pivots[tf]))
         if tf in ("5m", "15m", "1h", "4h"):
             levels.extend(figure_levels(snapshot.symbol, tf, rows[tf], pivots[tf], dominant))
     parents = sorted(levels, key=lambda z: (z.structure.breakout_at_ms, z.zone_id), reverse=True)
     for tf in ("5m", "15m", "1h", "4h"):
         eligible = [z for z in parents if TF_RANK[z.structure.timeframe] >= TF_RANK[tf]]
-        levels.extend(stop_volume_levels(snapshot.symbol, tf, rows[tf], eligible))
+        levels.extend(stop_volume_levels(snapshot.symbol, tf, rows[tf], eligible, minutes))
     pp_confirmations = {}
     for zone in levels:
         meta = zone.structure

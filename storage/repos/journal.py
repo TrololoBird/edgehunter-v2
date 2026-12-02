@@ -168,5 +168,46 @@ class JournalRepository:
                                 "mae_r": outcome.get("mae_r")},
                 },))
 
+    async def pending_outcome_diagnostics(self, now_ms):
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT o.id,o.exit_reason,o.exit_ts_ms,s.entered_at_ms,s.symbol,s.direction,s.tp1_price,
+                   COALESCE(v.vst_slippage_bps, o.vst_slippage_bps) AS slippage_bps,
+                   json_extract(s.setup_json,'$.structure_tf') AS structure_tf,
+                   json_extract(s.setup_json,'$.context_snapshot.geometry.protective_boundary') AS protective_boundary
+            FROM trades_outcomes o JOIN signals s USING(signal_id)
+            LEFT JOIN working_trades v ON v.signal_id=s.signal_id AND v.source='bingx_vst'
+            WHERE o.diagnostic_tags_json IS NULL AND o.exit_ts_ms<=?
+            ORDER BY o.exit_ts_ms LIMIT 200
+        """, (now_ms - 86_400_000,))
+        return [dict(row) for row in rows]
+
+    async def save_outcome_tags(self, outcome_id, tags):
+        def write():
+            with self._connection() as db:
+                db.execute("UPDATE trades_outcomes SET diagnostic_tags_json=? WHERE id=?",
+                           (json.dumps(tags), outcome_id))
+        await self._run_write(write)
+
+    async def pending_missed_diagnostics(self, now_ms):
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT e.id,s.closed_at_ms,s.symbol,s.direction,s.tp1_price,
+                   json_extract(s.setup_json,'$.structure_tf') AS structure_tf
+            FROM trade_events e JOIN signals s USING(signal_id)
+            WHERE e.kind='MISSED' AND e.source='candle_simulation' AND s.tp1_price IS NOT NULL
+              AND json_extract(e.details_json,'$.min_gap_to_entry_atr') BETWEEN 0 AND .25
+              AND json_type(e.details_json,'$.diagnostic_tags') IS NULL AND s.closed_at_ms<=?
+            LIMIT 100
+        """, (now_ms - 86_400_000,))
+        return [dict(row) for row in rows]
+
+    async def save_missed_tags(self, event_id, tags):
+        def write():
+            with self._connection() as db:
+                db.execute("""
+                    UPDATE trade_events SET details_json=json_set(details_json,'$.diagnostic_tags',json(?))
+                    WHERE id=? AND kind='MISSED'
+                """, (json.dumps(tags), event_id))
+        await self._run_write(write)
+
     async def get_ab_outcome(self, signal_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self._get_one_sync, "outcomes_ab", "signal_id", signal_id)

@@ -8,6 +8,7 @@ from typing import Any, Optional
 from core.types import SignalPlan, Zone
 from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
 from snapshot.store import TIMEFRAME_MS
+from engine.course_structure import TF_RANK
 from storage import trade_journal
 from strategies.course import SIGNAL_LOGIC_VERSION
 from strategies.course_context import telegram_course_eligible
@@ -91,6 +92,14 @@ class SignalsRepository:
             if reason is not None:
                 connection.rollback()
                 return reason
+            if plan.setup_kind:
+                superseded = self._superseded_pending(connection, plan)
+                if superseded is not None:
+                    connection.execute("""
+                        UPDATE signals SET state='INVALIDATED',closed_at_ms=?,reject_reason='SUPERSEDED_BY_HTF'
+                        WHERE signal_id=? AND state='PENDING' AND entered_at_ms IS NULL
+                    """, (as_of_ms, superseded))
+                    trade_journal.sync_model(connection, superseded)
             self._upsert_zone_row(connection, zone)
             version = SIGNAL_LOGIC_VERSION if plan.setup_kind else 3
             snapshot = None
@@ -116,6 +125,21 @@ class SignalsRepository:
             return self._signal_blocker(connection, zone, plan)
 
     @staticmethod
+    def _superseded_pending(connection, plan):
+        rows = connection.execute("""
+            SELECT signal_id,state,entered_at_ms,logic_version,json_extract(setup_json,'$.structure_tf') AS tf
+            FROM signals WHERE symbol=? AND state IN ('PENDING','IN_TRADE')
+        """, (plan.symbol,)).fetchall()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        if (row["state"] == "PENDING" and row["entered_at_ms"] is None and row["logic_version"] == SIGNAL_LOGIC_VERSION
+                and row["tf"] in {"15m", "1h", "4h"} and plan.structure_tf in {"15m", "1h", "4h"}
+                and TF_RANK[plan.structure_tf] > TF_RANK[row["tf"]]):
+            return row["signal_id"]
+        return None
+
+    @staticmethod
     def _signal_blocker(connection, zone: Zone, plan: SignalPlan) -> Optional[str]:
         if connection.execute("SELECT 1 FROM signals WHERE signal_id=?", (plan.signal_id,)).fetchone():
             return "SIGNAL_ALREADY_EXISTS"
@@ -133,7 +157,7 @@ class SignalsRepository:
             if connection.execute(
                 "SELECT 1 FROM signals WHERE symbol=? AND state IN ('PENDING','IN_TRADE') LIMIT 1",
                 (plan.symbol,),
-            ).fetchone():
+            ).fetchone() and SignalsRepository._superseded_pending(connection, plan) is None:
                 return "COURSE_ACTIVE_SYMBOL"
             last_use = connection.execute(
                 "SELECT MAX(activated_at_ms) FROM signal_zone_uses u JOIN signals s USING(signal_id) WHERE u.symbol=? AND u.zone_id=? AND s.entered_at_ms IS NOT NULL",
@@ -314,7 +338,9 @@ class SignalsRepository:
                 result = []
                 for row in rows:
                     row["setup"] = json.loads(row.pop("setup_json") or "{}")
-                    if telegram_course_eligible(row["setup"], include_scalp=include_scalp):
+                    if telegram_course_eligible(
+                        row["setup"], direction=row["direction"], strategy_id=row["strategy_id"], include_scalp=include_scalp,
+                    ):
                         result.append(row)
                         if len(result) >= 10:
                             break

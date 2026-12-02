@@ -33,6 +33,7 @@ class RuntimeConfig:
     telegram_chat_id: Optional[str] = None
     telegram_topic_ids: Mapping[str, int] = field(default_factory=dict)
     telegram_trade_followup_enabled: bool = True
+    reversal_short_oi_gate: bool = True
     send_minute_alerts_to_main: bool = False  # Only minute impulses; terminal zone alerts have their own route.
     bingx_api_key: Optional[str] = field(default=None, repr=False)
     bingx_api_secret: Optional[str] = field(default=None, repr=False)
@@ -152,6 +153,7 @@ def load_runtime_config(
         screener_write_token = _string(grid_dca.get("write_token")) or ""
     return RuntimeConfig(
         telegram_token=token, telegram_chat_id=chat_id, telegram_topic_ids=topic_ids,
+        reversal_short_oi_gate=_boolean(env.get("EDGEHUNTER_COURSE_REVERSAL_SHORT_OI_GATE"), True),
         telegram_trade_followup_enabled=_boolean(env.get("EDGEHUNTER_TG_TRADE_FOLLOWUP_ENABLED"), True),
         send_minute_alerts_to_main=_boolean(env.get("SEND_MINUTE_ALERTS_TO_MAIN"), False),
         bingx_api_key=key, bingx_api_secret=secret,

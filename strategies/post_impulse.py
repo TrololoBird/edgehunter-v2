@@ -145,11 +145,14 @@ def analyze_post_impulse(
 
     for index in range(minimum_history + impulse_bars + 1, len(ordered)):
         start_index = index - impulse_bars
+        if any(ordered[pos].ts_ms - ordered[pos - 1].ts_ms != bar_interval_ms
+               for pos in range(start_index + 1, index + 1)):
+            continue
         pre_start_returns = returns[max(0, start_index - minimum_history * 4) : max(0, start_index - 1)]
         sigma = _robust_sigma(pre_start_returns)
         if sigma is None:
             continue
-        start_close, end_close = ordered[start_index - 1].close, ordered[index].close
+        start_close, end_close = ordered[start_index].close, ordered[index].close
         if start_close <= 0 or end_close <= 0:
             continue
         impulse_return = math.log(end_close / start_close)
@@ -176,7 +179,7 @@ def analyze_post_impulse(
     )
     if current_sigma is None:
         return None
-    current_return = math.log(ordered[current_index].close / ordered[current_start - 1].close)
+    current_return = math.log(ordered[current_index].close / ordered[current_start].close)
     analogs = [
         event for event in events
         if event.index != current.index
@@ -195,12 +198,17 @@ def analyze_post_impulse(
         mfes: list[float] = []
         maes: list[float] = []
         sample_count = 0
+        previous_end = -math.inf
         for event in analogs:
             end_index = event.index + horizon_bars
             if end_index >= len(ordered) or ordered[end_index].ts_ms + bar_interval_ms > as_of_ms:
                 continue
+            if ordered[end_index].ts_ms - ordered[event.index].ts_ms != horizon_bars * bar_interval_ms:
+                continue
             start_index = event.index - impulse_bars
-            start_close = ordered[start_index - 1].close
+            if ordered[start_index].ts_ms < previous_end + 4 * 3_600_000:
+                continue
+            start_close = ordered[start_index].close
             event_close = ordered[event.index].close
             impulse_delta = event_close - start_close
             amplitude = abs(impulse_delta)
@@ -234,6 +242,7 @@ def analyze_post_impulse(
                     hit38 = step
                 if retrace50 and hit50 is None:
                     hit50 = step
+            previous_end = ordered[end_index].ts_ms + bar_interval_ms
             sample_count += 1
             update_count += int(updated_before_50)
             retrace_382_count += int(hit38 is not None)

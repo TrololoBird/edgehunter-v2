@@ -17,6 +17,7 @@ from data.ccxt_transport import (
     MultiExchangeTransport,
     aggregate_derivatives,
 )
+from data.live_touch_tracker import ActiveTradeTouchTracker
 from data.feed_values import BINANCE, CORE_ROTATION_SECONDS, MINUTE_MS, MIN_RADAR_TURNOVER, now_ms, number
 from data.universe_manager import UniverseManager
 from data.gap_recovery import GapRecovery
@@ -150,6 +151,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._direct_errors = 0
         self._prime_done = asyncio.Event()
         self._core_warming: set[str] = set()
+        self.trade_touches = ActiveTradeTouchTracker()
         self._tracked_tasks: set[asyncio.Task] = set()
         self._outside_universe_since: dict[str, float] = {}
 
@@ -1088,6 +1090,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._latest_ws_delay = max(0, now_ms() - stamp)
             if venue == BINANCE:
                 self.last_binance_trade_ms = max(self.last_binance_trade_ms or 0, stamp)
+                self.trade_touches.observe(symbol, stamp, row.get("id"), number(row.get("price")))
             totals = self._spot_cvd if venue == "binance-spot" else self._futures_cvd
             signed = value if side == "buy" else -value
             if venue == BINANCE:

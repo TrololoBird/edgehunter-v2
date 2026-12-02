@@ -7,7 +7,6 @@ from statistics import median
 from core.math_utils import modified_zscore, round_to_tick
 from core.types import Candle
 from snapshot.store import TIMEFRAME_MS
-from strategies.market_context import sampled_oi
 from engine.detectors.minute_impulse import MINUTE
 
 
@@ -49,17 +48,9 @@ def breakout_evidence(bar, history, oi_samples):
 
     deltas = [value for item in history if (value := cvd_delta(item)) is not None]
     cvd_anomaly = abs(modified_zscore(cvd_delta(bar), deltas) or 0) >= 3.5
-    step = TIMEFRAME_MS["5m"]
-    # Attribute an OI observation to the minute in which it becomes causal.
     stamp = bar.ts_ms + MINUTE
-    observed = tuple((ts, qty) for ts, qty in oi_samples if ts <= stamp and math.isfinite(qty) and qty > 0)
-    oi_anomaly = False
-    if observed and bar.ts_ms < observed[-1][0] <= stamp:
-        points = sampled_oi(observed, observed[-1][0], step, 48)
-        changes = [b / a - 1 for (_, a), (_, b) in zip(points, points[1:])]
-        if changes:
-            oi_anomaly = abs(modified_zscore(changes[-1], changes[:-1]) or 0) >= 3.5
-    return volume_spike, oi_anomaly, cvd_anomaly
+    observed = [qty for ts, qty in oi_samples if 0 <= stamp - ts <= 5 * MINUTE and math.isfinite(qty) and qty > 0]
+    return volume_spike, observed[-1] if observed else None, cvd_anomaly
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +68,7 @@ class ZoneWatch:
     confirmed_sweep: bool = False
     sweep_deadline_ms: int | None = None
     outer_boundary: float | None = None
+    sweep_oi_start: float | None = None
 
 
 def _sweep_deadline(tf: str, sweep_close_ms: int) -> int:
@@ -107,7 +99,7 @@ class BreakoutUpdate:
 
 def observe_breakout(
     state: ZoneWatch, bar: Candle | None, *, atr: float | None,
-    volume_spike: bool = False, oi_anomaly: bool = False, cvd_anomaly: bool = False,
+    volume_spike: bool = False, oi_qty: float | None = None, cvd_anomaly: bool = False,
     zone_close: Candle | None = None,
 ) -> tuple[ZoneWatch, BreakoutUpdate | None]:
     """Consume one closed minute or one delayed close of the zone timeframe."""
@@ -137,7 +129,7 @@ def observe_breakout(
     if bar is not None and bar_close_ms > state.last_ms:
         if bar.ts_ms > state.last_ms and state.status == "SWEEP_PENDING":
             # A gap can hide a reclaim or displacement. Do not combine evidence across it.
-            state = replace(state, confirmed_sweep=False)
+            state = replace(state, confirmed_sweep=False, sweep_oi_start=None)
         state = replace(state, last_ms=bar_close_ms)
         atr = state.sweep_atr or atr
         extreme = bar.low if sign > 0 else bar.high
@@ -145,15 +137,18 @@ def observe_breakout(
         signed_close = sign * bar.close
         if atr and state.status == "INTACT" and sign * extreme < signed_boundary - .15 * atr:
             state = replace(state, status="SWEEP_PENDING", sweep_extreme=extreme, sweep_atr=atr,
-                            sweep_deadline_ms=_sweep_deadline(state.tf, bar_close_ms))
+                            sweep_deadline_ms=_sweep_deadline(state.tf, bar_close_ms), sweep_oi_start=oi_qty)
         if state.status == "SWEEP_PENDING":
-            confirming_sweep = sign * extreme < signed_boundary and (volume_spike or oi_anomaly or cvd_anomaly)
+            confirming_sweep = sign * extreme < signed_boundary and (volume_spike or cvd_anomaly)
             extreme = min(state.sweep_extreme, extreme) if sign > 0 else max(state.sweep_extreme, extreme)
             state = replace(state, sweep_extreme=extreme,
                             confirmed_sweep=state.confirmed_sweep or confirming_sweep)
         recovered = (state.status == "SWEEP_PENDING"
                      and signed_close >= signed_boundary + .10 * state.sweep_atr)
-        if recovered and state.confirmed_sweep:
+        oi_confirmed = (
+            oi_qty is not None and state.sweep_oi_start is not None and abs(oi_qty / state.sweep_oi_start - 1) >= .0025
+        )
+        if recovered and (state.confirmed_sweep or oi_confirmed):
             kind = "RECLAIMED"
         if kind:
             price, stamp = bar.close, bar_close_ms

@@ -387,15 +387,16 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 3:
+            if version > 4:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
-            if version == 3:
+            if version == 4:
                 return
             if version:
                 if version == 1:
                     _execute_schema(connection, runtime.SCHEMA)
                 _execute_schema(connection, runtime.OUTBOX_SCHEMA)
-                connection.execute("PRAGMA user_version=3")
+                self._migrate_diagnostics(connection)
+                connection.execute("PRAGMA user_version=4")
                 return
             _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
             event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
@@ -476,7 +477,19 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                                "ON vst_reconcile_snapshots(observed_at_ms)")
             _execute_schema(connection, runtime.SCHEMA)
             _execute_schema(connection, runtime.OUTBOX_SCHEMA)
-            connection.execute("PRAGMA user_version=3")
+            self._migrate_diagnostics(connection)
+            connection.execute("PRAGMA user_version=4")
+
+    @staticmethod
+    def _migrate_diagnostics(connection: sqlite3.Connection) -> None:
+        for table, definitions in (
+            ("trades_outcomes", (("diagnostic_tags_json", "TEXT"),)),
+            ("microstructure_events", (("bar_close_ms", "INTEGER"), ("lag_move_pct", "REAL"))),
+        ):
+            existing = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+            for name, dtype in definitions:
+                if name not in existing:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {dtype}")
 
     @staticmethod
     def _migrate_grid_screener(connection: sqlite3.Connection) -> None:

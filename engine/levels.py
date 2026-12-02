@@ -68,6 +68,9 @@ class LevelEngine:
             ))
             for tf in STRUCTURE_TFS
         )
+        end = max((series[-1].ts_ms + TIMEFRAME_MS[tf] for tf, (_, series) in zip(STRUCTURE_TFS, signature)
+                   if series), default=0)
+        signature += (tuple(bar for bar in snapshot.candles_1m or () if bar.ts_ms + 60_000 <= end),)
         key = (snapshot.symbol, snapshot.source_venue)
         cached = self._geometry_cache.get(key)
         if cached is None or cached[0] != signature:

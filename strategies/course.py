@@ -9,7 +9,7 @@ from core.types import MarketSnapshot, SignalPlan, Zone
 from engine.course_structure import TF_RANK, atr14, closed_series, range_wick_intact, structure_bounds
 from snapshot.store import TIMEFRAME_MS
 
-SIGNAL_LOGIC_VERSION = 11
+SIGNAL_LOGIC_VERSION = 12
 TRADE_TFS = ("15m", "1h", "4h")
 TP2_MAX_FRACTION = {"15m": .15, "1h": .25, "4h": .30}
 TARGET_NET_R = 3.0
@@ -90,7 +90,7 @@ def _estimated_cost(snapshot: MarketSnapshot, mode: str) -> float:
         bid, ask = snapshot.bids[0][0], snapshot.asks[0][0]
         if math.isfinite(bid) and math.isfinite(ask) and 0 < bid <= ask:
             spread = (ask - bid) / ((ask + bid) / 2)
-    return (0.0002 if mode == "limit" else 0.0005) + 0.0005 + spread
+    return 0.0007 + 0.5 * spread if mode == "limit" else 0.001 + spread
 
 
 def net_reward_risk(entry: float, stop: float, target: float, sign: int, cost_pct: float) -> float:
@@ -140,13 +140,11 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                     and snapshot.as_of_ms - 1_800_000 <= event["ts_ms"] <= snapshot.as_of_ms)
     spot = snapshot.spot_cvd_15m if spot_cvd_15m is None else spot_cvd_15m
     futures = snapshot.futures_cvd_15m if futures_cvd_15m is None else futures_cvd_15m
+    short_oi_flush = oi_chg_15m is not None and oi_chg_15m >= 0.35 and futures is not None and futures > 0
     signed_flush = {
         1: any(z <= -3.0 for z in price_z)
            or (oi_chg_15m is not None and oi_chg_15m <= -0.35 and futures is not None and futures < 0),
-        -1: any(z >= 3.0 for z in price_z)
-            or (oi_chg_15m is not None and oi_chg_15m >= 0.35 and futures is not None and futures > 0)
-            or (spot is not None and spot > 0 and futures is not None and futures > 0
-                and any(z >= 3.0 for z in price_z)),
+        -1: any(z >= 3.0 for z in price_z),
     }
 
     def evaluate(zone):
@@ -170,7 +168,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             (btc_dp15 is not None and sign * btc_dp15 <= -0.8)
             or (btc_dp30 is not None and sign * btc_dp30 <= -1.2)
         )
-        if signed_flush[sign] or btc_flush:
+        short_flush = sign < 0 and short_oi_flush and (
+            not meta.kind.startswith("PP_") or regime.get("reversal_short_oi_gate", True)
+        )
+        if signed_flush[sign] or btc_flush or short_flush:
             return None, "COURSE_ADVERSE_FLUSH"
         move_24h, funding_8h = regime.get("move_24h_pct"), regime.get("funding_8h")
         if (regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP"}
@@ -233,8 +234,11 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 ((price, source) for price, source in [(boundary, protection_source), *tighter]
                  if 0 < sign * (entry - price)), key=lambda item: sign * item[0], default=(boundary, protection_source))
             low, high = (boundary, high) if sign > 0 else (low, boundary)
-        buffer = (max(MIN_STOP_ATR * atr, .20 * (meta.base_high - meta.base_low))
-                  if meta.kind == "RANGE" else .25 * atr)
+        buffer = .25 * atr
+        if meta.kind == "RANGE":
+            intact = range_wick_intact(meta, bars)
+            buffer = max((.50 if intact else MIN_STOP_ATR) * atr,
+                         (.12 if intact else .20) * (meta.base_high - meta.base_low))
         stop = round_to_tick(boundary - sign * buffer, tick, rounding)
         risk = sign * (entry - stop)
         if min(entry, stop) <= 0 or risk <= 0:
@@ -276,9 +280,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                           and 0 < sign * (wall["price"] - entry) < sign * (tp1 - entry)]
         if blocking_walls:
             metrics["wall_age_s"] = max((wall.get("age_s", 0) for wall in blocking_walls), default=None)
-            return None, "COURSE_WALL_BLOCKS_TP1"
+        wall_warning = (metrics.get("wall_age_s") or 0) >= 90
         target_distance = abs(tp2 - entry) / atr
         metrics["geometry"] = {
+            "opposing_wall_warning": wall_warning, "wall_age_s": metrics.get("wall_age_s"),
             "value_low": zone.low, "value_high": zone.high, "protective_boundary": boundary,
             "protection_source": protection_source, "stop_buffer_atr": buffer / atr, "stop_buffer": buffer,
             "risk_pct": metrics["risk_pct"], "risk_atr": metrics["risk_atr"], "structure_atr": atr,
