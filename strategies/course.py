@@ -9,7 +9,7 @@ from core.types import MarketSnapshot, SignalPlan, Zone
 from engine.course_structure import TF_RANK, atr14, closed_series, range_wick_intact, structure_bounds
 from snapshot.store import TIMEFRAME_MS
 
-SIGNAL_LOGIC_VERSION = 13
+SIGNAL_LOGIC_VERSION = 14
 TRADE_TFS = ("15m", "1h", "4h")
 TP2_MAX_FRACTION = {"15m": .15, "1h": .25, "4h": .30}
 TARGET_NET_R = 3.0
@@ -103,8 +103,7 @@ def _stop_buffer(meta, atr, fraction, bars, entry):
     base_width = meta.base_high - meta.base_low
     if meta.kind == "RANGE":
         intact = range_wick_intact(meta, bars)
-        return min(.05 * entry, max((.50 if intact else MIN_STOP_ATR) * atr,
-                                    (.12 if intact else .20) * base_width))
+        return min(.05 * entry, (.12 if intact else .20) * base_width)
     return min(.05 * entry, fraction * base_width)
 
 

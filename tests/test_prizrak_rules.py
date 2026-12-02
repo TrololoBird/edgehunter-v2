@@ -45,6 +45,17 @@ def test_base_stop_and_refined_entry_respect_structure_and_net_rr():
     assert _stop_buffer(primary.structure, 2, .15, (), 100) == pytest.approx(1.05)
 
 
+def test_range_stop_buffer_uses_base_height_without_atr():
+    rng = StructureLevel("1h", "RANGE", "LONG", 0, 3_600_000, 95, 105, 95, 95, 95, 4, 0.0,
+                         "range_boundary", wick_low=95, wick_high=105)
+    intact_bar = (Candle(3_600_000, 98, 101, 96, 100, 100),)
+    swept_bar = (Candle(3_600_000, 98, 101, 94, 100, 100),)
+    assert _stop_buffer(rng, 10, .15, intact_bar, 100) == pytest.approx(1.2)
+    assert _stop_buffer(rng, 10, .15, swept_bar, 100) == pytest.approx(2.0)
+    wide = replace(rng, base_low=50, base_high=150, wick_low=50, wick_high=150)
+    assert _stop_buffer(wide, 10, .15, swept_bar, 100) == pytest.approx(5.0)
+
+
 def test_cme_weekend_distinguishes_calendar_from_current_maintenance():
     chicago = ZoneInfo("America/Chicago")
 
