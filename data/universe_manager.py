@@ -97,6 +97,8 @@ class UniverseManager:
             spot_flag))
 
     def maximum_leverage(self, symbol):
+        if self.transport is None:
+            return None
         instrument = self.transport.instruments.get(BINANCE, {}).get(symbol)
         if instrument is None:
             return None

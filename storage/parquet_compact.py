@@ -20,6 +20,14 @@ ROW_KEY = ["symbol", "timeframe", "ts_ms"]
 SEGMENT = re.compile(r"(\d{4}-\d{2})-(\d+)-(\d+)(?:-[a-z0-9]+)?\.parquet")
 
 
+def legacy_ingested_ns(path: Path) -> int:
+    segment = SEGMENT.fullmatch(path.name)
+    suffix = path.stem.rsplit("-", 1)[-1]
+    if segment and suffix.isdecimal() and len(suffix) >= 19:
+        return int(suffix)
+    return path.stat().st_mtime_ns
+
+
 @contextmanager
 def partition_lock(base: Path) -> Iterator[None]:
     with base.with_suffix(".lock").open("a") as handle:
@@ -75,18 +83,20 @@ def compact(root: Path, *, before_ms: int) -> tuple[int, int, int, int]:
             sources = ([base] if base.exists() else []) + segments
             frames = [pl.read_parquet(path) for path in sources]
             ranked = [
-                frame.with_columns(pl.lit(rank).alias("_legacy_ingest"))
-                for rank, frame in enumerate(frames)
+                frame if "ingested_ns" in frame.columns else frame.with_columns(
+                    pl.lit(legacy_ingested_ns(path)).alias("ingested_ns"),
+                )
+                for frame, path in zip(frames, sources, strict=True)
             ]
             merged = pl.concat(ranked, how="diagonal_relaxed")
             quality = pl.sum_horizontal(
-                pl.col(name).is_not_null().cast(pl.UInt8)
+                pl.col(name).is_finite().fill_null(False).cast(pl.UInt8)
                 for name in ("quote_volume", "taker_buy_quote") if name in merged.columns
             ) if "quote_volume" in merged.columns or "taker_buy_quote" in merged.columns else pl.lit(0)
             unique = (
                 merged.with_columns(quality.alias("_quality"))
-                .sort(["_quality", "_legacy_ingest"], maintain_order=True)
-                .unique(subset=ROW_KEY, keep="last").sort(ROW_KEY).drop("_quality", "_legacy_ingest")
+                .sort(["_quality", "ingested_ns"], maintain_order=True)
+                .unique(subset=ROW_KEY, keep="last").sort(ROW_KEY).drop("_quality")
             )
             publish_parquet(unique, base, verify=True)
             for path in segments:

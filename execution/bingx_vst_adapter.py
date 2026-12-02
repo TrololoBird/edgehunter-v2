@@ -434,7 +434,8 @@ class BingXVSTAdapter:
         if self._fill_floor_ms is None:
             self._fill_floor_ms = await self.repo.vst_fill_floor()
         active = await self.repo.active_vst_trades()
-        oldest = min((row["formed_at_ms"] for row in active), default=None)
+        oldest = min((int(json.loads(row["execution_json"]).get("submit_started_ms") or row["formed_at_ms"])
+                      for row in active), default=None)
         view, fills_count = await self.client.reconcile(
             self.repo, fill_floor_ms=self._fill_floor_ms, oldest_intent_ms=oldest,
         )
@@ -584,7 +585,7 @@ class BingXVSTAdapter:
             parent = identifier(candidate, "parentOrderId", "parentOrderID", "sourceOrderId", "linkOrderId")
             if parent and parent != entry_id:
                 continue
-            if (timestamp(candidate, 0) >= cutoff - 2_000
+            if label == "SL" or (timestamp(candidate, 0) >= cutoff - 2_000
                     and ("qty" not in leg or decimal(candidate.get("origQty")) == Decimal(leg["qty"]))):
                 compatible.append(candidate)
         active = [candidate for candidate in compatible if order_status(candidate) in ORDER_ACTIVE]

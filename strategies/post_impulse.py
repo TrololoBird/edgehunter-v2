@@ -58,6 +58,7 @@ class _Impulse:
     volume_regime: str
     trend: str
     move: float
+    tier: int
 
 
 def _robust_sigma(returns: Sequence[float]) -> Optional[float]:
@@ -107,6 +108,7 @@ def analyze_post_impulse(
     rvol: Optional[Sequence[Optional[float]]],
     trend_1d: Optional[Sequence[Optional[str]]],
     horizons_hours: Sequence[int] = (1, 4, 12, 24),
+    historical_tiers: Sequence[int | None] | None = None,
 ) -> Optional[PostImpulseResult]:
     """Match completed historical impulses to the latest closed impulse without lookahead.
 
@@ -140,11 +142,14 @@ def analyze_post_impulse(
     minimum_history = 20
     if len(ordered) < minimum_history + impulse_bars + 2:
         return None
-    absolute_floor = 0.025 if tier == 1 else 0.03
     max_horizon_bars = max(math.ceil(hours * 3_600_000 / bar_interval_ms) for hours in horizons_hours)
     events: list[_Impulse] = []
 
     for index in range(minimum_history + impulse_bars + 1, len(ordered)):
+        sample_tier = historical_tiers[index] if historical_tiers is not None else tier
+        if sample_tier not in (1, 2, 3):
+            continue
+        absolute_floor = 0.025 if sample_tier == 1 else 0.03
         start_index = index - impulse_bars
         if any(ordered[pos].ts_ms - ordered[pos - 1].ts_ms != bar_interval_ms
                for pos in range(start_index + 1, index + 1)):
@@ -165,7 +170,7 @@ def analyze_post_impulse(
             continue
         events.append(
             _Impulse(index, "UP" if impulse_return > 0 else "DOWN",
-                     "HIGH" if volume >= 2.0 else "NORMAL", trend, abs(impulse_return))
+                     "HIGH" if volume >= 2.0 else "NORMAL", trend, abs(impulse_return), sample_tier)
         )
     if not events:
         return None
@@ -185,8 +190,8 @@ def analyze_post_impulse(
         event for event in events
         if event.index != current.index
         and event.index + max_horizon_bars < len(ordered)
-        and (event.direction, event.volume_regime, event.trend)
-        == (current.direction, current.volume_regime, current.trend)
+        and (event.direction, event.volume_regime, event.trend, event.tier)
+        == (current.direction, current.volume_regime, current.trend, current.tier)
     ]
 
     results: list[HorizonStats] = []
@@ -275,14 +280,16 @@ def analyze_post_impulse(
 
 def snapshot_post_impulse(snapshot: MarketSnapshot) -> Optional[PostImpulseResult]:
     bars = snapshot.candles_15m
-    if not bars or snapshot.adv_24h is None:
+    if not bars:
         return None
     volumes = [bar.quote_volume for bar in bars]
     rvol: list[Optional[float]] = []
+    tiers: list[int | None] = []
     for index, volume in enumerate(volumes):
-        history = [value for value in volumes[max(0, index - 96):index] if value is not None]
-        base = sum(history) / len(history) if history else None
-        rvol.append(volume / base if volume is not None and base is not None and base > 0 else None)
+        history = volumes[max(0, index - 96):index]
+        adv = sum(history) if len(history) == 96 and all(value is not None for value in history) else None
+        tiers.append((1 if adv >= 1_000_000_000 else 2 if adv >= 100_000_000 else 3) if adv else None)
+        rvol.append(volume * 96 / adv if volume is not None and adv else None)
     daily = sorted((bar for bar in (snapshot.candles_1d or ())
                     if bar.ts_ms + TIMEFRAME_MS["1d"] <= snapshot.as_of_ms), key=lambda bar: bar.ts_ms)
     trends: list[Optional[str]] = []
@@ -295,6 +302,5 @@ def snapshot_post_impulse(snapshot: MarketSnapshot) -> Optional[PostImpulseResul
         mean_close = sum(closes) / len(closes)
         relative = closes[-1] / mean_close - 1 if mean_close > 0 else 0.0
         trends.append("UP" if relative > 0.005 else "DOWN" if relative < -0.005 else "SIDE")
-    tier = 1 if snapshot.adv_24h >= 1_000_000_000 else 2 if snapshot.adv_24h >= 100_000_000 else 3
     return analyze_post_impulse(bars, as_of_ms=snapshot.as_of_ms, bar_interval_ms=900_000,
-                                impulse_bars=4, tier=tier, rvol=rvol, trend_1d=trends)
+                                impulse_bars=4, tier=3, rvol=rvol, trend_1d=trends, historical_tiers=tiers)

@@ -43,6 +43,7 @@ def closed_series(snapshot: MarketSnapshot, tf: str, *, lookback: int = LOOKBACK
     return rows[start:]
 
 
+@lru_cache(maxsize=512)
 def confirmed_pivots(bars: tuple[Candle, ...]) -> tuple[Pivot, ...]:
     result = []
     for i in range(PIVOT_RIGHT, len(bars) - PIVOT_RIGHT):
@@ -84,6 +85,7 @@ def structural_trend(pivots: tuple[Pivot, ...], bars: tuple[Candle, ...] = ()) -
     return 0
 
 
+@lru_cache(maxsize=512)
 def fixed_profile(bars: tuple[Candle, ...], low: float, high: float) -> tuple[float, float, float, float] | None:
     width = (high - low) / 48
     if width <= 0:

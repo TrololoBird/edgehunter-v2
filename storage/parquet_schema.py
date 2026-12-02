@@ -28,7 +28,7 @@ def merge_rows(frames, *, candles):
     if candles:
         key = ["symbol", "timeframe", "ts_ms"]
         frame = frame.with_columns(
-            pl.sum_horizontal(pl.col(name).is_not_null().cast(pl.UInt8)
+            pl.sum_horizontal(pl.col(name).is_finite().fill_null(False).cast(pl.UInt8)
                               for name in ("quote_volume", "taker_buy_quote")).alias("_quality")
         )
         ranking = ["_quality", "ingested_ns"]

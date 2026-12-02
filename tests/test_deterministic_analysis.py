@@ -16,6 +16,8 @@ def test_telegram_divergence_requires_direction_and_hidden_breakout():
     assert telegram_course_eligible(setup, direction="LONG", strategy_id="SFP_REVERSAL")
     assert not telegram_course_eligible(setup, direction="SHORT", strategy_id="SFP_REVERSAL")
     assert not telegram_course_eligible(setup, direction="LONG", strategy_id="TREND_BREAKOUT")
+    factors["bb_squeeze"] = True
+    assert not telegram_course_eligible(setup, direction="LONG", strategy_id="TREND_BREAKOUT")
     factors["rsi_divergence"] = "hidden_bullish"
     assert telegram_course_eligible(setup, direction="LONG", strategy_id="TREND_BREAKOUT")
 

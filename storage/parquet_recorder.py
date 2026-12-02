@@ -14,7 +14,7 @@ import polars as pl
 
 from core.types import Candle
 from snapshot.store import FlowPoint, TIMEFRAME_MS
-from storage.parquet_compact import SEGMENT, partition_lock, publish_parquet
+from storage.parquet_compact import SEGMENT, legacy_ingested_ns, partition_lock, publish_parquet
 from storage.parquet_schema import CANDLE_FIELDS, CANDLES, FLOW, FLOW_FIELDS, merge_rows, normalized
 
 
@@ -48,7 +48,8 @@ def _market_rows(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms:
                     continue
                 if not candles and "perp_cvd" not in frame.columns and "futures_cvd" in frame.columns:
                     frame = frame.rename({"futures_cvd": "perp_cvd"})
-                frames.append(normalized(frame, schema))
+                ingested_ns = legacy_ingested_ns(path) if "ingested_ns" not in frame.columns else 0
+                frames.append(normalized(frame, schema, ingested_ns=ingested_ns))
         except FileNotFoundError:
             if attempt == 0:
                 continue

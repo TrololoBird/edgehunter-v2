@@ -158,4 +158,4 @@ def telegram_course_eligible(setup, *, direction, strategy_id, include_scalp=Tru
             continue
         if expected in divergence.lower() and (strategy_id != "TREND_BREAKOUT" or "hidden" in divergence.lower()):
             return True
-    return bool(context.get("bb_squeeze") == 1)
+    return strategy_id != "TREND_BREAKOUT" and context.get("bb_squeeze") == 1
