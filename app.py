@@ -573,8 +573,9 @@ class EdgeHunterApp:
         if meta.invalidated_at_ms is not None:
             cutoff = meta.invalidated_at_ms
             reason = "COURSE_LEVEL_INVALIDATED"
-        elif zone.touches and meta.retest_at_ms is not None and setup["entry_mode"] == "limit":
-            cutoff = meta.retest_at_ms
+        elif (meta.freshness == "USED" and meta.freshness_at_ms is not None
+              and setup.get("entry_mode") == "limit"):
+            cutoff = meta.freshness_at_ms
             if cutoff <= old["formed_at_ms"]:
                 return
             reason = "COURSE_USED_LEVEL"
@@ -1248,6 +1249,7 @@ class EdgeHunterApp:
                             self.repo,
                             phase_context={"phase": phase.phase, "pump_pct": phase.move_pct,
                                            "reversal_short_oi_gate": self.settings.reversal_short_oi_gate,
+                                           "stop_buffer_fraction": self.settings.course_stop_buffer_fraction,
                                            **self.feed.pump_regime(symbol)},
                             admit_course=self._admit_course, retire_pending=self._retire_course_pending,
                             coin_states=self.coin_states, level_engine=self._level_engine,

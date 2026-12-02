@@ -37,6 +37,7 @@ from execution.signal_book import _replay_limits
 from snapshot.store import TIMEFRAME_MS
 from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
 from strategies.course import SIGNAL_LOGIC_VERSION, course_decisions
+from strategies.course_context import cme_weekend
 from strategies.course import STRATEGIES as COURSE_STRATEGIES
 from strategies.course_context import course_admission_context, indicator_context, market_indicator_context
 from strategies.fsm import REJECT_REASONS_RU
@@ -824,7 +825,7 @@ def create_app(
         plans, all_outcomes, hit_rows, missed_gaps, failures = await asyncio.gather(
             pool.fetch_all(SIGNALS + f" WHERE {where}", params),
             pool.fetch_all(f"""
-                SELECT o.*,s.strategy_id,s.direction,s.logic_version,s.entered_at_ms,s.closed_at_ms,s.rr_net
+                SELECT o.*,s.strategy_id,s.direction,s.logic_version,s.entered_at_ms,s.closed_at_ms,s.rr_net,s.formed_at_ms
                 FROM outcomes_ab o JOIN signals s USING(signal_id)
                 WHERE {where} ORDER BY COALESCE(o.track_b_exit_ts_ms,o.track_a_exit_ts_ms),s.signal_id
             """, params),
@@ -850,6 +851,11 @@ def create_app(
             """, params),
         )
         outcomes = all_outcomes
+        calendar_groups = {"WEEKDAY": [], "WEEKEND": []}
+        for row in outcomes:
+            weekend, _ = cme_weekend(row["entered_at_ms"] or row["formed_at_ms"])
+            calendar_groups["WEEKEND" if weekend else "WEEKDAY"].append(row)
+        calendar_cohorts = {key: episode_statistics(rows) for key, rows in calendar_groups.items()}
         episode_stats = episode_statistics(outcomes)
         summary = {**model_summary(plans, outcomes, {row["signal_id"]: row for row in hit_rows}),
                    **missed_gaps[0], **episode_stats}
@@ -894,6 +900,7 @@ def create_app(
         ]
         return _safe({"strategies": strategy_stats, "strategy_cohorts": cohorts, "equity_curve": equity,
                       "logic_version": version, "excluded_ambiguous": 0, "publication_cohorts": publication,
+                      "calendar_cohorts": calendar_cohorts,
                       "cohort_summary": summary, "since_ms": cutoff, "source": "candle_simulation",
                       "outcomes_source": "candle_simulation",
                       "paired_tracks": {"count": len(outcomes), "methods": "overlap episodes and deterministic bounds",

@@ -184,6 +184,42 @@ def on_active_side(zone: Zone, price: float | None) -> bool:
     return True
 
 
+def zone_freshness(meta: StructureLevel, bars: tuple[Candle, ...], sign: int) -> tuple[str, int | None]:
+    """Classify closed-bar reactions using distance measured toward the favorable side."""
+    near, far = sorted((sign * meta.value_low, sign * meta.value_high), reverse=True)
+    outer = sign * structure_bounds(meta)[0 if sign > 0 else 1]
+    state, swing, approach_extreme = "FRESH", None, near
+    state_at = None
+    width = TIMEFRAME_MS[meta.timeframe]
+    i = 0
+    while i < len(bars):
+        bar = bars[i]
+        prev = bars[i - 1] if i else None
+        favorable = sign * (bar.high if sign > 0 else bar.low)
+        adverse = sign * (bar.low if sign > 0 else bar.high)
+        close = sign * bar.close
+        if swing is not None and favorable > swing:
+            return "USED", bar.ts_ms + width
+        if adverse <= near and favorable >= far:
+            approach = sign * (prev.close if prev else bar.open)
+            if state in {"FRESH", "DOUBLE_TRAP"} and approach > near and adverse < outer:
+                next_bar = bars[i + 1] if i + 1 < len(bars) else None
+                if close > near or (close < far and next_bar is not None
+                                   and sign * next_bar.close > near and sign * next_bar.open < far):
+                    state = "DOUBLE_TRAP"
+                    state_at = (bar if close > near else next_bar).ts_ms + width
+                    i += 1 if close > near else 2
+                    continue
+            if swing is None:
+                swing = approach_extreme
+            if state != "WEAKENED":
+                state, state_at = "WEAKENED", bar.ts_ms + width
+        elif swing is None:
+            approach_extreme = max(approach_extreme, favorable)
+        i += 1
+    return state, state_at
+
+
 def _zone(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign: int) -> Zone:
     touches = 0
     contact = reacted = invalidated = False
@@ -205,7 +241,9 @@ def _zone(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign: int
         if hit and protected and sign * (approach - edge) >= 0 and sign * (bar.close - edge) > 0:
             retest = bar.ts_ms + width
         reacted |= hit and sign * (bar.close - edge) >= .1 * (meta.base_high - meta.base_low)
-    meta = replace(meta, reacted=reacted, invalidated=invalidated, retest_at_ms=retest, invalidated_at_ms=invalidated_at)
+    freshness, freshness_at = zone_freshness(meta, bars, sign)
+    meta = replace(meta, reacted=reacted, invalidated=invalidated, retest_at_ms=retest,
+                   invalidated_at_ms=invalidated_at, freshness=freshness, freshness_at_ms=freshness_at)
     kind = meta.kind
     key = f"course6:{symbol}:{meta.timeframe}:{kind}:{meta.started_at_ms}:{meta.breakout_at_ms}:{meta.direction}"
     inside = not bars or (bars[-1].close >= outer if sign > 0 else bars[-1].close <= outer)
@@ -250,10 +288,12 @@ def _poc_zones(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign
                             base_high=swing.price if sign > 0 else mirror.base_high,
                             base_low=swing.price if sign < 0 else mirror.base_low)
             updated = _zone(symbol, local, post[usable:], -sign)
+            freshness, freshness_at = zone_freshness(local, post, -sign)
             zone = replace(updated, is_active=on_active_side(updated, post[-1].close),
                            touches=before.touches + updated.touches,
                            structure=replace(updated.structure,
                                              reacted=before.structure.reacted or updated.structure.reacted,
+                                             freshness=freshness, freshness_at_ms=freshness_at,
                                              retest_at_ms=updated.structure.retest_at_ms or before.structure.retest_at_ms))
     return [parent, zone]
 
@@ -515,7 +555,7 @@ def stop_volume_levels(symbol: str, tf: str, bars: tuple[Candle, ...],
             break
     return levels
 
-def course_levels(snapshot: MarketSnapshot) -> tuple[list[Zone], dict[str, int]]:
+def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None) -> tuple[list[Zone], dict[str, int]]:
     rows = {tf: closed_series(snapshot, tf) for tf in STRUCTURE_TFS}
     minutes = {
         bar.ts_ms: bar for bar in snapshot.candles_1m or ()
@@ -530,18 +570,53 @@ def course_levels(snapshot: MarketSnapshot) -> tuple[list[Zone], dict[str, int]]
         bars = closed_series(replace(snapshot, as_of_ms=stamp), tf)
         return structural_trend(confirmed_pivots(bars), bars)
 
+    def cached(tf, stage, key, build):
+        if geometry_cache is None:
+            return build()
+        record = geometry_cache.get((tf, stage))
+        if record is None or record[0] != key:
+            record = key, tuple(build())
+            geometry_cache[tf, stage] = record
+        return record[1]
+
     for tf in STRUCTURE_TFS:
-        def dominant(stamp):
-            return next((trend for other in senior_timeframes(tf)
-                         if (trend := historical_trend(other, stamp))), 0)
-        levels.extend(range_levels(snapshot, tf, rows[tf], pivots[tf], dominant, minutes))
-        levels.extend(reversal_levels(snapshot.symbol, tf, rows[tf], pivots[tf]))
-        if tf in ("5m", "15m", "1h", "4h"):
-            levels.extend(figure_levels(snapshot.symbol, tf, rows[tf], pivots[tf], dominant))
+        bars = rows[tf]
+        if not bars:
+            continue
+        close_ms = bars[-1].ts_ms + TIMEFRAME_MS[tf]
+        senior = tuple(
+            (other, tuple(bar for bar in (getattr(snapshot, f"candles_{other}") or ())
+                          if bar.ts_ms + TIMEFRAME_MS[other] <= close_ms))
+            for other in senior_timeframes(tf)
+        )
+
+        def structures():
+            def dominant(stamp):
+                return next((trend for other in senior_timeframes(tf)
+                             if (trend := historical_trend(other, stamp))), 0)
+
+            yield from range_levels(snapshot, tf, bars, pivots[tf], dominant, minutes)
+            yield from reversal_levels(snapshot.symbol, tf, bars, pivots[tf])
+            if tf in ("5m", "15m", "1h", "4h"):
+                yield from figure_levels(snapshot.symbol, tf, bars, pivots[tf], dominant)
+
+        levels.extend(cached(tf, "structure", (bars[-1].ts_ms, bars, senior), structures))
     parents = sorted(levels, key=lambda z: (z.structure.breakout_at_ms, z.zone_id), reverse=True)
     for tf in ("5m", "15m", "1h", "4h"):
-        eligible = [z for z in parents if TF_RANK[z.structure.timeframe] >= TF_RANK[tf]]
-        levels.extend(stop_volume_levels(snapshot.symbol, tf, rows[tf], eligible, minutes))
+        bars = rows[tf]
+        if not bars:
+            continue
+        end = bars[-1].ts_ms
+        eligible = [z for z in parents if TF_RANK[z.structure.timeframe] >= TF_RANK[tf]
+                    and z.structure.kind in {"RANGE", "POC", "PP_EARLY", "PP_TRUE"}
+                    and z.structure.breakout_at_ms <= end]
+        parent_geometry = tuple(
+            (z.zone_id, z.structure.base_low, z.structure.base_high, z.structure.poc,
+             z.structure.invalidated_at_ms if (z.structure.invalidated_at_ms or end + 1) <= end else None)
+            for z in eligible
+        )
+        levels.extend(cached(tf, "stop_volume", (end, bars, parent_geometry),
+                             lambda: stop_volume_levels(snapshot.symbol, tf, bars, eligible, minutes)))
     pp_confirmations = {}
     for zone in levels:
         meta = zone.structure

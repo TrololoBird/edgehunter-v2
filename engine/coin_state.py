@@ -34,6 +34,7 @@ class CoinState:
     active_zones: tuple
     minute_impulses: tuple[dict, ...] = ()
     context_tags: dict = field(default_factory=dict)
+    price: float | None = None
 
     def market_context(self) -> dict:
         magnets = self.liquidation
@@ -107,6 +108,23 @@ class CoinStates:
             self._states[state.symbol] = state
         return state
 
+    def core_breadth(self, symbols, as_of_ms, *, exclude=()):
+        core = set(symbols) - set(exclude) - {"BTCUSDT", "ETHUSDT"}
+        covered = support = resistance = 0
+        for symbol in core:
+            state = self.get(symbol, as_of_ms, max_age_ms=180_000)
+            if state is None or state.data_gaps or state.price is None:
+                continue
+            covered += 1
+            sides = {zone.side for zone in state.active_zones if zone.low <= state.price <= zone.high}
+            support += "support" in sides
+            resistance += "resistance" in sides
+        return {
+            "support_pct": 100 * support / covered if covered else None,
+            "resistance_pct": 100 * resistance / covered if covered else None,
+            "covered": covered, "core_alts": len(core),
+        }
+
     def get(self, symbol, as_of_ms, *, max_age_ms=30_000):
         current = self._states.get(symbol)
         if current is not None and 0 <= as_of_ms - current.as_of_ms <= max_age_ms:
@@ -147,7 +165,7 @@ def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=N
         activity(snapshot.symbol, snapshot.as_of_ms) if activity else None,
         snapshot.spot_cvd_15m, snapshot.futures_cvd_15m, quantity_oi_deltas(samples, snapshot.as_of_ms)[1],
         liq, empty, walls, dict(trends or {}), tuple(z for z in zones if z.is_active),
-        context_tags=_context_tags(snapshot, feed, zones, walls),
+        context_tags=_context_tags(snapshot, feed, zones, walls), price=snapshot.price,
     )
 
 

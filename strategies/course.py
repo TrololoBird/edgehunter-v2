@@ -9,14 +9,14 @@ from core.types import MarketSnapshot, SignalPlan, Zone
 from engine.course_structure import TF_RANK, atr14, closed_series, range_wick_intact, structure_bounds
 from snapshot.store import TIMEFRAME_MS
 
-SIGNAL_LOGIC_VERSION = 12
+SIGNAL_LOGIC_VERSION = 13
 TRADE_TFS = ("15m", "1h", "4h")
 TP2_MAX_FRACTION = {"15m": .15, "1h": .25, "4h": .30}
 TARGET_NET_R = 3.0
 MIN_STOP_ATR = 0.75
 MAX_STOP_ATR = 3.0
 MIN_STOP_PCT = {"15m": 0.005, "1h": 0.008, "4h": 0.012}
-MAX_STOP_PCT = {"15m": 0.035, "1h": 0.055, "4h": 0.080}
+MAX_STOP_PCT = {"15m": 0.035, "1h": 0.05, "4h": 0.05}
 CONTEXT_TFS = {"15m": ("1h", "4h"), "1h": ("4h", "1d"), "4h": ("1d",)}
 STRATEGIES = {
     "POC": "TREND_BREAKOUT",
@@ -99,6 +99,73 @@ def net_reward_risk(entry: float, stop: float, target: float, sign: int, cost_pc
     return reward / risk if risk > 0 else 0.0
 
 
+def _stop_buffer(meta, atr, fraction, bars, entry):
+    base_width = meta.base_high - meta.base_low
+    if meta.kind == "RANGE":
+        intact = range_wick_intact(meta, bars)
+        return min(.05 * entry, max((.50 if intact else MIN_STOP_ATR) * atr,
+                                    (.12 if intact else .20) * base_width))
+    return min(.05 * entry, fraction * base_width)
+
+
+def _nested_geometry(zone, levels, sign, atr, tick, fraction, entry, stop, tp2, cost):
+    meta = zone.structure
+    tf = meta.timeframe
+    boundary = structure_bounds(meta)[0 if sign > 0 else 1]
+    rounding = "floor" if sign > 0 else "ceil"
+    peers = [other for other in levels if other.zone_id != zone.zone_id and other.is_active
+             and other.structure is not None and other.structure.kind in STRATEGIES
+             and other.structure.direction == meta.direction and other.structure.freshness in {"FRESH", "DOUBLE_TRAP"}]
+    stacked = []
+    for other in peers:
+        base = other.structure
+        facing = base.base_high if sign > 0 else base.base_low
+        if 0 <= sign * (boundary - facing) <= 1.5 * atr:
+            stacked.append((abs(boundary - facing), other.zone_id, base))
+    result = {}
+    if stacked:
+        distance, zone_id, base = min(stacked)
+        outer = structure_bounds(base)[0 if sign > 0 else 1]
+        protected = round_to_tick(outer - sign * fraction * (base.base_high - base.base_low), tick, rounding)
+        if protected > 0 and sign * (stop - protected) > 0:
+            result["base_on_base"] = {
+                "zone_id": zone_id, "sl": protected, "distance_atr": distance / atr,
+                "poc": base.poc, "short_stop_warning": True,
+                "risk_pct": 100 * sign * (entry - protected) / entry,
+                "rr_net": net_reward_risk(entry, protected, tp2, sign, cost),
+            }
+    matches = []
+    refined = []
+    if meta.freshness in {"FRESH", "DOUBLE_TRAP"}:
+        for other in peers:
+            base = other.structure
+            if TF_RANK[base.timeframe] == TF_RANK[tf]:
+                continue
+            junior, senior = (base, meta) if TF_RANK[base.timeframe] < TF_RANK[tf] else (meta, base)
+            if (senior.timeframe in {"1h", "4h"} and senior.value_low <= junior.poc <= senior.value_high
+                    and junior.value_low <= senior.poc <= junior.value_high
+                    and abs(junior.poc - senior.poc) <= max(tick, .15 * atr)):
+                matches.append(other)
+            if (tf in {"1h", "4h"} and base.timeframe == "15m"
+                    and meta.value_low <= base.poc <= meta.value_high and sign * (entry - base.poc) > 0):
+                refined.append(other)
+    if matches:
+        other = min(matches, key=lambda item: (abs(item.structure.poc - meta.poc), item.zone_id))
+        result["sniper_confluence"] = {"zone_id": other.zone_id, "tf": other.structure.timeframe}
+    if refined:
+        other = min(refined, key=lambda item: (sign * item.structure.poc, item.zone_id))
+        alternate = round_to_tick(other.structure.poc, tick, "nearest")
+        protective = round_to_tick(boundary - sign * _stop_buffer(meta, atr, fraction, (), entry), tick, rounding)
+        protective = min(protective, stop) if sign > 0 else max(protective, stop)
+        if (0 < protective and 0 < sign * (alternate - protective) <= .05 * alternate
+                and sign * (entry - alternate) > 0):
+            rr = net_reward_risk(alternate, protective, tp2, sign, cost)
+            if rr > net_reward_risk(entry, stop, tp2, sign, cost):
+                result["mtf_refined_entry"] = {"zone_id": other.zone_id, "entry": alternate,
+                                               "sl": protective, "rr_net": rr}
+    return result
+
+
 def price_admission(snapshot: MarketSnapshot, plan: SignalPlan) -> str | None:
     price = snapshot.price
     if price is None or not math.isfinite(price) or price <= 0:
@@ -129,6 +196,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
     daily = snapshot.live_candle_1d
     decisions = []
     regime = phase_context or {}
+    buffer_fraction = max(.10, min(.20, regime.get("stop_buffer_fraction", .15)))
     fresh_htf_directions = {
         event["direction"] for event in recent_breakouts
         if event.get("kind") in {"RECLAIMED", "DISPLACED"}
@@ -187,8 +255,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             return None, "COURSE_NO_LOCAL_SWING"
         is_pp = meta.kind.startswith("PP_")
         retest_now = is_pp and meta.retest_at_ms == close
-        first_retest = retest_now and zone.touches == 1
-        mode = ("next_open" if retest_now
+        freshness = meta.freshness or ("USED" if zone.touches or meta.reacted else "FRESH")
+        confirmed_watch = freshness == "WEAKENED" and meta.retest_at_ms == close
+        metrics["freshness"] = freshness
+        mode = ("next_open" if (retest_now or confirmed_watch)
                 and abs(bars[-1].close - meta.poc) <= 0.35 * atr else "limit")
         entry = round_to_tick(bars[-1].close if mode == "next_open" else meta.poc, tick, "nearest")
         low, high = structure_bounds(meta)
@@ -212,9 +282,11 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             if round_to_tick(boundary, tick, "nearest") == entry:
                 return None, "COURSE_INVALID_GEOMETRY"
         metrics["entry_dist_atr"] = abs(price - entry) / atr
+        if freshness == "USED":
+            return None, "COURSE_USED_LEVEL"
         if mode == "limit":
-            if (zone.touches or meta.reacted) and not (first_retest or protected_range_retest):
-                return None, "COURSE_USED_LEVEL"
+            if freshness == "WEAKENED":
+                return None, "COURSE_WATCH_CONFIRMATION"
             entry_limit = (3 if tf in {"1h", "4h"} else 2) * atr
             if meta.kind == "RANGE" and abs(price - entry) > min(entry_limit, (meta.base_high - meta.base_low) / 4):
                 return None, "COURSE_RANGE_TOO_FAR"
@@ -234,11 +306,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 ((price, source) for price, source in [(boundary, protection_source), *tighter]
                  if 0 < sign * (entry - price)), key=lambda item: sign * item[0], default=(boundary, protection_source))
             low, high = (boundary, high) if sign > 0 else (low, boundary)
-        buffer = .25 * atr
-        if meta.kind == "RANGE":
-            intact = range_wick_intact(meta, bars)
-            buffer = max((.50 if intact else MIN_STOP_ATR) * atr,
-                         (.12 if intact else .20) * (meta.base_high - meta.base_low))
+        buffer = _stop_buffer(meta, atr, buffer_fraction, bars, entry)
         stop = round_to_tick(boundary - sign * buffer, tick, rounding)
         risk = sign * (entry - stop)
         if min(entry, stop) <= 0 or risk <= 0:
@@ -283,6 +351,8 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         wall_warning = (metrics.get("wall_age_s") or 0) >= 90
         target_distance = abs(tp2 - entry) / atr
         metrics["geometry"] = {
+            "freshness": freshness,
+            **_nested_geometry(zone, levels, sign, atr, tick, buffer_fraction, entry, stop, tp2, cost),
             "opposing_wall_warning": wall_warning, "wall_age_s": metrics.get("wall_age_s"),
             "value_low": zone.low, "value_high": zone.high, "protective_boundary": boundary,
             "protection_source": protection_source, "stop_buffer_atr": buffer / atr, "stop_buffer": buffer,
@@ -295,7 +365,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             "htf_context": next((item for item in htf if item["direction"]), None),
             "htf_contexts": htf, "entry_revision_ms": meta.entry_revision_ms,
         }
-        key = f"v{SIGNAL_LOGIC_VERSION}:{zone.zone_id}:{meta.kind}:{meta.entry_revision_ms or (close if mode == 'next_open' else meta.breakout_at_ms)}"
+        revision = (close if mode == "next_open" else
+                    meta.freshness_at_ms if freshness == "DOUBLE_TRAP" else None)
+        revision = revision or meta.entry_revision_ms or meta.breakout_at_ms
+        key = f"v{SIGNAL_LOGIC_VERSION}:{zone.zone_id}:{meta.kind}:{revision}"
         plan = SignalPlan(key, snapshot.symbol, STRATEGIES[meta.kind], meta.direction, "PENDING",
                           close, close, entry, stop, tp1, tp2, cost, rr, zone.zone_id, None,
                           meta.kind, tf, tf, mode, low, high, atr)

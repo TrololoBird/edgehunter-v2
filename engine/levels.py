@@ -7,9 +7,8 @@ from typing import Optional, Sequence
 
 from core.types import MarketSnapshot, Zone
 from engine.course_structure import (
-    SENIOR_CHART_TFS, STRUCTURE_TFS, TF_RANK, closed_series, course_levels, on_active_side, senior_display_levels,
+    SENIOR_CHART_TFS, TF_RANK, course_levels, on_active_side, senior_display_levels,
 )
-from snapshot.store import TIMEFRAME_MS
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,27 +58,12 @@ class LevelEngine:
     def _geometry(self, snapshot):
         if not self._geometry_cache_size:
             return course_levels(snapshot)
-        # Senior trends contribute to junior geometry. Same-timestamp backfills
-        # and stale series must invalidate it as well as a new closed candle.
-        signature = tuple(
-            (bool(closed_series(snapshot, tf)), tuple(
-                bar for bar in getattr(snapshot, f"candles_{tf}") or ()
-                if bar.ts_ms + TIMEFRAME_MS[tf] <= snapshot.as_of_ms
-            ))
-            for tf in STRUCTURE_TFS
-        )
-        end = max((series[-1].ts_ms + TIMEFRAME_MS[tf] for tf, (_, series) in zip(STRUCTURE_TFS, signature)
-                   if series), default=0)
-        signature += (tuple(bar for bar in snapshot.candles_1m or () if bar.ts_ms + 60_000 <= end),)
         key = (snapshot.symbol, snapshot.source_venue)
-        cached = self._geometry_cache.get(key)
-        if cached is None or cached[0] != signature:
-            cached = (signature, course_levels(snapshot))
-            self._geometry_cache[key] = cached
+        geometry_cache = self._geometry_cache.setdefault(key, {})
         self._geometry_cache.move_to_end(key)
         if len(self._geometry_cache) > self._geometry_cache_size:
             self._geometry_cache.popitem(last=False)
-        return cached[1]
+        return course_levels(snapshot, geometry_cache=geometry_cache)
 
     def build(
         self, snapshot: MarketSnapshot, *, stop_atr: float = 1.0, min_rr: float = 2.0,

@@ -95,6 +95,7 @@ class BreakoutUpdate:
     zone_id: str
     sweep_extreme: float | None
     atr: float | None
+    status: str = "WATCH"
 
 
 def observe_breakout(

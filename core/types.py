@@ -43,6 +43,8 @@ class StructureLevel:
     entry_revision_ms: Optional[int] = None
     parent_zone_id: Optional[str] = None
     setup_origin: Optional[str] = None
+    freshness: Optional[str] = None
+    freshness_at_ms: Optional[int] = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -163,8 +163,10 @@ class SignalsRepository:
                 "SELECT MAX(activated_at_ms) FROM signal_zone_uses u JOIN signals s USING(signal_id) WHERE u.symbol=? AND u.zone_id=? AND s.entered_at_ms IS NOT NULL",
                 (plan.symbol, zone.zone_id),
             ).fetchone()[0]
-            if last_use is not None and (
-                not plan.setup_kind.endswith("_REENTRY") or (plan.triggered_at_ms or 0) <= last_use
+            trap_at = zone.structure.freshness_at_ms if zone.structure and zone.structure.freshness == "DOUBLE_TRAP" else None
+            if last_use is not None and not (
+                (trap_at is not None and last_use < trap_at <= plan.formed_at_ms)
+                or (plan.setup_kind.endswith("_REENTRY") and (plan.triggered_at_ms or 0) > last_use)
             ):
                 return "ZONE_ALREADY_TRADED"
             return None

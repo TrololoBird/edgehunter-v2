@@ -1,13 +1,44 @@
 """Passive indicators computed on the admit-time closed structure timeframe."""
 
+from datetime import datetime
 from math import isfinite
 from statistics import pstdev
+from zoneinfo import ZoneInfo
 
 from core.types import MarketSnapshot, SignalPlan, StructureLevel
 from engine.course_structure import PIVOT_RIGHT, atr14, closed_series, confirmed_pivots
 from snapshot.store import TIMEFRAME_MS
 
 MA_CONFLUENCE_ATR = .5
+CME_TZ = ZoneInfo("America/Chicago")
+CME_CRYPTO_24_7_START = datetime(2026, 5, 29, 16, tzinfo=CME_TZ)
+
+
+def cme_weekend(as_of_ms):
+    """Return the five-day weekend cohort and the actual crypto closure flag."""
+    local = datetime.fromtimestamp(as_of_ms / 1000, CME_TZ)
+    weekend = local.weekday() == 5 or (local.weekday() == 6 and local.hour < 17)
+    closed = weekend and (local < CME_CRYPTO_24_7_START or (local.weekday() == 5 and 2 <= local.hour < 4))
+    return weekend, closed
+
+
+def daily_keltner(snapshot):
+    bars = closed_series(snapshot, "1d")
+    live = snapshot.live_candle_1d
+    daily_ms = TIMEFRAME_MS["1d"]
+    if len(bars) < 21 or live is None or live.ts_ms != bars[-1].ts_ms + daily_ms:
+        return {"lower": None, "touched": None}
+    if not live.ts_ms <= snapshot.as_of_ms < live.ts_ms + daily_ms:
+        return {"lower": None, "touched": None}
+    closes = [bar.close for bar in bars]
+    ranges = [max(bar.high - bar.low, abs(bar.high - prior.close), abs(bar.low - prior.close))
+              for prior, bar in zip(bars, bars[1:])]
+    atr = sum(ranges[:20]) / 20
+    for value in ranges[20:]:
+        atr += (value - atr) / 20
+    lower = _ema(closes, 20)[-1] - 2 * atr
+    return {"lower": lower, "touched": live.low <= lower <= live.high}
+
 
 
 def _btc_changes(snapshot, store):
@@ -115,6 +146,10 @@ def _indicator_context(snapshot, tf, direction, entry, tp1=None, tp2=None, struc
     pivots = [p for p in confirmed_pivots(bars) if p.side == side and
               (structure is None or (p.bar.ts_ms < structure.started_at_ms
                and p.bar.ts_ms + (PIVOT_RIGHT + 1) * width <= structure.breakout_at_ms))]
+    if structure is not None and tf == "15m" and len(pivots) >= 2:
+        first, last = pivots[-2:]
+        if all(structure.base_low <= p.price <= structure.base_high for p in (first, last)):
+            pivots = []
     squeezes = percentile = None
     if len(prices) >= 119:
         widths = [4 * pstdev(prices[i-19:i+1]) / (sum(prices[i-19:i+1]) / 20)
@@ -156,6 +191,7 @@ def telegram_course_eligible(setup, *, direction, strategy_id, include_scalp=Tru
         divergence = context.get(field)
         if not isinstance(divergence, str):
             continue
-        if expected in divergence.lower() and (strategy_id != "TREND_BREAKOUT" or "hidden" in divergence.lower()):
+        eligible = {f"hidden_{expected}"} if strategy_id == "TREND_BREAKOUT" else {expected, f"hidden_{expected}"}
+        if divergence.lower().removeprefix("regular_") in eligible:
             return True
     return strategy_id != "TREND_BREAKOUT" and context.get("bb_squeeze") == 1
