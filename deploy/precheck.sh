@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 PY=${EDGEHUNTER_PYTHON:-.venv/bin/python}
 
-find app.py config.py soak.py core data delivery engine execution snapshot storage strategies screener \
+find app.py config.py core data delivery engine execution snapshot storage strategies screener \
   -type f -name '*.py' -print0 | xargs -0 "$PY" -m py_compile
 
 "$PY" - <<'PY'

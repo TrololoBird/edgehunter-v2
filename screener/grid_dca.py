@@ -19,8 +19,7 @@ from screener.public_feeds import (
     BinancePublicFeed,
     BingXPublicFeed,
 )
-from screener.symbols import PerpetualSymbolPair, canonical_asset_key, intersect_perpetual_symbols
-from screener.watchlist import process_watchlist_cycle, run_periodic
+from core.instruments import PerpetualSymbolPair, canonical_asset_key, intersect_perpetual_symbols
 
 logger = logging.getLogger(__name__)
 
@@ -372,9 +371,7 @@ class GridDcaScreener:
         interval_minutes: int,
         feed: object,
         repository: object,
-        telegram_bot: Optional[object] = None,
         on_error: Optional[object] = None,
-        watchlist_enabled: bool = True,
     ) -> None:
         if not 15 <= interval_minutes <= 30:
             raise ValueError("interval_minutes должен быть от 15 до 30")
@@ -382,9 +379,7 @@ class GridDcaScreener:
         self.interval_minutes = interval_minutes
         self.feed = feed
         self.repository = repository
-        self.telegram_bot = telegram_bot
         self.on_error = on_error
-        self.watchlist_enabled = watchlist_enabled
         self._stop = asyncio.Event()
         self._cycle_lock = asyncio.Lock()
         self.last_cycle_stats: dict[str, object] = {}
@@ -397,10 +392,12 @@ class GridDcaScreener:
         self._stop.set()
 
     async def run(self) -> None:
-        await run_periodic(
-            self._scheduled_cycle, self._stop,
-            interval_seconds=self.interval_minutes * 60,
-        )
+        while not self._stop.is_set():
+            await self._scheduled_cycle()
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=self.interval_minutes * 60)
+            except TimeoutError:
+                pass
 
     async def run_cycle(self) -> list[ScreenerResult]:
         async with self._cycle_lock:
@@ -447,15 +444,6 @@ class GridDcaScreener:
             ) for pair in pairs
         ]
         eligible = {item.asset_key: item for item in prefilter_candidates(market_candidates, self.config)}
-        active_bots = await self.repository.list_active_manual_bots() if self.watchlist_enabled else ()
-        bot_priority: list[str] = []
-        for bot in active_bots:
-            try:
-                key = canonical_asset_key(str(bot["symbol"]))
-            except ValueError:
-                continue
-            if key in binance_by_asset and key not in bot_priority:
-                bot_priority.append(key)
         connected = []
         for symbol in getattr(self.feed, "symbols", ()):
             try:
@@ -468,7 +456,7 @@ class GridDcaScreener:
             (item for item in eligible.values() if item.asset_key not in connected),
             key=lambda item: item.volume_24h_usdt or Decimal(0), reverse=True,
         )
-        ordered_assets = list(dict.fromkeys([*bot_priority, *connected, *(i.asset_key for i in extra)]))
+        ordered_assets = list(dict.fromkeys([*connected, *(i.asset_key for i in extra)]))
         selected_assets = ordered_assets[:self.config.max_symbols_per_cycle]
         selected_eligible = [eligible[key] for key in selected_assets if key in eligible]
 
@@ -552,10 +540,6 @@ class GridDcaScreener:
         await self.repository.prune_screener_history(
             now_ms=as_of_ms, history_hours=self.config.history_hours,
         )
-        if self.watchlist_enabled:
-            await process_watchlist_cycle(
-                self.repository, metrics, now_ms=as_of_ms, telegram_bot=self.telegram_bot,
-            )
         status_counts = {name: 0 for name in (
             "BOTH_READY", "GRID_READY", "DCA_READY", "SKIP", "DATA_INSUFFICIENT",
         )}

@@ -19,7 +19,7 @@ from yarl import URL
 
 from config import VST_BASE_URL
 from execution.signal_book import _activation_ms, _replay_limits
-from screener.symbols import canonical_asset_key, symbol_multiplier
+from core.instruments import canonical_asset_key, symbol_multiplier
 from strategies.course import SIGNAL_LOGIC_VERSION, TARGET_NET_R
 
 logger = logging.getLogger(__name__)

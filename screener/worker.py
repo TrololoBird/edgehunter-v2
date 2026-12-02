@@ -5,22 +5,13 @@ import asyncio
 import logging
 import signal
 from decimal import Decimal
-from pathlib import Path
 from types import SimpleNamespace
 
 from config import load_runtime_config
 from data.ccxt_transport import MultiExchangeTransport
 from screener.grid_dca import GridDcaScreener, ScreenerConfig
-from storage.parquet_recorder import read_closed_candles
+from snapshot.history_provider import CandleHistoryProvider
 from storage.sqlite_repo import SQLiteRepo
-
-
-class ArchiveCandles:
-    def __init__(self, path):
-        self.path = Path(path)
-
-    def candles(self, symbol, tf, *, as_of_ms, max_items, require_taker_buy_quote=False):
-        return read_closed_candles(self.path, symbol, tf, as_of_ms - 70 * 14_400_000, as_of_ms)[-max_items:]
 
 
 async def run(args):
@@ -36,10 +27,10 @@ async def run(args):
         dca_base_order_usdt=Decimal(str(settings.grid_dca_base_order_usdt)),
     )
     async with MultiExchangeTransport(("binanceusdm", "bingx")) as transport:
-        feed = SimpleNamespace(transport=transport, store=ArchiveCandles(args.parquet), symbols=tuple(args.symbols))
+        feed = SimpleNamespace(transport=transport, store=CandleHistoryProvider(args.parquet), symbols=tuple(args.symbols))
         repo = SQLiteRepo(args.db)
         worker = GridDcaScreener(config=config, interval_minutes=settings.grid_dca_interval_minutes,
-                                 feed=feed, repository=repo, watchlist_enabled=False)
+                                 feed=feed, repository=repo)
         loop = asyncio.get_running_loop()
         loop.add_signal_handler(signal.SIGTERM, worker.stop)
         loop.add_signal_handler(signal.SIGINT, worker.stop)

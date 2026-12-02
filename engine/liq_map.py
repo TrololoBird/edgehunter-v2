@@ -34,41 +34,6 @@ class CexEstimateInput:
     maintenance_margin_pct: float = 0.005
 
 
-def cex_input_from_oi_history(
-    oi_points: Sequence[object],
-    *,
-    reference_price: Optional[float],
-    as_of_ms: int,
-    price_history: Optional[Sequence[Candle]],
-    price_bar_ms: int = 60_000,
-) -> Optional[CexEstimateInput]:
-    """Build a dollar-denominated, causal OI delta from closed observations."""
-    if reference_price is None or price_history is None or price_bar_ms <= 0:
-        return None
-    rows: list[tuple[int, float]] = []
-    for point in oi_points:
-        ts_ms = getattr(point, "ts_ms", None)
-        oi_usd = getattr(point, "oi_usd", None)
-        if (isinstance(ts_ms, int) and ts_ms <= as_of_ms and isinstance(oi_usd, (int, float))
-                and math.isfinite(oi_usd)):
-            rows.append((ts_ms, float(oi_usd)))
-    rows.sort(key=lambda row: row[0])
-    if len(rows) < 2:
-        return None
-    (start_ms, previous_oi), (end_ms, current_oi) = rows[-2:]
-    if end_ms <= start_ms:
-        return None
-    closed_prices = tuple(
-        candle for candle in price_history
-        if candle.ts_ms <= as_of_ms and candle.ts_ms + price_bar_ms <= as_of_ms
-    )
-    if not closed_prices:
-        return None
-    return CexEstimateInput(
-        current_oi - previous_oi, reference_price, as_of_ms, start_ms, closed_prices, price_bar_ms,
-    )
-
-
 def cex_input_from_binance_quantity(snapshot, samples):
     bars = snapshot.candles_15m or ()
     if not bars or not snapshot.price:

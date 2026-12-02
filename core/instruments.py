@@ -1,15 +1,53 @@
-"""Canonical symbol handling for USDT-margined perpetual contracts."""
+"""Market identity and units shared by exchange adapters."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Iterable
+from typing import Any, Iterable
+
+_MULTIPLIER = re.compile(r"^(1000000|100000|10000|1000|100)([A-Z][A-Z0-9]*)$")
+# Restrict aliases to known wrapper contracts. A numeric prefix alone is not
+# proof that two instruments reference the same asset (for example 1000SATS).
+_WRAPPED_ASSETS = {"PEPE", "SHIB", "BONK", "FLOKI", "LUNC", "XEC", "RATS", "CAT"}
+
+
+def split_contract_base(base: str) -> tuple[str, int]:
+    match = _MULTIPLIER.fullmatch(base)
+    return (match[2], int(match[1])) if match and match[2] in _WRAPPED_ASSETS else (base, 1)
+
+
+@dataclass(frozen=True, slots=True)
+class AssetId:
+    base: str
+
+
+@dataclass(frozen=True, slots=True)
+class InstrumentId:
+    venue: str
+    native_id: str
+    symbol: str
+    asset: AssetId
+    quote: str
+    settle: str
+    contract_size: float | None
+    multiplier: int
+
+    @classmethod
+    def from_market(cls, venue: str, market: dict[str, Any]) -> InstrumentId | None:
+        if not market.get("swap") or not market.get("linear") or market.get("active") is False:
+            return None
+        quote, settle = market.get("quote"), market.get("settle")
+        if (quote, settle) != (("USDC", "USDC") if venue == "hyperliquid" else ("USDT", "USDT")):
+            return None
+        base = str(market["base"]).upper()
+        base, multiplier = split_contract_base(base)
+        return cls(venue, str(market["id"]), str(market["symbol"]), AssetId(base),
+                   quote, settle, market.get("contractSize"), multiplier)
 
 
 _USDT_SUFFIX = re.compile(r"USDT$", re.IGNORECASE)
-_MULTIPLIER_PREFIXES = (("1000000", Decimal("1000000")), ("1000", Decimal("1000")))
 
 
 def _raw_base(symbol: str) -> str:
@@ -31,27 +69,20 @@ def _raw_base(symbol: str) -> str:
     return base
 
 
-def _normalise_base(base: str) -> tuple[str, Decimal]:
-    for prefix, multiplier in _MULTIPLIER_PREFIXES:
-        if base.startswith(prefix) and len(base) > len(prefix):
-            return base[len(prefix):], multiplier
-    return base, Decimal("1")
-
-
 def canonical_asset_key(symbol: str) -> str:
     """Return a stable base-asset key for common Binance/BingX/CCXT symbols.
 
     Examples: ``BTCUSDT``, ``BTC-USDT`` and ``BTC/USDT:USDT`` all map to
     ``BTC``. Only USDT-quoted perpetual symbols are accepted.
     """
-    base, _ = _normalise_base(_raw_base(symbol))
+    base, _ = split_contract_base(_raw_base(symbol))
     return base
 
 
 def symbol_multiplier(symbol: str) -> Decimal:
     """Return the quote-price multiplier encoded by a venue's 1000x alias."""
-    _, multiplier = _normalise_base(_raw_base(symbol))
-    return multiplier
+    _, multiplier = split_contract_base(_raw_base(symbol))
+    return Decimal(multiplier)
 
 
 @dataclass(frozen=True, slots=True)

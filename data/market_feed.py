@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import polars as pl
 import logging
 import math
 import time
@@ -474,14 +475,20 @@ class MarketFeed:
         rows = await self.transport.binance_klines(symbol, timeframe, limit, interactive=interactive)
         self._ingest_klines(symbol, timeframe, rows, as_of_ms=now_ms())
 
-    async def signal_candles(self, symbol: str, *, start_ms: int, end_ms: int) -> SignalCandleWindow:
+    async def signal_candles(self, symbol: str, *, start_ms: int, end_ms: int, history=None) -> SignalCandleWindow:
         width = TIMEFRAME_MS["1m"]
         opens = range(start_ms, end_ms, width)
         if not opens:
             return SignalCandleWindow()
-        by_open = {c.ts_ms: c for c in self.store.candles(
-            symbol, "1m", as_of_ms=end_ms, require_taker_buy_quote=False
-        )}
+        cached = self.store.candles(symbol, "1m", as_of_ms=end_ms, require_taker_buy_quote=False)
+        if history is not None:
+            try:
+                cached = await asyncio.to_thread(
+                    history.window, symbol, "1m", start_ms=start_ms, end_ms=end_ms, memory=cached,
+                )
+            except (OSError, pl.exceptions.PolarsError) as exc:
+                logger.warning("Signal candle archive fallback for %s: %s", symbol, type(exc).__name__)
+        by_open = {c.ts_ms: c for c in cached}
         missing = set(opens) - by_open.keys()
         recovered: tuple[Candle, ...] = ()
         if missing:
@@ -1403,16 +1410,6 @@ class MarketFeed:
                     price=None, update_last=False,
                     funding_rate=funding, ls_global=old[3], top_ratio=old[4],
                 )
-
-    def _tickers(self, rows, names):
-        for symbol, row in rows.items():
-            name = names.get(symbol)
-            price = number(row.get("last"))
-            if name and price is not None:
-                self._ticker_updates[name] = now_ms()
-                old = self.store.latest_market(name) or (0, None, None, None, None)
-                self.store.set_market_values(name, ts_ms=now_ms(), price=price,
-                                             funding_rate=old[2], ls_global=old[3], top_ratio=old[4])
 
     def _liquidations(self, venue, rows, names):
         for event in self.transport.new_liquidations(venue, rows):

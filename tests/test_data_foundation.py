@@ -7,6 +7,7 @@ from dataclasses import asdict, replace
 import polars as pl
 import pytest
 
+from core.types import Zone
 from execution.signal_book import SignalBook
 from storage.parquet_compact import compact
 from storage.parquet_recorder import ParquetRecorder, read_closed_candles, read_flow
@@ -90,7 +91,8 @@ def test_vst_snapshot_heartbeat_does_not_skip_fills(repo):
 
 def test_replay_accepts_legacy_nested_atr(repo, plan, candle):
     async def exercise():
-        await repo.create_signal(plan)
+        await repo.admit_signal(Zone("fixture", plan.symbol, 99, 101, "support", 1, (), (), 0, None, None, True),
+                                plan, 60_000)
         row, = await repo.active_signals()
         row["setup_json"] = json.dumps({
             "structure_tf": "15m", "setup_kind": "POC", "entry_mode": "limit",
@@ -103,3 +105,16 @@ def test_replay_accepts_legacy_nested_atr(repo, plan, candle):
         assert db.execute("""
             SELECT json_extract(details_json, '$.min_gap_to_entry_atr') FROM trade_events WHERE kind='MISSED'
         """).fetchone() == (0.2,)
+
+
+def test_runtime_snapshot_rejects_older_publications(repo):
+    async def exercise():
+        await repo.publish_runtime_snapshot("coin", "BTCUSDT", 100, '{"price":15}')
+        await repo.publish_runtime_snapshot("coin", "BTCUSDT", 90, '{"price":10}')
+
+    asyncio.run(exercise())
+    with sqlite3.connect(repo.db_path.as_uri() + "?mode=ro", uri=True) as db:
+        db.execute("PRAGMA query_only=ON")
+        assert db.execute("SELECT as_of_ms,json_extract(payload_json,'$.price') FROM runtime_snapshots").fetchone() == (
+            100, 15,
+        )

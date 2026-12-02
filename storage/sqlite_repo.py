@@ -19,6 +19,7 @@ from storage.microstructure_events import migrate as migrate_microstructure
 from snapshot.store import TIMEFRAME_MS
 from storage import trade_journal
 from storage.db_executor import SQLiteWriter
+from storage.repos import runtime
 from strategies.course import SIGNAL_LOGIC_VERSION
 
 
@@ -323,6 +324,12 @@ class SQLiteRepo:
         """Serialize this repository's writes while keeping SQLite off the event loop."""
         return await self._writer.run(operation, *args)
 
+    async def publish_runtime_snapshot(self, kind: str, key: str, as_of_ms: int, payload_json: str) -> None:
+        def write():
+            with self._connection() as db:
+                runtime.save(db, kind, key, as_of_ms, payload_json)
+        await self._run_write(write)
+
     async def sync_macro_events(self, events: list[dict], now_ms: int) -> None:
         rows = []
         for event in events:
@@ -431,9 +438,13 @@ class SQLiteRepo:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 1:
+            if version > 2:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
+            if version == 2:
+                return
             if version == 1:
+                _execute_schema(connection, runtime.SCHEMA)
+                connection.execute("PRAGMA user_version=2")
                 return
             _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
             event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
@@ -512,7 +523,8 @@ class SQLiteRepo:
             migrate_microstructure(connection)
             connection.execute("CREATE INDEX IF NOT EXISTS idx_vst_snapshot_observed "
                                "ON vst_reconcile_snapshots(observed_at_ms)")
-            connection.execute("PRAGMA user_version=1")
+            _execute_schema(connection, runtime.SCHEMA)
+            connection.execute("PRAGMA user_version=2")
 
     @staticmethod
     def _migrate_grid_screener(connection: sqlite3.Connection) -> None:
@@ -661,47 +673,12 @@ class SQLiteRepo:
                 ),
             )
 
-    async def create_signal(
-        self,
-        plan: SignalPlan,
-        *,
-        entered_at_ms: Optional[int] = None,
-        closed_at_ms: Optional[int] = None,
-        tg_topic_id: Optional[int] = None,
-        tg_root_msg_id: Optional[int] = None,
-        snapshot_ref: Optional[str] = None,
-    ) -> None:
-        if plan.state not in SIGNAL_STATES:
-            raise ValueError(f"Неизвестное состояние сигнала: {plan.state}")
-        await self._run_write(
-            self._create_signal_sync,
-            plan,
-            entered_at_ms,
-            closed_at_ms,
-            tg_topic_id,
-            tg_root_msg_id,
-            snapshot_ref,
-        )
+    async def admit_signal(self, zone: Zone, plan: SignalPlan, as_of_ms: int, context=None) -> Optional[str]:
+        return await self._run_write(self._admit_signal_sync, zone, plan, as_of_ms, context)
 
-    def _create_signal_sync(self, plan: SignalPlan, entered: Optional[int], closed: Optional[int], topic: Optional[int], root: Optional[int], snapshot: Optional[str]) -> None:
-        with self._connection() as connection:
-            self._insert_signal_row(connection, plan, entered, closed, topic, root, snapshot)
-
-    async def admit_signal(self, zone: Zone, plan: SignalPlan, as_of_ms: int, context=None, *, replace_pending=None) -> Optional[str]:
-        return await self._run_write(self._admit_signal_sync, zone, plan, as_of_ms, context, replace_pending)
-
-    def _admit_signal_sync(self, zone: Zone, plan: SignalPlan, as_of_ms: int, context=None, replace_pending=None) -> Optional[str]:
+    def _admit_signal_sync(self, zone: Zone, plan: SignalPlan, as_of_ms: int, context=None) -> Optional[str]:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            if replace_pending is not None:
-                cursor = connection.execute(
-                    """UPDATE signals SET state='INVALIDATED', closed_at_ms=?, reject_reason='TRIANGLE_REPROJECTED'
-                       WHERE signal_id=? AND zone_id=? AND state='PENDING' AND logic_version=?""",
-                    (as_of_ms, replace_pending, zone.zone_id, SIGNAL_LOGIC_VERSION),
-                )
-                if not cursor.rowcount:
-                    return "COURSE_ACTIVE_SYMBOL"
-                trade_journal.sync_model(connection, replace_pending)
             reason = self._signal_blocker(connection, zone, plan)
             if reason is not None:
                 connection.rollback()
@@ -974,30 +951,6 @@ class SQLiteRepo:
                 "SELECT * FROM signals WHERE state IN ('PENDING', 'IN_TRADE') ORDER BY formed_at_ms"
             )]
 
-    async def invalidate_pending_triangle(self, signal_id: str, at_ms: int) -> None:
-        def write():
-            with self._connection() as connection:
-                changed = connection.execute(
-                    """UPDATE signals SET state='INVALIDATED', closed_at_ms=?, reject_reason='TRIANGLE_PROJECTION_ENDED'
-                       WHERE signal_id=? AND state='PENDING' AND logic_version=?
-                         AND json_extract(setup_json,'$.setup_kind')='TRIANGLE'""",
-                    (at_ms, signal_id, SIGNAL_LOGIC_VERSION),
-                )
-                if changed.rowcount:
-                    trade_journal.sync_model(connection, signal_id)
-        await self._run_write(write)
-
-    async def pending_triangle(self, symbol: str) -> Optional[dict[str, Any]]:
-        def read():
-            with self._connection() as connection:
-                row = connection.execute(
-                    """SELECT * FROM signals WHERE symbol=? AND logic_version=? AND state='PENDING'
-                       AND json_extract(setup_json,'$.setup_kind')='TRIANGLE' LIMIT 1""",
-                    (symbol, SIGNAL_LOGIC_VERSION),
-                ).fetchone()
-                return dict(row) if row else None
-        return await asyncio.to_thread(read)
-
     async def pending_course_signal(self, symbol: str, kinds: tuple[str, ...]) -> Optional[dict[str, Any]]:
         def read():
             with self._connection() as connection:
@@ -1085,40 +1038,6 @@ class SQLiteRepo:
         with self._connection() as connection:
             row = connection.execute(f"SELECT * FROM {table} WHERE {key}=?", (value,)).fetchone()
             return dict(row) if row is not None else None
-
-    async def record_outcome(
-        self,
-        *,
-        signal_id: str,
-        track_type: str,
-        exit_ts_ms: int,
-        exit_price: float,
-        exit_reason: str,
-        pnl_pct_net: Optional[float] = None,
-        pnl_r_net: Optional[float] = None,
-        mfe_r: Optional[float] = None,
-        mae_r: Optional[float] = None,
-        bingx_order_id: Optional[str] = None,
-    ) -> int:
-        if track_type not in {"TRACK_A_BE", "TRACK_B_HOLD"}:
-            raise ValueError("track_type должен быть TRACK_A_BE или TRACK_B_HOLD")
-        return await self._run_write(
-            self._record_outcome_sync,
-            signal_id, track_type, exit_ts_ms, exit_price, exit_reason,
-            pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id,
-        )
-
-    def _record_outcome_sync(self, signal_id: str, track_type: str, exit_ts_ms: int, exit_price: float, exit_reason: str, pnl_pct_net: Optional[float], pnl_r_net: Optional[float], mfe_r: Optional[float], mae_r: Optional[float], bingx_order_id: Optional[str]) -> int:
-        with self._connection() as connection:
-            cursor = connection.execute(
-                """INSERT INTO trades_outcomes (
-                    signal_id, track_type, exit_ts_ms, exit_price, exit_reason,
-                    pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (signal_id, track_type, exit_ts_ms, exit_price, exit_reason,
-                 pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id),
-            )
-            return int(cursor.lastrowid)
 
     async def record_ab_outcomes(
         self,
@@ -1438,19 +1357,6 @@ class SQLiteRepo:
         """, (json.dumps(order_ids),))
         return [dict(row) for row in rows]
 
-    async def reserve_vst_order(self, signal_id: str, client_id: str, symbol: str) -> bool:
-        return await self._run_write(self._reserve_vst_order_sync, signal_id, client_id, symbol)
-
-    def _reserve_vst_order_sync(self, signal_id: str, client_id: str, symbol: str) -> bool:
-        with self._connection() as conn:
-            cursor = conn.execute(
-                """INSERT INTO vst_demo_orders(signal_id,client_order_id,exchange_symbol,state,next_check_at_ms)
-                   SELECT signal_id,?,?,'SUBMITTING',? FROM signals WHERE signal_id=? AND state='PENDING'
-                   ON CONFLICT(signal_id) DO NOTHING""",
-                (client_id, symbol, time.time_ns() // 1_000_000 + 30_000, signal_id),
-            )
-            return cursor.rowcount == 1
-
     async def get_vst_order(self, signal_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self._get_one_sync, "vst_demo_orders", "signal_id", signal_id)
 
@@ -1517,50 +1423,6 @@ class SQLiteRepo:
                    WHERE signal_id=? AND track_type='TRACK_B_HOLD'""",
                 (order_id, fill_px, slippage_bps, pnl_usdt, signal_id),
             )
-
-    async def upsert_screener_latest_batch(self, rows: list[dict[str, Any]]) -> None:
-        await self._run_write(self._upsert_screener_latest_batch_sync, rows)
-
-    def _upsert_screener_latest_batch_sync(self, rows: list[dict[str, Any]]) -> None:
-        if not rows:
-            return
-        sql = """INSERT INTO screener_grid_dca_latest (
-            symbol,as_of_ms,classification,direction,warning_flags_json,reject_reasons_json,
-            metrics_json,grid_preset_json,dca_preset_json,hours_in_regime,updated_at_ms
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(symbol) DO UPDATE SET
-            as_of_ms=excluded.as_of_ms,classification=excluded.classification,
-            direction=excluded.direction,
-            warning_flags_json=excluded.warning_flags_json,
-            reject_reasons_json=excluded.reject_reasons_json,metrics_json=excluded.metrics_json,
-            grid_preset_json=excluded.grid_preset_json,dca_preset_json=excluded.dca_preset_json,
-            hours_in_regime=excluded.hours_in_regime,updated_at_ms=excluded.updated_at_ms"""
-        values = [self._latest_values(row) for row in rows]
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            connection.executemany(sql, values)
-
-    async def record_screener_history(self, rows: list[dict[str, Any]]) -> None:
-        await self._run_write(self._record_screener_history_sync, rows)
-
-    def _record_screener_history_sync(self, rows: list[dict[str, Any]]) -> None:
-        if not rows:
-            return
-        sql = """INSERT INTO screener_grid_dca_history (
-            symbol,as_of_ms,classification,direction,warning_flags_json,reject_reasons_json,
-            metrics_json,grid_preset_json,dca_preset_json
-        ) VALUES (?,?,?,?,?,?,?,?,?)"""
-        values = [(
-            row["symbol"], int(row["as_of_ms"]), row["classification"],
-            row.get("direction"),
-            _json_value(row.get("warning_flags", row.get("warning_flags_json", [])), "[]"),
-            _json_value(row.get("reject_reasons", row.get("reject_reasons_json", [])), "[]"),
-            _json_value(row.get("metrics", row.get("metrics_json", {})), "{}"),
-            _json_value(row.get("grid_preset", row.get("grid_preset_json")), None),
-            _json_value(row.get("dca_preset", row.get("dca_preset_json")), None),
-        ) for row in rows]
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            connection.executemany(sql, values)
 
     async def save_screener_cycle(
         self, rows: list[dict[str, Any]], *, now_ms: int, history_hours: int, interval_minutes: int = 20
@@ -1812,18 +1674,6 @@ class SQLiteRepo:
     async def release_manual_bot_alert(self, bot_id: int, alert_code: str, *, now_ms: int) -> None:
         await self._run_write(self._release_manual_bot_alert_sync, bot_id, alert_code, now_ms)
 
-    async def save_minute_alert_candidate(self, payload, received_ms, reject_reason, delivery_channel="telegram"):
-        def write():
-            with self._connection() as db:
-                db.execute(
-                    """INSERT INTO minute_alert_candidates
-                       (symbol,direction,ts_ms,received_ms,payload,reject_reason,delivery_channel)
-                       VALUES (?,?,?,?,?,?,?)""",
-                    (payload["symbol"], payload["direction"], payload["ts_ms"], received_ms,
-                     json.dumps(payload), reject_reason, delivery_channel),
-                )
-        await self._run_write(write)
-
     async def minute_alert_rows(self, since_ms, *, delivered=False):
         def read():
             with self._connection() as db:
@@ -1974,25 +1824,6 @@ class SQLiteRepo:
                 """, [(delivered, reason, symbol, zone_id) for (symbol, zone_id), delivered, reason in outcomes])
         await self._run_write(write)
 
-
-    async def undelivered_impulses(self, since_ms):
-        def read():
-            with self._connection() as db:
-                return [dict(row) for row in db.execute(
-                    """SELECT * FROM minute_impulses WHERE delivered_ms IS NULL AND ts_ms>=?
-                       ORDER BY (kind='WATCH'), ts_ms LIMIT 50""", (since_ms,))]
-        return await asyncio.to_thread(read)
-
-    async def mark_impulse_delivered(self, row, stamp):
-        def update():
-            with self._connection() as db:
-                db.execute("""UPDATE microstructure_events SET delivered_ms=?
-                              WHERE family='minute' AND symbol=? AND direction=? AND ts_ms=? AND kind=?""",
-                           (stamp, row["symbol"], row["direction"], row["ts_ms"], row["kind"]))
-        await self._run_write(update)
-
-    async def record_pump_dump_signal(self, signal: Any) -> None:
-        await self._run_write(self._save_pump_dump_sync, signal, None, None)
 
     async def save_pump_dump_state(self, signal: Any, state: dict[str, Any], config_hash: str) -> None:
         await self._run_write(self._save_pump_dump_sync, signal, state, config_hash)

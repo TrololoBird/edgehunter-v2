@@ -8,7 +8,7 @@ import math
 import random
 import statistics
 from dataclasses import dataclass, field, replace
-from typing import Any, Optional, Protocol, Sequence
+from typing import Any, Optional, Sequence
 from statistics import NormalDist
 
 from core.types import Candle, SignalPlan
@@ -76,33 +76,6 @@ def signal_replay_window(row: dict[str, Any], as_of_ms: int) -> tuple[int, int]:
 
 
 @dataclass(frozen=True, slots=True)
-class DemoReceipt:
-    client_order_id: str
-    accepted: bool
-    dry_run: bool = True
-    note: str = "Сетевой запрос не выполнялся"
-    vst_order_id: Optional[str] = None
-    vst_fill_px: Optional[float] = None
-    vst_slippage_bps: Optional[float] = None
-    vst_pnl_usdt: Optional[float] = None
-    vst_quantity: Optional[float] = None
-
-
-class DemoExecutorProtocol(Protocol):
-    async def execute(self, plan: SignalPlan) -> DemoReceipt: ...
-
-
-class DryRunDemoExecutor:
-    """Safe local executor: creates a receipt and never opens a network connection."""
-
-    async def execute(self, plan: SignalPlan) -> DemoReceipt:
-        if plan.state != "PENDING":
-            raise ValueError("В dry-run можно передать только план в состоянии PENDING")
-        digest = hashlib.sha256(plan.signal_id.encode("utf-8")).hexdigest()[:16]
-        return DemoReceipt(f"dry-run-{digest}", accepted=True)
-
-
-@dataclass(frozen=True, slots=True)
 class TrackOutcome:
     track_type: str
     exit_ts_ms: int
@@ -164,7 +137,6 @@ class SignalBook:
     def __init__(self, repository: Optional[Any] = None) -> None:
         self.repository = repository
         self._trades: dict[str, _Trade] = {}
-        self._vst_receipts: dict[str, DemoReceipt] = {}
 
     async def replay_active(
         self, row: dict[str, Any], candles: Sequence[Candle], *, as_of_ms: int
@@ -281,14 +253,6 @@ class SignalBook:
             entry_price=fill, deadline_ms=entered + ttl, timeframe_ms=MINUTE_MS,
         )
 
-    def attach_vst_receipt(self, signal_id: str, receipt: DemoReceipt) -> None:
-        """Keep actual VST order facts for persistence when the virtual outcome closes."""
-        if receipt.dry_run:
-            return
-        if signal_id not in self._trades:
-            raise KeyError(f"Активная сделка не найдена: {signal_id}")
-        self._vst_receipts[signal_id] = receipt
-
     def open_trade(
         self,
         plan: SignalPlan,
@@ -380,16 +344,7 @@ class SignalBook:
                     events=events,
                     **({"close_signal": True} if close_signal else {}),
                 )
-                receipt = self._vst_receipts.get(signal_id)
-                if receipt is not None and hasattr(self.repository, "record_vst_execution"):
-                    await self.repository.record_vst_execution(
-                        signal_id, order_id=receipt.vst_order_id,
-                        fill_px=receipt.vst_fill_px,
-                        slippage_bps=receipt.vst_slippage_bps,
-                        pnl_usdt=receipt.vst_pnl_usdt,
-                    )
             del self._trades[signal_id]
-            self._vst_receipts.pop(signal_id, None)
             return result
         if events and self.repository is not None:
             await self.repository.record_trade_events(signal_id, events)

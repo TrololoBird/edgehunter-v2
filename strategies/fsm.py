@@ -103,31 +103,6 @@ def validate_transition(current: str | FunnelState, target: str | FunnelState) -
         raise ValueError(f"Недопустимый переход состояния: {source.value} → {destination.value}")
 
 
-async def transition_signal(
-    repository: SignalRepository,
-    signal_id: str,
-    current: str | FunnelState,
-    target: str | FunnelState,
-    *,
-    as_of_ms: int,
-    triggered_at_ms: Optional[int] = None,
-    entered_at_ms: Optional[int] = None,
-    closed_at_ms: Optional[int] = None,
-) -> None:
-    """Validate causality and delegate the atomic state update to SQLiteRepo."""
-    validate_transition(current, target)
-    timestamps = [value for value in (triggered_at_ms, entered_at_ms, closed_at_ms) if value is not None]
-    if as_of_ms < 0 or any(value > as_of_ms for value in timestamps):
-        raise ValueError("Временная метка перехода не может быть позже as_of_ms")
-    await repository.update_signal_state(
-        signal_id,
-        FunnelState(target).value,
-        triggered_at_ms=triggered_at_ms,
-        entered_at_ms=entered_at_ms,
-        closed_at_ms=closed_at_ms,
-    )
-
-
 def pending_deadline_ms(
     formed_at_ms: int,
     *,

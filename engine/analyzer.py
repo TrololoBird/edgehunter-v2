@@ -13,6 +13,7 @@ from data.market_feed import MarketFeed
 from engine.coin_state import build_coin_state, plan_liquidity
 from engine.levels import LevelEngine
 from engine.microstructure import detect_market_anomalies
+from storage.repos.runtime import CoinAnalysisSnapshot
 from storage.sqlite_repo import SQLiteRepo
 from strategies.course import STRATEGIES as COURSE_STRATEGIES
 from strategies.course import course_decisions
@@ -20,12 +21,12 @@ from strategies.course_context import course_admission_context, indicator_contex
 from strategies.diagnostics import record_course_rejection
 
 
-async def _analyze(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteRepo,
+async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteRepo,
                    *, phase_context=None, admit_course=None, retire_pending=None,
-                   coin_states=None) -> dict[str, Any]:
+                   coin_states=None, level_engine=None, publish_snapshot=None) -> dict[str, Any]:
     positions = getattr(external, "hyperliquid_positions", external)
     data_gaps = feed.incomplete_signal_data(snapshot.symbol, snapshot.as_of_ms)
-    selection = await asyncio.to_thread(LevelEngine().build, snapshot, course=True)
+    selection = await asyncio.to_thread((level_engine or LevelEngine()).build, snapshot)
     snapshot = replace(snapshot, zones=selection.zones)
     if repo is not None:
         await repo.replace_active_zones(snapshot.symbol, selection.zones)
@@ -53,6 +54,8 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteR
         coin_states.publish(state)
 
     if state.data_gaps:
+        if publish_snapshot is not None:
+            await publish_snapshot(CoinAnalysisSnapshot.from_analysis(snapshot, state, selection, []))
         strategies = tuple(dict.fromkeys(COURSE_STRATEGIES.values()))
         return {
             "zone_count": len(selection.zones),
@@ -101,6 +104,7 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteR
         )
     if retire_pending is not None:
         await retire_pending(snapshot, evaluation, selection.structure_levels)
+    snapshot_decisions = []
     for zone, plan, reason in evaluation:
         strategy = COURSE_STRATEGIES[zone.structure.kind]
         if plan is not None and repo is not None:
@@ -108,9 +112,17 @@ async def _analyze(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteR
             reason = await admit(zone, plan, snapshot.as_of_ms, lambda: context(plan, zone))
         if reason:
             record_course_rejection(snapshot, zone, strategy, reason, diagnostics.get(zone.zone_id, {}))
+        if publish_snapshot is not None:
+            snapshot_decisions.append({
+                "zone_id": zone.zone_id, "direction": zone.structure.direction,
+                "strategy_id": strategy, "reject_reason": reason,
+                "matched": reason is None, "signal_id": plan.signal_id if plan and reason is None else None,
+            })
         code = reason or "MATCHED"
         strategy_results[code] += 1
         strategy_results_by_strategy.setdefault(strategy, Counter())[code] += 1
+    if publish_snapshot is not None:
+        await publish_snapshot(CoinAnalysisSnapshot.from_analysis(snapshot, state, selection, snapshot_decisions))
     return {
         "zone_count": len(selection.zones),
         "structure_levels": selection.structure_levels,

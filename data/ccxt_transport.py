@@ -15,7 +15,7 @@ from typing import Any
 
 import ccxt.pro as pro
 
-from data.instruments import AssetId, InstrumentId
+from core.instruments import AssetId, InstrumentId
 
 logger = logging.getLogger(__name__)
 VENUES = ("binanceusdm", "bybit", "bingx", "hyperliquid", "okx")
@@ -233,7 +233,7 @@ class MultiExchangeTransport:
                 opts["watchMarkPrices"] = {"use1sFreq": True}
                 budget = VenueBudget(1800, window_sec=60.0, reserve_p0=300)
                 extra = {
-                    "fapiData": VenueBudget(750, window_sec=300.0, reserve_p0=150),
+                    "fapiData": VenueBudget(650, window_sec=300.0, reserve_p0=150),
                     "fapiFunding": VenueBudget(350, window_sec=300.0, reserve_p0=50),
                 }
             else:

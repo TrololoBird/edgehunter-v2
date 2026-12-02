@@ -61,7 +61,9 @@ from execution.bingx_vst_adapter import BingXVSTAdapter, BingXVSTClient, VSTReje
 from execution.signal_book import SignalBook, signal_replay_window
 from strategies.course import COURSE_ADMITTED_KINDS, SIGNAL_LOGIC_VERSION
 from snapshot.store import TIMEFRAME_MS
-from soak import _analyze
+from engine.levels import LevelEngine
+from engine.analyzer import analyze_market
+from snapshot.history_provider import CandleHistoryProvider
 from storage.parquet_recorder import ParquetRecorder, read_closed_candles, read_flow
 from storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
 from strategies.diagnostics import StrategyRejectDiagnostics
@@ -83,6 +85,7 @@ class EdgeHunterApp:
         self.settings = load_runtime_config()
         self.repo = SQLiteRepo(self.db_path)
         self.coin_states = CoinStates()
+        self._level_engine = LevelEngine(geometry_cache_size=128)
         self.recorder = ParquetRecorder(self.parquet_path, batch_size=35_000, queue_size=60_000, flush_interval=90.0)
         self.external_feeds = ExternalFeeds(macro=MacroFeed(self.settings.macro_endpoints or None))
         self.external_snapshot: Any = None
@@ -103,7 +106,7 @@ class EdgeHunterApp:
         self.renderer = CardRenderer(workers=2)
         self.web_app: Any = None
         self._stop = asyncio.Event()
-        self._signal_lock = asyncio.Lock()
+        self._symbol_locks: dict[str, asyncio.Lock] = {}
         self._signal_book = SignalBook(self.repo)
         self._tasks: list[asyncio.Task[Any]] = []
         self._queued_candle: dict[tuple[str, str], int] = {}
@@ -197,6 +200,7 @@ class EdgeHunterApp:
             state.cooldowns[key] = max(row["ts_ms"], state.cooldowns.get(key, 0))
         await self.recorder.start()
         self.feed = MarketFeed(top_n=self.top_n, minute_alert_config=self.minute_alert_config)
+        self.history = CandleHistoryProvider(self.parquet_path, self.feed.store)
         self.feed.on_recovered_candles = self._archive_recovered_candles
         self.feed.on_binance_oi_update = self._phase_oi_updated
         await self.feed.__aenter__()
@@ -473,10 +477,7 @@ class EdgeHunterApp:
                 now_ms = time.time_ns() // 1_000_000
                 for row in await self.repo.active_signals():
                     try:
-                        async with self._signal_lock:
-                            current = await self.repo.get_signal(row["signal_id"])
-                            if current and current["state"] in {"PENDING", "IN_TRADE"}:
-                                await self._replay_signal(current, now_ms)
+                        await self._replay_signal(row, now_ms)
                     except Exception as exc:
                         self._record_error("signal_lifecycle", exc, symbol=row["symbol"],
                                            as_of_ms=now_ms, signal_id=row["signal_id"])
@@ -487,94 +488,66 @@ class EdgeHunterApp:
             except TimeoutError:
                 pass
 
-    async def _replay_signal(self, row, now_ms):
+    async def _replay_signal(self, row, now_ms, *, invalidate_reason=None):
         needs_live_gate = row["logic_version"] == SIGNAL_LOGIC_VERSION and row["state"] == "PENDING"
         if needs_live_gate and self._core_data_gaps(row["symbol"]):
             return False
         start, end = signal_replay_window(row, now_ms)
-        window = await self.feed.signal_candles(row["symbol"], start_ms=start, end_ms=end)
+        window = await self.feed.signal_candles(row["symbol"], start_ms=start, end_ms=end, history=self.history)
         if window.recovered:
             try:
                 await self.recorder.record_candles(row["symbol"], "1m", window.recovered)
             except Exception as exc:
                 self._record_error("signal_backfill_archive", exc, symbol=row["symbol"],
                                    as_of_ms=now_ms, signal_id=row["signal_id"])
-        if needs_live_gate and self._core_data_gaps(row["symbol"]):
-            return False
-        setup = json.loads(row.get("setup_json") or "{}")
-        setup.pop("context_snapshot", None)
-        setup.pop("zone_bounds", None)
-        replay_row = {**row, "setup_json": json.dumps(setup)}
-        await self._signal_book.replay_active(replay_row, window.candles, as_of_ms=now_ms)
-        return tuple(bar.ts_ms for bar in window.candles) == tuple(range(start, end, MINUTE))
+        async with self._symbol_lock(row["symbol"]):
+            current = await self.repo.get_signal(row["signal_id"])
+            version_fields = ("state", "entered_at_ms", "triggered_at_ms", "snapshot_ref", "setup_json")
+            if current is None or any(current.get(key) != row.get(key) for key in version_fields):
+                return False
+            if needs_live_gate and self._core_data_gaps(row["symbol"]):
+                return False
+            await self._signal_book.replay_active(current, window.candles, as_of_ms=now_ms)
+            complete = tuple(bar.ts_ms for bar in window.candles) == tuple(range(start, end, MINUTE))
+            if complete and invalidate_reason is not None:
+                await self.repo.invalidate_pending_course(
+                    row["signal_id"], cutoff=now_ms, reason=invalidate_reason,
+                )
+            return complete
 
     async def _retire_course_pending(self, snapshot, decisions, levels):
-        async with self._signal_lock:
-            old = await self.repo.pending_course_signal(snapshot.symbol, (*COURSE_ADMITTED_KINDS, "TRIANGLE"))
-            if not old:
+        old = await self.repo.pending_course_signal(snapshot.symbol, COURSE_ADMITTED_KINDS)
+        if not old:
+            return
+        setup = json.loads(old["setup_json"] or "{}")
+        zone = next((item for item in levels if item.zone_id == old["zone_id"]), None)
+        if zone is None:
+            return
+        meta = zone.structure
+        if meta.invalidated_at_ms is not None:
+            cutoff = meta.invalidated_at_ms
+            reason = "COURSE_LEVEL_INVALIDATED"
+        elif zone.touches and meta.retest_at_ms is not None and setup["entry_mode"] == "limit":
+            cutoff = meta.retest_at_ms
+            if cutoff <= old["formed_at_ms"]:
                 return
-            setup = json.loads(old["setup_json"] or "{}")
-            kind = setup["setup_kind"]
-            zone = next((item for item in levels if item.zone_id == old["zone_id"]), None)
-            if kind != "TRIANGLE":
-                if zone is None:
-                    return
-                meta = zone.structure
-                if meta.invalidated_at_ms is not None:
-                    cutoff = meta.invalidated_at_ms
-                    reason = "COURSE_LEVEL_INVALIDATED"
-                elif zone.touches and meta.retest_at_ms is not None and setup["entry_mode"] == "limit":
-                    cutoff = meta.retest_at_ms
-                    if cutoff <= old["formed_at_ms"]:
-                        return
-                    reason = "COURSE_USED_LEVEL"
-                else:
-                    return
-                start = old["triggered_at_ms"] or old["formed_at_ms"]
-                if cutoff > start and not await self._replay_signal(old, cutoff):
-                    return
-                await self.repo.invalidate_pending_course(old["signal_id"], cutoff=max(start, cutoff), reason=reason)
-                return
-            geometry = (setup.get("context_snapshot") or {}).get("geometry") or {}
-            revision = geometry.get("entry_revision_ms")
-            tf = setup["structure_tf"]
-            from engine.course_structure import closed_series
-            bars = closed_series(snapshot, tf)
-            if (not revision or not bars or len(bars) < 15
-                    or bars[-1].ts_ms + TIMEFRAME_MS[tf] <= revision):
-                return
-            if any(zone.zone_id == old["zone_id"] and (
-                    plan is not None or reason in {"DATA_DEGRADED", "COURSE_STALE_PRICE"})
-                   for zone, plan, reason in decisions):
-                return
-            if await self._replay_signal(old, snapshot.as_of_ms):
-                await self.repo.invalidate_pending_triangle(old["signal_id"], snapshot.as_of_ms)
+            reason = "COURSE_USED_LEVEL"
+        else:
+            return
+        start = old["triggered_at_ms"] or old["formed_at_ms"]
+        if cutoff > start:
+            await self._replay_signal(old, cutoff, invalidate_reason=reason)
+        else:
+            async with self._symbol_lock(snapshot.symbol):
+                await self.repo.invalidate_pending_course(old["signal_id"], cutoff=start, reason=reason)
 
     async def _admit_course(self, zone, plan, as_of_ms, context):
-        gaps = self._core_data_gaps(plan.symbol)
-        if gaps:
+        if self._core_data_gaps(plan.symbol):
             return "DATA_DEGRADED"
+        return await self.repo.admit_signal(zone, plan, as_of_ms, context)
 
-        if zone.structure.entry_revision_ms is None:
-            return await self.repo.admit_signal(zone, plan, as_of_ms, context)
-        async with self._signal_lock:
-            old = await self.repo.pending_triangle(plan.symbol)
-            replace_pending = None
-            if old and old["zone_id"] == zone.zone_id and old["signal_id"] != plan.signal_id:
-                old_setup = json.loads(old["setup_json"] or "{}")
-                geometry = (old_setup.get("context_snapshot") or {}).get("geometry") or {}
-                if ((geometry.get("entry_revision_ms") or 0) >= zone.structure.entry_revision_ms
-                        or (old["entry_price"], old["sl_price"], old["tp1_price"], old["tp2_price"])
-                           == (plan.entry, plan.sl, plan.tp1, plan.tp2)):
-                    return "SIGNAL_ALREADY_EXISTS"
-                if not await self._replay_signal(old, as_of_ms):
-                    return "TRIANGLE_DATA_GAP"
-                current = await self.repo.get_signal(old["signal_id"])
-                if current and current["state"] == "PENDING":
-                    replace_pending = old["signal_id"]
-            if self._core_data_gaps(plan.symbol):
-                return "DATA_DEGRADED"
-            return await self.repo.admit_signal(zone, plan, as_of_ms, context, replace_pending=replace_pending)
+    def _symbol_lock(self, symbol):
+        return self._symbol_locks.setdefault(symbol, asyncio.Lock())
 
     async def _archive_loop(self) -> None:
         while not self._stop.is_set():
@@ -1214,12 +1187,13 @@ class EdgeHunterApp:
                     try:
                         snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
                         phase = self.pump_dump_engine.get_state(symbol)
-                        result = await _analyze(snapshot, self.feed, self.external_snapshot,
+                        result = await analyze_market(snapshot, self.feed, self.external_snapshot,
                             self.repo,
                             phase_context={"phase": phase.phase, "pump_pct": phase.move_pct,
                                            **self.feed.pump_regime(symbol)},
                             admit_course=self._admit_course, retire_pending=self._retire_course_pending,
-                            coin_states=self.coin_states)
+                            coin_states=self.coin_states, level_engine=self._level_engine,
+                            publish_snapshot=self._publish_coin_snapshot)
                         strategy_counts = result.get("strategy_results_by_strategy", {})
                         self.reject_diagnostics.record(
                             snapshot.as_of_ms, strategy_counts,
@@ -1242,6 +1216,9 @@ class EdgeHunterApp:
                 await asyncio.wait_for(self._strategy_pending.wait(), timeout=2.0)
             except TimeoutError:
                 pass
+
+    async def _publish_coin_snapshot(self, snapshot) -> None:
+        await self.repo.publish_runtime_snapshot("coin", snapshot.symbol, snapshot.as_of_ms, snapshot.payload_json)
 
     async def _refresh_external(self) -> None:
         try:
@@ -1291,7 +1268,7 @@ class EdgeHunterApp:
                 try:
                     symbol = row["symbol"]
                     if ts_ms >= recent_ms:
-                        window = await self.feed.signal_candles(symbol, start_ms=start, end_ms=end)
+                        window = await self.feed.signal_candles(symbol, start_ms=start, end_ms=end, history=self.history)
                         candles = window.candles
                     else:
                         if symbol not in archive_rows:

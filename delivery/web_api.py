@@ -388,7 +388,7 @@ def create_app(
         cache_key = (symbol, snapshot.source_venue, series_key)
         selection = level_cache.get(cache_key)
         if selection is None:
-            selection = await asyncio.to_thread(LevelEngine().build, snapshot, course=True)
+            selection = await asyncio.to_thread(LevelEngine().build, snapshot)
             if len(level_cache) >= 256:
                 level_cache.clear()
             level_cache[cache_key] = selection

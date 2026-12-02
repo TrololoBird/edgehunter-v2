@@ -44,7 +44,8 @@ def test_pending_retire_persists_and_terminal_state_cannot_reopen(repo, plan):
 
 def test_signal_book_replay_respects_closed_bars_and_gaps(repo, plan, candle):
     async def exercise():
-        await repo.create_signal(plan)
+        await repo.admit_signal(Zone("fixture", plan.symbol, 99, 101, "support", 1, (), (), 0, None, None, True),
+                                plan, 60_000)
         row, = await repo.active_signals()
         book = SignalBook(repo)
         await book.replay_active(row, [candle], as_of_ms=119_999)
@@ -96,3 +97,15 @@ def test_course_15m_requires_alignment_but_1h_allows_unknown():
     assert not _has_htf_conflict("15m", [{"tf": "1h", "direction": "LONG"}], "LONG")
     assert _has_htf_conflict("15m", [{"tf": "1h", "direction": "SHORT"}], "LONG")
     assert not _has_htf_conflict("1h", [], "LONG")
+
+
+@pytest.mark.parametrize(("symbol", "asset", "scale"), [
+    ("100PEPE/USDT:USDT", "PEPE", 100),
+    ("1000000BONK-USDT", "BONK", 1_000_000),
+    ("1INCHUSDT", "1INCH", 1),
+])
+def test_canonical_symbol_and_contract_units(symbol, asset, scale):
+    from core.instruments import canonical_asset_key, symbol_multiplier
+
+    assert canonical_asset_key(symbol) == asset
+    assert symbol_multiplier(symbol) == scale

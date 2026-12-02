@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
-from screener.symbols import canonical_asset_key, symbol_multiplier
+from core.instruments import canonical_asset_key, symbol_multiplier
 
 class PublicFeedError(RuntimeError):
     """A public market-data request failed or returned an invalid payload."""
