@@ -85,6 +85,23 @@ def symbol_multiplier(symbol: str) -> Decimal:
     return Decimal(multiplier)
 
 
+def binance_usdm_symbol(symbol: str) -> str:
+    """Normalize a symbol or base asset to its Binance USDM perpetual symbol."""
+    value = symbol.strip().upper().replace("/", "").replace(":USDT", "").replace("-", "")
+    if not value:
+        raise ValueError("symbol must not be empty")
+    if value.endswith("USDT") and len(value) > 4:
+        base = _raw_base(value)
+    else:
+        base = value
+    if not base or not re.fullmatch(r"[A-Z0-9]+", base):
+        raise ValueError(f"unsupported or malformed symbol {symbol!r}")
+    asset, multiplier = split_contract_base(base)
+    if multiplier == 1 and asset in _WRAPPED_ASSETS:
+        return f"1000{asset}USDT"
+    return f"{base}USDT"
+
+
 @dataclass(frozen=True, slots=True)
 class PerpetualSymbolPair:
     asset_key: str

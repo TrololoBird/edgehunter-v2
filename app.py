@@ -942,7 +942,10 @@ class EdgeHunterApp:
         atr_values = {}
         evidence = {}
         if any(state.status == "SWEEP_PENDING" for state in watches.values()):
-            await self.feed.minute_alert_oi(symbol)
+            try:
+                await self.feed.minute_alert_oi(symbol)
+            except ValueError:
+                pass
         samples = self.feed.pump_dump_oi(symbol)
         changes = []
         retired = []
@@ -1346,6 +1349,9 @@ class EdgeHunterApp:
                     "queue_drops_total": self.feed.queue_drops_total,
                     "course_core_count": readiness[1],
                     "ready_core_count": readiness[0],
+                    "fresh_tickers": self.feed.fresh_ticker_count(stamp),
+                    "ws_lag_ms": self.feed.stats.latest_ws_delay_ms,
+                    "ws_decode_errors": self.feed.stats.decode_errors,
                     "parquet_writer": writer,
                     "runtime_errors": dict(self._runtime_errors),
                     "universe": {key: value for key, value in self.feed.universe_status().items()

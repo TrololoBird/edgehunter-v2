@@ -9,6 +9,8 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Query, Request
 
+from core.instruments import binance_usdm_symbol
+
 router = APIRouter(prefix="/api/screener", tags=["grid-dca-screener"])
 CLASSIFICATION_RANK = {
     "BOTH_READY": 0, "GRID_READY": 1, "DCA_READY": 2, "SKIP": 3, "DATA_INSUFFICIENT": 4,
@@ -148,8 +150,12 @@ def _screener_item(row: dict[str, Any], *, age_ms: int = 0,
     dca = _json_object_or_none(row.get("dca_preset_json")) if not stale else None
     if dca and "tp_pct" in dca:
         dca["tp_price_pct"] = dca["tp_pct"]
+    try:
+        binance_symbol = binance_usdm_symbol(row["symbol"])
+    except ValueError:
+        binance_symbol = row["symbol"]
     result = {
-        "symbol": row["symbol"], "classification": row["classification"],
+        "symbol": row["symbol"], "binance_symbol": binance_symbol, "classification": row["classification"],
         "direction": row.get("direction") or "NEUTRAL",
         "hours_in_regime": row["hours_in_regime"], "warning_flags": _json_list(row.get("warning_flags_json")),
         "reject_reasons": reject_reasons, "data_status": data_status,

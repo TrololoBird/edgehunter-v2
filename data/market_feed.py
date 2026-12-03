@@ -30,7 +30,7 @@ from engine.microstructure import (
 from snapshot.store import TIMEFRAME_MS, SnapshotStore
 
 logger = logging.getLogger(__name__)
-ALERT_OI_HISTORY_TTL_MS = 420_000
+ALERT_OI_HISTORY_TTL_MS = 720_000
 FLOW_FRESH_MAX_AGE_MS = 180_000
 EVENT_QUEUE_MAXSIZE = 5_000
 

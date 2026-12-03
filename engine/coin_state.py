@@ -35,6 +35,7 @@ class CoinState:
     minute_impulses: tuple[dict, ...] = ()
     context_tags: dict = field(default_factory=dict)
     price: float | None = None
+    oi_delta_15m_usd: float | None = None
 
     def market_context(self) -> dict:
         magnets = self.liquidation
@@ -44,6 +45,7 @@ class CoinState:
             "phase": self.phase, "pump_pct": self.pump_pct, "spot_activity": self.spot_activity,
             "spot_cvd_15m": self.spot_cvd_15m, "futures_cvd_15m": self.futures_cvd_15m,
             "oi_chg_15m": self.oi_chg_15m,
+            "oi_delta_15m_usd": self.oi_delta_15m_usd,
             "top_magnet": asdict(magnets.top_magnet) if magnets.top_magnet else None,
             "bottom_magnet": asdict(magnets.bottom_magnet) if magnets.bottom_magnet else None,
             "liquidation_empty_reason": self.liquidation_empty_reason,
@@ -166,6 +168,7 @@ def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=N
         snapshot.spot_cvd_15m, snapshot.futures_cvd_15m, quantity_oi_deltas(samples, snapshot.as_of_ms)[1],
         liq, empty, walls, dict(trends or {}), tuple(z for z in zones if z.is_active),
         context_tags=_context_tags(snapshot, feed, zones, walls), price=snapshot.price,
+        oi_delta_15m_usd=cex.oi_delta_usd if cex is not None else None,
     )
 
 

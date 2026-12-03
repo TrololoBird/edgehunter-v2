@@ -9,6 +9,8 @@ import math
 import os
 import sqlite3
 import time
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
@@ -18,6 +20,7 @@ from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnec
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from core.instruments import binance_usdm_symbol, canonical_asset_key
 from core.types import MarketSnapshot
 from delivery.runtime_view import coin_view, distance_to_zone, read_snapshot, recent_snapshot_cutoff
 from snapshot.history_provider import CandleHistoryProvider
@@ -257,11 +260,23 @@ def create_app(
         if projections_only:
             payload = await read_snapshot(pool, "system", "health") or {}
             healthy = bool(payload.get("ok") and payload.get("as_of_ms", 0) >= recent_snapshot_cutoff(_now_ms()))
+            fresh_tickers = payload.get("fresh_tickers")
+            if fresh_tickers is None:
+                fresh_tickers = payload.get("ready_core_count", 0)
+            ws_lag_ms = payload.get("ws_lag_ms")
+            if ws_lag_ms is None:
+                ws_lag_ms = payload.get("latest_ws_delay_ms")
+            ws_decode_errors = payload.get("ws_decode_errors")
+            if ws_decode_errors is None:
+                ws_decode_errors = payload.get("decode_errors")
             return {
                 **payload, "status": "ok" if healthy else "degraded", "ok": healthy,
                 "data_quality_ok": healthy, "rss_bytes": app.state.health_resources["rss_bytes"],
                 "delivery_pid": os.getpid(),
                 "uptime_sec": round(time.monotonic() - started, 3),
+                "fresh_tickers": fresh_tickers,
+                "ws_lag_ms": ws_lag_ms,
+                "ws_decode_errors": ws_decode_errors,
                 "sqlite_wal": {"mode": app.state.health_journal, "wal_bytes": app.state.health_resources["wal_bytes"]},
                 "parquet": {**app.state.health_parquet, "writer": payload.get("parquet_writer")},
             }
@@ -377,6 +392,7 @@ def create_app(
 
     level_cache: dict[tuple[Any, ...], Any] = {}
     coin_cache: dict[tuple[str, str, str, str | None], tuple[float, dict[str, Any]]] = {}
+    on_demand_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
     async def make_coin(symbol: str, timeframe: str, direction: str, signal_id: str | None = None) -> dict[str, Any]:
         symbol = _normalize_symbol(symbol)
@@ -385,7 +401,16 @@ def create_app(
         if projections_only:
             payload = await coin_view(pool, history, symbol, timeframe)
             if payload is None:
-                raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
+                cached = on_demand_cache.get((symbol, timeframe))
+                if cached is not None and time.monotonic() - cached[0] < 45.0:
+                    return {**cached[1], "scenario_direction": direction}
+                fallback = await _on_demand_coin_fallback(pool, symbol, timeframe, direction)
+                if fallback is None:
+                    raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
+                if len(on_demand_cache) >= 128:
+                    on_demand_cache.clear()
+                on_demand_cache[(symbol, timeframe)] = (time.monotonic(), fallback)
+                return fallback
             history_zones = await pool.fetch_all("""
                 SELECT zone_id,low_price AS low,high_price AS high,side,score,sources_json,
                        confirmed_at,structure_json FROM zones
@@ -1055,12 +1080,94 @@ def create_app(
 
 
 def _normalize_symbol(symbol: str) -> str:
-    value = symbol.strip().upper().replace("/", "").replace(":USDT", "").replace("-", "")
-    if value.isalnum() and not value.endswith("USDT"):
-        value += "USDT"
-    if not value.endswith("USDT") or len(value) <= 4 or not value.isalnum():
-        raise HTTPException(422, detail="Ожидается Binance Futures USDT-пара")
-    return value
+    try:
+        return binance_usdm_symbol(symbol)
+    except ValueError as exc:
+        raise HTTPException(422, detail="Ожидается Binance Futures USDT-пара") from exc
+
+
+def _fetch_binance_klines(symbol: str, timeframe: str, limit: int = 300) -> list[dict[str, Any]]:
+    url = f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol}&interval={timeframe}&limit={limit}"
+    req = urllib.request.Request(url, headers={"User-Agent": "EdgeHunter/2.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    candles = []
+    for item in raw:
+        if not isinstance(item, list) or len(item) < 8:
+            continue
+        candles.append({
+            "ts_ms": int(item[0]),
+            "open": float(item[1]),
+            "high": float(item[2]),
+            "low": float(item[3]),
+            "close": float(item[4]),
+            "volume": float(item[5]),
+            "quote_volume": float(item[7]),
+        })
+    return candles
+
+
+async def _on_demand_coin_fallback(pool, symbol: str, timeframe: str, direction: str) -> dict[str, Any] | None:
+    pd_rows = await pool.fetch_all(
+        "SELECT state_json FROM pump_dump_state WHERE symbol=?", (symbol,),
+    )
+    pd_state = json.loads(pd_rows[0]["state_json"]) if pd_rows else None
+    try:
+        asset_key = canonical_asset_key(symbol)
+    except ValueError:
+        asset_key = symbol.removesuffix("USDT")
+    sc_rows = await pool.fetch_all(
+        "SELECT classification,direction,metrics_json FROM screener_grid_dca_latest WHERE symbol=?",
+        (asset_key,),
+    )
+    sc_row = sc_rows[0] if sc_rows else None
+    sc_metrics = json.loads(sc_row["metrics_json"]) if sc_row and sc_row.get("metrics_json") else {}
+    candles = await asyncio.to_thread(_fetch_binance_klines, symbol, timeframe)
+    if not candles and pd_state is None and sc_row is None:
+        return None
+    price = candles[-1]["close"] if candles else (
+        pd_state.get("last_close") if pd_state else sc_metrics.get("close")
+    )
+    as_of_ms = _now_ms()
+    phase = (pd_state or {}).get("phase") or sc_metrics.get("phase") or "NEUTRAL"
+    pump_pct = (pd_state or {}).get("move_pct")
+    tags = list((pd_state or {}).get("tags") or sc_metrics.get("pump_dump_tags") or [])
+    return _safe({
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "price": price,
+        "as_of_ms": as_of_ms,
+        "source_venue": "binanceusdm",
+        "candles": candles,
+        "flows": [],
+        "zones": [],
+        "tick_size": None,
+        "has_spot_market": None,
+        "coin_state": {
+            "symbol": symbol,
+            "as_of_ms": as_of_ms,
+            "universe": "ON_DEMAND",
+            "data_complete": False,
+            "data_gaps": ["non_core_on_demand"],
+            "phase": phase,
+            "pump_pct": pump_pct,
+            "context_tags": {"pump_dump_tags": tags},
+            "liquidation_empty_reason": "Вне CORE-списка (on-demand свечи Binance)",
+        },
+        "liquidation": {"bins": [], "empty_reason": "Вне CORE-списка (on-demand свечи Binance)"},
+        "structure_decisions": [],
+        "scenario": None,
+        "scenario_direction": direction,
+        "vst_events": [],
+        "model_events": [],
+        "stale": False,
+        "on_demand_fallback": True,
+    })
 
 
 def _macro_event_distance(external: Any, as_of_ms: int) -> Optional[float]:
@@ -1200,12 +1307,19 @@ async def scalp_projection(fetch_all, now_ms):
                         watch = {"direction": decision["direction"], "zone": zone}
                         break
         zone = setup["zone"] if setup else (watch or {}).get("zone")
+        oi_delta = market.get("oi_delta_15m_usd")
+        if oi_delta is None:
+            oi_chg = market.get("oi_chg_15m")
+            binance_oi_usd = ((coin.get("derivatives") or {}).get("venues") or {}).get("binanceusdm", {}).get("oi_usd")
+            if oi_chg is not None and binance_oi_usd is not None and (100.0 + float(oi_chg)) != 0:
+                oi_delta = float(binance_oi_usd) * float(oi_chg) / (100.0 + float(oi_chg))
         items.append({
             "symbol": coin["symbol"], "price": coin["price"], "coin_state": market, "rvol": coin.get("rvol"),
             "setup": setup, "watch": watch, "stage": setup["state"] if setup else "WATCH" if watch else None,
             "latest_anomaly": coin.get("latest_anomaly"),
             "zone_distance_atr": distance_to_zone(coin["price"], coin.get("atr_15m"), zone) if zone else None,
             "spot_cvd": market["spot_cvd_15m"], "futures_cvd": market["futures_cvd_15m"],
+            "oi_delta": oi_delta,
             "top_magnet": (market["top_magnet"] or {}).get("price"),
         })
     return {"items": items, "as_of_ms": now_ms}

@@ -26,10 +26,13 @@
     }
     return r.json();
   };
+  const WRAPPED_ASSETS = new Set(['PEPE', 'SHIB', 'BONK', 'FLOKI', 'LUNC', 'XEC', 'RATS', 'CAT']);
   const normalizeSymbolInput = (raw) => {
     const clean = String(raw || '').trim().toUpperCase().replace(/[\/\-\s]/g, '').replace(/:USDT$/, '');
     if (!clean) return '';
-    return clean.endsWith('USDT') ? clean : `${clean}USDT`;
+    const base = clean.endsWith('USDT') && clean.length > 4 ? clean.slice(0, -4) : clean;
+    if (WRAPPED_ASSETS.has(base)) return `1000${base}USDT`;
+    return `${base}USDT`;
   };
   const api = (name) => fetchJson(`/api/${name}`);
   function updateHtml(node, html) {
@@ -114,12 +117,30 @@
     const score = Number.isFinite(Number(zone.score)) ? `★${Number(zone.score).toFixed(1)}` : '';
     return [side, tf, fvg, score].filter(Boolean).join(' ');
   };
-  function syncUrl() {
+  const STATS_PARAM_KEYS = ['period', 'logic_version', 'strategy_id', 'stats_tf', 'stats_symbol', 'stats_direction'];
+  function syncUrl({ push = false } = {}) {
     const url = new URL(location.href);
     for (const key of ['tab', 'symbol', 'tf', 'direction']) url.searchParams.set(key, state[key]);
     if (state.signalId) url.searchParams.set('signal_id', state.signalId);
     else url.searchParams.delete('signal_id');
-    if (url.href !== location.href) history.replaceState(history.state, '', url);
+    for (const key of [...STATS_PARAM_KEYS, 'scope', 'version']) url.searchParams.delete(key);
+    if (state.tab === 'diagnostics') {
+      const form = $('stats-filters');
+      if (form) {
+        const filters = new FormData(form);
+        const mapping = { period: 'period', logic_version: 'logic_version', strategy_id: 'strategy_id', tf: 'stats_tf', symbol: 'stats_symbol', direction: 'stats_direction' };
+        for (const [field, param] of Object.entries(mapping)) {
+          const val = String(filters.get(field) || '').trim();
+          if (val && !(field === 'period' && val === 'start')) {
+            url.searchParams.set(param, field === 'symbol' ? normalizeSymbolInput(val) : val);
+          }
+        }
+      }
+    }
+    if (url.href !== location.href) {
+      if (push) history.pushState(null, '', url);
+      else history.replaceState(history.state, '', url);
+    }
   }
 
   function syncSymbolControls() {
@@ -142,10 +163,30 @@
     if ([...$('timeframe').options].some(option => option.value === options.tf)) state.tf = options.tf;
     syncSymbolControls();
     syncChartControls();
-    if (options.openAnalytics) return activateTab('terminal');
-    syncUrl();
+    if (options.openAnalytics || state.tab !== 'terminal') return activateTab('terminal', { push: true });
+    syncUrl({ push: true });
     connectWs();
     if (state.tab === 'terminal') return loadCoin();
+  }
+
+  function restoreStatsFilters(params) {
+    const form = $('stats-filters');
+    if (!form) return;
+    const setField = (name, val) => {
+      const el = form.elements[name];
+      if (!el || val == null) return;
+      if (el.tagName === 'SELECT') {
+        if ([...el.options].some(o => o.value === val)) el.value = val;
+      } else {
+        el.value = val;
+      }
+    };
+    setField('period', params.get('period') ?? params.get('scope') ?? 'start');
+    setField('logic_version', params.get('logic_version') ?? params.get('version') ?? '');
+    setField('strategy_id', params.get('strategy_id') ?? '');
+    setField('tf', params.get('stats_tf') ?? '');
+    setField('symbol', params.get('stats_symbol') ?? '');
+    setField('direction', params.get('stats_direction') ?? '');
   }
 
   function restoreUrl() {
@@ -159,12 +200,13 @@
     state.direction = params.get('direction') === 'SHORT' ? 'SHORT' : 'LONG';
     const signalId = params.get('signal_id')?.trim();
     state.signalId = signalId && signalId.length <= 256 ? signalId : null;
+    restoreStatsFilters(params);
     syncSymbolControls();
     syncChartControls();
-    return activateTab($(`view-${tab}`) ? tab : 'terminal');
+    return activateTab($(`view-${tab}`) ? tab : 'terminal', { push: false });
   }
 
-  const symBtn = (sym) => `<button type="button" class="sym-link" data-open-symbol="${esc(sym)}">${esc(sym)}</button>`;
+  const symBtn = (sym, label = sym) => `<button type="button" class="sym-link" data-open-symbol="${esc(sym)}">${esc(label)}</button>`;
 
   const planLink = ({symbol, signal_id, direction, tf}) => `<button type="button" class="sym-link"
     data-open-symbol="${esc(symbol)}" data-signal-id="${esc(signal_id || '')}"
@@ -304,7 +346,7 @@
   }
 
   function renderQuote(price, stamp, label) {
-    $('quote-meta').textContent = `${fmtPrice(price)} · ${label} ${new Date(stamp).toLocaleTimeString('ru-RU')} · ${state.tf}`;
+    $('quote-meta').textContent = `${fmtPrice(price)} · ${label} ${timeWithSeconds.format(stamp)} UTC · ${state.tf}`;
   }
 
   function drawCoin(data, { preserveViewport = false } = {}) {
@@ -320,7 +362,7 @@
     const first = Math.min(visibleSpot[0]?.time ?? Infinity, visibleFutures[0]?.time ?? Infinity);
     const last = Math.max(visibleSpot.at(-1)?.time ?? -Infinity, visibleFutures.at(-1)?.time ?? -Infinity);
     $('cvd-window').textContent = Number.isFinite(first)
-      ? `окно ${timeWithMinutes.format(first * 1000)}–${timeWithMinutes.format(last * 1000)} UTC (${Math.round((last - first) / 60)} мин) · обновл. ${timeWithSeconds.format(last * 1000)}`
+      ? `окно ${timeWithMinutes.format(first * 1000)}–${timeWithMinutes.format(last * 1000)} UTC (${Math.round((last - first) / 60)} мин) · обновл. ${timeWithSeconds.format(last * 1000)} UTC`
       : 'нет точек потока';
     for (const id of ['scenario-snapshot', 'oi-snapshot', 'cvd-snapshot', 'liq-snapshot']) {
       $(id).textContent = data.as_of_ms ? `срез ${timeWithSeconds.format(data.as_of_ms)} UTC` : '';
@@ -725,7 +767,7 @@
       const openDetails = new Map([...stages.querySelectorAll('details[open]')].map(item => [item.dataset.tradeId, item]));
       const nextStages = Object.entries(data.stages || {}).map(([stage, rows]) => {
         const section = document.createElement('article'); section.className = 'stage';
-        section.innerHTML = `<h2>${esc(stage)} <span class="badge">${fmt(totals[stage] || 0, 0)}</span></h2>${rows.length ? rows.slice(0, 20).map(x => `<div class="signal-card"><strong>${symBtn(x.symbol)} · ${esc([x.setup?.setup_kind || x.strategy_id, x.setup?.structure_tf].filter(Boolean).join(' · '))} <span class="${x.direction === 'LONG' ? 'green' : 'red'}">${esc(x.direction || '')}</span></strong><span class="price-range">${fmtPrice(x.entry_fill_px ?? x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP1 ${fmtPrice(x.tp1_price)} / TP2 ${fmtPrice(x.tp2_price)} (${fmt(priceRR(x.entry_price, x.sl_price, x.tp2_price), 2)}R)</span><span class="muted">${esc(x.reject_reason_ru || new Date(x.formed_at_ms).toLocaleTimeString('ru-RU'))}</span>${timelineLink(x.signal_id)}</div>`).join('') : '<div class="empty">Нет сигналов в выборке</div>'}${(totals[stage] || 0) > Math.min(20,rows.length) ? `<small class="muted">Показано ${Math.min(20,rows.length)} из ${totals[stage]}</small>` : ''}`;
+        section.innerHTML = `<h2>${esc(stage)} <span class="badge">${fmt(totals[stage] || 0, 0)}</span></h2>${rows.length ? rows.slice(0, 20).map(x => `<div class="signal-card"><strong>${planLink({ symbol: x.symbol, signal_id: x.signal_id, direction: x.direction, tf: x.setup?.structure_tf })} · ${esc([x.setup?.setup_kind || x.strategy_id, x.setup?.structure_tf].filter(Boolean).join(' · '))} <span class="${x.direction === 'LONG' ? 'green' : 'red'}">${esc(x.direction || '')}</span></strong><span class="price-range">${fmtPrice(x.entry_fill_px ?? x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP1 ${fmtPrice(x.tp1_price)} / TP2 ${fmtPrice(x.tp2_price)} (${fmt(priceRR(x.entry_price, x.sl_price, x.tp2_price), 2)}R)</span><span class="muted">${esc(x.reject_reason_ru || new Date(x.formed_at_ms).toLocaleTimeString('ru-RU'))}</span>${timelineLink(x.signal_id)}</div>`).join('') : '<div class="empty">Нет сигналов в выборке</div>'}${(totals[stage] || 0) > Math.min(20,rows.length) ? `<small class="muted">Показано ${Math.min(20,rows.length)} из ${totals[stage]}</small>` : ''}`;
         return section;
       });
       const html = nextStages.map(section => section.outerHTML).join('');
@@ -924,6 +966,7 @@
   let statsRequest = 0;
   async function loadStats() {
     const request = ++statsRequest;
+    syncUrl({ push: false });
     const filters = new FormData($('stats-filters'));
     const params = new URLSearchParams();
     for (const [key, value] of filters) {
@@ -993,7 +1036,7 @@
     $('health-dot').style.background = data.ok && data.data_quality_ok ? C.green : data.status === 'degraded' ? C.amber : C.red;
     $('health-dot').title = data.ok ? 'Система · OK' : 'Система · требуется проверка';
     const entries = [['API',data.status], ['Engine PID',data.engine_pid], ['Delivery PID',data.delivery_pid],
-      ['Пропущенные события',data.queue_drops_total], ['Возраст Parquet, с',fmt(data.watchdog?.parquet_flush_age_ms / 1000,1)], ['VST snapshots',data.watchdog?.vst_snapshots],['Данные',data.data_quality_ok == null?'нет фида':data.data_quality_ok?'OK':'проверить'],['RSS MiB',data.rss_bytes == null ? '—' : fmt(data.rss_bytes/1048576,1)],['Аптайм, ч',fmt(data.uptime_sec/3600,2)],['Свежие тикеры',`${data.fresh_tickers ?? 0} / ${data.symbols_loaded ?? 0}`],['Последняя сделка Binance, с',data.binance_trade_age_ms == null ? '—' : fmt(data.binance_trade_age_ms/1000,1)],['WS lag, ms',fmt(data.ws_lag_ms,0)],['WS decode errors',fmt(data.ws_decode_errors,0)],['SQLite WAL',data.sqlite_wal?.mode],['WAL bytes',fmt(data.sqlite_wal?.wal_bytes,0)],['Parquet files',fmt(data.parquet?.files,0)],['WS reconnects',fmt(data.ws_reconnects,0)]];
+      ['Пропущенные события',data.queue_drops_total], ['Возраст Parquet, с',fmt(data.watchdog?.parquet_flush_age_ms / 1000,1)], ['VST snapshots',data.watchdog?.vst_snapshots],['Данные',data.data_quality_ok == null?'нет фида':data.data_quality_ok?'OK':'проверить'],['RSS MiB',data.rss_bytes == null ? '—' : fmt(data.rss_bytes/1048576,1)],['Аптайм, ч',fmt(data.uptime_sec/3600,2)],['Свежие тикеры',`${data.fresh_tickers ?? data.ready_core_count ?? 0} / ${data.symbols_loaded ?? 0}`],['Последняя сделка Binance, с',data.binance_trade_age_ms == null ? '—' : fmt(data.binance_trade_age_ms/1000,1)],['WS lag, ms',fmt(data.ws_lag_ms ?? data.ws_latency_ms ?? data.latest_ws_delay_ms,0)],['WS decode errors',fmt(data.ws_decode_errors ?? data.decode_errors,0)],['SQLite WAL',data.sqlite_wal?.mode],['WAL bytes',fmt(data.sqlite_wal?.wal_bytes,0)],['Parquet files',fmt(data.parquet?.files,0)],['WS reconnects',fmt(data.ws_reconnects,0)]];
     const watchdog = data.watchdog || {};
     entries.push(['Пропуски 1m BTC / ETH / SOL', ['BTCUSDT','ETHUSDT','SOLUSDT']
       .map(symbol => fmt(watchdog.anchor_missing_1m?.[symbol], 0)).join(' / ')],
@@ -1068,7 +1111,7 @@
         const hasPresets=x.classification!=='SKIP'&&(x.grid_preset||x.dca_preset);
         const preset=hasPresets?`<details data-symbol="${esc(x.symbol)}"${expanded.has(x.symbol) ? ' open' : ''}><summary>Показать</summary><div class="preset-lines">${x.grid_preset?`<div><b>Grid</b> ${esc(renderGridPreset(x.grid_preset))}</div>`:''}${x.dca_preset?`<div><b>DCA</b> ${esc(renderDcaPreset(x.dca_preset))}</div>`:''}</div></details>`:'—';
         return {
-          symbol: symBtn(x.symbol),
+          symbol: symBtn(x.binance_symbol || x.symbol, x.symbol),
           status: `<span class="screener-status ${statusClass}">${esc(x.data_status==='STALE'?'STALE':x.classification)}</span>`,
           direction: `<span class="dir-badge ${dirClass}">${esc(dir)}</span>`,
           hours: fmt(x.hours_in_regime,1), natr: fmt(x.natr,2), er: fmt(x.er,3), adx: fmt(x.adx,1),
@@ -1092,9 +1135,9 @@
     $('macro-line').classList.toggle('amber-text',Boolean(data.macro_window));
   }
 
-  async function activateTab(tab) {
+  async function activateTab(tab, { push = true } = {}) {
     state.tab=tab;
-    syncUrl();
+    syncUrl({ push });
     connectWs();
     document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));
     document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active',v.id===`view-${tab}`));
@@ -1163,27 +1206,27 @@
   });
   setInterval(refreshCountdown, 1000);
   document.querySelectorAll('.tabs button').forEach(button=>button.addEventListener('click',()=>activateTab(button.dataset.tab)));
-  $('load-symbol').addEventListener('click', () => selectSymbol($('symbol-input').value));
+  $('load-symbol').addEventListener('click', () => selectSymbol($('symbol-input').value, { openAnalytics: true }));
   $('symbol-input').addEventListener('keydown', event => {
     if (event.key === 'Enter') {
       event.preventDefault();
-      selectSymbol(event.target.value);
+      selectSymbol(event.target.value, { openAnalytics: true });
     }
   });
   $('symbol-list').addEventListener('change', event => {
-    if (event.target.value) selectSymbol(event.target.value);
+    if (event.target.value) selectSymbol(event.target.value, { openAnalytics: true });
   });
   $('timeframe').addEventListener('change', event => {
     state.tf = event.target.value;
     state.signalId = null;
-    syncUrl();
+    syncUrl({ push: true });
     loadCoin();
   });
   document.querySelectorAll('[data-direction]').forEach(button => button.addEventListener('click', () => {
     state.signalId = null;
     state.direction = button.dataset.direction;
     syncChartControls();
-    syncUrl();
+    syncUrl({ push: true });
     loadCoin();
   }));
   $('all-zones').addEventListener('change',event=>{state.allZones=event.target.checked;if(state.coin)drawZoneLines(state.coin);});
@@ -1196,6 +1239,9 @@
   $('anomaly-filter').addEventListener('change',loadAnomalies);
   $('stats-filters').addEventListener('submit', event => {
     event.preventDefault();
+    loadStats().catch(error => { $('stats-content').textContent = error.message; });
+  });
+  $('stats-filters').addEventListener('change', () => {
     loadStats().catch(error => { $('stats-content').textContent = error.message; });
   });
   $('screener-mode').addEventListener('change', loadGridDca);
