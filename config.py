@@ -35,6 +35,7 @@ class RuntimeConfig:
     telegram_trade_followup_enabled: bool = True
     reversal_short_oi_gate: bool = True
     course_stop_buffer_fraction: float = 0.15
+    course_adverse_flush_oi_pct: float = 1.5
     send_minute_alerts_to_main: bool = False  # Only minute impulses; terminal zone alerts have their own route.
     bingx_api_key: Optional[str] = field(default=None, repr=False)
     bingx_api_secret: Optional[str] = field(default=None, repr=False)
@@ -157,6 +158,9 @@ def load_runtime_config(
         course_stop_buffer_fraction=max(0.10, min(0.20, _positive_float(
             env.get("EDGEHUNTER_COURSE_STOP_BUFFER_FRACTION"), 0.15, allow_zero=False,
         ))),
+        course_adverse_flush_oi_pct=_positive_float(
+            env.get("EDGEHUNTER_COURSE_ADVERSE_FLUSH_OI_PCT"), 1.5, allow_zero=False,
+        ),
         reversal_short_oi_gate=_boolean(env.get("EDGEHUNTER_COURSE_REVERSAL_SHORT_OI_GATE"), True),
         telegram_trade_followup_enabled=_boolean(env.get("EDGEHUNTER_TG_TRADE_FOLLOWUP_ENABLED"), True),
         send_minute_alerts_to_main=_boolean(env.get("SEND_MINUTE_ALERTS_TO_MAIN"), False),

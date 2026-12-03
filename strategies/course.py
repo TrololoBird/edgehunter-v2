@@ -8,10 +8,11 @@ from core.math_utils import round_to_tick
 from core.types import MarketSnapshot, SignalPlan, Zone
 from engine.course_structure import TF_RANK, atr14, closed_series, range_wick_intact, structure_bounds
 from snapshot.store import TIMEFRAME_MS
-from strategies.course_context import cme_weekend
+from strategies.course_context import cme_weekend, session_tag_utc
 
-SIGNAL_LOGIC_VERSION = 14
+SIGNAL_LOGIC_VERSION = 15
 TRADE_TFS = ("15m", "1h", "4h")
+ENTRY_DIST_ATR_LIMIT = {"15m": 2.0, "1h": 4.0, "4h": 5.0}
 TP2_MAX_FRACTION = {"15m": .15, "1h": .25, "4h": .30}
 TARGET_NET_R = 3.0
 MIN_STOP_ATR = 0.75
@@ -126,7 +127,8 @@ def _nested_geometry(zone, levels, sign, atr, tick, fraction, entry, stop, tp2, 
     if stacked:
         distance, zone_id, base = min(stacked)
         outer = structure_bounds(base)[0 if sign > 0 else 1]
-        protected = round_to_tick(outer - sign * fraction * (base.base_high - base.base_low), tick, rounding)
+        bob_buffer = min(0.05 * entry, min(fraction, 0.15) * (base.base_high - base.base_low))
+        protected = round_to_tick(outer - sign * bob_buffer, tick, rounding)
         if protected > 0 and sign * (stop - protected) > 0:
             result["base_on_base"] = {
                 "zone_id": zone_id, "sl": protected, "distance_atr": distance / atr,
@@ -204,17 +206,17 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         and event.get("level_tf", event.get("tf")) in {"1h", "4h"}
         and snapshot.as_of_ms - 3_600_000 <= event["ts_ms"] <= snapshot.as_of_ms
     }
-    price_z = tuple(event["z_score"] for event in recent_anomalies if event.get("kind") == "price_z"
-                    and event.get("z_score") is not None
-                    and snapshot.as_of_ms - 1_800_000 <= event["ts_ms"] <= snapshot.as_of_ms)
+    price_z_events = tuple(
+        event for event in recent_anomalies
+        if event.get("kind") == "price_z" and event.get("z_score") is not None
+        and snapshot.as_of_ms - 1_800_000 <= event["ts_ms"] <= snapshot.as_of_ms
+    )
+    price_z = tuple(event["z_score"] for event in price_z_events)
     spot = snapshot.spot_cvd_15m if spot_cvd_15m is None else spot_cvd_15m
     futures = snapshot.futures_cvd_15m if futures_cvd_15m is None else futures_cvd_15m
-    short_oi_flush = oi_chg_15m is not None and oi_chg_15m >= 0.35 and futures is not None and futures > 0
-    signed_flush = {
-        1: any(z <= -3.0 for z in price_z)
-           or (oi_chg_15m is not None and oi_chg_15m <= -0.35 and futures is not None and futures < 0),
-        -1: any(z >= 3.0 for z in price_z),
-    }
+    oi_threshold = max(0.1, float(regime.get("adverse_flush_oi_pct", 1.5)))
+    short_oi_flush = oi_chg_15m is not None and oi_chg_15m >= oi_threshold and futures is not None and futures > 0
+    long_oi_flush = oi_chg_15m is not None and oi_chg_15m <= -oi_threshold and futures is not None and futures < 0
 
     def evaluate(zone):
         meta = zone.structure
@@ -223,7 +225,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         metrics = diagnostics.setdefault(zone.zone_id, {}) if diagnostics is not None else {}
         metrics.update(
             z_30m=max(price_z, key=abs, default=None), oi_delta_15m=oi_chg_15m,
-            perp_cvd_15m=futures, spot_cvd_15m=spot,
+            perp_cvd_15m=futures, spot_cvd_15m=spot, btc_dp15=btc_dp15, btc_dp30=btc_dp30,
         )
         if not tick or tick <= 0 or not math.isfinite(tick) or not atr:
             return None, "DATA_DEGRADED"
@@ -233,14 +235,47 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         sign = 1 if meta.direction == "LONG" else -1
         if ("SHORT" if sign > 0 else "LONG") in fresh_htf_directions:
             return None, "COURSE_HTF_REJECTION"
-        btc_flush = tf in {"15m", "1h"} and (
+        close = bars[-1].ts_ms + TIMEFRAME_MS[tf]
+        is_pp = meta.kind.startswith("PP_")
+        retest_now = is_pp and meta.retest_at_ms == close
+        freshness = meta.freshness or ("USED" if zone.touches or meta.reacted else "FRESH")
+        confirmed_watch = freshness == "WEAKENED" and meta.retest_at_ms == close
+        mode = ("next_open" if (retest_now or confirmed_watch)
+                and abs(bars[-1].close - meta.poc) <= 0.35 * atr else "limit")
+        session_tag = session_tag_utc(close)
+        matching_pz = [
+            event for event in price_z_events
+            if (event["z_score"] <= -3.0 if sign > 0 else event["z_score"] >= 3.0)
+        ]
+        adverse_price_z = bool(matching_pz)
+        dominant_pz = max(matching_pz or price_z_events, key=lambda e: (abs(e["z_score"]), e["ts_ms"]), default=None)
+        price_z_age_s = round((snapshot.as_of_ms - dominant_pz["ts_ms"]) / 1000.0, 1) if dominant_pz else None
+        adverse_oi_cvd = (
+            long_oi_flush if sign > 0
+            else (short_oi_flush and (not is_pp or regime.get("reversal_short_oi_gate", True)))
+        )
+        adverse_btc = tf in {"15m", "1h"} and (
             (btc_dp15 is not None and sign * btc_dp15 <= -0.8)
             or (btc_dp30 is not None and sign * btc_dp30 <= -1.2)
         )
-        short_flush = sign < 0 and short_oi_flush and (
-            not meta.kind.startswith("PP_") or regime.get("reversal_short_oi_gate", True)
+        adverse_flush_flags = [
+            label for label, active in (
+                ("price_z", adverse_price_z), ("oi_cvd", adverse_oi_cvd), ("btc", adverse_btc),
+            ) if active
+        ]
+        metrics.update(
+            price_z_age_s=price_z_age_s,
+            adverse_price_z=adverse_price_z,
+            adverse_oi_cvd=adverse_oi_cvd,
+            adverse_btc=adverse_btc,
+            session_tag=session_tag,
+            freshness=freshness,
         )
-        if signed_flush[sign] or btc_flush or short_flush:
+        soft_flush_allowed = mode == "limit" and (
+            tf == "4h" or (tf == "1h" and freshness in {"FRESH", "DOUBLE_TRAP"})
+        )
+        adverse_flush_context = bool(adverse_flush_flags) and soft_flush_allowed
+        if adverse_flush_flags and not soft_flush_allowed:
             return None, "COURSE_ADVERSE_FLUSH"
         move_24h, funding_8h = regime.get("move_24h_pct"), regime.get("funding_8h")
         if (regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP"}
@@ -248,19 +283,11 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 or regime.get("funding_hours") == 1
                 or (funding_8h is not None and abs(funding_8h) >= 0.0008)):
             return None, "COURSE_PUMP_DUMP_REGIME"
-        close = bars[-1].ts_ms + TIMEFRAME_MS[tf]
         htf = higher_context(zone, levels, trends, price)
         if _has_htf_conflict(tf, htf, meta.direction):
             return None, "COURSE_HTF_CONFLICT"
         if tf == "15m" and meta.kind == "FLIP_POC" and meta.setup_origin != "local_break_swing":
             return None, "COURSE_NO_LOCAL_SWING"
-        is_pp = meta.kind.startswith("PP_")
-        retest_now = is_pp and meta.retest_at_ms == close
-        freshness = meta.freshness or ("USED" if zone.touches or meta.reacted else "FRESH")
-        confirmed_watch = freshness == "WEAKENED" and meta.retest_at_ms == close
-        metrics["freshness"] = freshness
-        mode = ("next_open" if (retest_now or confirmed_watch)
-                and abs(bars[-1].close - meta.poc) <= 0.35 * atr else "limit")
         entry = round_to_tick(bars[-1].close if mode == "next_open" else meta.poc, tick, "nearest")
         low, high = structure_bounds(meta)
         boundary = low if sign > 0 else high
@@ -288,7 +315,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if mode == "limit":
             if freshness == "WEAKENED":
                 return None, "COURSE_WATCH_CONFIRMATION"
-            entry_limit = (3 if tf in {"1h", "4h"} else 2) * atr
+            entry_limit = ENTRY_DIST_ATR_LIMIT.get(tf, 2.0) * atr
             if meta.kind == "RANGE" and abs(price - entry) > min(entry_limit, (meta.base_high - meta.base_low) / 4):
                 return None, "COURSE_RANGE_TOO_FAR"
             if abs(price - entry) > entry_limit:
@@ -358,6 +385,8 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             **_nested_geometry(zone, levels, sign, atr, tick, buffer_fraction, entry, stop, tp2, cost),
             "opposing_wall_warning": wall_warning, "wall_age_s": metrics.get("wall_age_s"),
             "weekend_formed": weekend_formed, "weekend_cme_warning": weekend_cme_warning,
+            "adverse_flush_context": adverse_flush_context, "adverse_flush_flags": adverse_flush_flags,
+            "session_tag": session_tag,
             "value_low": zone.low, "value_high": zone.high, "protective_boundary": boundary,
             "protection_source": protection_source, "stop_buffer_atr": buffer / atr, "stop_buffer": buffer,
             "risk_pct": metrics["risk_pct"], "risk_atr": metrics["risk_atr"], "structure_atr": atr,

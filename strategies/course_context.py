@@ -1,6 +1,6 @@
 """Passive indicators computed on the admit-time closed structure timeframe."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 from math import isfinite
 from statistics import pstdev
 from zoneinfo import ZoneInfo
@@ -20,6 +20,18 @@ def cme_weekend(as_of_ms):
     weekend = local.weekday() == 5 or (local.weekday() == 6 and local.hour < 17)
     closed = weekend and (local < CME_CRYPTO_24_7_START or (local.weekday() == 5 and 2 <= local.hour < 4))
     return weekend, closed
+
+
+def session_tag_utc(as_of_ms: int) -> str:
+    """Classify a UTC timestamp into deterministic trading session buckets."""
+    hour = datetime.fromtimestamp(as_of_ms / 1000, timezone.utc).hour
+    if hour < 7:
+        return "ASIA"
+    if hour < 13:
+        return "LONDON_OPEN"
+    if hour < 20:
+        return "NY_OPEN"
+    return "OFF_HOURS"
 
 
 def daily_keltner(snapshot):

@@ -544,7 +544,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         if series.get(stamp) == amount:
             return
         series[stamp] = amount
-        cutoff = max(series) - 5 * 3_600_000
+        cutoff = max(series) - 26 * 3_600_000
         for old in tuple(series):
             if old < cutoff:
                 del series[old]
@@ -553,7 +553,7 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     async def _load_oi(self, symbol: str, *, interactive: bool = False) -> None:
         instrument = self.transport.instruments[BINANCE][symbol]
-        history = await self.transport.open_interest_history(instrument, "5m", 200, interactive=interactive)
+        history = await self.transport.open_interest_history(instrument, "5m", 300, interactive=interactive)
         for row in history:
             value, stamp = number(row.get("openInterestValue")), row.get("timestamp")
             if value is not None and stamp is not None:

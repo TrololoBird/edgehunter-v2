@@ -69,6 +69,7 @@ class ZoneWatch:
     sweep_deadline_ms: int | None = None
     outer_boundary: float | None = None
     sweep_oi_start: float | None = None
+    sweep_start_ms: int | None = None
 
 
 def _sweep_deadline(tf: str, sweep_close_ms: int) -> int:
@@ -96,6 +97,8 @@ class BreakoutUpdate:
     sweep_extreme: float | None
     atr: float | None
     status: str = "WATCH"
+    reclaim_bars: int | None = None
+    reclaim_displacement_atr: float | None = None
 
 
 def observe_breakout(
@@ -127,6 +130,8 @@ def observe_breakout(
     kind = None
     price = None
     stamp = 0
+    reclaim_bars = None
+    reclaim_displacement_atr = None
     if bar is not None and bar_close_ms > state.last_ms:
         if bar.ts_ms > state.last_ms and state.status == "SWEEP_PENDING":
             # A gap can hide a reclaim or displacement. Do not combine evidence across it.
@@ -138,7 +143,8 @@ def observe_breakout(
         signed_close = sign * bar.close
         if atr and state.status == "INTACT" and sign * extreme < signed_boundary - .15 * atr:
             state = replace(state, status="SWEEP_PENDING", sweep_extreme=extreme, sweep_atr=atr,
-                            sweep_deadline_ms=_sweep_deadline(state.tf, bar_close_ms), sweep_oi_start=oi_qty)
+                            sweep_deadline_ms=_sweep_deadline(state.tf, bar_close_ms),
+                            sweep_oi_start=oi_qty, sweep_start_ms=bar_close_ms)
         if state.status == "SWEEP_PENDING":
             confirming_sweep = sign * extreme < signed_boundary and (volume_spike or cvd_anomaly)
             extreme = min(state.sweep_extreme, extreme) if sign > 0 else max(state.sweep_extreme, extreme)
@@ -153,8 +159,15 @@ def observe_breakout(
             kind = "RECLAIMED"
         if kind:
             price, stamp = bar.close, bar_close_ms
+            if state.sweep_start_ms is not None and bar_close_ms >= state.sweep_start_ms:
+                reclaim_bars = max(1, (bar_close_ms - state.sweep_start_ms) // MINUTE + 1)
+            if state.sweep_atr and state.sweep_atr > 0:
+                reclaim_displacement_atr = (signed_close - signed_boundary) / state.sweep_atr
     if zone_broken:
         kind, price, stamp = "DISPLACED", zone_close.close, close_ms
+        reclaim_bars = None
+        if displacement_atr and displacement_atr > 0:
+            reclaim_displacement_atr = distance / displacement_atr
     if kind is None:
         if (state.status == "SWEEP_PENDING" and state.sweep_deadline_ms is not None
                 and observed_ms >= state.sweep_deadline_ms
@@ -165,4 +178,5 @@ def observe_breakout(
     return replace(state, status=kind), BreakoutUpdate(
         kind, stamp, price, state.boundary, state.tf, state.side, direction,
         state.zone_id, state.sweep_extreme, displacement_atr if zone_broken else state.sweep_atr or atr,
+        reclaim_bars=reclaim_bars, reclaim_displacement_atr=reclaim_displacement_atr,
     )

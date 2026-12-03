@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from decimal import Decimal
+from html import escape
 from typing import Optional, Sequence
 
 import polars as pl
@@ -196,7 +199,8 @@ def classify_direction(metrics: ScreenerMetrics) -> str:
     """Deterministic 4h regime direction: NEUTRAL, LONG, or SHORT."""
     adx, er, range_pos = metrics.adx, metrics.er, metrics.range_pos_pct
     if (adx is not None and er is not None and range_pos is not None
-            and adx < 20.0 and er < 0.20 and 25.0 <= range_pos <= 75.0):
+            and 25.0 <= range_pos <= 75.0
+            and ((adx <= 25.0 and er < 0.25) or (adx <= 30.0 and er <= 0.18))):
         return "NEUTRAL"
     ema_trend = metrics.ema21 if metrics.ema21 is not None else metrics.ema50
     if metrics.close is not None and ema_trend is not None:
@@ -205,6 +209,63 @@ def classify_direction(metrics: ScreenerMetrics) -> str:
         if metrics.close < ema_trend:
             return "SHORT"
     return "NEUTRAL"
+
+
+_KILL_SWITCH_REASONS = frozenset({
+    "PUMP_DUMP_REGIME", "RE_IGNITION_WATCH", "POST_PUMP_BLEED", "FUNDING_1H_CAP",
+    "GRID_ADX", "GRID_ER", "RANGE_POS_OUT_OF_BOUNDS", "GRID_OI_CHANGE",
+})
+
+
+def detect_grid_kill_switches(
+    previous_rows: Sequence[Mapping[str, object]],
+    current_rows: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
+    """Identify pairs exiting GRID_READY/BOTH_READY into risky/breakout regimes."""
+    prev_by_symbol = {
+        str(row["symbol"]): row
+        for row in previous_rows
+        if row.get("symbol") and row.get("classification") in {"GRID_READY", "BOTH_READY"}
+    }
+    events: list[dict[str, object]] = []
+    for row in current_rows:
+        symbol = str(row.get("symbol") or "")
+        prev = prev_by_symbol.get(symbol)
+        if prev is None:
+            continue
+        curr_class = str(row.get("classification") or "")
+        if curr_class in {"GRID_READY", "BOTH_READY"}:
+            continue
+        reasons = row.get("reject_reasons")
+        if reasons is None and row.get("reject_reasons_json"):
+            try:
+                reasons = json.loads(str(row["reject_reasons_json"]))
+            except (TypeError, ValueError):
+                reasons = ()
+        reason_list = [str(item) for item in (reasons or ()) if item]
+        matched = [item for item in reason_list if item in _KILL_SWITCH_REASONS]
+        if matched or curr_class == "SKIP":
+            events.append({
+                "symbol": symbol,
+                "previous_classification": prev.get("classification"),
+                "current_classification": curr_class,
+                "reasons": matched or reason_list or [curr_class],
+                "as_of_ms": row.get("as_of_ms"),
+            })
+    return events
+
+
+def format_grid_kill_switch_alert(event: Mapping[str, object]) -> str:
+    """Format a concise HTML Telegram alert for a Grid Kill-Switch transition."""
+    symbol = escape(str(event.get("symbol") or ""))
+    prev = escape(str(event.get("previous_classification") or "GRID_READY"))
+    curr = escape(str(event.get("current_classification") or "SKIP"))
+    reasons = ", ".join(escape(str(r)) for r in (event.get("reasons") or ()))
+    return (
+        f"🛑 <b>Grid Kill-Switch · {symbol}</b>\n"
+        f"Режим: {prev} → <b>{curr}</b>\n"
+        f"Причина: {reasons or 'выход из безопасного диапазона'}"
+    )
 
 
 def prefilter_candidates(

@@ -126,6 +126,7 @@ class SignalsRepository:
 
     @staticmethod
     def _superseded_pending(connection, plan):
+        """Enforce 1 active Course signal per symbol; only strictly higher TF supersedes junior PENDING."""
         rows = connection.execute("""
             SELECT signal_id,state,entered_at_ms,logic_version,json_extract(setup_json,'$.structure_tf') AS tf
             FROM signals WHERE symbol=? AND state IN ('PENDING','IN_TRADE')

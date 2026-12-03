@@ -1028,6 +1028,17 @@
         ambiguous: rate(row.ambiguous_rate),
       })),
     );
+    if ($('session-cohorts')) {
+      const sessionLabels = {ASIA: 'Asia (00-07 UTC)', LONDON_OPEN: 'London (07-13 UTC)', NY_OPEN: 'NY (13-20 UTC)', OFF_HOURS: 'Off-hours (20-00 UTC)'};
+      $('session-cohorts').innerHTML = table(
+        [['Сессия UTC','session'],['Исходы','n'],['N_eff','n_eff'],['Ожидание, R','bounds'],['AMBIGUOUS, %','ambiguous']],
+        Object.entries(data.session_cohorts || {}).map(([session, row]) => ({
+          session: sessionLabels[session] || session,
+          n: row.n, n_eff: row.n_eff, bounds: `${fmt(row.expectancy_pess, 2)} … ${fmt(row.expectancy_opt, 2)}`,
+          ambiguous: rate(row.ambiguous_rate),
+        })),
+      );
+    }
     const points = dedupSeries((data.equity_curve || []).filter(x => x.ts_ms != null), 'r_cumulative');
     $('equity-empty').hidden = points.length > 0;
     $('equity-chart').hidden = !points.length;

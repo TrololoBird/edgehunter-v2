@@ -110,6 +110,7 @@ class PumpDumpFeatures:
     btc_move_1h_pct: Optional[float] = None
     closed_4h_bars: tuple[Candle, ...] = ()
     mss_bear_5m_15m: bool = False
+    oi_to_adv_24h: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +162,7 @@ class PumpDumpSignal:
     rr_net: Optional[float] = None
     bar_close_ms: int | None = None
     lag_move_pct: float | None = None
+    oi_to_adv_24h: Optional[float] = None
 
 
 @dataclass(slots=True)
@@ -463,6 +465,12 @@ def compute_pump_dump_features(
                 del state.bid_depth_history[:-60]
 
     piv_low, piv_high = _confirmed_pivots(bars_15m, cfg.swing_left, cfg.swing_right)
+    oi_usd = venue.get("oi_usd") if oi_coin is not None else None
+    oi_to_adv = (
+        oi_usd / snapshot.adv_24h
+        if oi_usd is not None and snapshot.adv_24h is not None and snapshot.adv_24h > 0
+        else None
+    )
     return PumpDumpFeatures(
         symbol=snapshot.symbol,
         as_of_ms=as_of_ms,
@@ -506,6 +514,7 @@ def compute_pump_dump_features(
         oi_chg_24h=oi_24h, change_24h_pct=change_24h, basis=basis,
         btc_move_1h_pct=(derivatives or {}).get("btc_move_1h_pct"),
         closed_4h_bars=bars_4h, mss_bear_5m_15m=mss_bear,
+        oi_to_adv_24h=oi_to_adv,
     )
 
 
@@ -605,6 +614,7 @@ class PumpDumpEngine:
             feat.funding_8h_norm is not None
             and feat.funding_8h_norm <= -0.0005
             and oi_held
+            and (feat.oi_to_adv_24h is None or feat.oi_to_adv_24h >= 0.05)
         )
         fuel_exhausted = (
             feat.funding_8h_norm is not None
@@ -955,6 +965,7 @@ class PumpDumpEngine:
             tp1_price=tp1_px,
             tp2_price=tp2_px,
             rr_net=rr_net,
+            oi_to_adv_24h=feat.oi_to_adv_24h,
         )
 
 

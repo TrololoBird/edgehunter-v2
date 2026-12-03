@@ -196,6 +196,14 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
     lead = tags.get("spot_perp_lead")
     if lead in {"SPOT_LEAD", "PERP_ONLY"}:
         context_line += f" · {lead}"
+    cvd_pattern = tags.get("cvd_pattern")
+    if cvd_pattern:
+        context_line += f" · {cvd_pattern}"
+    if tags.get("oi_round_trip_80"):
+        context_line += " · OI_ROUND_TRIP_80"
+    session_tag = geometry.get("session_tag") or tags.get("session_tag")
+    if session_tag:
+        context_line += f" · {session_tag}"
     absorption = tags.get("absorption_ratio")
     if absorption is not None and isfinite(absorption):
         context_line += f" · Abs {absorption:.3g}"
@@ -206,6 +214,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
         )
     risks = [label for label, active in (
         ("1D Wick Trap", geometry.get("wick_trap_1d")),
+        ("ADVERSE_FLUSH_CONTEXT", geometry.get("adverse_flush_context")),
         ("Wall", geometry.get("opposing_wall_warning")),
         ("Funding " + str(tags["funding_window"]) if tags.get("funding_window") in {"PRE_30M", "POST_15M"}
          else "Funding", tags.get("funding_window")),

@@ -41,6 +41,7 @@ from execution.signal_book import _replay_limits
 from snapshot.store import TIMEFRAME_MS
 from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
 from strategies.course import SIGNAL_LOGIC_VERSION, course_decisions
+from strategies.course_context import session_tag_utc
 from strategies.course_context import cme_weekend
 from strategies.course import STRATEGIES as COURSE_STRATEGIES
 from strategies.course_context import course_admission_context, indicator_context, market_indicator_context
@@ -993,10 +994,14 @@ def create_app(
         )
         outcomes = all_outcomes
         calendar_groups = {"WEEKDAY": [], "WEEKEND": []}
+        session_groups = {"ASIA": [], "LONDON_OPEN": [], "NY_OPEN": [], "OFF_HOURS": []}
         for row in outcomes:
-            weekend, _ = cme_weekend(row["entered_at_ms"] or row["formed_at_ms"])
+            stamp = row["entered_at_ms"] or row["formed_at_ms"]
+            weekend, _ = cme_weekend(stamp)
             calendar_groups["WEEKEND" if weekend else "WEEKDAY"].append(row)
+            session_groups[session_tag_utc(stamp)].append(row)
         calendar_cohorts = {key: episode_statistics(rows) for key, rows in calendar_groups.items()}
+        session_cohorts = {key: episode_statistics(rows) for key, rows in session_groups.items()}
         episode_stats = episode_statistics(outcomes)
         summary = {**model_summary(plans, outcomes, {row["signal_id"]: row for row in hit_rows}),
                    **missed_gaps[0], **episode_stats}
@@ -1053,7 +1058,7 @@ def create_app(
             item["trades"].append({key: row[key] for key in ("signal_id", "symbol", "direction", "tf")})
         return _safe({"strategies": strategy_stats, "strategy_cohorts": cohorts, "equity_curve": equity,
                       "logic_version": version, "excluded_ambiguous": 0, "publication_cohorts": publication,
-                      "calendar_cohorts": calendar_cohorts,
+                      "calendar_cohorts": calendar_cohorts, "session_cohorts": session_cohorts,
                       "cohort_summary": summary, "since_ms": cutoff, "source": "candle_simulation",
                       "outcomes_source": "candle_simulation",
                       "paired_tracks": {"count": len(outcomes), "methods": "overlap episodes and deterministic bounds",

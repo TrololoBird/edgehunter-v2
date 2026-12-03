@@ -148,3 +148,75 @@ def flow_confirmation(
         spot_q,
         fut_q,
     )
+
+
+def classify_cvd_oi_tags(
+    snapshot: MarketSnapshot,
+    oi_qty_samples: tuple[tuple[int, float], ...] = (),
+    zones: tuple = (),
+    *,
+    oi_chg_15m: float | None = None,
+    window_ms: int = 3_600_000,
+) -> dict[str, object]:
+    """Derive deterministic 5m-1h CVD exhaustion/absorption tags and 24h OI round-trip."""
+    as_of_ms = snapshot.as_of_ms
+    minute = TIMEFRAME_MS["1m"]
+    bars = [
+        bar for bar in (snapshot.candles_1m or ())
+        if as_of_ms - window_ms <= bar.ts_ms < as_of_ms
+        and bar.ts_ms + minute <= as_of_ms
+        and bar.quote_volume is not None and bar.quote_volume > 0
+        and bar.taker_buy_quote is not None
+        and 0 <= bar.taker_buy_quote <= bar.quote_volume
+    ]
+    cvd_pattern: str | None = None
+    if len(bars) >= 15:
+        recent_15 = bars[-15:]
+        deltas_15 = [2.0 * bar.taker_buy_quote - bar.quote_volume for bar in recent_15]
+        qvols_15 = sorted(bar.quote_volume for bar in recent_15)
+        med_qvol = qvols_15[len(qvols_15) // 2]
+        sum_qvol = sum(qvols_15)
+        net_15 = sum(deltas_15)
+        open_15, close_15 = recent_15[0].open, recent_15[-1].close
+        dp_15 = ((close_15 / open_15) - 1.0) * 100.0 if open_15 > 0 else 0.0
+        norm_delta = net_15 / sum_qvol if sum_qvol > 0 else 0.0
+        at_support = any(z.is_active and z.side == "support" and z.low <= close_15 <= z.high * 1.005 for z in zones)
+        at_resist = any(z.is_active and z.side == "resistance" and z.low * 0.995 <= close_15 <= z.high for z in zones)
+        if med_qvol > 0:
+            sell_absorbed = net_15 <= -1.5 * med_qvol and norm_delta <= -0.12 and dp_15 >= -0.15 and (at_support or not zones)
+            buy_absorbed = net_15 >= 1.5 * med_qvol and norm_delta >= 0.12 and dp_15 <= 0.15 and (at_resist or not zones)
+            if sell_absorbed or buy_absorbed:
+                cvd_pattern = "CVD_ABSORPTION"
+        if cvd_pattern is None and len(bars) >= 20:
+            prior = bars[:-5]
+            tail = bars[-5:]
+            prior_open, prior_close = prior[0].open, prior[-1].close
+            prior_dp = ((prior_close / prior_open) - 1.0) * 100.0 if prior_open > 0 else 0.0
+            prior_cvd = sum(2.0 * bar.taker_buy_quote - bar.quote_volume for bar in prior)
+            tail_cvd = sum(2.0 * bar.taker_buy_quote - bar.quote_volume for bar in tail)
+            prior_avg_body = sum(abs(b.close - b.open) for b in prior) / len(prior)
+            tail_avg_body = sum(abs(b.close - b.open) for b in tail) / len(tail)
+            oi_fading = oi_chg_15m is not None and oi_chg_15m < 0.0
+            if (abs(prior_dp) >= 0.8
+                    and prior_cvd * tail_cvd < 0
+                    and (tail_avg_body < prior_avg_body or oi_fading)):
+                cvd_pattern = "CVD_EXHAUSTION"
+
+    oi_round_trip_pct: float | None = None
+    horizon_samples = [
+        (ts, qty) for ts, qty in oi_qty_samples
+        if as_of_ms - 26 * 3_600_000 <= ts <= as_of_ms and math.isfinite(qty) and qty > 0
+    ]
+    if len(horizon_samples) >= 3:
+        oi_start = horizon_samples[0][1]
+        oi_peak = max(qty for _, qty in horizon_samples)
+        oi_now = horizon_samples[-1][1]
+        if oi_peak >= oi_start * 1.05 and oi_peak > oi_start:
+            raw_rt = 100.0 * (oi_peak - oi_now) / (oi_peak - oi_start)
+            oi_round_trip_pct = round(max(0.0, min(100.0, raw_rt)), 1)
+
+    return {
+        "cvd_pattern": cvd_pattern,
+        "oi_round_trip_pct": oi_round_trip_pct,
+        "oi_round_trip_80": oi_round_trip_pct is not None and oi_round_trip_pct >= 80.0,
+    }

@@ -155,6 +155,8 @@ def record_course_rejection(snapshot, zone, strategy, reason, metrics):
         "entry_dist_atr": metrics.get("entry_dist_atr"), "rr_gross": metrics.get("rr_gross"),
         "reject_reason": reason,
         **{name: metrics.get(name) for name in (
-            "z_30m", "oi_delta_15m", "perp_cvd_15m", "spot_cvd_15m", "rr_net", "wall_age_s",
+            "z_30m", "price_z_age_s", "adverse_price_z", "adverse_oi_cvd", "adverse_btc",
+            "btc_dp15", "btc_dp30", "session_tag",
+            "oi_delta_15m", "perp_cvd_15m", "spot_cvd_15m", "rr_net", "wall_age_s",
         )},
     }))

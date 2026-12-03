@@ -26,6 +26,8 @@ os.environ.setdefault("_RJEM_MALLOC_CONF", "dirty_decay_ms:500,muzzy_decay_ms:0"
 
 
 from config import TOPICS, VST_BASE_URL, load_runtime_config
+from core.instruments import canonical_asset_key
+from screener.grid_dca import detect_grid_kill_switches, format_grid_kill_switch_alert
 from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
 from data.live_touch_tracker import may_touch_plan, needs_intraminute_order, validated_path
 from data.market_feed import MarketFeed, put_drop_oldest
@@ -138,6 +140,24 @@ class EdgeHunterApp:
         self._history_ready = asyncio.Event()
         self._external_first_refresh = asyncio.Event()
         self.pump_dump_engine = PumpDumpEngine()
+        from engine.watchdog import WatchdogAlertMonitor
+        self._watchdog_monitor = WatchdogAlertMonitor()
+        self._prev_grid_rows: list[dict[str, Any]] = []
+        self._ready_grid_assets: dict[str, str] = {}
+        self._last_screener_seen_ms: int = 0
+        self._grid_kill_cooldowns: dict[str, int] = {}
+
+    async def _send_grid_kill_switch(self, event: dict[str, Any], now_ms: int) -> None:
+        if self.bot is None:
+            return
+        key = str(event.get("symbol") or "")
+        if not key or now_ms - self._grid_kill_cooldowns.get(key, 0) < 2 * 3_600_000:
+            return
+        self._grid_kill_cooldowns[key] = now_ms
+        try:
+            await self.bot.send(format_grid_kill_switch_alert(event), topic="Демо / Сервис")
+        except Exception as exc:
+            self._record_error("grid_kill_switch_alert", exc, symbol=key)
 
     def _record_error(self, source: str, exc: Exception, *, symbol: str = "—",
                       as_of_ms: int | None = None, signal_id: str = "—") -> None:
@@ -1261,6 +1281,25 @@ class EdgeHunterApp:
                             f"Score: {pd_sig.soft_score} · Funding window: {pd_sig.funding_window_tag}{tag_line}"
                         )
                     await self._deliver_market_event(symbol, msg, topic=topic, allow_hot=True)
+                if self.bot is not None and (
+                    state.phase in {"IGNITION", "EXPANSION", "DUMP", "POST_PUMP_BLEED"}
+                    or "RE_IGNITION_WATCH" in state.tags
+                ):
+                    try:
+                        asset = canonical_asset_key(symbol)
+                    except ValueError:
+                        asset = symbol
+                    prev_class = self._ready_grid_assets.get(asset)
+                    if prev_class in {"GRID_READY", "BOTH_READY"}:
+                        reasons = [r for r in (state.phase, *(state.tags or ())) if r]
+                        await self._send_grid_kill_switch({
+                            "symbol": asset,
+                            "previous_classification": prev_class,
+                            "current_classification": "PUMP_DUMP_REGIME",
+                            "reasons": list(dict.fromkeys(reasons)),
+                            "as_of_ms": now_ms,
+                        }, now_ms)
+                        self._ready_grid_assets.pop(asset, None)
             except Exception as exc:
                 self._record_error("pump_dump_eval", exc, symbol=symbol)
 
@@ -1309,6 +1348,7 @@ class EdgeHunterApp:
                             phase_context={"phase": phase.phase, "pump_pct": phase.move_pct,
                                            "reversal_short_oi_gate": self.settings.reversal_short_oi_gate,
                                            "stop_buffer_fraction": self.settings.course_stop_buffer_fraction,
+                                           "adverse_flush_oi_pct": self.settings.course_adverse_flush_oi_pct,
                                            **self.feed.pump_regime(symbol)},
                             admit_course=self._admit_course, retire_pending=self._retire_course_pending,
                             coin_states=self.coin_states, level_engine=self._level_engine,
@@ -1418,6 +1458,33 @@ class EdgeHunterApp:
                     },
                 }
                 await self.repo.publish_runtime_snapshot("system", "health", stamp, json.dumps(health, allow_nan=False))
+                if self.bot is not None:
+                    health_eval = {**health, "status": "ok" if health["ok"] else "degraded"}
+                    for alert_key, alert_msg in self._watchdog_monitor.check(health_eval, stamp):
+                        try:
+                            await self.bot.send(alert_msg, topic="Демо / Сервис")
+                        except Exception as exc:
+                            self._record_error(f"watchdog_alert_{alert_key}", exc)
+                try:
+                    grid_rows = await pool.fetch_all(
+                        "SELECT symbol, classification, reject_reasons_json, as_of_ms FROM screener_grid_dca_latest"
+                    )
+                except Exception as exc:
+                    self._record_error("grid_kill_switch_poll", exc)
+                    grid_rows = []
+                if grid_rows:
+                    max_as_of = max((int(row.get("as_of_ms") or 0) for row in grid_rows), default=0)
+                    if max_as_of > self._last_screener_seen_ms:
+                        if self._prev_grid_rows and self.bot is not None:
+                            for ev in detect_grid_kill_switches(self._prev_grid_rows, grid_rows):
+                                await self._send_grid_kill_switch(ev, stamp)
+                        self._prev_grid_rows = grid_rows
+                        self._last_screener_seen_ms = max_as_of
+                    self._ready_grid_assets = {
+                        str(row["symbol"]): str(row["classification"])
+                        for row in grid_rows
+                        if row.get("classification") in {"GRID_READY", "BOTH_READY"}
+                    }
                 macro = self.external_snapshot
                 if macro is not None:
                     payload = {"as_of_ms": macro.as_of_ms, "metrics": macro.macro, "freshness": macro.macro_freshness}

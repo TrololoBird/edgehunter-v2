@@ -37,3 +37,61 @@ async def audit_runtime(fetch_all, feed, recorder, db_path, now_ms):
         "queue_drops_total": feed.queue_drops_total,
         "parquet_flush_age_ms": now_ms - last_write if last_write is not None else None,
     }
+
+
+class WatchdogAlertMonitor:
+    """Track sustained runtime anomalies and emit deduplicated Telegram alerts."""
+
+    def __init__(self, *, cooldown_ms: int = 20 * 60_000) -> None:
+        self.cooldown_ms = cooldown_ms
+        self._last_sent_ms: dict[str, int] = {}
+        self._lag_streak = 0
+        self._last_breaker_openings: dict[str, int] = {}
+
+    def check(self, health: dict, now_ms: int) -> list[tuple[str, str]]:
+        alerts: list[tuple[str, str]] = []
+        ok = health.get("ok")
+        if ok is False:
+            alerts.append(("degraded", (
+                f"⚠️ <b>Watchdog · Система degraded</b>\n"
+                f"ready_core={health.get('ready_core_count')}/{health.get('course_core_count')} · "
+                f"spot_stale={health.get('spot_stale_count')}"
+            )))
+        spot_stale = health.get("spot_stale_count") or 0
+        if spot_stale > 0:
+            anchors = ", ".join(health.get("spot_stale_anchors") or ())
+            suffix = f" ({anchors})" if anchors else ""
+            alerts.append(("spot_stale", (
+                f"⚠️ <b>Watchdog · Просрочка спота</b>\n"
+                f"spot_stale_count={spot_stale}{suffix}"
+            )))
+        lag_p95 = health.get("loop_lag_p95_ms")
+        if lag_p95 is not None and lag_p95 > 200.0:
+            self._lag_streak += 1
+        else:
+            self._lag_streak = 0
+        if self._lag_streak >= 2:
+            alerts.append(("loop_lag", (
+                f"⚠️ <b>Watchdog · Лаг event loop</b>\n"
+                f"loop_lag_p95_ms={lag_p95:.1f} ms ({self._lag_streak} замера подряд)"
+            )))
+        openings = health.get("rest_circuit_breaker_openings") or {}
+        tripped = []
+        for venue, count in openings.items():
+            prev = self._last_breaker_openings.get(venue, count)
+            if count > prev:
+                tripped.append(f"{venue} (+{count - prev})")
+            self._last_breaker_openings[venue] = count
+        if tripped:
+            alerts.append(("rest_breaker", (
+                f"⚠️ <b>Watchdog · REST Circuit Breaker</b>\n"
+                f"Срабатывания: {', '.join(tripped)}"
+            )))
+
+        due: list[tuple[str, str]] = []
+        for key, message in alerts:
+            prev_sent = self._last_sent_ms.get(key)
+            if prev_sent is None or now_ms - prev_sent >= self.cooldown_ms:
+                self._last_sent_ms[key] = now_ms
+                due.append((key, message))
+        return due

@@ -10,6 +10,7 @@ from engine.liq_map import (
     cex_input_from_binance_quantity,
 )
 from engine.microstructure import quantity_oi_deltas
+from strategies.market_context import classify_cvd_oi_tags
 
 WALL_MIN_AGE_MS = 20_000
 BOOK_MAX_AGE_MS = 30_000
@@ -160,14 +161,16 @@ def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=N
         gaps = (check(snapshot.symbol, snapshot.as_of_ms, allow_hot=contour == "HOT_RADAR")
                 if check else ("feed_unavailable",))
     walls = (coin_states if coin_states is not None else CoinStates()).book_walls(snapshot, feed)
+    oi_15 = quantity_oi_deltas(samples, snapshot.as_of_ms)[1]
+    cvd_oi = classify_cvd_oi_tags(snapshot, samples, zones, oi_chg_15m=oi_15)
     return CoinState(
         snapshot.symbol, snapshot.as_of_ms,
         contour or "ON_DEMAND", gaps,
         (phase or {}).get("phase", "NEUTRAL"), (phase or {}).get("pump_pct"),
         activity(snapshot.symbol, snapshot.as_of_ms) if activity else None,
-        snapshot.spot_cvd_15m, snapshot.futures_cvd_15m, quantity_oi_deltas(samples, snapshot.as_of_ms)[1],
+        snapshot.spot_cvd_15m, snapshot.futures_cvd_15m, oi_15,
         liq, empty, walls, dict(trends or {}), tuple(z for z in zones if z.is_active),
-        context_tags=_context_tags(snapshot, feed, zones, walls), price=snapshot.price,
+        context_tags={**_context_tags(snapshot, feed, zones, walls), **cvd_oi}, price=snapshot.price,
         oi_delta_15m_usd=cex.oi_delta_usd if cex is not None else None,
     )
 

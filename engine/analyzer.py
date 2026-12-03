@@ -21,7 +21,7 @@ from storage.sqlite_repo import SQLiteRepo
 from strategies.course import STRATEGIES as COURSE_STRATEGIES
 from strategies.course import course_decisions
 from strategies.course_context import (
-    _btc_changes, cme_weekend, course_admission_context, daily_keltner, indicator_context,
+    _btc_changes, cme_weekend, course_admission_context, daily_keltner, indicator_context, session_tag_utc,
 )
 from strategies.diagnostics import record_course_rejection
 from strategies.market_context import flow_confirmation
@@ -66,6 +66,7 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
     tags = {
         **tags, "macro_window": macro_window, "btc_change_15m": _btc_changes(snapshot, feed.store)[0],
         "weekend_cme_cohort": weekend, "weekend_cme_closed": cme_closed,
+        "session_tag": session_tag_utc(snapshot.as_of_ms),
         "daily_keltner": daily_keltner(snapshot),
         "course_htf": {tf: trend for tf, trend in (selection.structure_trends or {}).items()
                        if tf in {"1h", "4h", "1d"}},
