@@ -9,14 +9,13 @@ import math
 import os
 import sqlite3
 import time
-import urllib.error
-import urllib.request
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 from urllib.parse import urlencode
 
+import aiohttp
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -91,6 +90,8 @@ class ReadOnlySQLitePool:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA query_only=ON")
         connection.execute("PRAGMA busy_timeout=5000")
+        connection.execute("PRAGMA cache_size=-16000")
+        connection.execute("PRAGMA temp_store=MEMORY")
         return connection
 
     async def fetch_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
@@ -202,6 +203,9 @@ def create_app(
         app.state.pump_dump_engine = pump_dump_engine
         app.state.ws_clients = set()
         app.state.scalp_cache = None
+        app.state.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5.0))
+        app.state.on_demand_sem = asyncio.Semaphore(2)
+        app.state.on_demand_inflight = {}
         try:
             app.state.health_journal = await pool.pragma("PRAGMA journal_mode")
         except sqlite3.Error:
@@ -225,6 +229,9 @@ def create_app(
                     await task
             await pool.close()
             await repository.close()
+            session = getattr(app.state, "http_session", None)
+            if session is not None and not session.closed:
+                await session.close()
 
     app = FastAPI(title="EdgeHunter v2", version="2.0", lifespan=lifespan)
     app.state.started_at_ms = _now_ms()
@@ -242,6 +249,9 @@ def create_app(
     app.state.pump_dump_engine = pump_dump_engine
     app.state.ws_clients = set()
     app.state.scalp_cache = None
+    app.state.http_session = None
+    app.state.on_demand_sem = asyncio.Semaphore(2)
+    app.state.on_demand_inflight = {}
     app.state.health_journal = None
     app.state.health_resources = {"rss_bytes": None, "wal_bytes": None}
     app.state.health_parquet = {"available": None, "files": None, "counted_at_ms": None}
@@ -396,6 +406,28 @@ def create_app(
     coin_cache: dict[tuple[str, str, str, str | None], tuple[float, dict[str, Any]]] = {}
     on_demand_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
+    async def _singleflight_fallback(symbol: str, timeframe: str, direction: str) -> dict[str, Any] | None:
+        key = (symbol, timeframe)
+        inflight: dict[tuple[str, str], asyncio.Task[dict[str, Any] | None]] = app.state.on_demand_inflight
+        task = inflight.get(key)
+        if task is None:
+            async def run_fetch() -> dict[str, Any] | None:
+                if app.state.http_session is None or app.state.http_session.closed:
+                    app.state.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5.0))
+                return await _on_demand_coin_fallback(
+                    pool, symbol, timeframe, direction,
+                    session=app.state.http_session, sem=app.state.on_demand_sem,
+                )
+
+            task = asyncio.create_task(run_fetch())
+            inflight[key] = task
+        try:
+            res = await asyncio.shield(task)
+            return {**res, "scenario_direction": direction} if res is not None else None
+        finally:
+            if inflight.get(key) is task and task.done():
+                inflight.pop(key, None)
+
     async def make_coin(symbol: str, timeframe: str, direction: str, signal_id: str | None = None) -> dict[str, Any]:
         symbol = _normalize_symbol(symbol)
         if timeframe not in TIMEFRAME_MS:
@@ -406,7 +438,7 @@ def create_app(
                 cached = on_demand_cache.get((symbol, timeframe))
                 if cached is not None and time.monotonic() - cached[0] < 45.0:
                     return {**cached[1], "scenario_direction": direction}
-                fallback = await _on_demand_coin_fallback(pool, symbol, timeframe, direction)
+                fallback = await _singleflight_fallback(symbol, timeframe, direction)
                 if fallback is None:
                     raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
                 if len(on_demand_cache) >= 128:
@@ -1109,15 +1141,35 @@ def _normalize_symbol(symbol: str) -> str:
         raise HTTPException(422, detail="Ожидается Binance Futures USDT-пара") from exc
 
 
-def _fetch_binance_klines(symbol: str, timeframe: str, limit: int = 300) -> list[dict[str, Any]]:
+async def _fetch_binance_klines(
+    symbol: str, timeframe: str, limit: int = 300, *,
+    session: aiohttp.ClientSession | None = None,
+    sem: asyncio.Semaphore | None = None,
+) -> list[dict[str, Any]]:
     query = urlencode({"symbol": symbol, "interval": timeframe, "limit": limit})
     url = f"https://fapi.binance.com/fapi/v1/klines?{query}"
-    req = urllib.request.Request(url, headers={"User-Agent": "EdgeHunter/2.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, ValueError):
-        return []
+    headers = {"User-Agent": "EdgeHunter/2.0"}
+
+    async def do_get(active_session: aiohttp.ClientSession) -> Any:
+        try:
+            async with active_session.get(url, headers=headers) as resp:
+                if resp.status != 200:
+                    return []
+                return await resp.json(loads=json.loads)
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            return []
+
+    async def run_with_sem() -> Any:
+        if session is not None:
+            return await do_get(session)
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5.0)) as owned:
+            return await do_get(owned)
+
+    if sem is not None:
+        async with sem:
+            raw = await run_with_sem()
+    else:
+        raw = await run_with_sem()
     if not isinstance(raw, list):
         return []
     candles = []
@@ -1148,7 +1200,11 @@ def _pump_move_pct(state: Mapping[str, Any]) -> float | None:
     return (reference / base - 1) * 100
 
 
-async def _on_demand_coin_fallback(pool, symbol: str, timeframe: str, direction: str) -> dict[str, Any] | None:
+async def _on_demand_coin_fallback(
+    pool, symbol: str, timeframe: str, direction: str, *,
+    session: aiohttp.ClientSession | None = None,
+    sem: asyncio.Semaphore | None = None,
+) -> dict[str, Any] | None:
     pd_rows = await pool.fetch_all(
         "SELECT state_json FROM pump_dump_state WHERE symbol=?", (symbol,),
     )
@@ -1163,7 +1219,7 @@ async def _on_demand_coin_fallback(pool, symbol: str, timeframe: str, direction:
     )
     sc_row = sc_rows[0] if sc_rows else None
     sc_metrics = json.loads(sc_row["metrics_json"]) if sc_row and sc_row.get("metrics_json") else {}
-    candles = await asyncio.to_thread(_fetch_binance_klines, symbol, timeframe)
+    candles = await _fetch_binance_klines(symbol, timeframe, session=session, sem=sem)
     if not candles and pd_state is None and sc_row is None:
         return None
     price = candles[-1]["close"] if candles else (

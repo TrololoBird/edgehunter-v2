@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from decimal import Decimal, InvalidOperation
@@ -50,25 +51,13 @@ async def grid_dca(
     }
 
 
-@router.get("/grid-dca/episodes")
-async def grid_dca_episodes(
-    request: Request,
-    hours: int = Query(24, ge=1, le=72),
-) -> dict[str, Any]:
-    now_ms = time.time_ns() // 1_000_000
-    since_ms = now_ms - hours * 3_600_000
-    pool = request.app.state.read_pool
-    rows = await pool.fetch_all(
-        """SELECT symbol,as_of_ms,classification,metrics_json,grid_preset_json
-           FROM screener_grid_dca_history WHERE as_of_ms >= ?
-           ORDER BY symbol,as_of_ms,id""",
-        (since_ms - 3_600_000,),
-    )
-    max_gap = request.app.state.screener_snapshot_max_age_ms or 40 * 60_000
+def _compute_episodes(
+    rows: list[dict[str, Any]], *, now_ms: int, since_ms: int, max_gap: int,
+) -> list[dict[str, Any]]:
     ready = {"GRID_READY", "DCA_READY", "BOTH_READY"}
     active: dict[str, list[dict[str, Any]]] = {}
     last: dict[str, dict[str, Any]] = {}
-    episodes = []
+    episodes: list[dict[str, Any]] = []
     for row in rows:
         symbol, stamp = row["symbol"], row["as_of_ms"]
         previous = last.get(symbol)
@@ -124,6 +113,25 @@ async def grid_dca_episodes(
             elif now_ms >= episode["observation_ends_at_ms"]:
                 episode["status"] = "WINDOW_COMPLETE"
     episodes.sort(key=lambda item: item["started_at_ms"], reverse=True)
+    return episodes
+
+
+@router.get("/grid-dca/episodes")
+async def grid_dca_episodes(
+    request: Request,
+    hours: int = Query(24, ge=1, le=72),
+) -> dict[str, Any]:
+    now_ms = time.time_ns() // 1_000_000
+    since_ms = now_ms - hours * 3_600_000
+    pool = request.app.state.read_pool
+    rows = await pool.fetch_all(
+        """SELECT symbol,as_of_ms,classification,metrics_json,grid_preset_json
+           FROM screener_grid_dca_history WHERE as_of_ms >= ?
+           ORDER BY symbol,as_of_ms,id""",
+        (since_ms - 3_600_000,),
+    )
+    max_gap = request.app.state.screener_snapshot_max_age_ms or 40 * 60_000
+    episodes = await asyncio.to_thread(_compute_episodes, rows, now_ms=now_ms, since_ms=since_ms, max_gap=max_gap)
     return {"hours": hours, "observation": "screener_snapshot_close", "count": len(episodes),
             "observed_range_exits": sum(item["first_observed_range_exit_ms"] is not None for item in episodes),
             "items": episodes}

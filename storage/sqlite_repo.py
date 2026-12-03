@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import sqlite3
 import time
 from contextlib import closing, contextmanager
@@ -281,6 +282,8 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
         connection.execute("PRAGMA busy_timeout = 5000")
         connection.execute("PRAGMA synchronous=NORMAL")
         connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA cache_size = -16000")
+        connection.execute("PRAGMA temp_store = MEMORY")
         return connection
 
     @contextmanager
@@ -298,7 +301,17 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
 
     async def _run_write(self, operation: Any, *args: Any) -> Any:
         """Serialize this repository's writes while keeping SQLite off the event loop."""
-        return await self._writer.run(operation, *args)
+        started = time.perf_counter()
+        try:
+            result = await self._writer.run(operation, *args)
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc).lower():
+                logging.getLogger(__name__).warning("SQLite write contention (%s): %s", self.db_path.name, exc)
+            raise
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        if elapsed_ms > 250.0:
+            logging.getLogger(__name__).warning("Slow SQLite write %.1fms on %s", elapsed_ms, self.db_path.name)
+        return result
 
     async def publish_runtime_snapshot(self, kind: str, key: str, as_of_ms: int, payload_json: str) -> None:
         def write():
@@ -380,6 +393,10 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
         uri = self.db_path.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
             connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA busy_timeout=5000")
+            connection.execute("PRAGMA cache_size=-16000")
+            connection.execute("PRAGMA temp_store=MEMORY")
             return connection.execute(sql, params).fetchall()
 
     def _initialize_sync(self) -> None:
@@ -387,16 +404,18 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 4:
+            if version > 5:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
-            if version == 4:
+            if version == 5:
                 return
             if version:
                 if version == 1:
                     _execute_schema(connection, runtime.SCHEMA)
-                _execute_schema(connection, runtime.OUTBOX_SCHEMA)
-                self._migrate_diagnostics(connection)
-                connection.execute("PRAGMA user_version=4")
+                if version < 4:
+                    _execute_schema(connection, runtime.OUTBOX_SCHEMA)
+                    self._migrate_diagnostics(connection)
+                self._migrate_indexes(connection)
+                connection.execute("PRAGMA user_version=5")
                 return
             _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
             event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
@@ -478,7 +497,19 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             _execute_schema(connection, runtime.SCHEMA)
             _execute_schema(connection, runtime.OUTBOX_SCHEMA)
             self._migrate_diagnostics(connection)
-            connection.execute("PRAGMA user_version=4")
+            self._migrate_indexes(connection)
+            connection.execute("PRAGMA user_version=5")
+
+    @staticmethod
+    def _migrate_indexes(connection: sqlite3.Connection) -> None:
+        for stmt in (
+            "CREATE INDEX IF NOT EXISTS idx_grid_history_as_of_ms ON screener_grid_dca_history(as_of_ms, symbol, id)",
+            "CREATE INDEX IF NOT EXISTS idx_signals_state_formed ON signals(state, formed_at_ms)",
+            "CREATE INDEX IF NOT EXISTS idx_working_trades_signal_source ON working_trades(signal_id, source)",
+            "CREATE INDEX IF NOT EXISTS idx_trade_events_signal_ts ON trade_events(signal_id, event_ts_ms)",
+            "CREATE INDEX IF NOT EXISTS idx_minute_alert_ts ON minute_alert_candidates(ts_ms)",
+        ):
+            connection.execute(stmt)
 
     @staticmethod
     def _migrate_diagnostics(connection: sqlite3.Connection) -> None:

@@ -2,9 +2,16 @@
 
 import asyncio
 import json
-from dataclasses import asdict
 
 from snapshot.store import TIMEFRAME_MS
+
+
+def _candle_dict(bar) -> dict:
+    return {
+        "ts_ms": bar.ts_ms, "open": bar.open, "high": bar.high, "low": bar.low,
+        "close": bar.close, "volume": bar.volume,
+        "quote_volume": bar.quote_volume, "taker_buy_quote": bar.taker_buy_quote,
+    }
 
 
 async def read_snapshot(pool, kind, key):
@@ -22,7 +29,7 @@ async def coin_view(pool, history, symbol, timeframe):
     candles = await asyncio.to_thread(
         history.candles, symbol, timeframe, as_of_ms=stamp, max_items=500,
     )
-    rows = [asdict(bar) for bar in candles]
+    rows = [_candle_dict(bar) for bar in candles]
     live = payload.pop("live_candles", {}).get(timeframe)
     if live is not None and (not rows or live["ts_ms"] > rows[-1]["ts_ms"]):
         rows.append(live)
