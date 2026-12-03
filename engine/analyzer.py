@@ -79,13 +79,21 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
     async def publish(decisions):
         if publish_snapshot is None:
             return
-        flows = feed.store.flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
+        flows = feed.store.flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms, max_items=500)
         context = flow_confirmation(snapshot, flows, oi_qty_samples=oi_samples)
         impulse = await asyncio.to_thread(snapshot_post_impulse, snapshot)
         bid, ask = (snapshot.bids or ((0, 0),))[0][0], (snapshot.asks or ((0, 0),))[0][0]
         spread = 20_000 * (ask - bid) / (ask + bid) if 0 < bid <= ask else None
-        live = {tf: asdict(bar) for tf in TIMEFRAME_MS if (bar := feed.live_candle(snapshot.symbol, tf)) is not None
-                and bar.ts_ms <= snapshot.as_of_ms < bar.ts_ms + TIMEFRAME_MS[tf]}
+        live = {
+            tf: {
+                "ts_ms": bar.ts_ms, "open": bar.open, "high": bar.high, "low": bar.low,
+                "close": bar.close, "volume": bar.volume,
+                "quote_volume": bar.quote_volume, "taker_buy_quote": bar.taker_buy_quote,
+            }
+            for tf in TIMEFRAME_MS
+            if (bar := feed.live_candle(snapshot.symbol, tf)) is not None
+            and bar.ts_ms <= snapshot.as_of_ms < bar.ts_ms + TIMEFRAME_MS[tf]
+        }
         trade_minutes, books = feed.diagnostic_market_inputs(snapshot.symbol, snapshot.as_of_ms)
         thin_book = await asyncio.to_thread(thin_book_metrics, snapshot.candles_1m or (), trade_minutes, books)
         stop_risks = {}

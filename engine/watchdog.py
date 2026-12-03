@@ -1,6 +1,15 @@
 """Periodic measurements of engine and journal consistency."""
 
+import asyncio
 from pathlib import Path
+
+
+def _wal_bytes(db_path) -> int:
+    wal = Path(str(db_path) + "-wal")
+    try:
+        return wal.stat().st_size
+    except FileNotFoundError:
+        return 0
 
 
 async def audit_runtime(fetch_all, feed, recorder, db_path, now_ms):
@@ -21,11 +30,7 @@ async def audit_runtime(fetch_all, feed, recorder, db_path, now_ms):
                AND model.entry_fill_px>0 AND vst.vst_fill_px>0
                AND abs(vst.vst_fill_px/model.entry_fill_px-1)>0.0015) AS vst_divergences
     """, (now_ms - 12 * 3_600_000,))
-    wal = Path(str(db_path) + "-wal")
-    try:
-        wal_bytes = wal.stat().st_size
-    except FileNotFoundError:
-        wal_bytes = 0
+    wal_bytes = await asyncio.to_thread(_wal_bytes, db_path)
     last_write = recorder.last_write_ms
     return {
         **counts, "as_of_ms": now_ms, "anchor_missing_1m": gap_counts, "wal_bytes": wal_bytes,

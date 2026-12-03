@@ -6,9 +6,9 @@ import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Optional, Sequence
 
 import polars as pl
 
@@ -262,7 +262,7 @@ class ParquetRecorder:
             self.last_write_ms = time.time_ns() // 1_000_000
 
     def _write_sync(self, batch: list[ParquetRecord]) -> None:
-        groups: dict[Path, list[dict[str, Any]]] = {}
+        groups: dict[Path, list[ParquetRecord]] = {}
         ingested_ns = time.time_ns()
         for record in batch:
             if record.timeframe not in TIMEFRAME_MS and record.timeframe != "flow":
@@ -272,15 +272,35 @@ class ParquetRecorder:
             folder = (self.root / "flow" if record.timeframe == "flow"
                       else self.root / "candles" / record.timeframe) / date
             path = folder / f"{stamp.tm_hour:02d}.parquet"
-            row = asdict(record)
-            row["ingested_ns"] = ingested_ns
-            row["perp_cvd"] = row.pop("futures_cvd")
-            groups.setdefault(path, []).append(row)
-        for path, rows in groups.items():
+            groups.setdefault(path, []).append(record)
+        for path, recs in groups.items():
             path.parent.mkdir(parents=True, exist_ok=True)
-            candles = rows[0]["timeframe"] != "flow"
+            candles = recs[0].timeframe != "flow"
             schema = CANDLES if candles else FLOW
-            incoming = pl.DataFrame([{key: row[key] for key in schema} for row in rows], schema=schema)
+            if candles:
+                cols = {
+                    "symbol": [r.symbol for r in recs],
+                    "timeframe": [r.timeframe for r in recs],
+                    "ts_ms": [r.ts_ms for r in recs],
+                    "open": [r.open for r in recs],
+                    "high": [r.high for r in recs],
+                    "low": [r.low for r in recs],
+                    "close": [r.close for r in recs],
+                    "volume": [r.volume for r in recs],
+                    "quote_volume": [r.quote_volume for r in recs],
+                    "taker_buy_quote": [r.taker_buy_quote for r in recs],
+                    "ingested_ns": [ingested_ns] * len(recs),
+                }
+            else:
+                cols = {
+                    "symbol": [r.symbol for r in recs],
+                    "ts_ms": [r.ts_ms for r in recs],
+                    "spot_cvd": [r.spot_cvd for r in recs],
+                    "perp_cvd": [r.futures_cvd for r in recs],
+                    "oi_usd": [r.oi_usd for r in recs],
+                    "ingested_ns": [ingested_ns] * len(recs),
+                }
+            incoming = pl.DataFrame(cols, schema=schema)
             base = path.with_name("day.parquet")
             with partition_lock(base):
                 destination = base if base.exists() else path

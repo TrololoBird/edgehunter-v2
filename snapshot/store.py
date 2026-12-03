@@ -92,6 +92,8 @@ class CandleRingBuffer:
         self._rows = np.empty(capacity, dtype=_CANDLE_DTYPE)
         self._head = 0
         self._count = 0
+        self.revision = 0
+        self._full_cache: dict[tuple[int, bool], tuple[int, int, tuple[Candle, ...]]] = {}
 
     def __len__(self) -> int:
         return self._count
@@ -121,6 +123,7 @@ class CandleRingBuffer:
             candle.taker_buy_quote if taker_valid else np.nan,
             quote_valid, taker_valid,
         )
+        self.revision += 1
         return True
 
     def merge(self, candles: Sequence[Candle]) -> int:
@@ -157,7 +160,16 @@ class CandleRingBuffer:
         self._count = 0
         for candle in merged:
             self.append(candle)
+        self.revision += 1
         return max(0, len(by_ts) - before)
+
+    def _row_to_candle(self, row) -> Candle:
+        return Candle(
+            int(row["ts_ms"]), float(row["open"]), float(row["high"]), float(row["low"]),
+            float(row["close"]), float(row["volume"]),
+            float(row["quote_volume"]) if bool(row["quote_valid"]) else None,
+            float(row["taker_buy_quote"]) if bool(row["taker_valid"]) else None,
+        )
 
     def snapshot(
         self,
@@ -171,27 +183,38 @@ class CandleRingBuffer:
             raise ValueError("interval_ms должен быть положительным")
         if max_items is not None and max_items < 0:
             raise ValueError("max_items не может быть отрицательным")
+        if self._count == 0 or max_items == 0:
+            return ()
+        cutoff = as_of_ms - interval_ms
+        if max_items is not None:
+            collected: list[Candle] = []
+            for offset in range(1, self._count + 1):
+                row = self._rows[(self._head - offset) % self.capacity]
+                if int(row["ts_ms"]) > cutoff:
+                    continue
+                if require_taker_buy_quote and (not bool(row["quote_valid"]) or not bool(row["taker_valid"])):
+                    continue
+                collected.append(self._row_to_candle(row))
+                if len(collected) >= max_items:
+                    break
+            collected.reverse()
+            return tuple(collected)
+        latest_ts = int(self._rows[(self._head - 1) % self.capacity]["ts_ms"])
+        cache_key = (interval_ms, require_taker_buy_quote)
+        if cutoff >= latest_ts:
+            cached = self._full_cache.get(cache_key)
+            if cached is not None and cached[0] == self.revision and cached[1] <= cutoff:
+                return cached[2]
         start = (self._head - self._count) % self.capacity
         indices = (start + np.arange(self._count)) % self.capacity
         rows = self._rows[indices]
-        eligible = rows["ts_ms"] <= as_of_ms - interval_ms
+        eligible = rows["ts_ms"] <= cutoff
         if require_taker_buy_quote:
             eligible &= rows["quote_valid"] & rows["taker_valid"]
-        rows = rows[eligible]
-        if max_items is not None:
-            rows = rows[-max_items:] if max_items else rows[:0]
-        out = []
-        for row in rows:
-            ts = int(row["ts_ms"])
-            quote_valid = bool(row["quote_valid"])
-            taker_valid = bool(row["taker_valid"])
-            out.append(Candle(
-                ts, float(row["open"]), float(row["high"]), float(row["low"]),
-                float(row["close"]), float(row["volume"]),
-                float(row["quote_volume"]) if quote_valid else None,
-                float(row["taker_buy_quote"]) if taker_valid else None,
-            ))
-        return tuple(out)
+        result = tuple(self._row_to_candle(row) for row in rows[eligible])
+        if cutoff >= latest_ts:
+            self._full_cache[cache_key] = (self.revision, latest_ts, result)
+        return result
 
     def latest_closed(self, *, as_of_ms: int, interval_ms: int,
                       require_taker_buy_quote: bool = True) -> Optional[Candle]:
@@ -305,7 +328,26 @@ class _FlowRing:
             return None
         return end[1] - start[1]
 
-    def snapshot(self, *, as_of_ms: int) -> tuple[FlowPoint, ...]:
+    def snapshot(self, *, as_of_ms: int, max_items: Optional[int] = None) -> tuple[FlowPoint, ...]:
+        if not self.count or max_items == 0:
+            return ()
+        if max_items is not None:
+            out: list[FlowPoint] = []
+            for offset in range(1, self.count + 1):
+                row = self.rows[(self.head - offset) % self.capacity]
+                ts = int(row["ts_ms"])
+                if ts > as_of_ms:
+                    continue
+                out.append(FlowPoint(
+                    ts,
+                    float(row["spot_cvd"]) if row["spot_valid"] else None,
+                    float(row["futures_cvd"]) if row["futures_valid"] else None,
+                    float(row["oi_usd"]) if row["oi_valid"] else None,
+                ))
+                if len(out) >= max_items:
+                    break
+            out.reverse()
+            return tuple(out)
         start = (self.head - self.count) % self.capacity
         indices = (start + np.arange(self.count)) % self.capacity
         out = []
@@ -369,6 +411,7 @@ class SnapshotStore:
         self._market_aux_ts: dict[str, int] = {}
         self._live_minutes: dict[str, tuple[int, Candle]] = {}
         self._last_market: dict[str, tuple[int, Optional[float], Optional[float], Optional[float], Optional[float]]] = {}
+        self._atr_cache: dict[tuple[str, str], tuple[int, int, Optional[float]]] = {}
         for symbol in symbols:
             self.ensure_symbol(symbol)
 
@@ -398,6 +441,13 @@ class SnapshotStore:
 
     def asset_metadata(self, symbol: str) -> Optional[AssetMetadata]:
         return self._metadata.get(symbol)
+
+    def candle_version(self, symbol: str, timeframe: str) -> int:
+        buffers = self._candles.get(symbol)
+        if buffers is None:
+            return 0
+        ring = buffers.get(timeframe)
+        return ring.revision if ring is not None else 0
 
     def append_candle(self, symbol: str, timeframe: str, candle: Candle) -> bool:
         if timeframe not in TIMEFRAME_MS:
@@ -604,8 +654,8 @@ class SnapshotStore:
 
     def latest_market(self, symbol: str) -> Optional[tuple[int, Optional[float], Optional[float], Optional[float], Optional[float]]]:
         return self._last_market.get(symbol)
-    def flow_points(self, symbol: str, *, as_of_ms: int) -> tuple[FlowPoint, ...]:
-        return self._flows[symbol].snapshot(as_of_ms=as_of_ms) if symbol in self._flows else ()
+    def flow_points(self, symbol: str, *, as_of_ms: int, max_items: Optional[int] = None) -> tuple[FlowPoint, ...]:
+        return self._flows[symbol].snapshot(as_of_ms=as_of_ms, max_items=max_items) if symbol in self._flows else ()
 
     def append_oi(self, symbol: str, ts_ms: int, oi_usd: float) -> None:
         self.ensure_symbol(symbol)
@@ -652,6 +702,8 @@ class SnapshotStore:
                      "_liq_heads", "_liq_counts", "_metadata", "_last_market", "_market_aux_ts",
                      "_flow_cvd_live", "_live_minutes", "_derivatives"):
             getattr(self, name).pop(symbol, None)
+        for tf in TIMEFRAME_MS:
+            self._atr_cache.pop((symbol, tf), None)
 
     def copy_symbol(self, symbol: str) -> "SnapshotStore":
         """Copy one symbol's rings on their owning thread for worker calculations."""
@@ -723,6 +775,19 @@ class SnapshotStore:
         def delta(field, window, live):
             return ring.window_delta(field, as_of_ms, TIMEFRAME_MS[window]) if ring is not None and live else None
 
+        def cached_atr(tf: str) -> Optional[float]:
+            series = bars[tf]
+            if not series:
+                return None
+            rev = buffers[tf].revision
+            last_ts = series[-1].ts_ms
+            entry = self._atr_cache.get((symbol, tf))
+            if entry is not None and entry[0] == rev and entry[1] == last_ts:
+                return entry[2]
+            value = wilder_atr(series)
+            self._atr_cache[(symbol, tf)] = (rev, last_ts, value)
+            return value
+
         book = self.latest_book(symbol, as_of_ms=as_of_ms, max_age_ms=30_000)
         return MarketSnapshot(
             symbol=symbol,
@@ -731,9 +796,9 @@ class SnapshotStore:
             price_ts_ms=price_ts,
             tick_size=meta.tick_size if meta else None,
             adv_24h=meta.adv_24h if meta else None,
-            atr_15m=wilder_atr(bars["15m"]) if bars["15m"] else None,
-            atr_1h=wilder_atr(bars["1h"]) if bars["1h"] else None,
-            atr_4h=wilder_atr(bars["4h"]) if bars["4h"] else None,
+            atr_15m=cached_atr("15m"),
+            atr_1h=cached_atr("1h"),
+            atr_4h=cached_atr("4h"),
             candles_1m=bars["1m"] or None,
             candles_5m=bars["5m"] or None,
             candles_15m=bars["15m"] or None,

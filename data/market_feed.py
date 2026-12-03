@@ -153,6 +153,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._on_demand_at: dict[str, int] = {}
         self._on_demand_tasks: dict[str, asyncio.Task[MarketSnapshot]] = {}
         self._live_candles: dict[tuple[str, str], Candle] = {}
+        self._live_bucket_aggs: dict[tuple[str, str], tuple[int, int, int, float, float, float, float, float | None, float | None, bool]] = {}
         self._mark_index: dict[str, tuple[int, float, float]] = {}
         self.hot_symbols: dict[str, float] = {}
         self._watch_oi_last_attempt: dict[str, int] = {}
@@ -966,19 +967,44 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._live_candles[(symbol, timeframe)] = live
             if timeframe == "1m" and (symbol in self.symbols or symbol in self.hot_symbols):
                 self.store.set_live_minute(symbol, live, observed_ms=now_ms())
+                rev = self.store.candle_version(symbol, "1m")
                 for tf in ("5m", "15m", "1h", "4h"):
                     width = TIMEFRAME_MS[tf]
                     bucket_ts = (live.ts_ms // width) * width
-                    prior = tuple(b for b in self.store.candles(
-                        symbol, "1m", as_of_ms=live.ts_ms, max_items=width // MINUTE_MS,
-                        require_taker_buy_quote=False) if b.ts_ms >= bucket_ts)
-                    bars = (*prior, live)
-                    quote = sum(b.quote_volume for b in bars) if all(b.quote_volume is not None for b in bars) else None
-                    buy = sum(b.taker_buy_quote for b in bars) if all(b.taker_buy_quote is not None for b in bars) else None
-                    self._live_candles[(symbol, tf)] = Candle(
-                        bucket_ts, bars[0].open, max(b.high for b in bars), min(b.low for b in bars),
-                        live.close, sum(b.volume for b in bars), quote, buy,
-                    )
+                    cached = self._live_bucket_aggs.get((symbol, tf))
+                    if cached is None or cached[0] != rev or cached[1] != bucket_ts or cached[2] != live.ts_ms:
+                        prior = tuple(b for b in self.store.candles(
+                            symbol, "1m", as_of_ms=live.ts_ms, max_items=width // MINUTE_MS,
+                            require_taker_buy_quote=False) if b.ts_ms >= bucket_ts)
+                        if prior:
+                            c_open = prior[0].open
+                            c_high = max(b.high for b in prior)
+                            c_low = min(b.low for b in prior)
+                            c_vol = sum(b.volume for b in prior)
+                            c_quote = sum(b.quote_volume for b in prior) if all(b.quote_volume is not None for b in prior) else None
+                            c_buy = sum(b.taker_buy_quote for b in prior) if all(b.taker_buy_quote is not None for b in prior) else None
+                            has_closed = True
+                        else:
+                            c_open = c_high = c_low = c_vol = 0.0
+                            c_quote = c_buy = None
+                            has_closed = False
+                        cached = (rev, bucket_ts, live.ts_ms, c_open, c_high, c_low, c_vol, c_quote, c_buy, has_closed)
+                        self._live_bucket_aggs[(symbol, tf)] = cached
+                    _, _, _, c_open, c_high, c_low, c_vol, c_quote, c_buy, has_closed = cached
+                    if not has_closed:
+                        self._live_candles[(symbol, tf)] = Candle(
+                            bucket_ts, live.open, live.high, live.low, live.close,
+                            live.volume, live.quote_volume, live.taker_buy_quote,
+                        )
+                    else:
+                        self._live_candles[(symbol, tf)] = Candle(
+                            bucket_ts, c_open,
+                            c_high if c_high >= live.high else live.high,
+                            c_low if c_low <= live.low else live.low,
+                            live.close, c_vol + live.volume,
+                            (c_quote + live.quote_volume) if (c_quote is not None and live.quote_volume is not None) else None,
+                            (c_buy + live.taker_buy_quote) if (c_buy is not None and live.taker_buy_quote is not None) else None,
+                        )
 
     def live_candle(self, symbol: str, timeframe: str) -> Candle | None:
         if timeframe == "1d":
