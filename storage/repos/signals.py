@@ -274,14 +274,17 @@ class SignalsRepository:
 
             trade_journal.sync_model(connection, signal_id, state_event=new_state != old_state, details=event_details)
 
-    async def active_signals(self) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._active_signals_sync)
+    async def active_signals(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._active_signals_sync, symbol)
 
-    def _active_signals_sync(self) -> list[dict[str, Any]]:
+    def _active_signals_sync(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        query = "SELECT * FROM signals WHERE state IN ('PENDING', 'IN_TRADE')"
+        params = ()
+        if symbol is not None:
+            query += " AND symbol=?"
+            params = (symbol,)
         with self._connection() as connection:
-            return [dict(row) for row in connection.execute(
-                "SELECT * FROM signals WHERE state IN ('PENDING', 'IN_TRADE') ORDER BY formed_at_ms"
-            )]
+            return [dict(row) for row in connection.execute(query + " ORDER BY formed_at_ms", params)]
 
     async def pending_course_signal(self, symbol: str, kinds: tuple[str, ...]) -> Optional[dict[str, Any]]:
         def read():

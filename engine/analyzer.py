@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import Counter
 from dataclasses import asdict, replace
 from typing import Any
@@ -10,6 +11,8 @@ from typing import Any
 from core.math_utils import round_to_tick
 from core.types import AnomalyEvent
 from data.market_feed import MarketFeed
+from engine.liq_map import stop_liquidation_magnet
+from engine.market_diagnostics import thin_book_metrics
 from engine.coin_state import build_coin_state, plan_liquidity
 from engine.levels import LevelEngine
 from engine.microstructure import detect_market_anomalies
@@ -83,7 +86,21 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
         spread = 20_000 * (ask - bid) / (ask + bid) if 0 < bid <= ask else None
         live = {tf: asdict(bar) for tf in TIMEFRAME_MS if (bar := feed.live_candle(snapshot.symbol, tf)) is not None
                 and bar.ts_ms <= snapshot.as_of_ms < bar.ts_ms + TIMEFRAME_MS[tf]}
+        trade_minutes, books = feed.diagnostic_market_inputs(snapshot.symbol, snapshot.as_of_ms)
+        thin_book = await asyncio.to_thread(thin_book_metrics, snapshot.candles_1m or (), trade_minutes, books)
+        stop_risks = {}
+        if repo is not None and state.liquidation.bins:
+            for row in await repo.active_signals(snapshot.symbol):
+                setup = json.loads(row["setup_json"] or "{}")
+                magnet = stop_liquidation_magnet(
+                    row["direction"], row["sl_price"], setup.get("structure_atr"), state.liquidation.bins,
+                )
+                if magnet is not None:
+                    stop_risks[row["signal_id"]] = magnet
         market = {
+            **thin_book,
+            "risk_tags": ["THIN_BOOK_RISK"] if thin_book["thin_book_risk"] else [],
+            "stop_liquidation_magnets": stop_risks,
             "spread_bps": spread, "derivatives": derivatives, "live_candles": live,
             "price_ts_ms": snapshot.price_ts_ms, "flow_anchor_issues": context.anchor_issues,
             "latest_anomaly": asdict(max(anomalies, key=lambda item: item.ts_ms)) if anomalies else None,

@@ -475,6 +475,11 @@
       ['Spot / Perp', tags.spot_perp_lead || '—', tags.spot_perp_lead === 'PERP_ONLY' ? 'amber-text' : ''],
       ['Basis', tags.basis == null ? '—' : percent(100 * tags.basis, 3), tags.basis_warning ? 'amber-text' : ''],
       ['Absorption', fmt(tags.absorption_ratio, 2), ''],
+      ['Amihud · 5m / 24h', fmt(data.illiq_ratio, 2), ''],
+      ['Kyle λ · 15m', data.kyle_lambda == null ? '—' : Number(data.kyle_lambda).toExponential(2), ''],
+      ['OBI · Binance / BingX', `${fmt(data.obi_binance, 2)} / ${fmt(data.obi_bingx, 2)}`, ''],
+      ...(data.thin_book_risk ? [['THIN_BOOK_RISK', 'Разреженная ликвидность', 'amber-text']] : []),
+      ...(data.sl_before_liq_magnet ? [['SL_BEFORE_LIQ_MAGNET', fmtPrice(data.sl_before_liq_magnet.price), 'amber-text']] : []),
       ...(tags.daily_keltner?.touched && data.scenario_direction === 'LONG' ? [['1D Keltner', 'Нижняя граница', 'green']] : []),
       ...(geometry.sniper_confluence ? [['SNIPER_CONFLUENCE', geometry.sniper_confluence.tf, 'blue']] : []),
       ...[
@@ -999,12 +1004,17 @@
     const rows = Object.entries(data.strategies || {}).map(([strategy, x]) => ({
       strategy, n: x.n, n_eff: x.n_eff, bounds: `${fmt(x.expectancy_pess, 2)} … ${fmt(x.expectancy_opt, 2)}`,
       ambiguous: rate(x.ambiguous_rate), a: fmt(x.track_a_mean_r, 2), b: fmt(x.track_b_mean_r, 2),
+      mae: fmt(x.mae_p85_winners_r, 2), mfe: fmt(x.mfe_median_all_r, 2),
+      loser_mfe: fmt(x.mfe_median_losers_r, 2), touch: percent(x.touch_only_fill_rate_pct),
+      sample: x.sample_label ? `<span class="badge amber">${esc(x.sample_label)}</span>` : '',
     }));
     const cohorts = data.publication_cohorts || {};
     $('stats-content').innerHTML = metricsGrid([['PUBLISHED', cohorts.PUBLISHED ?? 0],
       ['UNPUBLISHED_15M', cohorts.UNPUBLISHED_15M ?? 0], ['N_eff', m.n_eff ?? 0]]) +
       table([['Стратегия','strategy'],['N','n'],['N_eff','n_eff'],['Ожидание, R','bounds'],
-        ['AMBIGUOUS, %','ambiguous'],['A, R','a'],['B, R','b']], rows);
+        ['AMBIGUOUS, %','ambiguous'],['A, R','a'],['B, R','b']], rows) +
+      table([['Стратегия','strategy'],['MAE p85 победителей, R','mae'],['MFE медиана, R','mfe'],
+        ['MFE медиана убыточных, R','loser_mfe'],['TOUCH_ONLY_FILL, %','touch'],['Выборка','sample']], rows, new Set(['sample']));
     $('failure-matrix').innerHTML = table(
       [['Стратегия','strategy_id'],['Причина','reason'],['N','n'],['Сделки','links']],
       (data.failure_matrix || []).map(row => ({...row, links: (row.trades || []).map(planLink).join(' · ')})),

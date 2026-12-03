@@ -148,6 +148,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._stream_keys: set[str] = set()
         self._trade_cursors: dict[tuple[str, str], tuple[int, set]] = {}
         self._last_book: dict[tuple[str, str], float] = {}
+        self._diagnostic_trade_minutes: dict[tuple[str, str], dict[int, tuple[float, float]]] = {}
         self._secondary_market: dict[tuple[str, str, str], object] = {}
         self._on_demand_at: dict[str, int] = {}
         self._on_demand_tasks: dict[str, asyncio.Task[MarketSnapshot]] = {}
@@ -1128,6 +1129,28 @@ class MarketFeed(UniverseManager, GapRecovery):
                 await asyncio.sleep(delay * random.uniform(.85, 1.15))
                 delay = min(30, delay * 2)
 
+    def diagnostic_market_inputs(self, symbol: str, stamp: int) -> tuple[dict, dict]:
+        trades = {venue: minutes.copy() for (venue, name), minutes in self._diagnostic_trade_minutes.items()
+                  if name == symbol}
+        books = {}
+        primary = self.store.latest_book(symbol, as_of_ms=stamp)
+        if primary is not None:
+            books["binance"] = {"bids": primary.bids, "asks": primary.asks}
+        secondary = self._secondary_market.get(("bingx", symbol, "book"))
+        if secondary is not None and 0 <= stamp - secondary["ts_ms"] <= 2_000:
+            books["bingx"] = secondary
+        return trades, books
+
+    def _accumulate_diagnostic_trade(self, key, stamp, value, signed):
+        minute = stamp // MINUTE_MS * MINUTE_MS
+        buckets = self._diagnostic_trade_minutes.setdefault(key, {})
+        if minute not in buckets:
+            cutoff = minute - 1440 * MINUTE_MS
+            while buckets and next(iter(buckets)) < cutoff:
+                del buckets[next(iter(buckets))]
+        quote, delta = buckets.get(minute, (0.0, 0.0))
+        buckets[minute] = quote + value, delta + signed
+
     def _trades(self, venue, rows, names):
         for row in rows:
             symbol = names.get(row.get("symbol"))
@@ -1147,12 +1170,16 @@ class MarketFeed(UniverseManager, GapRecovery):
                 seen = set()
             seen.add(identity)
             self._trade_cursors[key] = (stamp, seen)
+            signed = value if side == "buy" else -value
+            if value > 0:
+                self._accumulate_diagnostic_trade(key, stamp, value, signed)
+            if venue not in {BINANCE, "binance-spot"}:
+                continue
             self._latest_ws_delay = max(0, now_ms() - stamp)
             if venue == BINANCE:
                 self.last_binance_trade_ms = max(self.last_binance_trade_ms or 0, stamp)
                 self.trade_touches.observe(symbol, stamp, row.get("id"), number(row.get("price")))
             totals = self._spot_cvd if venue == "binance-spot" else self._futures_cvd
-            signed = value if side == "buy" else -value
             if venue == BINANCE:
                 cutoff = self._cvd_seed_cutoffs.get(symbol)
                 if cutoff is not None and stamp < cutoff:
@@ -1478,8 +1505,10 @@ class MarketFeed(UniverseManager, GapRecovery):
                       self._unseeded_spot_minutes, self._unseeded_trade_minutes, self._spot_turnover,
                       self._spot_flow, self._spot_cvd_trade_ts, self._futures_cvd_trade_ts):
             cache.pop(symbol, None)
-        for venue in (BINANCE, "binance-spot"):
-            self._trade_cursors.pop((venue, symbol), None)
+        for key in tuple(self._trade_cursors):
+            if key[1] == symbol:
+                self._trade_cursors.pop(key, None)
+                self._diagnostic_trade_minutes.pop(key, None)
         self.store.reset_cvd(symbol)
 
 
@@ -1585,6 +1614,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                   lambda book: self._book(venue, book, names))
         if client.has.get("watchTradesForSymbols"):
             def put_trades(rows):
+                self._trades(venue, rows, names)
                 for row in rows:
                     put(row.get("symbol"), "trades", row)
             start(venue, "trades", client.watch_trades_for_symbols, (symbols,), put_trades)
@@ -1594,13 +1624,18 @@ class MarketFeed(UniverseManager, GapRecovery):
                     put(symbol, "candles", candles)
             start(venue, "candles", client.watch_ohlcv_for_symbols,
                   ([[symbol, "1m"] for symbol in symbols],), put_candles)
+        def put_single_trades(rows, symbol):
+            self._trades(venue, rows, names)
+            if rows:
+                put(symbol, "trades", rows[-1])
+
         for symbol in symbols:
             if not client.has.get("watchOrderBookForSymbols"):
                 start(venue, "books", client.watch_order_book, (symbol,),
                       lambda book: self._book(venue, book, names))
             if not client.has.get("watchTradesForSymbols"):
                 start(venue, "trades", client.watch_trades, (symbol,),
-                      lambda rows, sym=symbol: put(sym, "trades", rows[-1]) if rows else None)
+                      lambda rows, sym=symbol: put_single_trades(rows, sym))
             if not client.has.get("watchOHLCVForSymbols"):
                 start(venue, "candles", client.watch_ohlcv, (symbol, "1m"),
                       lambda rows, sym=symbol: put(sym, "candles", rows))

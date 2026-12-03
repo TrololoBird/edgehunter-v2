@@ -30,7 +30,8 @@ from data.external_feeds import MACRO_SOURCES
 from engine.coin_state import CoinStates, build_coin_state, liquidity_pools
 from engine.course_structure import STRUCTURE_TFS
 from engine.levels import LevelEngine
-from engine.liq_map import LiquidationMapEngine, cex_input_from_binance_quantity
+from engine.liq_map import LiquidationMapEngine, cex_input_from_binance_quantity, stop_liquidation_magnet
+from engine.market_diagnostics import trajectory_metrics
 from engine.microstructure import (
     OUTCOME_HORIZONS,
     detect_market_anomalies,
@@ -445,6 +446,16 @@ def create_app(
                 if decision:
                     scenario = {**decision, "reject_reason_ru": REJECT_REASONS_RU.get(decision["reject_reason"])}
             plan = (scenario or {}).get("plan") or {}
+            if scenario and scenario.get("state") in {"PENDING", "IN_TRADE"}:
+                magnet = (payload.get("stop_liquidation_magnets") or {}).get(scenario["signal_id"])
+                if magnet is None:
+                    magnet = stop_liquidation_magnet(
+                        scenario["direction"], plan.get("sl"), plan.get("structure_atr"),
+                        (payload.get("liquidation") or {}).get("bins", ()),
+                    )
+                if magnet is not None:
+                    payload["sl_before_liq_magnet"] = magnet
+                    payload["risk_tags"] = [*payload.get("risk_tags", ()), magnet["tag"]]
             saved = plan.get("context_snapshot") or {}
             if "rsi14" in saved:
                 payload["indicator_context"] = {
@@ -856,8 +867,13 @@ def create_app(
             FROM runtime_snapshots WHERE kind='coin' AND snapshot_key=?
         """, (symbol,))
         if not rows or not rows[0]["data"]:
-            raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
-        return {"symbol": symbol, "as_of_ms": rows[0]["as_of_ms"], **json.loads(rows[0]["data"])}
+            health = await read_snapshot(pool, "system", "health") if projections_only else None
+            core = (health or {}).get("core_symbols", ()) if projections_only else getattr(app.state.feed, "symbols", ())
+            if symbol in core:
+                raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
+            return {"symbol": symbol, "available": False, "clusters": [],
+                    "top_magnet": None, "bottom_magnet": None}
+        return {"symbol": symbol, "available": True, "as_of_ms": rows[0]["as_of_ms"], **json.loads(rows[0]["data"])}
 
     @app.get("/api/working-trades")
     async def working_trades(
@@ -967,12 +983,18 @@ def create_app(
             if b_pnl is not None:
                 running += float(b_pnl)
                 equity.append({"ts_ms": row.get("track_b_exit_ts_ms"), "r_cumulative": running})
+        entries_by_strategy = {}
+        for plan in plans:
+            if plan["entered_at_ms"] is not None:
+                entries_by_strategy.setdefault(plan["strategy_id"], []).append(plan["touch_only_fill"])
         strategy_stats = {}
         for strategy, rows in by_strategy.items():
             deltas = [row["track_b_r"] - row["track_a_r"] for row in rows
                       if row.get("track_a_r") is not None and row.get("track_b_r") is not None]
             whipsaws = sum(int(row.get("be_whipsaw_flag") or 0) for row in rows)
-            strategy_stats[strategy] = {**episode_statistics(rows),
+            episodes = episode_statistics(rows)
+            strategy_stats[strategy] = {**episodes,
+                **trajectory_metrics(rows, entries_by_strategy.get(strategy, ()), n_eff=episodes["n_eff"]),
                 "track_a_mean_r": _mean(row.get("track_a_r") for row in rows),
                 "track_b_mean_r": _mean(row.get("track_b_r") for row in rows),
                 "delta_mean": _mean(deltas),

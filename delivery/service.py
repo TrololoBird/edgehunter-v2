@@ -14,6 +14,7 @@ from config import load_runtime_config
 from core.types import MarketSnapshot, StructureLevel, Zone
 from delivery.card_renderer import CardRenderer
 from delivery.course_card import render_course_card, render_trade_event_reply
+from engine.liq_map import stop_liquidation_magnet
 from delivery.outbox import dispatch_outbox
 from delivery.runtime_view import read_snapshot, recent_snapshot_cutoff
 from delivery.tg_bot import TelegramBot
@@ -105,7 +106,13 @@ class TelegramDelivery:
             return
         latest["setup"] = json.loads(latest["setup_json"] or "{}")
         anomalies = await self.repo.recent_card_anomalies(symbol, stamp)
-        text = render_course_card(latest, anomalies=anomalies, tick_size=coin["tick_size"], market_price=coin["price"])
+        magnet = (coin.get("stop_liquidation_magnets") or {}).get(latest["signal_id"])
+        if magnet is None:
+            magnet = stop_liquidation_magnet(latest["direction"], latest["sl_price"],
+                                             latest["setup"].get("structure_atr"),
+                                             (coin.get("liquidation") or {}).get("bins", ()))
+        text = render_course_card(latest, anomalies=anomalies, tick_size=coin["tick_size"],
+                                  market_price=coin["price"], stop_magnet=magnet)
         await self.bot.publish_trade_event(latest["signal_id"], text, first=True, photo=photo)
 
     async def macro_reminders(self):

@@ -1,0 +1,118 @@
+"""Passive flow, L2 and replay diagnostics."""
+
+from math import isfinite, log
+from statistics import median
+
+MINUTE_MS = 60_000
+
+
+def percentile(values, fraction):
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    position = (len(ordered) - 1) * fraction
+    left = int(position)
+    return ordered[left] + (ordered[min(left + 1, len(ordered) - 1)] - ordered[left]) * (position - left)
+
+
+def book_imbalance(bids, asks):
+    if not bids or not asks:
+        return None, None, "missing_book"
+    bid, ask = bids[0][0], asks[0][0]
+    if not (isfinite(bid) and isfinite(ask) and bid > 0 and ask > 0):
+        return None, None, "invalid_book"
+    if ask <= bid:
+        return None, None, "crossed_book"
+    spread = 20_000 * (ask - bid) / (ask + bid)
+    if spread > 8:
+        return None, spread, "wide_spread"
+    if len(bids) < 20 or len(asks) < 20:
+        return None, spread, "insufficient_depth"
+    depth = (*bids[:20], *asks[:20])
+    if any(not (isfinite(price) and isfinite(qty) and price > 0 and qty > 0) for price, qty in depth):
+        return None, spread, "invalid_depth"
+    buy = sum(price * qty for price, qty in bids[:20])
+    sell = sum(price * qty for price, qty in asks[:20])
+    return (buy - sell) / (buy + sell), spread, "ok"
+
+
+def thin_book_metrics(bars, trade_minutes, books):
+    amihud = []
+    lambdas = []
+    quote_venues = set()
+    delta_venues = set()
+    window = []
+    for bar in bars[-1440:]:
+        quote, delta = 0.0, None
+        if bar.quote_volume is not None:
+            quote = bar.quote_volume
+            quote_venues.add("binanceusdm")
+            if bar.taker_buy_quote is not None:
+                delta = 2 * bar.taker_buy_quote - quote
+                delta_venues.add("binanceusdm")
+        has_quote = bar.quote_volume is not None
+        for venue, minutes in trade_minutes.items():
+            if (sample := minutes.get(bar.ts_ms)) is None:
+                continue
+            if venue != "binanceusdm" or bar.quote_volume is None:
+                quote += sample[0]
+                quote_venues.add(venue)
+                has_quote = True
+            if venue != "binanceusdm" or bar.taker_buy_quote is None or bar.quote_volume is None:
+                delta = (delta or 0) + sample[1]
+                delta_venues.add(venue)
+        if has_quote and bar.close > 0 and bar.open > 0:
+            amihud.append(abs(log(bar.close / bar.open)) / max(quote, 1.0))
+        window.append((bar.ts_ms, bar.close, delta))
+        if len(window) > 16:
+            window.pop(0)
+        if len(window) == 16 and bar.ts_ms - window[0][0] == 15 * MINUTE_MS:
+            deltas = [point[2] for point in window[1:]]
+            if all(value is not None for value in deltas):
+                movement = abs(bar.close - window[0][1])
+                lambdas.append((bar.ts_ms, movement / max(abs(sum(deltas)), 1.0)))
+    illiq = median(amihud[-5:]) / max(median(amihud), 1e-12) if len(amihud) >= 60 else None
+    kyle = p90 = None
+    if lambdas and lambdas[-1][0] == bars[-1].ts_ms:
+        _, kyle = lambdas[-1]
+        p90 = percentile([value for _, value in lambdas[:-1]], .9)
+    breach = kyle is not None and p90 is not None and kyle > max(p90, 0.0)
+    views = {venue: book_imbalance(frame.get("bids", ()), frame.get("asks", ()))
+             for venue in ("binance", "bingx") if (frame := books.get(venue)) is not None}
+    binance = views.get("binance", (None, None, "missing_book"))
+    bingx = views.get("bingx", (None, None, "missing_book"))
+    risk = (illiq is not None and illiq >= 3) or breach or bingx[2] == "wide_spread"
+    return {
+        "thin_book_risk": risk,
+        "illiq_ratio": illiq,
+        "kyle_lambda": kyle,
+        "kyle_lambda_p90": p90,
+        "kyle_lambda_p90_breach": breach,
+        "obi_binance": binance[0],
+        "obi_bingx": bingx[0],
+        "spread_bps_binance": binance[1],
+        "spread_bps_bingx": bingx[1],
+        "execution_venue": "bingx",
+        "book_checks": {"binance": binance[2], "bingx": bingx[2]},
+        "amihud_quote_venues": sorted(quote_venues, key=lambda venue: (venue != "binanceusdm", venue)),
+        "kyle_delta_venues": sorted(delta_venues),
+        "amihud_sample_count": len(amihud),
+        "kyle_sample_count": len(lambdas),
+    }
+
+
+def trajectory_metrics(rows, entry_flags, *, n_eff):
+    winners = [abs(row["mae_r"]) for row in rows
+               if (row.get("track_b_r") or 0) > 0 and row.get("mae_r") is not None]
+    all_mfe = [row["mfe_r"] for row in rows if row.get("mfe_r") is not None]
+    losers = [row["mfe_r"] for row in rows
+              if (row.get("track_b_r") or 0) < 0 and row.get("mfe_r") is not None]
+    flags = [flag for flag in entry_flags if flag is not None]
+    return {
+        "mae_p85_winners_r": percentile(winners, .85),
+        "mfe_median_all_r": median(all_mfe) if all_mfe else None,
+        "mfe_median_losers_r": median(losers) if losers else None,
+        "touch_only_fill_rate_pct": sum(flags) * 100 / len(flags) if flags else None,
+        "touch_only_fill_sample_count": len(flags),
+        "sample_label": "LOW_SAMPLE (N_eff < 50)" if n_eff < 50 else None,
+    }

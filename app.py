@@ -1358,6 +1358,7 @@ class EdgeHunterApp:
                           and spot_stale_count <= 10 and not spot_stale_anchors,
                     "queue_drops_total": self.feed.queue_drops_total,
                     "course_core_count": readiness[1],
+                    "core_symbols": self.feed.symbols,
                     "ready_core_count": readiness[0],
                     "fresh_tickers": self.feed.fresh_ticker_count(stamp),
                     "spot_stale_count": spot_stale_count,

@@ -141,6 +141,15 @@ class _Trade:
     touched_targets: set[str] = field(default_factory=set)
 
 
+def touch_only_fill(direction: str, entry: float, candle: Candle) -> bool:
+    if not candle.low <= entry <= candle.high or entry <= 0:
+        return False
+    if direction == "LONG":
+        return candle.low >= entry * (1 - .0002)
+    return direction == "SHORT" and candle.high <= entry * (1 + .0002)
+
+
+
 class SignalBook:
     """Track A (partial + cost-adjusted BE) and B (hold) on the same closed bars."""
 
@@ -239,8 +248,13 @@ class SignalBook:
                                    entry_touch if entry_touch is not None and cursor < entry_touch < close else close)
                         self._open_replayed_trade(plan, entered, fill, ttl)
                         kwargs = {"entry_fill_px": fill} if plan.setup_kind else {}
+                        details = {}
                         if entry_touch is not None and entry_touch != entered:
-                            kwargs["event_details"] = {"entry_touch_ms": entry_touch}
+                            details["entry_touch_ms"] = entry_touch
+                        if plan.entry_mode == "limit":
+                            details["touch_only_fill"] = touch_only_fill(plan.direction, plan.entry, candle)
+                        if details:
+                            kwargs["event_details"] = details
                         await self.repository.update_signal_state(plan.signal_id, "IN_TRADE", entered_at_ms=entered, **kwargs)
                 elif plan.signal_id not in self._trades:
                     self._open_replayed_trade(plan, entered, fill, ttl)

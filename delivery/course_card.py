@@ -9,7 +9,7 @@ from math import isfinite
 from urllib.parse import urlencode, urlsplit
 
 from core.math_utils import round_to_tick
-from delivery.tg_bot import caption_units
+from delivery.tg_bot import TelegramBot, caption_units
 from execution.signal_book import _replay_limits
 from strategies.fsm import REJECT_REASONS_RU
 
@@ -130,7 +130,7 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=()):
     )
 
 
-def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None):
+def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, stop_magnet=None):
     setup = row.get("setup") or {}
     context = setup.get("context_snapshot") or {}
     geometry = context.get("geometry") or {}
@@ -220,6 +220,8 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None):
     ]
     if caption_units("\n".join(lines)) > 668:
         lines[-1] = escape(" · ".join(context_line.split(" · ")[:6]))
+    if stop_magnet is not None:
+        risks.insert(0, f"SL_BEFORE_LIQ_MAGNET {_pool_price(stop_magnet['price'], tick_size)}")
     if risks:
         lines.append("⚠️ " + " · ".join(escape(risk) for risk in risks))
     origin = os.getenv("EDGEHUNTER_PUBLIC_WEB_URL", "").rstrip("/")
@@ -233,7 +235,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None):
         index = 4 + len(alternative)
         lines.pop(index)
         caption = "\n".join(lines)
-    return caption
+    return TelegramBot.trim_caption(caption, limit=750)
 
 
 def render_trade_event_reply(event):

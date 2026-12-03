@@ -308,6 +308,32 @@ class LiquidationMapEngine:
         return None
 
 
+def stop_liquidation_magnet(direction, stop, atr, bins, *, min_cex_usd=10_000):
+    """Select the nearest factual cluster, then a material estimated cluster."""
+    if direction not in {"LONG", "SHORT"} or not stop or not atr or stop <= 0 or atr <= 0:
+        return None
+    long = direction == "LONG"
+    side = "long" if long else "short"
+    lower = stop - (.5 if long else .15) * atr
+    upper = stop + (.15 if long else .5) * atr
+    candidates = []
+    for row in bins:
+        if not isinstance(row, dict):
+            row = {"price": row.price, "side": row.side,
+                   "hyperliquid_usd": row.hyperliquid_usd, "cex_est_usd": row.cex_est_usd}
+        price = row["price"]
+        if row["side"] != side or not lower <= price <= upper:
+            continue
+        fact = row.get("hyperliquid_usd", 0)
+        estimate = row.get("cex_est_usd", 0)
+        if fact > 0 or estimate >= min_cex_usd:
+            candidates.append((not fact, abs(price - stop), price, "hyperliquid" if fact else "cex_est"))
+    if not candidates:
+        return None
+    _, _, price, source = min(candidates)
+    return {"tag": "SL_BEFORE_LIQ_MAGNET", "price": price, "source": source}
+
+
 def _hyperliquid_coin(symbol: Optional[str]) -> Optional[str]:
     if not symbol:
         return None

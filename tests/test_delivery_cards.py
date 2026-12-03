@@ -67,9 +67,10 @@ def test_prizrak_card_contains_conservative_and_refined_levels(monkeypatch):
                   }},
     }
     parser = CaptionParser()
-    parser.feed(render_course_card(row, tick_size=.01, market_price=99))
+    parser.feed(render_course_card(row, tick_size=.01, market_price=99, stop_magnet={"price": 103.1}))
     visible = "".join(parser.visible)
     assert len(visible.encode("utf-16-le")) // 2 <= 750
     assert all(term in visible for term in ("DOUBLE_TRAP", "SNIPER", "MTF Entry", "BASE_ON_BASE SL", "CME"))
+    assert "⚠️ SL_BEFORE_LIQ_MAGNET 103.10" in visible
     assert "CALL" not in visible
     assert parser.links and "direction=SHORT" in parser.links[0]

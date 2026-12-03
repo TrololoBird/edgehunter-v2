@@ -15,6 +15,10 @@ SIGNALS = f"""
            json_extract(s.setup_json,'$.setup_kind') AS setup_kind,
            s.formed_at_ms,{ADMITTED} AS admitted_at_ms,s.entered_at_ms,s.closed_at_ms,s.reject_reason,
            s.entry_price,s.sl_price,s.tp1_price,s.tp2_price,s.entry_fill_px,s.cost_pct,s.rr_net,
+           (SELECT json_extract(e.details_json,'$.touch_only_fill')
+            FROM trade_events e WHERE e.signal_id=s.signal_id AND e.source='candle_simulation'
+              AND e.kind='ENTRY_FILLED' AND json_type(e.details_json,'$.touch_only_fill') IN ('true','false')
+            ORDER BY e.event_ts_ms,e.id LIMIT 1) AS touch_only_fill,
            s.tg_published_at_ms,(s.tg_root_msg_id IS NOT NULL) AS published
     FROM signals s
 """
