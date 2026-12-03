@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
@@ -783,7 +784,7 @@ def create_app(
                             "phase", "base_price", "range_low", "range_high", "impulse_high",
                             "imp_vwap", "imp_poc", "last_bar_ts_ms", "fuel_state", "pump_character",
                         )}, "tags": state.get("tags") or [],
-                        "pump_pct": state.get("move_pct"), "mss_level": state.get("last_protected_hl"),
+                        "pump_pct": _pump_move_pct(state), "mss_level": state.get("last_protected_hl"),
                     })
             if rows and len({row["config_hash"] for row in rows}) == 1:
                 config_hash = rows[0]["config_hash"]
@@ -1087,7 +1088,8 @@ def _normalize_symbol(symbol: str) -> str:
 
 
 def _fetch_binance_klines(symbol: str, timeframe: str, limit: int = 300) -> list[dict[str, Any]]:
-    url = f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol}&interval={timeframe}&limit={limit}"
+    query = urlencode({"symbol": symbol, "interval": timeframe, "limit": limit})
+    url = f"https://fapi.binance.com/fapi/v1/klines?{query}"
     req = urllib.request.Request(url, headers={"User-Agent": "EdgeHunter/2.0"})
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
@@ -1110,6 +1112,18 @@ def _fetch_binance_klines(symbol: str, timeframe: str, limit: int = 300) -> list
             "quote_volume": float(item[7]),
         })
     return candles
+
+
+def _pump_move_pct(state: Mapping[str, Any]) -> float | None:
+    stored = state.get("move_pct")
+    if isinstance(stored, (int, float)) and math.isfinite(stored):
+        return stored
+    base = state.get("base_price")
+    reference = state.get("impulse_high") or state.get("last_close")
+    if not (isinstance(base, (int, float)) and math.isfinite(base) and base > 0
+            and isinstance(reference, (int, float)) and math.isfinite(reference) and reference > 0):
+        return None
+    return (reference / base - 1) * 100
 
 
 async def _on_demand_coin_fallback(pool, symbol: str, timeframe: str, direction: str) -> dict[str, Any] | None:
@@ -1135,7 +1149,7 @@ async def _on_demand_coin_fallback(pool, symbol: str, timeframe: str, direction:
     )
     as_of_ms = _now_ms()
     phase = (pd_state or {}).get("phase") or sc_metrics.get("phase") or "NEUTRAL"
-    pump_pct = (pd_state or {}).get("move_pct")
+    pump_pct = _pump_move_pct(pd_state or {})
     tags = list((pd_state or {}).get("tags") or sc_metrics.get("pump_dump_tags") or [])
     return _safe({
         "symbol": symbol,

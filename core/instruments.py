@@ -64,7 +64,7 @@ def _raw_base(symbol: str) -> str:
         if match is None:
             raise ValueError(f"unsupported or malformed USDT symbol {symbol!r}")
         base = value[: match.start()]
-    if not base or not re.fullmatch(r"[A-Z0-9]+", base):
+    if not base.isalnum():
         raise ValueError(f"unsupported or malformed base asset in {symbol!r}")
     return base
 
@@ -94,7 +94,7 @@ def binance_usdm_symbol(symbol: str) -> str:
         base = _raw_base(value)
     else:
         base = value
-    if not base or not re.fullmatch(r"[A-Z0-9]+", base):
+    if not base.isalnum():
         raise ValueError(f"unsupported or malformed symbol {symbol!r}")
     asset, multiplier = split_contract_base(base)
     if multiplier == 1 and asset in _WRAPPED_ASSETS:

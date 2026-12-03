@@ -195,7 +195,7 @@
     const requested = params.get('tab');
     const tab = aliases[requested] || requested;
     const symbol = normalizeSymbolInput(params.get('symbol'));
-    state.symbol = /^[A-Z0-9]{1,28}USDT$/.test(symbol) ? symbol : 'BTCUSDT';
+    state.symbol = /^[\p{L}\p{N}]{1,36}USDT$/u.test(symbol) ? symbol : 'BTCUSDT';
     state.tf = [...$('timeframe').options].find(option => option.value === params.get('tf'))?.value || '15m';
     state.direction = params.get('direction') === 'SHORT' ? 'SHORT' : 'LONG';
     const signalId = params.get('signal_id')?.trim();

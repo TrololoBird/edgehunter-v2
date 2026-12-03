@@ -7,11 +7,52 @@ from dataclasses import asdict, replace
 import polars as pl
 import pytest
 
-from core.types import Zone
+from core.types import MarketSnapshot, StructureLevel, Zone
+from data.market_feed import MarketFeed
 from execution.signal_book import SignalBook
 from storage.parquet_compact import compact
 from storage.parquet_recorder import ParquetRecorder, read_closed_candles, read_flow
 from snapshot.store import FlowPoint
+from strategies.diagnostics import record_course_rejection
+
+
+def test_spot_heartbeat_can_be_read_at_snapshot_time():
+    feed = MarketFeed()
+    feed.symbols = ("BTCUSDT",)
+    feed.spot_market_symbols = {"BTCUSDT": "BTC/USDT"}
+    feed._spot_trade_streams = {"BTCUSDT": "spot-shard"}
+    feed._stream_keys.add("spot-shard")
+    feed._record_stream_update("binance-spot", "spot-shard", 1_000)
+    feed._record_stream_update("binance-spot", "spot-shard", 1_250)
+    feed._record_stream_update("binance-spot", "spot-shard", 2_001)
+    assert feed.spot_feed_live("BTCUSDT", 1_500)
+    assert feed.spot_freshness(1_500) == (0, [])
+    assert not feed.spot_feed_live("BTCUSDT", 999)
+    assert feed.spot_freshness(183_000) == (1, ["BTCUSDT"])
+    feed._stream_keys.clear()
+    assert feed.spot_freshness(2_001) == (1, ["BTCUSDT"])
+
+
+def test_course_rejection_deduplicates_alternating_reasons(tmp_path, monkeypatch):
+    import logging
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    structure = StructureLevel("15m", "POC", "LONG", 0, 60_000, 95, 104, 100, 99, 101, 4, .7, "fixture")
+    zone = Zone("dedup-fixture", "BTCUSDT", 99, 101, "support", 1, (), (), 0, 0, 60_000, True,
+                structure=structure)
+    logger = logging.getLogger("edgehunter.course_rejections")
+    try:
+        for stamp, reason in ((1_000, "A"), (2_000, "B"), (3_000, "A"), (1_801_000, "A")):
+            record_course_rejection(MarketSnapshot("BTCUSDT", stamp), zone, "SFP_REVERSAL", reason, {})
+        rows = [json.loads(line) for line in (tmp_path / "data/course_rejections.jsonl").read_text().splitlines()]
+        assert [(r["ts_ms"], r["reject_reason"]) for r in rows] == [
+            (1_000, "A"), (2_000, "B"), (1_801_000, "A"),
+        ]
+    finally:
+        for handler in tuple(logger.handlers):
+            logger.removeHandler(handler)
+            handler.close()
 
 
 def test_parquet_keeps_complete_rows_and_replaces_equal_quality(tmp_path, candle):
@@ -87,6 +128,33 @@ def test_vst_snapshot_heartbeat_does_not_skip_fills(repo):
             (stamp,), (stamp + 300_000,),
         ]
         assert db.execute("SELECT count(*) FROM vst_fills").fetchone() == (2,)
+
+
+def test_vst_snapshot_ignores_valuation_only_for_positions(repo):
+    stamp = 4 * 86_400_000
+    position = {"symbol": "BTC-USDT", "positionSide": "LONG", "positionAmt": "1",
+                "avgPrice": "100", "leverage": "3", "markPrice": "110", "unrealizedProfit": "10",
+                "margin": "33", "positionValue": "110", "pnlRatio": "0.3"}
+    moved = {**position, "markPrice": "120", "unrealizedProfit": "20", "margin": "35",
+             "positionValue": "120", "pnlRatio": "0.6"}
+    order = {"orderId": "synthetic-order", "markPrice": "110"}
+
+    async def exercise():
+        await repo.save_vst_snapshot(stamp, [position], [order], 1, [])
+        await repo.save_vst_snapshot(stamp + 1, [moved], [order], 1, [])
+        await repo.save_vst_snapshot(stamp + 300_000, [moved], [order], 1, [])
+        resized = {**moved, "positionAmt": "2"}
+        await repo.save_vst_snapshot(stamp + 300_001, [resized], [order], 1, [])
+        await repo.save_vst_snapshot(stamp + 300_002, [resized], [{**order, "markPrice": "120"}], 1, [])
+
+    asyncio.run(exercise())
+    with sqlite3.connect(repo.db_path) as db:
+        assert db.execute("""
+            SELECT observed_at_ms, json_extract(positions_json, '$[0].markPrice')
+            FROM vst_reconcile_snapshots ORDER BY id
+        """).fetchall() == [
+            (stamp, "110"), (stamp + 300_000, "120"), (stamp + 300_001, "120"), (stamp + 300_002, "120"),
+        ]
 
 
 def test_replay_accepts_legacy_nested_atr(repo, plan, candle):

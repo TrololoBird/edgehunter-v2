@@ -1,14 +1,35 @@
 import asyncio
 import json
 import time
+from dataclasses import asdict
 
 import httpx
+import pytest
 
 from core.types import MarketSnapshot
 from data.market_feed import MarketFeed
 from delivery.web_api import create_app
 from engine.analyzer import analyze_market
+from engine.detectors.pump_dump import SymbolPumpDumpState
 from storage.parquet_recorder import ParquetRecorder
+
+
+def test_split_pump_phase_projects_legacy_move_percentage(tmp_path, repo):
+    async def exercise():
+        now_ms = time.time_ns() // 1_000_000
+        state = SymbolPumpDumpState("RIVERUSDT", phase="EXPANSION", base_price=2.0,
+                                    impulse_high=3.5, last_close=3.0, last_bar_ts_ms=now_ms)
+        await repo.save_pump_dump_state(None, asdict(state), "synthetic")
+        app = create_app(db_path=repo.db_path, parquet_dir=tmp_path / "archive",
+                         initialize_db=False, projections_only=True)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                response = await client.get("/api/pump-dump")
+                assert response.status_code == 200
+                phase, = response.json()["phases"]
+                assert phase["pump_pct"] == pytest.approx(75)
+
+    asyncio.run(exercise())
 
 
 def test_delivery_serves_engine_data_without_a_market_feed(tmp_path, repo, candle):
@@ -28,8 +49,13 @@ def test_delivery_serves_engine_data_without_a_market_feed(tmp_path, repo, candl
         snapshot = MarketSnapshot("BTCUSDT", 120_000, price=candle.close, candles_1m=(candle,))
         analysis = await analyze_market(snapshot, feed, None, repo, publish_snapshot=publish)
         assert analysis["strategy_results"]["DATA_DEGRADED"] >= 1
+        await repo.publish_runtime_snapshot(
+            "coin", "牛来USDT", now_ms,
+            json.dumps({"symbol": "牛来USDT", "as_of_ms": now_ms, "price": 1.0,
+                        "zones": [], "structure_decisions": []}),
+        )
         for key, payload in (
-            ("scalp", {"items": [{"symbol": "BTCUSDT"}]}),
+            ("scalp", {"items": [{"symbol": "BTCUSDT"}, {"symbol": "牛来USDT"}]}),
             ("macro", {"as_of_ms": now_ms, "metrics": {"US10Y": 4.1}, "freshness": {}}),
             ("health", {"ok": True, "as_of_ms": now_ms, "queue_drops_total": 0}),
         ):
@@ -47,7 +73,10 @@ def test_delivery_serves_engine_data_without_a_market_feed(tmp_path, repo, candl
                     payloads[path] = response.json()
                 assert payloads["coin?tf=1m"]["candles"][0]["close"] == candle.close
                 assert payloads["liquidations"]["bins"] == []
-                assert payloads["scalp-map"]["items"] == [{"symbol": "BTCUSDT"}]
+                assert payloads["scalp-map"]["items"] == [{"symbol": "BTCUSDT"}, {"symbol": "牛来USDT"}]
+                coin = await client.get("/api/coin", params={"symbol": "牛来USDT", "tf": "1m"})
+                assert coin.status_code == 200, coin.text
+                assert coin.json()["symbol"] == "牛来USDT"
                 assert payloads["macro"]["metrics"]["US10Y"] == 4.1
                 assert payloads["health"]["ok"] is True
 

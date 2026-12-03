@@ -1194,32 +1194,31 @@ class EdgeHunterApp:
                     self._phase_waiting_oi[symbol] = (anchor, previous, coverage)
                 else:
                     self._phase_waiting_oi.pop(symbol, None)
-                if (pd_sig is not None and self.bot is not None and self.bot.topic_id(MINUTE_ALERT_TOPIC)
+                if (pd_sig is not None and self.bot is not None
                         and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
                         and not self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True)):
-                    if self.bot is not None and pd_sig.signal_type == "PRE_PUMP_COMPRESSION":
-                        await self._deliver_market_event(
-                            symbol,
+                    topic = self.bot.zone_alert_topic()
+                    pd_tags = [tag for tag in dict.fromkeys((*pd_sig.rules_matched, *state.tags)) if tag in {
+                        "EARLY_IGNITION", "LATE_OI_MEATGRINDER", "SQUEEZE_FUEL_ACTIVE",
+                        "FUEL_EXHAUSTED", "RE_IGNITION_WATCH", "POST_PUMP_BLEED",
+                        "UNSUPPORTED_PUMP", "STRUCTURAL_PUMP", "CLIMAX_SHORT_WATCH", "SHORT_TRIGGER",
+                    }]
+                    tag_line = f"\nРежим: {escape(' · '.join(pd_tags))}" if pd_tags else ""
+                    if pd_sig.signal_type == "PRE_PUMP_COMPRESSION":
+                        msg = (
                             f"<b>{escape(pd_sig.symbol)} · Сжатие</b>\n"
-                            f"Наблюдение за диапазоном {state.range_low:.6g}–{state.range_high:.6g}",
-                            allow_hot=True,
+                            f"Наблюдение за диапазоном {state.range_low:.6g}–{state.range_high:.6g}{tag_line}"
                         )
-                    elif self.bot is not None:
+                    else:
                         f8 = f"{pd_sig.funding_8h_norm * 100:.3f}%" if pd_sig.funding_8h_norm is not None else "—"
                         oi15 = f"{pd_sig.oi_chg_15m:+.2f}%" if pd_sig.oi_chg_15m is not None else "—"
-                        pd_tags = [tag for tag in pd_sig.rules_matched if tag in {
-                            "EARLY_IGNITION", "LATE_OI_MEATGRINDER", "SQUEEZE_FUEL_ACTIVE",
-                            "FUEL_EXHAUSTED", "RE_IGNITION_WATCH", "POST_PUMP_BLEED",
-                            "UNSUPPORTED_PUMP", "STRUCTURAL_PUMP", "CLIMAX_SHORT_WATCH", "SHORT_TRIGGER",
-                        }]
-                        tag_line = f"\nРежим: {escape(' · '.join(pd_tags))}" if pd_tags else ""
                         msg = (
-                            f"<b>{pd_sig.symbol} · {pd_sig.signal_type}</b> ({pd_sig.direction})\n"
+                            f"<b>{escape(pd_sig.symbol)} · {escape(pd_sig.signal_type)}</b> ({pd_sig.direction})\n"
                             f"Наблюдение · цена {pd_sig.price_last:.6g}\n"
                             f"Движение: {pd_sig.pump_pct_from_base:+.1f}% · RVOL: {pd_sig.rvol_15m:.2f} · ΔOI Binance 15m: {oi15} · F8h: {f8}\n"
                             f"Score: {pd_sig.soft_score} · Funding window: {pd_sig.funding_window_tag}{tag_line}"
                         )
-                        await self._deliver_market_event(symbol, msg, allow_hot=True)
+                    await self._deliver_market_event(symbol, msg, topic=topic, allow_hot=True)
             except Exception as exc:
                 self._record_error("pump_dump_eval", exc, symbol=symbol)
 
@@ -1335,6 +1334,7 @@ class EdgeHunterApp:
                 stamp = time.time_ns() // 1_000_000
                 writer = self.recorder.status()
                 readiness = self.feed.core_signal_readiness(stamp)
+                spot_stale_count, spot_stale_anchors = self.feed.spot_freshness(stamp)
                 if stamp - audit.get("as_of_ms", 0) >= 180_000:
                     previous_audit = audit
                     audit = await audit_runtime(pool.fetch_all, self.feed, self.recorder, self.db_path, stamp)
@@ -1345,11 +1345,14 @@ class EdgeHunterApp:
                 health = {
                     "watchdog": audit, "engine_pid": os.getpid(), "venues": self.feed.venue_stats(), **asdict(self.feed.stats), "as_of_ms": stamp,
                     "ok": self._history_ready.is_set() and not self._core_data_gaps("BTCUSDT")
-                          and writer["worker_running"] and not writer["retrying"],
+                          and writer["worker_running"] and not writer["retrying"]
+                          and spot_stale_count <= 10 and not spot_stale_anchors,
                     "queue_drops_total": self.feed.queue_drops_total,
                     "course_core_count": readiness[1],
                     "ready_core_count": readiness[0],
                     "fresh_tickers": self.feed.fresh_ticker_count(stamp),
+                    "spot_stale_count": spot_stale_count,
+                    "spot_stale_anchors": spot_stale_anchors,
                     "ws_lag_ms": self.feed.stats.latest_ws_delay_ms,
                     "ws_decode_errors": self.feed.stats.decode_errors,
                     "parquet_writer": writer,

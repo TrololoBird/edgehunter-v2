@@ -9,6 +9,8 @@ from storage import trade_journal
 from storage.repos.json_values import _finite_json
 from strategies.course import SIGNAL_LOGIC_VERSION
 
+_POSITION_VALUATION_FIELDS = {"unrealizedProfit", "margin", "positionValue", "pnlRatio", "markPrice"}
+
 
 def _positive_number(value: Any) -> Optional[float]:
     try:
@@ -22,7 +24,10 @@ def _canonical_vst_snapshot(*collections):
         json.dumps(_finite_json(row), sort_keys=True, separators=(",", ":"), allow_nan=False) for row in rows
     )) + "]" for rows in collections)
 
-def _snapshot_digest(documents):
+def _snapshot_digest(positions, open_orders):
+    structural = [{key: value for key, value in row.items() if key not in _POSITION_VALUATION_FIELDS}
+                  for row in positions]
+    documents = _canonical_vst_snapshot(structural, open_orders)
     return hashlib.sha256(json.dumps(documents, separators=(",", ":")).encode()).digest()
 
 
@@ -198,15 +203,15 @@ class VstRepository:
         def write():
             with self._connection() as db:
                 db.execute("BEGIN IMMEDIATE")
-                current = _canonical_vst_snapshot(positions, open_orders)
                 previous = db.execute(
                     "SELECT observed_at_ms,positions_json,open_orders_json "
                     "FROM vst_reconcile_snapshots ORDER BY id DESC LIMIT 1"
                 ).fetchone()
                 if (previous is None or stamp >= previous["observed_at_ms"] + 300_000
-                        or _snapshot_digest(current) != _snapshot_digest(_canonical_vst_snapshot(
+                        or _snapshot_digest(positions, open_orders) != _snapshot_digest(
                             json.loads(previous["positions_json"]), json.loads(previous["open_orders_json"])
-                        ))):
+                        )):
+                    current = _canonical_vst_snapshot(positions, open_orders)
                     db.execute("""
                         INSERT INTO vst_reconcile_snapshots
                             (observed_at_ms,positions_json,open_orders_json,orders_count,fills_count)

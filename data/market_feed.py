@@ -32,6 +32,7 @@ from snapshot.store import TIMEFRAME_MS, SnapshotStore
 logger = logging.getLogger(__name__)
 ALERT_OI_HISTORY_TTL_MS = 720_000
 FLOW_FRESH_MAX_AGE_MS = 180_000
+SPOT_HEALTH_ANCHORS = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
 EVENT_QUEUE_MAXSIZE = 5_000
 
 
@@ -98,6 +99,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._spot_turnover: dict[str, float] = {}
         self._spot_trade_streams: dict[str, str] = {}
         self._stream_updates: dict[str, int] = {}
+        self._trade_stream_heartbeats: dict[str, deque[int]] = {}
         self.binance_oi_cycle_ms: int | None = None
         self._spot_seed_cutoffs: dict[str, int] = {}
         self._unseeded_spot_minutes: dict[str, dict[int, tuple[float, float]]] = {}
@@ -220,12 +222,34 @@ class MarketFeed(UniverseManager, GapRecovery):
     def spot_feed_live(self, symbol: str, as_of_ms: int) -> bool:
         return self._trade_stream_live("binance-spot", symbol, as_of_ms)
 
+    def spot_freshness(self, as_of_ms: int) -> tuple[int, list[str]]:
+        stale = {symbol for symbol in self.symbols
+                 if symbol in self.spot_market_symbols and not self.spot_feed_live(symbol, as_of_ms)}
+        anchors = [symbol for symbol in SPOT_HEALTH_ANCHORS
+                   if symbol in self.symbols and not self.spot_feed_live(symbol, as_of_ms)]
+        return len(stale.union(anchors)), anchors
+
     def _trade_stream_live(self, venue: str, symbol: str, as_of_ms: int) -> bool:
         """Keep quiet pairs fresh while their subscribed trade stream is alive."""
         streams = self._spot_trade_streams if venue == "binance-spot" else self._futures_trade_streams
         key = streams.get(symbol)
-        return bool(key and key in self._stream_keys
-                    and 0 <= as_of_ms - self._stream_updates.get(key, 0) <= FLOW_FRESH_MAX_AGE_MS)
+        if key is None or key not in self._stream_keys:
+            return False
+        latest = self._stream_updates.get(key)
+        if latest is not None and latest > as_of_ms:
+            # A newer update can arrive while analysis is processing the snapshot.
+            latest = next((stamp for stamp in reversed(self._trade_stream_heartbeats.get(key, ()))
+                           if stamp <= as_of_ms), None)
+        return latest is not None and 0 <= as_of_ms - latest <= FLOW_FRESH_MAX_AGE_MS
+
+    def _record_stream_update(self, venue: str, key: str, stamp: int) -> None:
+        self._stream_updates[key] = stamp
+        if venue in {BINANCE, "binance-spot"}:
+            history = self._trade_stream_heartbeats.get(key)
+            if history is None:
+                history = self._trade_stream_heartbeats[key] = deque(maxlen=300)
+            if not history or history[-1] // 1_000 != stamp // 1_000:
+                history.append(stamp)
 
     def spot_activity(self, symbol: str, as_of_ms: int) -> str | None:
         if symbol not in self.spot_market_symbols:
@@ -1052,7 +1076,11 @@ class MarketFeed(UniverseManager, GapRecovery):
             try:
                 result = await method(*args)
                 self._stream_keys.add(key)
-                self._stream_updates[key] = now_ms()
+                stamp = now_ms()
+                if kind == "trades":
+                    self._record_stream_update(venue, key, stamp)
+                else:
+                    self._stream_updates[key] = stamp
                 self.received[venue, kind] += 1
                 self._messages += 1
                 consume(result)
@@ -1064,6 +1092,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 self._stream_errors += 1
                 self._reconnects += 1
                 self._stream_keys.discard(key)
+                self._trade_stream_heartbeats.pop(key, None)
                 logger.warning("CCXT %s %s failed (%s): %s", venue, kind, type(exc).__name__, str(exc)[:180])
                 await asyncio.sleep(delay)
                 delay = min(30, delay * 2)
@@ -1403,6 +1432,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._spot_trade_streams.clear()
             self._stream_keys.clear()
             self._stream_updates.clear()
+            self._trade_stream_heartbeats.clear()
             self._last_book.clear()
             for symbol in added:
                 self._reset_cvd_seed(symbol)

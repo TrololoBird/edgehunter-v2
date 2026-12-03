@@ -118,7 +118,8 @@ def _reason_ru(code: str) -> str:
     return REJECT_REASONS_RU.get(code, code)
 
 
-_rejection_log_state: OrderedDict[str, tuple[str, int]] = OrderedDict()
+_REJECTION_LOG_TTL_MS = 30 * 60_000
+_rejection_log_state: OrderedDict[tuple[str, str], int] = OrderedDict()
 
 def record_course_rejection(snapshot, zone, strategy, reason, metrics):
     """Write a bounded per-candidate trail without adding load to the signal database."""
@@ -138,11 +139,14 @@ def record_course_rejection(snapshot, zone, strategy, reason, metrics):
         except OSError:
             return
     stamp = snapshot.as_of_ms
-    previous = _rejection_log_state.get(zone.zone_id)
-    if previous and previous[0] == reason and stamp - previous[1] < 30 * 60_000:
+    cutoff = stamp - _REJECTION_LOG_TTL_MS
+    while _rejection_log_state and next(iter(_rejection_log_state.values())) <= cutoff:
+        _rejection_log_state.popitem(last=False)
+    key = (zone.zone_id, reason)
+    previous = _rejection_log_state.get(key)
+    if previous is not None and previous > cutoff:
         return
-    _rejection_log_state[zone.zone_id] = (reason, stamp)
-    _rejection_log_state.move_to_end(zone.zone_id)
+    _rejection_log_state[key] = stamp
     if len(_rejection_log_state) > 50_000:
         _rejection_log_state.popitem(last=False)
     logger.info(json.dumps({
