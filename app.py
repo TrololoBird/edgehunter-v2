@@ -272,6 +272,24 @@ class EdgeHunterApp:
                     self._tasks.append(self._start_supervised(self._deliver_trade_events, "v2-trade-followup"))
         if self._vst_status["enabled"]:
             self._tasks.append(self._start_supervised(self._bingx_vst_loop, "v2-bingx-vst"))
+        loop = asyncio.get_running_loop()
+        previous_handler = loop.get_exception_handler()
+
+        def handle_loop_exception(active_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+            exc = context.get("exception")
+            msg = str(context.get("message") or "")
+            if exc is not None and type(exc).__name__ == "ClientConnectionResetError":
+                logger.debug("Suppressed closing transport reset: %s", exc)
+                return
+            if "pong" in msg.lower() and exc is not None and isinstance(exc, ConnectionError):
+                logger.debug("Suppressed closing websocket pong error: %s", exc)
+                return
+            if previous_handler is not None:
+                previous_handler(active_loop, context)
+            else:
+                active_loop.default_exception_handler(context)
+
+        loop.set_exception_handler(handle_loop_exception)
         if self.settings.grid_dca_enabled:
             self._tasks.append(self._start_supervised(self._grid_dca_after_history, "v2-grid-dca-worker"))
         await self._stop.wait()
@@ -292,9 +310,15 @@ class EdgeHunterApp:
         if self.server is not None:
             self.server.should_exit = True
         if self.feed is not None:
-            await self.feed.stop()
+            try:
+                await self.feed.stop()
+            except Exception as exc:
+                self._record_error("feed_stop", exc)
         if self.bot is not None:
-            await self.bot.close()
+            try:
+                await self.bot.close()
+            except Exception as exc:
+                self._record_error("bot_close", exc)
         pending = [task for task in self._tasks if not task.done()]
         if pending:
             _, pending_set = await asyncio.wait(pending, timeout=4.0)
@@ -311,10 +335,17 @@ class EdgeHunterApp:
                 if error is not None:
                     self._record_error(f"task:{task.get_name()}", error)
         self._tasks.clear()
-        await self.external_feeds.__aexit__(None, None, None)
+        try:
+            await self.external_feeds.__aexit__(None, None, None)
+        except Exception as exc:
+            self._record_error("external_feeds_close", exc)
         if self.feed is not None:
-            await self.feed.__aexit__(None, None, None)
-            self.feed = None
+            try:
+                await self.feed.__aexit__(None, None, None)
+            except Exception as exc:
+                self._record_error("feed_close", exc)
+            finally:
+                self.feed = None
         try:
             await asyncio.wait_for(self.recorder.close(), timeout=20.0)
         except TimeoutError:
@@ -322,8 +353,14 @@ class EdgeHunterApp:
         except Exception as exc:
             self._record_error("parquet_close", exc)
         if self.renderer is not None:
-            await self.renderer.close()
-        await self.repo.close()
+            try:
+                await self.renderer.close()
+            except Exception as exc:
+                self._record_error("renderer_close", exc)
+        try:
+            await self.repo.close()
+        except Exception as exc:
+            self._record_error("repo_close", exc)
 
     async def _grid_dca_after_history(self) -> None:
         assert self.feed is not None

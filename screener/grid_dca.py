@@ -579,14 +579,19 @@ class GridDcaScreener:
             concurrency=self.config.http_concurrency,
             on_error=self._log_error,
         ))
-        rows_by_asset, failed_symbols = await self._collect_candles(
-            selected_assets, binance_by_asset, as_of_ms,
-        )
         try:
-            oi_histories = await oi_task
-        except Exception as exc:
-            self._log_error("oi_history", exc)
-            oi_histories = {}
+            rows_by_asset, failed_symbols = await self._collect_candles(
+                selected_assets, binance_by_asset, as_of_ms,
+            )
+            try:
+                oi_histories = await oi_task
+            except Exception as exc:
+                self._log_error("oi_history", exc)
+                oi_histories = {}
+        finally:
+            if not oi_task.done():
+                oi_task.cancel()
+                await asyncio.gather(oi_task, return_exceptions=True)
 
         candle_rows = [row for asset in selected_assets for row in rows_by_asset.get(asset, ())]
         frame = pl.DataFrame(candle_rows) if candle_rows else pl.DataFrame(
@@ -705,7 +710,8 @@ class GridDcaScreener:
             pair = pairs[asset]
             need_external = pair.binance_symbol not in connected_symbols
             if not need_external:
-                candles = self.feed.store.candles(
+                candles = await asyncio.to_thread(
+                    self.feed.store.candles,
                     pair.binance_symbol, "4h", as_of_ms=as_of_ms,
                     # Reserve one ring slot for the currently forming bar;
                     # snapshot() filters it after applying max_items.

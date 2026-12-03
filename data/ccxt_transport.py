@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import aiohttp
 import asyncio
 import logging
 import math
@@ -283,15 +284,17 @@ class _BinanceClosedCandles:
 
 
 class MultiExchangeTransport:
-    def __init__(self, venues=VENUES) -> None:
+    def __init__(self, venues=VENUES, *, include_spot: bool = True) -> None:
         self.clients: dict[str, Any] = {}
+        self.include_spot = include_spot
         self.rest_breakers = {venue: RestBreaker(venue) for venue in venues}
-        if "binanceusdm" in self.rest_breakers:
+        if include_spot and "binanceusdm" in self.rest_breakers:
             self.rest_breakers["binance-spot"] = RestBreaker("binance-spot")
         self.instruments: dict[str, dict[str, InstrumentId]] = {}
         self.by_asset: dict[AssetId, list[InstrumentId]] = defaultdict(list)
         self.oi_samples: dict[InstrumentId, deque[DerivativePoint]] = {}
         self._spot = None
+        self._sessions: list[aiohttp.ClientSession] = []
         self._market_retries: set[asyncio.Task] = set()
         self.catalog_updated = asyncio.Event()
         self._liquidations_seen: dict[tuple, float] = {}
@@ -324,7 +327,16 @@ class MultiExchangeTransport:
                 "options": opts,
             }, budget, extra)
 
+    def _attach_session(self, client: Any) -> None:
+        if getattr(client, "session", None) is None:
+            session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=100, limit_per_host=24))
+            client.session = session
+            client.own_session = False
+            self._sessions.append(session)
+
     async def __aenter__(self) -> MultiExchangeTransport:
+        for client in self.clients.values():
+            self._attach_session(client)
         async def load(venue: str) -> None:
             markets = await self.rest(venue, "load_markets")
             instruments = {}
@@ -352,7 +364,7 @@ class MultiExchangeTransport:
         venues = tuple(self.clients)
         try:
             jobs = [load(venue) for venue in venues]
-            if "binanceusdm" in self.clients:
+            if self.include_spot and "binanceusdm" in self.clients:
                 jobs.append(self.binance_spot())
             results = await asyncio.gather(*jobs, return_exceptions=True)
             if len(results) > len(venues) and isinstance(results[-1], BaseException):
@@ -392,8 +404,11 @@ class MultiExchangeTransport:
     async def binance_spot(self):
         if self._spot is None:
             adapter = type("BudgetedBinanceSpot", (_BudgetedClient, pro.binance), {})
+            session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=100, limit_per_host=24))
+            self._sessions.append(session)
             self._spot = adapter({
                 "enableRateLimit": True, "timeout": 12000, "newUpdates": True,
+                "session": session,
                 "options": {"defaultType": "spot", "fetchMarkets": {"types": ["spot"]},
                             "tradesLimit": 200, "OHLCVLimit": 10},
             }, VenueBudget(4500, window_sec=60.0, reserve_p0=500))
@@ -408,7 +423,14 @@ class MultiExchangeTransport:
         clients = list(self.clients.values())
         if self._spot is not None:
             clients.append(self._spot)
-        await asyncio.gather(*(client.close() for client in clients))
+        await asyncio.gather(*(client.close() for client in clients), return_exceptions=True)
+        for session in self._sessions:
+            try:
+                if not session.closed:
+                    await session.close()
+            except Exception as exc:
+                logger.warning("Transport session close error: %s", type(exc).__name__)
+        self._sessions.clear()
 
     async def rest(self, venue: str, method: str, *args: Any,
                    interactive: bool = False, weight: int = 1, watch_oi: bool = False, **kwargs: Any) -> Any:

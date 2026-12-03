@@ -26,7 +26,7 @@ async def run(args):
         requests_per_minute_bingx=settings.grid_dca_requests_per_minute_bingx,
         dca_base_order_usdt=Decimal(str(settings.grid_dca_base_order_usdt)),
     )
-    async with MultiExchangeTransport(("binanceusdm", "bingx")) as transport:
+    async with MultiExchangeTransport(("binanceusdm", "bingx"), include_spot=False) as transport:
         feed = SimpleNamespace(transport=transport, store=CandleHistoryProvider(args.parquet), symbols=tuple(args.symbols))
         repo = SQLiteRepo(args.db)
         worker = GridDcaScreener(config=config, interval_minutes=settings.grid_dca_interval_minutes,
@@ -42,6 +42,11 @@ async def run(args):
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
+    try:
+        import uvloop
+        uvloop.install()
+    except ImportError:
+        pass
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", required=True)
     parser.add_argument("--parquet", required=True)

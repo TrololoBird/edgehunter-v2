@@ -81,6 +81,8 @@ class FeedStats:
     rest_poll_errors: int = 0
     spot_symbols_loaded: int = 0
     spot_symbols_missing: int = 0
+    ws_streams_scheduled: int = 0
+    ws_streams_active: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +148,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._alert_oi_tasks = {}
         self._invalid_candles = 0
         self._stream_keys: set[str] = set()
+        self._scheduled_stream_keys: set[str] = set()
         self._trade_cursors: dict[tuple[str, str], tuple[int, set]] = {}
         self._last_book: dict[tuple[str, str], float] = {}
         self._diagnostic_trade_minutes: dict[tuple[str, str], dict[int, tuple[float, float]]] = {}
@@ -179,7 +182,8 @@ class MarketFeed(UniverseManager, GapRecovery):
                          self._latest_ws_delay,
                          time.monotonic() - self._started if self._started is not None else None,
                          self._reconnects + reconnects, self._stream_errors + stream_errors, self._rest_errors,
-                         len(self.spot_symbols), len(self.symbols) - len(self.spot_symbols))
+                         len(self.spot_symbols), len(self.symbols) - len(self.spot_symbols),
+                         len(self._scheduled_stream_keys), len(self._stream_keys))
 
     def ticker_updated_at(self, symbol: str) -> int | None:
         return self._ticker_updates.get(symbol)
@@ -1118,7 +1122,18 @@ class MarketFeed(UniverseManager, GapRecovery):
     def _start_task(self, coroutine):
         task = asyncio.create_task(coroutine)
         self._tracked_tasks.add(task)
-        task.add_done_callback(self._tracked_tasks.discard)
+
+        def on_done(finished: asyncio.Task) -> None:
+            self._tracked_tasks.discard(finished)
+            if not finished.cancelled():
+                try:
+                    exc = finished.exception()
+                except asyncio.CancelledError:
+                    return
+                if exc is not None:
+                    logger.warning("Tracked background task failed (%s): %s", type(exc).__name__, exc)
+
+        task.add_done_callback(on_done)
         return task
 
     async def stop(self) -> None:
@@ -1163,7 +1178,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         if primary is not None:
             books["binance"] = {"bids": primary.bids, "asks": primary.asks}
         secondary = self._secondary_market.get(("bingx", symbol, "book"))
-        if secondary is not None and 0 <= stamp - secondary["ts_ms"] <= 2_000:
+        if secondary is not None and 0 <= stamp - secondary["ts_ms"] <= 15_000:
             books["bingx"] = secondary
         return trades, books
 
@@ -1545,7 +1560,15 @@ class MarketFeed(UniverseManager, GapRecovery):
 
         def start(venue, kind, method, args, consume):
             key = f"{venue}:{kind}:{len(jobs)}"
-            jobs.append(self._start_task(self._watch(venue, kind, key, method, args, consume)))
+            self._scheduled_stream_keys.add(key)
+
+            async def run_stream():
+                try:
+                    await self._watch(venue, kind, key, method, args, consume)
+                finally:
+                    self._scheduled_stream_keys.discard(key)
+
+            jobs.append(self._start_task(run_stream()))
             return key
 
         binance = self.transport.clients[BINANCE]
@@ -1589,8 +1612,16 @@ class MarketFeed(UniverseManager, GapRecovery):
                         start(venue, "books", client.watch_order_book_for_symbols, (shard, 20, {"watchOrderBookRate": "500"}),
                               lambda book, n=names: self._book(BINANCE, book, n))
                 else:
-                    # Canary subscriptions bound the cost of four secondary feeds.
-                    self._start_secondary(start, venue, client, symbols[:3], names)
+                    # Canary subscriptions bound the cost of four secondary feeds; prioritize anchors.
+                    anchor_order = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
+                    ordered_syms = sorted(
+                        symbols,
+                        key=lambda s: (
+                            0 if names[s] in anchor_order else 1,
+                            anchor_order.index(names[s]) if names[s] in anchor_order else 0,
+                        ),
+                    )
+                    self._start_secondary(start, venue, client, ordered_syms[:3], names)
             firehose = BinanceMinuteFirehose(
                 sorted(self.minute_symbols),
                 on_kline=self._on_firehose_kline,
