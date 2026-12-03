@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import random
 import time
 from collections import Counter, deque
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, replace
 
 from core.math_utils import wilder_atr
@@ -15,6 +17,9 @@ from data.binance_ws import BinanceGlobalStream, BinanceMinuteFirehose
 from data.ccxt_transport import (
     DerivativePoint,
     MultiExchangeTransport,
+    RestStageTimeout,
+    batch_oi_allows_fallback,
+    log_rest_failure,
     aggregate_derivatives,
 )
 from data.live_touch_tracker import ActiveTradeTouchTracker
@@ -76,6 +81,12 @@ class FeedStats:
     rest_poll_errors: int = 0
     spot_symbols_loaded: int = 0
     spot_symbols_missing: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class WatchOI:
+    deltas: tuple[float, ...] | None
+    oi_stale: bool
 
 
 class MarketFeed(UniverseManager, GapRecovery):
@@ -143,6 +154,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._live_candles: dict[tuple[str, str], Candle] = {}
         self._mark_index: dict[str, tuple[int, float, float]] = {}
         self.hot_symbols: dict[str, float] = {}
+        self._watch_oi_last_attempt: dict[str, int] = {}
         self._minute_gaps: dict[str, tuple[int, int]] = {}
         self._gap_pending = asyncio.Event()
         self._gap_inflight: str | None = None
@@ -433,14 +445,26 @@ class MarketFeed(UniverseManager, GapRecovery):
     def pump_dump_oi(self, symbol: str) -> tuple[tuple[int, float], ...]:
         return tuple(sorted(self._binance_oi_qty.get(symbol, {}).items()))
 
-    async def _live_alert_oi(self, symbol, *, interactive):
+    @asynccontextmanager
+    async def _alert_oi_lock(self, symbol, *, fast=False):
         lock = self._alert_oi_locks.setdefault(symbol, asyncio.Lock())
-        async with lock:
+        try:
+            async with asyncio.timeout(1 if fast else None):
+                await lock.acquire()
+        except TimeoutError as exc:
+            raise RestStageTimeout("lock", exc) from exc
+        try:
+            yield
+        finally:
+            lock.release()
+
+    async def _live_alert_oi(self, symbol, *, interactive, fast=False):
+        async with self._alert_oi_lock(symbol, fast=fast):
             stamp, qty = self._alert_live_oi.get(symbol, (0, None))
             if qty is None or now_ms() - stamp >= 55_000:
                 row = await self.transport.rest(
                     BINANCE, "fapiPublicGetOpenInterest", {"symbol": symbol},
-                    interactive=interactive, weight=1,
+                    interactive=interactive, weight=1, watch_oi=fast,
                 )
                 qty = number(row.get("openInterest"))
                 if qty is None or qty <= 0:
@@ -450,27 +474,33 @@ class MarketFeed(UniverseManager, GapRecovery):
                 self._append_binance_oi_qty(symbol, stamp, qty)
             return stamp, qty
 
-    async def minute_alert_oi(self, symbol):
-        task = self._alert_oi_tasks.get(symbol)
-        if task is None:
+    async def minute_alert_oi(self, symbol) -> WatchOI:
+        now = now_ms()
+        stamp, qty = self._alert_live_oi.get(symbol, (0, None))
+        deltas = None
+        if qty is not None:
+            try:
+                as_of = now if now - stamp < 55_000 else stamp
+                deltas = alert_oi_deltas(self._alert_history.get(symbol, ()), as_of, qty)
+            except ValueError:
+                pass
+        if deltas is not None and now - stamp < 55_000:
+            return WatchOI(deltas, oi_stale=False)
+        if symbol not in self._alert_oi_tasks and now - self._watch_oi_last_attempt.get(symbol, 0) >= 5_000:
+            self._watch_oi_last_attempt[symbol] = now
             task = self._start_task(self._refresh_minute_alert_oi(symbol))
             self._alert_oi_tasks[symbol] = task
             task.add_done_callback(lambda finished: self._clear_alert_oi_task(symbol, finished))
-        return await asyncio.shield(task)
+        return WatchOI(deltas, oi_stale=True)
 
     def _clear_alert_oi_task(self, symbol, task):
         self._alert_oi_tasks.pop(symbol, None)
-        if not task.cancelled():
-            task.exception()
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            log_rest_failure(logger, BINANCE, f"breakout_watch OI {symbol}", exc)
 
     async def _refresh_minute_alert_oi(self, symbol):
-        async with asyncio.timeout(5):
-            _, qty = await self._live_alert_oi(symbol, interactive=True)
-            return await self._minute_alert_oi_history(symbol, qty)
-
-    async def _minute_alert_oi_history(self, symbol, qty):
-        lock = self._alert_oi_locks.setdefault(symbol, asyncio.Lock())
-        async with lock:
+        _, qty = await self._live_alert_oi(symbol, interactive=True, fast=True)
+        async with self._alert_oi_lock(symbol, fast=True):
             stamp = now_ms()
             try:
                 return alert_oi_deltas(self._alert_history.get(symbol, ()), stamp, qty)
@@ -478,7 +508,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 rows = await self.transport.rest(
                     BINANCE, "fapiDataGetOpenInterestHist",
                     {"symbol": symbol, "period": "5m", "limit": 13},
-                    interactive=True, weight=1,
+                    interactive=True, weight=1, watch_oi=True,
                 )
                 history = tuple((int(row["timestamp"]), float(row["sumOpenInterest"])) for row in rows)
                 self._alert_history[symbol] = history
@@ -558,7 +588,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                         await self._load_one(symbol, tf, req_limit)
                 except Exception as exc:
                     self._rest_errors += 1
-                    logger.warning("CCXT prime %s %s failed: %s", symbol, tf, exc)
+                    log_rest_failure(logger, BINANCE, f"prime {symbol} {tf}", exc)
 
         await asyncio.gather(*(load(s, tf) for tf in (*TIMEFRAME_MS, "oi") for s in symbols))
         spot_sem = asyncio.Semaphore(6)
@@ -739,7 +769,8 @@ class MarketFeed(UniverseManager, GapRecovery):
             return
         try:
             market = spot.market(spot_code)
-            rows = await spot.public_get_klines({"symbol": market["id"], "interval": "1m", "limit": 240})
+            rows = await self.transport.rest("binance-spot", "public_get_klines",
+                                             {"symbol": market["id"], "interval": "1m", "limit": 240})
         except Exception as exc:
             logger.debug("Spot 1m seed %s failed: %s", symbol, exc)
             return
@@ -1094,7 +1125,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 self._stream_keys.discard(key)
                 self._trade_stream_heartbeats.pop(key, None)
                 logger.warning("CCXT %s %s failed (%s): %s", venue, kind, type(exc).__name__, str(exc)[:180])
-                await asyncio.sleep(delay)
+                await asyncio.sleep(delay * random.uniform(.85, 1.15))
                 delay = min(30, delay * 2)
 
     def _trades(self, venue, rows, names):
@@ -1230,7 +1261,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             except Exception as exc:
                 rates = {}
                 self._rest_errors += 1
-                logger.warning("CCXT %s funding failed: %s", venue, str(exc)[:180])
+                log_rest_failure(logger, venue, "funding", exc)
             rates_observed_at = now_ms()
             intervals = None
             bulk_oi = None
@@ -1240,9 +1271,14 @@ class MarketFeed(UniverseManager, GapRecovery):
                 if venue in {"hyperliquid", "okx"}:
                     bulk_oi = await self.transport.rest(
                         venue, "fetch_open_interests", [i.symbol for i in instruments], weight=20)
+                    if not isinstance(bulk_oi, dict):
+                        raise ValueError("invalid batch OI response")
             except Exception as exc:
                 self._rest_errors += 1
-                logger.warning("CCXT %s derivatives metadata failed: %s", venue, str(exc)[:180])
+                log_rest_failure(logger, venue, "derivatives metadata", exc)
+                if venue in {"okx", "hyperliquid"} and not batch_oi_allows_fallback(exc):
+                    await asyncio.sleep(max(0, 60 * random.uniform(.85, 1.15) - (time.monotonic() - cycle_start)))
+                    continue
             async def fetch_oi(instrument):
                 async with limit:
                     try:
@@ -1315,7 +1351,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                             funding_rate=point.funding_rate, ls_global=None, top_ratio=None)
                 except Exception as exc:
                     self._rest_errors += 1
-                    logger.warning("CCXT %s OI %s failed: %s", venue, instrument.native_id, str(exc)[:180])
+                    log_rest_failure(logger, venue, f"OI {instrument.native_id}", exc)
             async def bounded_publish(instrument):
                 async with limit:
                     await publish(instrument)
@@ -1331,7 +1367,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 agg_oi = deriv.get("oi_usd") if deriv else None
                 if agg_oi is not None:
                     self.store.append_flow(symbol, stamp, spot_cvd=None, futures_cvd=None, oi_usd=agg_oi)
-            await asyncio.sleep(max(0, 60 - (time.monotonic() - cycle_start)))
+            await asyncio.sleep(max(0, 60 * random.uniform(.85, 1.15) - (time.monotonic() - cycle_start)))
 
     def _publish_derivatives(self, symbol, asset):
         now = now_ms()

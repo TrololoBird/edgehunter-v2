@@ -14,6 +14,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 import ccxt.pro as pro
+from ccxt.base.errors import BadRequest, BadResponse, NetworkError, NotSupported, RequestTimeout
 
 from core.instruments import AssetId, InstrumentId
 
@@ -27,7 +28,64 @@ _MARKET_OPTIONS = {
     "okx": ["swap"],
 }
 _priority: ContextVar[tuple[bool, int]] = ContextVar("exchange_priority", default=(False, 1))
+_watch_oi_budget: ContextVar[bool] = ContextVar("watch_oi_budget", default=False)
+_http_status: ContextVar[int | None] = ContextVar("http_status", default=None)
 _BAN_UNTIL = re.compile(r"banned until (\d{12,})")
+
+
+class RestCircuitOpen(RuntimeError):
+    pass
+
+
+class RestStageTimeout(TimeoutError):
+    def __init__(self, stage: str, cause: BaseException):
+        self.stage = stage
+        super().__init__(f"stage={stage} cause={type(cause).__name__}")
+
+
+def batch_oi_allows_fallback(exc: Exception) -> bool:
+    return isinstance(exc, (NotSupported, BadRequest, BadResponse, ValueError, TypeError))
+
+
+def log_rest_failure(log, venue: str, operation: str, exc: Exception) -> None:
+    status = (getattr(exc, "status", None) or getattr(exc, "status_code", None)
+              or getattr(getattr(exc, "response", None), "status", None)
+              or getattr(getattr(exc, "response", None), "status_code", None))
+    log.warning("CCXT %s %s failed (%s): http_status=%s %s",
+                venue, operation, type(exc).__name__, status or "—", str(exc)[:180])
+
+
+class RestBreaker:
+    def __init__(self, venue: str):
+        self.venue = venue
+        self.failures = 0
+        self.openings = 0
+        self.until = 0.0
+        self.probe = False
+
+    def allow(self, now: float) -> bool:
+        if not self.until:
+            return True
+        if now < self.until or self.probe:
+            return False
+        self.probe = True
+        return True
+
+    def finish(self, now: float, *, network_failure: bool = False) -> None:
+        if self.until and not self.probe:
+            return
+        self.probe = False
+        if network_failure:
+            self.failures += 1
+            if self.failures >= 3:
+                self.until = now + 30
+                self.openings += 1
+                logger.warning("CCXT %s REST circuit opened for 30s (failures=%d)", self.venue, self.failures)
+        else:
+            if self.until:
+                logger.info("CCXT %s REST circuit closed", self.venue)
+            self.failures = 0
+            self.until = 0.0
 
 
 class VenueBudget:
@@ -115,11 +173,28 @@ class _BudgetedClient:
 
     async def fetch(self, url, method="GET", headers=None, body=None):
         interactive, weight = _priority.get()
-        await self._pool_for_url(url).acquire(interactive=interactive, weight=weight)
-        return await super().fetch(url, method, headers, body)
+        budget = self._pool_for_url(url)
+        if _watch_oi_budget.get():
+            try:
+                async with asyncio.timeout(1):
+                    await budget.acquire(interactive=interactive, weight=weight)
+            except TimeoutError as exc:
+                raise RestStageTimeout("budget", exc) from exc
+            except RuntimeError as exc:
+                raise RuntimeError(f"stage=budget cause={type(exc).__name__}: {exc}") from exc
+        else:
+            await budget.acquire(interactive=interactive, weight=weight)
+        _http_status.set(None)
+        try:
+            return await super().fetch(url, method, headers, body)
+        except Exception as exc:
+            if _http_status.get() is not None:
+                exc.status = _http_status.get()
+            raise
 
     def on_rest_response(self, status_code, status_text, url, method,
                          response_headers, response_body, request_headers, request_body):
+        _http_status.set(status_code)
         self._pool_for_url(url).observe(status_code, response_headers, response_body, url=str(url))
         return super().on_rest_response(status_code, status_text, url, method,
                                         response_headers, response_body, request_headers, request_body)
@@ -210,6 +285,9 @@ class _BinanceClosedCandles:
 class MultiExchangeTransport:
     def __init__(self, venues=VENUES) -> None:
         self.clients: dict[str, Any] = {}
+        self.rest_breakers = {venue: RestBreaker(venue) for venue in venues}
+        if "binanceusdm" in self.rest_breakers:
+            self.rest_breakers["binance-spot"] = RestBreaker("binance-spot")
         self.instruments: dict[str, dict[str, InstrumentId]] = {}
         self.by_asset: dict[AssetId, list[InstrumentId]] = defaultdict(list)
         self.oi_samples: dict[InstrumentId, deque[DerivativePoint]] = {}
@@ -297,8 +375,8 @@ class MultiExchangeTransport:
 
     async def reload_binance_catalog(self) -> None:
         venue = "binanceusdm"
-        spot = await self.binance_spot()
-        markets, _ = await asyncio.gather(self.rest(venue, "load_markets", True), spot.load_markets(True))
+        await self.binance_spot()
+        markets, _ = await asyncio.gather(self.rest(venue, "load_markets", True), self.rest("binance-spot", "load_markets", True))
         instruments = {}
         by_asset = defaultdict(list)
         for asset, contracts in self.by_asset.items():
@@ -319,7 +397,7 @@ class MultiExchangeTransport:
                 "options": {"defaultType": "spot", "fetchMarkets": {"types": ["spot"]},
                             "tradesLimit": 200, "OHLCVLimit": 10},
             }, VenueBudget(4500, window_sec=60.0, reserve_p0=500))
-            await self._spot.load_markets()
+            await self.rest("binance-spot", "load_markets")
         return self._spot
 
     async def close(self) -> None:
@@ -333,11 +411,32 @@ class MultiExchangeTransport:
         await asyncio.gather(*(client.close() for client in clients))
 
     async def rest(self, venue: str, method: str, *args: Any,
-                   interactive: bool = False, weight: int = 1, **kwargs: Any) -> Any:
+                   interactive: bool = False, weight: int = 1, watch_oi: bool = False, **kwargs: Any) -> Any:
+        breaker = self.rest_breakers[venue]
+        if not breaker.allow(time.monotonic()):
+            raise RestCircuitOpen(f"{venue}: REST circuit open")
+        probe = breaker.probe
         token = _priority.set((interactive, weight))
+        stage_token = _watch_oi_budget.set(watch_oi)
         try:
-            return await getattr(self.clients[venue], method)(*args, **kwargs)
+            client = self._spot if venue == "binance-spot" else self.clients[venue]
+            result = await getattr(client, method)(*args, **kwargs)
+        except asyncio.CancelledError:
+            if probe:
+                breaker.probe = False
+            raise
+        except Exception as exc:
+            if not breaker.until or probe:
+                breaker.finish(time.monotonic(), network_failure=isinstance(exc, NetworkError))
+            if watch_oi and isinstance(exc, RequestTimeout):
+                raise RestStageTimeout("http", exc) from exc
+            raise
+        else:
+            if not breaker.until or probe:
+                breaker.finish(time.monotonic())
+            return result
         finally:
+            _watch_oi_budget.reset(stage_token)
             _priority.reset(token)
 
     async def binance_klines(self, symbol: str, timeframe: str, limit: int,

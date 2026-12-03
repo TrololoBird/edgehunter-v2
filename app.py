@@ -19,6 +19,8 @@ from html import escape
 from pathlib import Path
 from typing import Any, Optional
 
+import orjson
+
 os.environ.setdefault("POLARS_MAX_THREADS", "2")
 os.environ.setdefault("_RJEM_MALLOC_CONF", "dirty_decay_ms:500,muzzy_decay_ms:0")
 
@@ -32,6 +34,7 @@ from delivery.minute_card import render_minute_card, render_zone_breakout_card
 from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot
 from engine.coin_state import CoinStates, build_coin_state
 from engine.course_structure import atr14, closed_series, structure_bounds
+from engine.loop_lag import LoopLag
 from engine.liq_map import LiquidationMapEngine, cex_input_from_binance_quantity
 from engine.microstructure import (
     ALERT_PRIORITY,
@@ -80,6 +83,7 @@ class EdgeHunterApp:
                  host: str = "127.0.0.1", port: int = 8765, top_n: int = 70,
                  minute_alert_config: MinuteAlertConfig | None = None, mode: str = "all") -> None:
         self.mode = mode
+        self._loop_lag = LoopLag()
         self.minute_alert_config = minute_alert_config or MinuteAlertConfig()
         self.db_path, self.parquet_path = Path(db_path), Path(parquet_path)
         self.host, self.port, self.top_n = host, port, top_n
@@ -236,6 +240,7 @@ class EdgeHunterApp:
             config = uvicorn.Config(web, host=self.host, port=self.port, log_level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
             self.server = uvicorn.Server(config)
         self._tasks = [
+            self._start_supervised(self._loop_lag.run, "v2-loop-lag"),
             self._start_supervised(self._publish_runtime_system, "v2-runtime-system"),
             self._start_supervised(self.feed.run, "v2-binance-streams", fatal=True),
             self._start_supervised(self._prime_history, "v2-history-prime", restart_on_return=False),
@@ -1343,6 +1348,10 @@ class EdgeHunterApp:
                         for key in ("wal_bytes", "vst_snapshots", "queue_drops_total")
                     }
                 health = {
+                    **self._loop_lag.metrics(asyncio.get_running_loop().time()),
+                    "rest_circuit_breaker_openings": {
+                        venue: breaker.openings for venue, breaker in self.feed.transport.rest_breakers.items()
+                    },
                     "watchdog": audit, "engine_pid": os.getpid(), "venues": self.feed.venue_stats(), **asdict(self.feed.stats), "as_of_ms": stamp,
                     "ok": self._history_ready.is_set() and not self._core_data_gaps("BTCUSDT")
                           and writer["worker_running"] and not writer["retrying"]
@@ -1377,7 +1386,7 @@ class EdgeHunterApp:
                     await self.repo.publish_runtime_snapshot("system", "macro", macro.as_of_ms,
                                                              json.dumps(payload, allow_nan=False))
                 scalp = await scalp_projection(pool.fetch_all, stamp)
-                await self.repo.publish_runtime_snapshot("system", "scalp", stamp, json.dumps(scalp, allow_nan=False))
+                await self.repo.publish_runtime_snapshot("system", "scalp", stamp, orjson.dumps(scalp, option=orjson.OPT_NON_STR_KEYS).decode())
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=30)
                 except TimeoutError:

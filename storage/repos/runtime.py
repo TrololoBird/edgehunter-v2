@@ -1,7 +1,8 @@
 """Persist immutable latest-value engine snapshots."""
 
 from dataclasses import asdict, dataclass
-import json
+
+import orjson
 
 
 SCHEMA = """
@@ -43,7 +44,7 @@ class CoinAnalysisSnapshot:
             "structure_decisions": decisions,
             **(market or {}),
         }
-        return cls(snapshot.symbol, snapshot.as_of_ms, json.dumps(payload, allow_nan=False))
+        return cls(snapshot.symbol, snapshot.as_of_ms, orjson.dumps(payload, option=orjson.OPT_NON_STR_KEYS).decode())
 
 
 def save(db, kind: str, key: str, as_of_ms: int, payload_json: str) -> None:
