@@ -706,12 +706,17 @@ class PumpDumpEngine:
                 self.reset_phase(st)
             return None
 
-        if st.phase == "COMPRESSION" and (
-            feat.comp_count < cfg.min_comp_bars or bar.close < (st.range_low or 0)
-        ):
+        invalidated_compression = False
+        if st.phase == "COMPRESSION":
             broke_up = st.range_high is not None and bar.close > st.range_high
-            if not broke_up:
+            down_break = (
+                (st.range_low is not None and bar.close < st.range_low)
+                or (st.base_price is not None and st.base_price > 0 and (st.base_price - bar.close) / st.base_price >= 0.025)
+                or (bar.open > 0 and (bar.open - bar.close) / bar.open >= 0.025)
+            )
+            if not broke_up and (feat.comp_count < cfg.min_comp_bars or down_break):
                 self.reset_phase(st)
+                invalidated_compression = True
 
         if (st.phase == "NEUTRAL" and feat.impulse_24h
                 and (feat.rvol_15m >= 2 or (feat.oi_chg_4h or 0) >= 10)):
@@ -742,8 +747,11 @@ class PumpDumpEngine:
                 return self._emit(st, feat, "ORGANIC_OR_RESTART_EXPANSION", "LONG", prev_state, 2,
                                   (f"WINDOW_MOVE_{min_pump_pct:g}PCT", "ABOVE_IMPULSE_VWAP"))
 
-        # 1. NEUTRAL -> COMPRESSION
-        if st.phase == "NEUTRAL" and prev_state == "NEUTRAL" and feat.comp_count >= cfg.min_comp_bars and feat.range_high and feat.range_low:
+        # 1. NEUTRAL -> COMPRESSION (blocked if current bar invalidated compression or moved directionally >= 2%)
+        directional_bar = bar.open > 0 and abs(bar.close / bar.open - 1.0) >= 0.02
+        if (st.phase == "NEUTRAL" and prev_state == "NEUTRAL"
+                and not invalidated_compression and not directional_bar
+                and feat.comp_count >= cfg.min_comp_bars and feat.range_high and feat.range_low):
             if feat.range_low <= bar.close <= feat.range_high:
                 st.phase = "COMPRESSION"
                 st.range_high = feat.range_high

@@ -69,6 +69,7 @@ from engine.microstructure import (
     breakout_level_key,
     detect_major_moves,
     evaluate_outcome_horizon,
+    major_move_allowed,
     minute_delivery_channel,
     observe_breakout,
     observe_impulse_wave,
@@ -90,7 +91,7 @@ from strategies.market_context import sampled_oi
 
 logger = logging.getLogger(__name__)
 BREAKOUT_TELEGRAM_PRIORITY = {"4h": 0, "1h": 1}
-BREAKOUT_BATCH_MS = 3 * MINUTE
+BREAKOUT_BATCH_MS = 10_000
 BREAKOUT_SYMBOL_COOLDOWN_MS = 30 * MINUTE
 
 
@@ -139,10 +140,12 @@ class EdgeHunterApp:
         self._phase_waiting_oi: dict[str, tuple[int, dict[str, Any], tuple[bool, bool]]] = {}
         self._phase_oi_queued: set[str] = set()
         self._impulse_pending = asyncio.Event()
+        self._breakout_pending = asyncio.Event()
         self._zone_watches: dict[str, dict[str, ZoneWatch]] = {}
         self._terminal_zones: dict[str, set[str]] = {}
         self._zone_alert_acks: dict[tuple[str, str], int] = {}
         self._major_move_acks: dict[tuple[str, str], int] = {}
+        self._recent_macro_rebound_ms: dict[str, int] = {}
         self._macro_acks: dict[str, tuple[int, int]] = {}
         self._priority_symbols: dict[str, None] = {}
         self._strategy_pending = asyncio.Event()
@@ -870,20 +873,40 @@ class EdgeHunterApp:
             if not rows:
                 await asyncio.sleep(1)
 
+    def _fresh_phase_context(
+        self, symbol: str, price: float | None, *, breakout_item: dict | None = None,
+    ) -> dict[str, Any]:
+        phase = self.pump_dump_engine.get_state(symbol)
+        if phase.phase == "COMPRESSION":
+            stale = False
+            if breakout_item is not None and breakout_item.get("kind") == "DISPLACED":
+                stale = True
+            elif price is not None:
+                if phase.range_low is not None and price < phase.range_low:
+                    stale = True
+                elif phase.range_high is not None and price > phase.range_high:
+                    stale = True
+                elif phase.base_price is not None and phase.base_price > 0 and abs(price / phase.base_price - 1.0) >= 0.025:
+                    stale = True
+            if stale:
+                self.pump_dump_engine.reset_phase(phase)
+        return {"phase": phase.phase, "pump_pct": phase.move_pct}
+
     async def _deliver_market_event(self, symbol: str, body: str, *,
                                     topic: str | None = MINUTE_ALERT_TOPIC, allow_hot: bool = False,
-                                    phase_signal_id: str | None = None) -> bool:
+                                    phase_signal_id: str | None = None,
+                                    breakout_item: dict | None = None) -> bool:
         assert self.feed is not None and self.bot is not None
         now = time.time_ns() // 1_000_000
         if self.feed.incomplete_signal_data(symbol, now, allow_hot=allow_hot):
             return False
         snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now)
-        phase = self.pump_dump_engine.get_state(symbol)
+        phase_ctx = self._fresh_phase_context(symbol, snapshot.price, breakout_item=breakout_item)
         previous = self.coin_states.get(symbol, now, max_age_ms=180_000)
         market = build_coin_state(
             snapshot, feed=self.feed, samples=self.feed.pump_dump_oi(symbol),
             positions=getattr(self.external_snapshot, "hyperliquid_positions", None),
-            phase={"phase": phase.phase, "pump_pct": phase.move_pct},
+            phase=phase_ctx,
             trends=previous.structure_trends if previous else None,
             zones=previous.active_zones if previous else (), coin_states=self.coin_states,
         )
@@ -915,8 +938,11 @@ class EdgeHunterApp:
                 bars = self.feed.store.candles(symbol, "1m", as_of_ms=now, max_items=30,
                                                require_taker_buy_quote=False)
                 move = next((candidate for candidate in detect_major_moves(symbol, bars)
-                             if candidate.closes_at_ms - cooldowns.get((symbol, candidate.direction), 0)
-                             >= 45 * MINUTE), None)
+                             if major_move_allowed(
+                                 symbol, candidate, cooldowns,
+                                 recent_rebound_ms=self._recent_macro_rebound_ms.get(symbol),
+                                 allow_sol=self.settings.tg_send_sol_major_moves,
+                             )), None)
                 if move is not None:
                     price = f"{move.price:,.1f}".replace(",", " ")
                     before = f"{move.start_price:,.1f}".replace(",", " ")
@@ -956,6 +982,10 @@ class EdgeHunterApp:
     async def _dispatch_macro_rebound_events(self, events) -> None:
         for event in events:
             await self.repo.save_macro_rebound_event(event)
+            if event.subtype in {"SYNC_V_REBOUND", "SINGLE_V_REBOUND"}:
+                self._recent_macro_rebound_ms[event.symbol] = event.ts_ms
+                if event.subtype == "SYNC_V_REBOUND" and event.pair_symbol:
+                    self._recent_macro_rebound_ms[event.pair_symbol] = event.ts_ms
             if not event.send_to_telegram or self.bot is None:
                 continue
             card = render_macro_rebound_card(event)
@@ -1276,15 +1306,21 @@ class EdgeHunterApp:
             await self.repo.save_zone_watches(changes, observed_ms, retired)
             self._zone_watches[symbol] = next_watches
             completed.update(terminal_ids)
+            if any(term is not None for _, term in changes):
+                self._breakout_pending.set()
 
     async def _watch_breakouts(self) -> None:
         await self._history_ready.wait()
         while not self._stop.is_set():
+            self._breakout_pending.clear()
             try:
                 await self._deliver_breakout_batch(time.time_ns() // 1_000_000)
             except Exception as exc:
                 self._record_error("breakout_watch_delivery", exc)
-            await asyncio.sleep(3)
+            try:
+                await asyncio.wait_for(self._breakout_pending.wait(), timeout=1.0)
+            except TimeoutError:
+                pass
 
     async def _deliver_breakout_batch(self, now: int) -> None:
         if self._zone_alert_acks:
@@ -1301,7 +1337,9 @@ class EdgeHunterApp:
             key = symbol, row["zone_id"]
             item = json.loads(row["event_json"])
             tf = item["level_tf"]
-            if tf not in BREAKOUT_TELEGRAM_PRIORITY:
+            if item.get("kind") not in {"RECLAIMED", "DISPLACED"} and not self.settings.tg_send_early_watch:
+                reason = "early_watch_suppressed"
+            elif tf not in BREAKOUT_TELEGRAM_PRIORITY:
                 reason = "web_only_timeframe" if tf in BREAKOUT_WATCH_TFS else "unsupported_timeframe"
             elif symbol in cooldown:
                 reason = "symbol_cooldown"
@@ -1334,7 +1372,7 @@ class EdgeHunterApp:
                 symbol = key[0]
                 meta = self.feed.store.asset_metadata(symbol)
                 body = render_zone_breakout_card(symbol, item, meta.tick_size if meta else None)
-                if await self._deliver_market_event(symbol, body, topic=topic):
+                if await self._deliver_market_event(symbol, body, topic=topic, breakout_item=item):
                     await self._finish_breakout_delivery([key])
 
     async def _finish_breakout_delivery(self, keys: list[tuple[str, str]]) -> None:
@@ -1523,10 +1561,10 @@ class EdgeHunterApp:
                     now_ms = time.time_ns() // 1_000_000
                     try:
                         snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
-                        phase = self.pump_dump_engine.get_state(symbol)
+                        fresh_phase = self._fresh_phase_context(symbol, snapshot.price)
                         result = await analyze_market(snapshot, self.feed, self.external_snapshot,
                             self.repo,
-                            phase_context={"phase": phase.phase, "pump_pct": phase.move_pct,
+                            phase_context={**fresh_phase,
                                            "reversal_short_oi_gate": self.settings.reversal_short_oi_gate,
                                            "stop_buffer_fraction": self.settings.course_stop_buffer_fraction,
                                            "adverse_flush_oi_pct": self.settings.course_adverse_flush_oi_pct,

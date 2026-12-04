@@ -14,6 +14,7 @@ from engine.detectors.minute_impulse import (
     detect_creeping_impulse as detect_creeping_impulse,
     detect_major_moves as detect_major_moves,
     liquidity_rejection as liquidity_rejection,
+    major_move_allowed as major_move_allowed,
     minute_delivery_channel as minute_delivery_channel,
     observe_impulse_wave as observe_impulse_wave,
 )

@@ -58,9 +58,11 @@ def _percent(value, *, signed=False):
         return "—"
     if abs(value) < .005:
         return "0.00%"
-    if abs(value) >= 1_000_000:
-        return f"{value:+.4g}%" if signed else f"{value:.4g}%"
-    return f"{value:+.2f}%" if signed else f"{value:.2f}%"
+    prefix = "-\u2060" if value < 0 else "+\u2060" if signed else ""
+    magnitude = abs(value)
+    if magnitude >= 1_000_000:
+        return f"{prefix}{magnitude:.4g}%"
+    return f"{prefix}{magnitude:.2f}%"
 
 
 def _price(value):
@@ -77,12 +79,12 @@ def _pool_price(value, tick_size):
 def _money(value, *, signed=False):
     if value is None or not isfinite(value):
         return "—"
-    sign = "-" if value < 0 else "+" if signed and value > 0 else ""
+    sign = "-\u2060" if value < 0 else "+\u2060" if signed and value > 0 else ""
     amount = abs(value)
     for scale, unit, digits in ((1e9, "B", 2), (1e6, "M", 2), (1e3, "K", 1), (1, "", 2)):
         if amount >= scale or scale == 1:
             text = f"{amount / scale:.{digits}f}".rstrip("0").rstrip(".")
-            return f"{sign}${text}{unit}"
+            return f"{sign}$\u2060{text}{unit}"
 
 
 def _source(source):
@@ -125,8 +127,8 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=()):
     return (
         f"{body}\n<b>Рыночный фон</b>\n"
         f"{' · '.join(parts)}\n"
-        f"ΔCVD 15m spot/perp: {_money(ctx.get('spot_cvd_15m'), signed=True)} / "
-        f"{_money(ctx.get('futures_cvd_15m'), signed=True)}{event_line}"
+        f"ΔCVD 15m: Spot\u00a0{_money(ctx.get('spot_cvd_15m'), signed=True)} · "
+        f"Perp\u00a0{_money(ctx.get('futures_cvd_15m'), signed=True)}{event_line}"
     )
 
 

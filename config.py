@@ -37,6 +37,8 @@ class RuntimeConfig:
     course_stop_buffer_fraction: float = 0.15
     course_adverse_flush_oi_pct: float = 1.5
     send_minute_alerts_to_main: bool = False  # Only minute impulses; terminal zone alerts have their own route.
+    tg_send_early_watch: bool = False
+    tg_send_sol_major_moves: bool = False
     bingx_api_key: Optional[str] = field(default=None, repr=False)
     bingx_api_secret: Optional[str] = field(default=None, repr=False)
     bingx_vst_enabled: bool = True
@@ -164,6 +166,8 @@ def load_runtime_config(
         reversal_short_oi_gate=_boolean(env.get("EDGEHUNTER_COURSE_REVERSAL_SHORT_OI_GATE"), True),
         telegram_trade_followup_enabled=_boolean(env.get("EDGEHUNTER_TG_TRADE_FOLLOWUP_ENABLED"), True),
         send_minute_alerts_to_main=_boolean(env.get("SEND_MINUTE_ALERTS_TO_MAIN"), False),
+        tg_send_early_watch=_boolean(env.get("EDGEHUNTER_TG_SEND_EARLY_WATCH"), False),
+        tg_send_sol_major_moves=_boolean(env.get("EDGEHUNTER_TG_SEND_SOL_MAJOR_MOVES"), False),
         bingx_api_key=key, bingx_api_secret=secret,
         bingx_vst_enabled=_boolean(env.get("EDGEHUNTER_BINGX_VST_ENABLED"), True),
         bingx_vst_readonly_only=_boolean(env.get("EDGEHUNTER_BINGX_VST_READONLY_ONLY"), False),

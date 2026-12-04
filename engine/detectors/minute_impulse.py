@@ -260,6 +260,32 @@ def detect_major_moves(symbol: str, bars: Sequence[Candle]) -> tuple[MajorMove, 
     return tuple(move for _, move in sorted(matches, key=lambda item: item[0], reverse=True))
 
 
+def major_move_allowed(
+    symbol: str,
+    move: MajorMove,
+    cooldowns: dict[tuple[str, str], int],
+    *,
+    recent_rebound_ms: int | None = None,
+    allow_sol: bool = False,
+    same_cooldown_ms: int = 45 * MINUTE,
+    opposite_cooldown_ms: int = 25 * MINUTE,
+    rebound_dedup_ms: int = 20 * MINUTE,
+) -> bool:
+    if symbol == "SOLUSDT" and not allow_sol:
+        return False
+    same_ts = cooldowns.get((symbol, move.direction), 0)
+    if move.closes_at_ms - same_ts < same_cooldown_ms:
+        return False
+    opposite = "SHORT" if move.direction == "LONG" else "LONG"
+    opp_ts = cooldowns.get((symbol, opposite), 0)
+    if opp_ts and move.closes_at_ms - opp_ts < opposite_cooldown_ms:
+        return False
+    if (move.direction == "LONG" and recent_rebound_ms is not None
+            and 0 <= move.closes_at_ms - recent_rebound_ms <= rebound_dedup_ms):
+        return False
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class ImpulseWave:
     direction: str

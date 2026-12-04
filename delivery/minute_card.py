@@ -44,13 +44,33 @@ def render_zone_breakout_batch(kind, side, symbols, btc_change):
 
 def render_zone_breakout_card(symbol, item, tick_size):
     side = "поддержки" if item["side"] == "support" else "сопротивления"
-    title = f"{ZONE_LABELS[item['kind']]} {side}"
-    if item["kind"] == "RECLAIMED":
-        title += " (SFP)"
-    body = (f"<b>{escape(symbol)} · WATCH · {title}</b> {escape(item['level_tf'])}"
-            f" {_tick_price(item['support'], tick_size)} · закрытие {_tick_price(item['price'], tick_size)}")
-    if item["sweep_extreme"] is not None:
-        body += f" · Сквиз до {_tick_price(item['sweep_extreme'], tick_size)}"
+    kind = item["kind"]
+    level_tf = escape(item["level_tf"])
+    level_px = _tick_price(item["support"], tick_size)
+    close_px = _tick_price(item["price"], tick_size)
+    extreme = item.get("sweep_extreme")
+    if kind == "DISPLACED":
+        body = (
+            f"<b>{escape(symbol)} · ПРОБОЙ ({level_tf}) · Истинный пробой {side}</b>\n"
+            f"Уровень {level_px} · Закрытие {close_px}"
+        )
+        if extreme is not None and _tick_price(extreme, tick_size) != close_px:
+            body += f" · Экстремум {_tick_price(extreme, tick_size)}"
+        return body
+    if kind == "RECLAIMED":
+        body = (
+            f"<b>{escape(symbol)} · RECLAIMED ({level_tf}) · Ложный пробой {side} (SFP)</b>\n"
+            f"Уровень {level_px} · Закрытие {close_px}"
+        )
+        if extreme is not None:
+            body += f" · Сквиз до {_tick_price(extreme, tick_size)}"
+        return body
+    body = (
+        f"<b>{escape(symbol)} · SWEEP_WATCH ({level_tf}) · Наблюдение {side}</b>\n"
+        f"Уровень {level_px} · Закрытие {close_px}"
+    )
+    if extreme is not None:
+        body += f" · Экстремум {_tick_price(extreme, tick_size)}"
     return body
 
 
@@ -102,24 +122,26 @@ def _signed_usd(value):
     if value is None or not isfinite(value):
         return "—"
     abs_val = abs(value)
-    sign = "+" if value >= 0 else "-"
+    sign = "+\u2060$\u2060" if value >= 0 else "-\u2060$\u2060"
     if abs_val >= 1_000_000:
-        return f"{sign}${abs_val / 1_000_000:.2f}M"
+        return f"{sign}{abs_val / 1_000_000:.2f}M"
     if abs_val >= 1_000:
-        return f"{sign}${abs_val / 1_000:.0f}k"
-    return f"{sign}${abs_val:.0f}"
+        return f"{sign}{abs_val / 1_000:.0f}k"
+    return f"{sign}{abs_val:.0f}"
 
 
 def _signed_pct(value, decimals=2):
     if value is None or not isfinite(value):
         return "—"
-    return f"{value:+.{decimals}f}%"
+    prefix = "+\u2060" if value >= 0 else "-\u2060"
+    return f"{prefix}{abs(value):.{decimals}f}%"
 
 
 def _signed_num(value, decimals=2):
     if value is None or not isfinite(value):
         return "—"
-    return f"{value:+.{decimals}f}"
+    prefix = "+\u2060" if value >= 0 else "-\u2060"
+    return f"{prefix}{abs(value):.{decimals}f}"
 
 
 def render_macro_rebound_card(event) -> str:

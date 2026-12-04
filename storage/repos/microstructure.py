@@ -179,7 +179,8 @@ class MicrostructureRepository:
                 """, [(state.symbol, state.zone_id, state.status, json.dumps(asdict(state), allow_nan=False),
                        event.ts_ms if event else None,
                        observed_ms if event else state.last_ms if state.status == "COMPLETED" else None,
-                       json.dumps(asdict(event), allow_nan=False) if event else None,
+                       json.dumps({**asdict(event), "detected_at_ms": observed_ms, "bar_close_ms": event.ts_ms},
+                                  allow_nan=False) if event else None,
                        "sweep_expired" if state.status == "COMPLETED" else None, state.symbol, state.zone_id)
                       for state, event in rows])
         await self._run_write(write)

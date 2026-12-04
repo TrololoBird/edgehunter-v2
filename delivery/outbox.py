@@ -28,7 +28,7 @@ async def dispatch_outbox(bot, repo):
     while True:
         row = await repo.claim_delivery()
         if row is None:
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.5)
             continue
         if time.time_ns() // 1_000_000 - row["created_at_ms"] > 10 * 60_000:
             await repo.finish_delivery(row["id"], "EXPIRED")

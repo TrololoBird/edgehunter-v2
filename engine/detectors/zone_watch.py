@@ -175,8 +175,15 @@ def observe_breakout(
             return _expire_sweep(state, observed_ms), None
         return state, None
     direction = ("LONG" if sign > 0 else "SHORT") if kind == "RECLAIMED" else ("SHORT" if sign > 0 else "LONG")
+    extreme_val = state.sweep_extreme
+    if zone_broken and zone_close is not None:
+        bar_extreme = zone_close.low if sign > 0 else zone_close.high
+        if extreme_val is None:
+            extreme_val = bar_extreme
+        else:
+            extreme_val = min(extreme_val, bar_extreme) if sign > 0 else max(extreme_val, bar_extreme)
     return replace(state, status=kind), BreakoutUpdate(
         kind, stamp, price, state.boundary, state.tf, state.side, direction,
-        state.zone_id, state.sweep_extreme, displacement_atr if zone_broken else state.sweep_atr or atr,
-        reclaim_bars=reclaim_bars, reclaim_displacement_atr=reclaim_displacement_atr,
+        state.zone_id, extreme_val, displacement_atr if zone_broken else state.sweep_atr or atr,
+        status=kind, reclaim_bars=reclaim_bars, reclaim_displacement_atr=reclaim_displacement_atr,
     )
