@@ -170,3 +170,18 @@ def migrate(connection: sqlite3.Connection) -> None:
         if existing is None or existing[0] == "table":
             connection.execute(f"""CREATE VIEW {table} AS
                 SELECT {", ".join(columns)} FROM microstructure_events WHERE family='{family}'""")
+
+
+def extend_phase_schema(connection: sqlite3.Connection, definitions: tuple[tuple[str, str], ...]) -> None:
+    existing = {row[1] for row in connection.execute("PRAGMA table_info(microstructure_events)")}
+    for name, dtype in definitions:
+        if name not in existing:
+            connection.execute(f"ALTER TABLE microstructure_events ADD COLUMN {name} {dtype}")
+    columns = [row[1] for row in connection.execute("PRAGMA table_info(pump_dump_signals)")]
+    extra = [name for name, _ in definitions if name not in columns]
+    if extra:
+        connection.execute("DROP VIEW pump_dump_signals")
+        connection.execute(f"""
+            CREATE VIEW pump_dump_signals AS
+            SELECT {', '.join(columns + extra)} FROM microstructure_events WHERE family='phase'
+        """)

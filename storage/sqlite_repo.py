@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from storage.microstructure_events import SCHEMA as MICROSTRUCTURE_SCHEMA
+from storage.microstructure_events import extend_phase_schema
 from storage.microstructure_events import migrate as migrate_microstructure
 from storage import trade_journal
 from storage.db_executor import SQLiteWriter
@@ -414,9 +415,9 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 6:
+            if version > 7:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
-            if version == 6:
+            if version == 7:
                 return
             if version:
                 if version == 1:
@@ -426,8 +427,10 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                     self._migrate_diagnostics(connection)
                 if version < 5:
                     self._migrate_indexes(connection)
-                self._migrate_outbox_claims(connection)
-                connection.execute("PRAGMA user_version=6")
+                if version < 6:
+                    self._migrate_outbox_claims(connection)
+                self._migrate_pump_observations(connection)
+                connection.execute("PRAGMA user_version=7")
                 return
             _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
             event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
@@ -511,7 +514,14 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             self._migrate_diagnostics(connection)
             self._migrate_indexes(connection)
             self._migrate_outbox_claims(connection)
-            connection.execute("PRAGMA user_version=6")
+            self._migrate_pump_observations(connection)
+            connection.execute("PRAGMA user_version=7")
+
+    @staticmethod
+    def _migrate_pump_observations(connection: sqlite3.Connection) -> None:
+        extend_phase_schema(connection, (
+            ("oi_adv_available", "INTEGER"), ("observation_kind", "TEXT"), ("is_trade_entry", "INTEGER"),
+        ))
 
     @staticmethod
     def _migrate_outbox_claims(connection: sqlite3.Connection) -> None:

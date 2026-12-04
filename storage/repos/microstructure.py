@@ -315,11 +315,12 @@ class MicrostructureRepository:
                 ),
             )
 
-            if signal.bar_close_ms is not None:
-                connection.execute("""
-                    UPDATE microstructure_events SET bar_close_ms=?,lag_move_pct=?
-                    WHERE family='phase' AND signal_id=?
-                """, (signal.bar_close_ms, signal.lag_move_pct, signal.signal_id))
+            connection.execute("""
+                UPDATE microstructure_events
+                SET bar_close_ms=?,lag_move_pct=?,oi_adv_available=?,observation_kind=?,is_trade_entry=?
+                WHERE family='phase' AND signal_id=?
+            """, (signal.bar_close_ms, signal.lag_move_pct, signal.oi_adv_available,
+                  signal.observation_kind, signal.is_trade_entry, signal.signal_id))
 
     async def pending_pump_dump_signals(self, *, since_ms: int) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._pending_pump_dump_signals_sync, since_ms)

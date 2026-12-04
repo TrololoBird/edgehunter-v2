@@ -1,5 +1,5 @@
 from core.types import Candle
-from engine.detectors.pump_dump import PumpDumpEngine, PumpDumpFeatures, SymbolPumpDumpState
+from engine.detectors.pump_dump import PumpDumpConfig, PumpDumpEngine, PumpDumpFeatures, SymbolPumpDumpState
 
 
 def _feat(**overrides):
@@ -81,6 +81,7 @@ def test_squeeze_fuel_active_forces_shakeout_and_bans_short():
     st.base_price = 100.0
     st.impulse_high = 150.0
     st.imp_vwap = 135.0
+    st.cum_pv, st.cum_v = 1_350_000.0, 10_000.0
     st.last_protected_hl = 130.0
     st.peak_oi_coin = 2_000_000.0
 
@@ -94,6 +95,9 @@ def test_squeeze_fuel_active_forces_shakeout_and_bans_short():
     assert st.fuel_state == "SQUEEZE_FUEL_ACTIVE"
     assert sig is not None and sig.signal_type == "SHAKEOUT_CONTINUATION"
     assert "SQUEEZE_FUEL_ACTIVE" in sig.rules_matched
+    assert "SQUEEZE_FUEL_BYPASS" in sig.rules_matched
+    assert {"HOLD_VWAP", "HOLD_HL"}.isdisjoint(sig.rules_matched)
+    assert sig.oi_adv_available is False
 
 
 def test_fuel_exhausted_re_ignition_watch_and_post_pump_bleed():
@@ -140,3 +144,170 @@ def test_fuel_exhausted_re_ignition_watch_and_post_pump_bleed():
     ))
     assert st2.phase == "POST_PUMP_BLEED"
     assert bleed_sig is not None and bleed_sig.signal_type == "POST_PUMP_BLEED"
+
+
+def _phase_bar(engine, ts_ms, *, high=110, low=98, close=105, open_price=100, **overrides):
+    bar = Candle(ts_ms, open_price, high, low, close, 100, 10_000, 5_000)
+    feat = _feat(last_closed_15m=bar, **overrides)
+    return engine.evaluate_features(feat.symbol, feat.as_of_ms, feat)
+
+
+def _ignition_state(engine):
+    st = engine.get_state("TESTUSDT")
+    st.phase = "IGNITION"
+    st.base_price, st.range_high, st.last_protected_hl = 95, 96, 93
+    st.impulse_high, st.imp_vwap = 110, 100
+    st.cum_pv, st.cum_v = 10_000, 100
+    return st
+
+
+def test_expansion_strict_high_and_consecutive_vwap_closes():
+    strict = PumpDumpEngine()
+    _ignition_state(strict)
+    signal = _phase_bar(strict, 900_000, high=111)
+    assert signal is not None and signal.signal_type == "PUMP_EXPANSION"
+    assert "EXP_NEW_HIGH" in signal.rules_matched
+
+    consecutive = PumpDumpEngine()
+    st = _ignition_state(consecutive)
+    assert _phase_bar(consecutive, 900_000) is None
+    assert st.phase == "IGNITION"
+    assert _phase_bar(consecutive, 1_800_000, close=99) is None
+    assert _phase_bar(consecutive, 2_700_000) is None
+    assert st.phase == "IGNITION"
+    signal = _phase_bar(consecutive, 3_600_000)
+    assert signal is not None and signal.signal_type == "PUMP_EXPANSION"
+    assert "EXP_2X_VWAP" in signal.rules_matched
+    assert "EXP_NEW_HIGH" not in signal.rules_matched
+
+
+def test_dump_requires_vwap_loss_and_rejects_stale_five_minute_break():
+    engine = PumpDumpEngine()
+    st = engine.get_state("TESTUSDT")
+    st.phase, st.base_price, st.impulse_high = "CLIMAX", 72, 140
+    st.imp_vwap, st.last_protected_hl = 100, 105
+    st.cum_pv, st.cum_v = 10_000, 100
+    assert _phase_bar(
+        engine, 900_000, close=103, low=98, open_price=104,
+        last_closed_5m=Candle(1_200_000, 104, 105, 99, 100, 100), perp_norm_delta_15m=-0.2, oi_chg_15m=-3.0,
+    ) is None
+    assert st.phase == "CLIMAX"
+    assert _phase_bar(
+        engine, 1_800_000, close=99, low=98,
+        last_closed_5m=Candle(2_100_000, 104, 105, 99, 100, 100), perp_norm_delta_15m=-0.2, oi_chg_15m=-3.0,
+    ).signal_type == "DUMP_CONFIRMATION"
+
+    recovered = PumpDumpEngine()
+    st = recovered.get_state("TESTUSDT")
+    st.phase, st.base_price, st.impulse_high = "CLIMAX", 72, 140
+    st.imp_vwap, st.last_protected_hl = 110, 98
+    st.cum_pv, st.cum_v = 11_000, 100
+    assert _phase_bar(
+        recovered, 900_000, close=99, low=96,
+        last_closed_5m=Candle(1_200_000, 100, 101, 95, 97, 100), perp_norm_delta_15m=-0.2, oi_chg_15m=-3.0,
+    ) is None
+    assert st.phase == "CLIMAX"
+
+
+def test_five_minute_dump_break_requires_alignment_with_the_current_close():
+    engine = PumpDumpEngine()
+    st = engine.get_state("TESTUSDT")
+    st.phase, st.base_price, st.impulse_high = "CLIMAX", 72, 140
+    st.imp_vwap, st.last_protected_hl = 110, 99
+    st.cum_pv, st.cum_v = 11_000, 100
+    assert _phase_bar(
+        engine, 900_000, close=99, low=95, piv_low=None, perp_norm_delta_15m=-0.2, oi_chg_15m=-3.0,
+        last_closed_5m=Candle(1_200_000, 100, 101, 95, 97, 100),
+    ) is None
+    sig = _phase_bar(
+        engine, 1_800_000, close=99, low=95, piv_low=None, perp_norm_delta_15m=-0.2, oi_chg_15m=-3.0,
+        last_closed_5m=Candle(2_400_000, 100, 101, 95, 97, 100),
+    )
+    assert sig is not None and sig.signal_type == "DUMP_CONFIRMATION"
+
+
+def _bleed_state(engine):
+    st = engine.get_state("TESTUSDT")
+    st.phase, st.base_price, st.impulse_high = "DUMP", 70, 140
+    st.imp_vwap, st.last_protected_hl, st.peak_oi_coin = 102, 104, 2_000_000
+    return st
+
+
+def test_bleed_uses_break_timeframe_and_resets_episode_after_vwap_recovery():
+    engine = PumpDumpEngine()
+    st = _bleed_state(engine)
+    sig = _phase_bar(engine, 900_000, close=100, oi_coin=1_100_000, rvol_15m=0.8)
+    assert sig is not None and sig.signal_type == "POST_PUMP_BLEED"
+    assert "BLEED_15M_BREAK" in sig.rules_matched
+    assert "BLEED_4H_BREAK" not in sig.rules_matched
+    _phase_bar(engine, 1_800_000, close=103, oi_chg_15m=-3.0, oi_chg_1h=2.0)
+    assert st.phase == "POST_PUMP_BLEED"
+    _phase_bar(engine, 2_700_000, close=103, oi_chg_15m=0.0, oi_chg_1h=-2.0)
+    assert st.phase == "NEUTRAL" and st.peak_oi_coin is None
+    assert "POST_PUMP_BLEED" not in st.tags
+
+
+def test_bleed_timeout_requires_compression_and_no_new_low():
+    engine = PumpDumpEngine(PumpDumpConfig(bleed_timeout_hours=12))
+    st = _bleed_state(engine)
+    _phase_bar(engine, 900_000, close=100, oi_coin=1_100_000, rvol_15m=0.8)
+    for i in range(2, 51):
+        _phase_bar(engine, i * 900_000, low=97, close=100, comp_count=0)
+    assert st.phase == "POST_PUMP_BLEED"
+    _phase_bar(engine, 51 * 900_000, low=97, close=100, comp_count=14)
+    assert st.phase == "NEUTRAL" and st.peak_oi_coin is None
+
+
+def test_bleed_recovery_can_use_closed_four_hour_ema_without_vwap():
+    engine = PumpDumpEngine()
+    st = _bleed_state(engine)
+    st.imp_vwap = None
+    width = 14_400_000
+    anchor = 20 * width
+    closed = tuple(Candle(i * width, 98, 101, 96, 98, 100) for i in range(20))
+    sig = _phase_bar(engine, anchor, close=97, low=96, oi_coin=1_100_000, rvol_15m=0.8)
+    assert sig is not None and sig.signal_type == "POST_PUMP_BLEED"
+    _phase_bar(engine, anchor + 900_000, close=100, oi_chg_15m=0, closed_4h_bars=closed)
+    assert st.phase == "NEUTRAL" and st.peak_oi_coin is None
+
+
+def test_bleed_higher_timeframe_break_is_labelled_from_the_actual_bar():
+    for timeframe, width, field in (
+        ("1H", 3_600_000, "closed_1h_bars"),
+        ("4H", 14_400_000, "closed_4h_bars"),
+    ):
+        engine = PumpDumpEngine()
+        _bleed_state(engine)
+        closed = Candle(0, 108, 110, 100, 101, 10)
+        sig = _phase_bar(
+            engine, width - 900_000, close=106, oi_coin=1_100_000, rvol_15m=0.8, **{field: (closed,)},
+        )
+        assert sig is not None and sig.signal_type == "POST_PUMP_BLEED"
+        assert {rule for rule in sig.rules_matched if rule.startswith("BLEED_")} == {f"BLEED_{timeframe}_BREAK"}
+
+
+def test_radar_uses_effective_threshold_and_climax_is_an_observation():
+    for adv, threshold in ((250_000_000, "18"), (20_000_000, "35")):
+        engine = PumpDumpEngine()
+        bar = Candle(900_000, 100, 140, 100, 140, 100, 11_000, 7_000)
+        feat = _feat(last_closed_15m=bar, impulse_24h=(bar,), adv_24h=adv)
+        sig = engine.evaluate_features(feat.symbol, feat.as_of_ms, feat)
+        assert sig is not None and sig.signal_type == "ORGANIC_OR_RESTART_EXPANSION"
+        assert f"WINDOW_MOVE_{threshold}PCT" in sig.rules_matched
+        assert "WINDOW_MOVE_30PCT" not in sig.rules_matched
+        assert engine.get_state(feat.symbol).peak_oi_coin == feat.oi_coin
+
+    engine = PumpDumpEngine()
+    st = engine.get_state("TESTUSDT")
+    st.phase, st.base_price, st.impulse_high = "EXPANSION", 72, 139
+    st.imp_vwap, st.last_protected_hl = 100, 98
+    st.cum_pv, st.cum_v = 10_000, 100
+    feat = _feat(
+        last_closed_15m=Candle(900_000, 102, 145, 100, 101, 100, 10_100, 6_000),
+        rvol_15m=8.0, upper_wick=0.90, eff_ratio=0.10, oi_chg_15m=-4.0, oi_to_adv_24h=0.1,
+    )
+    sig = engine.evaluate_features(feat.symbol, feat.as_of_ms, feat)
+    assert sig is not None and sig.signal_type == "CLIMAX_WARNING"
+    assert sig.direction == "SHORT"
+    assert sig.observation_kind == "CLIMAX_WARNING"
+    assert sig.is_trade_entry is False and sig.oi_adv_available is True

@@ -851,8 +851,9 @@ def create_app(
         for sig in signals:
             sig["outcomes"] = by_sig.get(sig["signal_id"], {})
             sig["legacy"] = config_hash is not None and sig["config_hash"] != config_hash
-            sig["observation_only"] = sig["sl_price"] is None
-            raw_rules = sig.get("rules_matched_json")
+            sig["observation_only"] = (not sig["is_trade_entry"] if sig["is_trade_entry"] is not None
+                                       else sig["sl_price"] is None)
+            raw_rules = sig.get("rules_json")
             try:
                 sig["rules_matched"] = json.loads(raw_rules) if isinstance(raw_rules, str) and raw_rules else []
             except ValueError:
@@ -861,6 +862,12 @@ def create_app(
                 label: outcome_window(sig["ts_ms"], duration, legacy=sig["legacy"])[1]
                 for label, duration in OUTCOME_HORIZONS.items()
             }
+        event_stats = await pool.fetch_all("""
+            SELECT s.signal_type, o.horizon, COUNT(DISTINCT s.signal_id) AS samples,
+                   AVG(o.mfe_pct) AS mfe_pct, AVG(o.mae_pct) AS mae_pct, AVG(o.ret_close_pct) AS ret_close_pct
+            FROM pump_dump_signals s LEFT JOIN pump_dump_outcomes o USING(signal_id)
+            GROUP BY s.signal_type,o.horizon ORDER BY s.signal_type,o.horizon
+        """)
         minute_events = await app.state.read_pool.fetch_all(
             "SELECT * FROM minute_impulses ORDER BY ts_ms DESC LIMIT 100")
         breakout_updates = await app.state.read_pool.fetch_all(
@@ -885,7 +892,7 @@ def create_app(
         )
         return _safe({"minute_events": minute_events, "breakout_updates": breakout_updates,
                       "minute_status": minute_status,
-                      "minute_delivery_1h": delivery[0], "phases": phases, "signals": signals, "total_signals": totals[0]["total"],
+                      "minute_delivery_1h": delivery[0], "phases": phases, "event_stats": event_stats, "signals": signals, "total_signals": totals[0]["total"],
                       "config_hash": config_hash, "as_of_ms": now_ms})
 
     @app.get("/api/liquidations")
