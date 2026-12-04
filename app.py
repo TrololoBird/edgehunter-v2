@@ -32,7 +32,9 @@ from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFee
 from data.live_touch_tracker import may_touch_plan, needs_intraminute_order, validated_path
 from data.market_feed import MarketFeed, put_drop_oldest
 from delivery.course_card import render_course_card, render_trade_event_reply, with_market_context
-from delivery.minute_card import render_minute_card, render_zone_breakout_card
+from delivery.minute_card import (
+    render_minute_card, render_zone_breakout_batch, render_zone_breakout_card, zone_breakout_batches,
+)
 from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot
 from engine.coin_state import CoinStates, build_coin_state
 from engine.course_structure import atr14, closed_series, structure_bounds
@@ -1136,23 +1138,12 @@ class EdgeHunterApp:
             return
         assert self.bot is not None and self.feed is not None
         topic = self.bot.zone_alert_topic()
-        ordered = sorted(eligible.values(), key=lambda candidate: candidate[1])
-        for direction in ("SHORT", "LONG"):
-            group = [candidate for candidate in ordered if candidate[2]["direction"] == direction]
-            if not group or group[0][1] + BREAKOUT_BATCH_MS > now:
-                continue
-            cutoff = group[0][1] + BREAKOUT_BATCH_MS
-            group = [candidate for candidate in group if candidate[1] <= cutoff]
+        for (kind, side), group in zone_breakout_batches(eligible.values(), now=now, interval=BREAKOUT_BATCH_MS):
             if len(group) >= 5:
                 symbols = [key[0] for key, _, _ in group]
-                levels = "поддержек" if direction == "SHORT" else "сопротивлений"
                 btc = self.feed.store.latest_candle("BTCUSDT", "15m", as_of_ms=now)
                 btc_change = (f"{100 * (btc.close / btc.open - 1):+.2f}%" if btc and btc.open > 0 else "—")
-                tickers = escape(", ".join(symbols[:8]))
-                await self.bot.send(
-                    f"⚡ Синхронный пробой {levels} по рынку · {len(symbols)} пар ({tickers}) · BTC 15m {btc_change}",
-                    topic=topic,
-                )
+                await self.bot.send(render_zone_breakout_batch(kind, side, symbols, btc_change), topic=topic)
                 await self._finish_breakout_delivery([key for key, _, _ in group])
                 continue
             for key, _, item in group:

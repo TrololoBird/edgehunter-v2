@@ -18,7 +18,10 @@ bash "$APP/deploy/web_access.sh"
 install -o root -g root -m 755 "$APP/deploy/edgehunter-deps-check.sh" /usr/local/bin/edgehunter-deps-check.sh
 install -o root -g root -m 755 "$APP/deploy/edgehunter-backup.sh" /usr/local/bin/edgehunter-backup.sh
 install -o root -g root -m 755 "$APP/deploy/unit-alert.sh" /usr/local/bin/unit-alert.sh
-for unit in edgehunter-v2.service edgehunter-farside.service edgehunter-farside.timer \
+if systemctl cat edgehunter-v2.service >/dev/null 2>&1; then
+  systemctl disable --now edgehunter-v2.service
+fi
+for unit in edgehunter-engine.service edgehunter-delivery.service edgehunter-farside.service edgehunter-farside.timer \
             edgehunter-backup.service edgehunter-backup.timer edgehunter-deps.service edgehunter-deps.timer \
             edgehunter-v2-parquet-compact.service edgehunter-v2-parquet-compact.timer; do
   install -o root -g root -m 644 "$APP/deploy/$unit" "/etc/systemd/system/$unit"
@@ -27,8 +30,12 @@ systemctl daemon-reload
 systemctl enable --now edgehunter-farside.timer edgehunter-backup.timer edgehunter-deps.timer edgehunter-v2-parquet-compact.timer
 
 chown -R edgehunter:edgehunter "$APP"
-systemctl restart edgehunter-v2
-sleep 20
-systemctl --no-pager --lines=15 status edgehunter-v2 || true
+systemctl enable edgehunter-engine.service edgehunter-delivery.service
+systemctl stop edgehunter-delivery.service
+systemctl restart edgehunter-engine.service
+systemctl start edgehunter-delivery.service
+for unit in edgehunter-engine.service edgehunter-delivery.service; do
+  systemctl is-active --quiet "$unit"
+done
 echo
-echo "Log: journalctl -u edgehunter-v2 -f   (Ctrl+C leaves the log, the bot keeps running)"
+echo "Log: journalctl -u edgehunter-engine -u edgehunter-delivery -f   (Ctrl+C leaves the log, the bot keeps running)"

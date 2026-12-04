@@ -41,18 +41,24 @@ ufw allow OpenSSH
 ufw --force enable
 
 # 6. the service
-cp "$APP/deploy/edgehunter-v2.service" /etc/systemd/system/edgehunter-v2.service
+if systemctl cat edgehunter-v2.service >/dev/null 2>&1; then
+  systemctl disable --now edgehunter-v2.service
+fi
 install -o root -g root -m 755 "$APP/deploy/edgehunter-deps-check.sh" /usr/local/bin/edgehunter-deps-check.sh
 install -o root -g root -m 755 "$APP/deploy/edgehunter-backup.sh" /usr/local/bin/edgehunter-backup.sh
 install -o root -g root -m 755 "$APP/deploy/unit-alert.sh" /usr/local/bin/unit-alert.sh
-for unit in edgehunter-farside.service edgehunter-farside.timer edgehunter-backup.service \
+for unit in edgehunter-engine.service edgehunter-delivery.service edgehunter-farside.service edgehunter-farside.timer edgehunter-backup.service \
             edgehunter-backup.timer edgehunter-deps.service edgehunter-deps.timer \
             edgehunter-v2-parquet-compact.service edgehunter-v2-parquet-compact.timer; do
   install -o root -g root -m 644 "$APP/deploy/$unit" "/etc/systemd/system/$unit"
 done
 systemctl daemon-reload
-systemctl enable edgehunter-v2
+systemctl enable edgehunter-engine.service edgehunter-delivery.service
+systemctl start edgehunter-engine.service
+systemctl start edgehunter-delivery.service
+for unit in edgehunter-engine.service edgehunter-delivery.service; do
+  systemctl is-active --quiet "$unit"
+done
 systemctl enable edgehunter-farside.timer edgehunter-backup.timer edgehunter-deps.timer edgehunter-v2-parquet-compact.timer
 echo
-echo "Done. Configure the required integrations in /etc/edgehunter.env, then:"
-echo "  systemctl start edgehunter-v2 && journalctl -u edgehunter-v2 -f"
+echo "Engine and Delivery are active. Configure optional integrations in /etc/edgehunter.env."

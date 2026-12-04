@@ -24,6 +24,23 @@ def _tick_price(value, tick_size):
     return f"{round_to_tick(value, tick_size):.{decimals}f}"
 
 
+def zone_breakout_batches(candidates, *, now, interval):
+    groups = {}
+    for candidate in sorted(candidates, key=lambda item: item[1]):
+        event = candidate[2]
+        groups.setdefault((event["kind"], event["side"]), []).append(candidate)
+    for key, group in groups.items():
+        cutoff = group[0][1] + interval
+        if cutoff <= now:
+            yield key, [item for item in group if item[1] <= cutoff]
+
+
+def render_zone_breakout_batch(kind, side, symbols, btc_change):
+    level = "поддержек" if side == "support" else "сопротивлений"
+    tickers = escape(", ".join(symbols[:8]))
+    return f"⚡ Синхронный {ZONE_LABELS[kind].lower()} {level} по рынку · {len(symbols)} пар ({tickers}) · BTC 15m {btc_change}"
+
+
 def render_zone_breakout_card(symbol, item, tick_size):
     side = "поддержки" if item["side"] == "support" else "сопротивления"
     title = f"{ZONE_LABELS[item['kind']]} {side}"

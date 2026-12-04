@@ -332,11 +332,21 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             with self._connection() as db:
                 db.execute("BEGIN IMMEDIATE")
                 row = db.execute("""
-                    UPDATE delivery_outbox SET state='SENDING'
+                    UPDATE delivery_outbox SET state='SENDING',sending_started_at_ms=?
                     WHERE id=(SELECT id FROM delivery_outbox WHERE state='PENDING' ORDER BY id LIMIT 1)
-                    RETURNING id,created_at_ms,payload_json
-                """).fetchone()
+                    RETURNING id,created_at_ms,payload_json,sending_started_at_ms
+                """, (time.time_ns() // 1_000_000,)).fetchone()
                 return dict(row) if row else None
+        return await self._run_write(write)
+
+    async def recover_delivery_claims(self, cutoff_ms: int | None = None) -> int:
+        def write():
+            with self._connection() as db:
+                return db.execute("""
+                    UPDATE delivery_outbox SET state='AMBIGUOUS'
+                    WHERE state='SENDING' AND (? IS NULL OR sending_started_at_ms IS NULL
+                                              OR sending_started_at_ms<=?)
+                """, (cutoff_ms, cutoff_ms)).rowcount
         return await self._run_write(write)
 
     async def finish_delivery(self, row_id: int, state: str) -> None:
@@ -404,9 +414,9 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 5:
+            if version > 6:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
-            if version == 5:
+            if version == 6:
                 return
             if version:
                 if version == 1:
@@ -414,8 +424,10 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                 if version < 4:
                     _execute_schema(connection, runtime.OUTBOX_SCHEMA)
                     self._migrate_diagnostics(connection)
-                self._migrate_indexes(connection)
-                connection.execute("PRAGMA user_version=5")
+                if version < 5:
+                    self._migrate_indexes(connection)
+                self._migrate_outbox_claims(connection)
+                connection.execute("PRAGMA user_version=6")
                 return
             _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
             event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
@@ -498,7 +510,14 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             _execute_schema(connection, runtime.OUTBOX_SCHEMA)
             self._migrate_diagnostics(connection)
             self._migrate_indexes(connection)
-            connection.execute("PRAGMA user_version=5")
+            self._migrate_outbox_claims(connection)
+            connection.execute("PRAGMA user_version=6")
+
+    @staticmethod
+    def _migrate_outbox_claims(connection: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(delivery_outbox)")}
+        if "sending_started_at_ms" not in columns:
+            connection.execute("ALTER TABLE delivery_outbox ADD COLUMN sending_started_at_ms INTEGER")
 
     @staticmethod
     def _migrate_indexes(connection: sqlite3.Connection) -> None:

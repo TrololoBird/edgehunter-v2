@@ -8,6 +8,7 @@ import time
 from delivery.tg_bot import TelegramBot
 
 logger = logging.getLogger(__name__)
+CLAIM_TIMEOUT_S = 300
 
 
 class TelegramOutbox(TelegramBot):
@@ -21,6 +22,8 @@ class TelegramOutbox(TelegramBot):
 
 
 async def dispatch_outbox(bot, repo):
+    # Delivery owns this queue. A prior process may have sent a claimed message.
+    await repo.recover_delivery_claims()
     while True:
         row = await repo.claim_delivery()
         if row is None:
@@ -30,7 +33,7 @@ async def dispatch_outbox(bot, repo):
             await repo.finish_delivery(row["id"], "EXPIRED")
             continue
         try:
-            await bot.send(**json.loads(row["payload_json"]))
+            await asyncio.wait_for(bot.send(**json.loads(row["payload_json"])), CLAIM_TIMEOUT_S)
         except (Exception, asyncio.CancelledError) as exc:
             await repo.finish_delivery(row["id"], "AMBIGUOUS")
             if isinstance(exc, asyncio.CancelledError):
