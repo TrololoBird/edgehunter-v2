@@ -160,6 +160,7 @@ class EdgeHunterApp:
         self.macro_rebound_engine = MacroReboundEngine()
         self._last_macro_rebound_archive_check: Optional[int] = None
         self._last_macro_rebound_outcome_ms: int = 0
+        self._signal_archive_until: dict[str, int] = {}
         from engine.watchdog import WatchdogAlertMonitor
         self._watchdog_monitor = WatchdogAlertMonitor(started_at_ms=self._process_start_ms)
         self._prev_grid_rows: list[dict[str, Any]] = []
@@ -726,8 +727,12 @@ class EdgeHunterApp:
 
     async def _archive_market_updates(self, now_ms: int) -> None:
         assert self.feed is not None
-        tracked = set(self.feed.symbols)
-        for idx, symbol in enumerate(tracked, start=1):
+        core = set(self.feed.symbols)
+        for sym, until in tuple(self._signal_archive_until.items()):
+            if until < now_ms:
+                del self._signal_archive_until[sym]
+        radar_1m = (set(self.feed.hot_symbols) | set(self._signal_archive_until)) - core
+        for idx, symbol in enumerate(core, start=1):
             for timeframe in TIMEFRAME_MS:
                 candle = self.feed.store.latest_candle(symbol, timeframe, as_of_ms=now_ms)
                 if candle is None:
@@ -748,6 +753,22 @@ class EdgeHunterApp:
             if latest is not None and latest.ts_ms > self._queued_flow.get(symbol, -1):
                 await self.recorder.record_flow(symbol, latest)
                 self._queued_flow[symbol] = latest.ts_ms
+            if idx % 15 == 0:
+                await asyncio.sleep(0)
+        for idx, symbol in enumerate(radar_1m, start=1):
+            candle = self.feed.store.latest_candle(symbol, "1m", as_of_ms=now_ms, require_taker_buy_quote=False)
+            if candle is not None:
+                key = (symbol, "1m")
+                last = self._queued_candle.get(key, -1)
+                if candle.ts_ms > last:
+                    if last >= 0 and candle.ts_ms - last > TIMEFRAME_MS["1m"]:
+                        rows = self.feed.store.candles(symbol, "1m", as_of_ms=now_ms, require_taker_buy_quote=False)
+                        for missing in rows:
+                            if last < missing.ts_ms < candle.ts_ms:
+                                await self.recorder.record_candle(symbol, "1m", missing)
+                                self._queued_candle[key] = missing.ts_ms
+                    await self.recorder.record_candle(symbol, "1m", candle)
+                    self._queued_candle[key] = candle.ts_ms
             if idx % 15 == 0:
                 await asyncio.sleep(0)
 
@@ -1455,6 +1476,20 @@ class EdgeHunterApp:
                         pd_sig = replace(pd_sig, signal_id=signal_id, ts_ms=now_ms, bar_close_ms=anchor,
                                          lag_move_pct=lag,
                                          rules_matched=(*pd_sig.rules_matched, "LATE_BINANCE_OI"))
+                    if pd_sig is not None:
+                        self._signal_archive_until[symbol] = max(
+                            self._signal_archive_until.get(symbol, 0),
+                            pd_sig.ts_ms + 25 * 3_600_000,
+                        )
+                        if symbol not in self.feed.symbols:
+                            tail_1m = self.feed.store.candles(
+                                symbol, "1m", as_of_ms=now_ms, max_items=180, require_taker_buy_quote=False,
+                            )
+                            if tail_1m:
+                                await self.recorder.record_candles(symbol, "1m", tail_1m)
+                                self._queued_candle[(symbol, "1m")] = max(
+                                    self._queued_candle.get((symbol, "1m"), -1), tail_1m[-1].ts_ms,
+                                )
                     if pd_sig is not None or (state.phase, state.last_bar_ts_ms) != (
                         previous["phase"], previous["last_bar_ts_ms"],
                     ) or is_oi_retry:

@@ -881,11 +881,47 @@ def create_app(
                 for label, duration in OUTCOME_HORIZONS.items()
             }
         event_stats = await pool.fetch_all("""
-            SELECT s.signal_type, o.horizon, COUNT(DISTINCT s.signal_id) AS samples,
-                   AVG(o.mfe_pct) AS mfe_pct, AVG(o.mae_pct) AS mae_pct, AVG(o.ret_close_pct) AS ret_close_pct
-            FROM pump_dump_signals s LEFT JOIN pump_dump_outcomes o USING(signal_id)
-            GROUP BY s.signal_type,o.horizon ORDER BY s.signal_type,o.horizon
+            WITH horizons(horizon, h_ms) AS (
+                VALUES ('15m', 900000), ('1h', 3600000), ('4h', 14400000), ('24h', 86400000)
+            )
+            SELECT s.signal_type, h.horizon,
+                   COUNT(o.signal_id) AS samples,
+                   COUNT(DISTINCT s.signal_id) AS total_signals,
+                   COUNT(o.signal_id) AS evaluated,
+                   SUM(CASE WHEN o.signal_id IS NULL AND s.direction IN ('LONG','SHORT')
+                                 AND s.ts_ms + h.h_ms <= ? THEN 1 ELSE 0 END) AS missing_history,
+                   AVG(o.mfe_pct) AS mfe_pct,
+                   AVG(o.mae_pct) AS mae_pct,
+                   AVG(o.ret_close_pct) AS ret_close_pct
+            FROM pump_dump_signals s
+            CROSS JOIN horizons h
+            LEFT JOIN pump_dump_outcomes o ON o.signal_id = s.signal_id AND o.horizon = h.horizon
+            GROUP BY s.signal_type, h.horizon
+            ORDER BY s.signal_type, h.h_ms
+        """, (now_ms,))
+        cov_rows = await pool.fetch_all("""
+            SELECT COUNT(*) AS total_signals,
+                   SUM(CASE WHEN oi_adv_available = 1 THEN 1 ELSE 0 END) AS oi_adv_true,
+                   SUM(CASE WHEN oi_adv_available = 0 THEN 1 ELSE 0 END) AS oi_adv_false,
+                   SUM(CASE WHEN oi_adv_available IS NULL THEN 1 ELSE 0 END) AS oi_adv_null
+            FROM pump_dump_signals
         """)
+        out_cov = await pool.fetch_all("""
+            SELECT COALESCE(SUM(evaluated), 0) AS evaluated,
+                   COALESCE(SUM(missing_history), 0) AS missing_history
+            FROM (
+                WITH horizons(horizon, h_ms) AS (
+                    VALUES ('15m', 900000), ('1h', 3600000), ('4h', 14400000), ('24h', 86400000)
+                )
+                SELECT CASE WHEN o.signal_id IS NOT NULL THEN 1 ELSE 0 END AS evaluated,
+                       CASE WHEN o.signal_id IS NULL AND s.direction IN ('LONG','SHORT')
+                                 AND s.ts_ms + h.h_ms <= ? THEN 1 ELSE 0 END AS missing_history
+                FROM pump_dump_signals s
+                CROSS JOIN horizons h
+                LEFT JOIN pump_dump_outcomes o ON o.signal_id = s.signal_id AND o.horizon = h.horizon
+            )
+        """, (now_ms,))
+        coverage = {**(cov_rows[0] if cov_rows else {}), **(out_cov[0] if out_cov else {})}
         minute_events = await app.state.read_pool.fetch_all(
             "SELECT * FROM minute_impulses ORDER BY ts_ms DESC LIMIT 100")
         breakout_updates = await app.state.read_pool.fetch_all(
@@ -910,7 +946,8 @@ def create_app(
         )
         return _safe({"minute_events": minute_events, "breakout_updates": breakout_updates,
                       "minute_status": minute_status,
-                      "minute_delivery_1h": delivery[0], "phases": phases, "event_stats": event_stats, "signals": signals, "total_signals": totals[0]["total"],
+                      "minute_delivery_1h": delivery[0], "phases": phases, "event_stats": event_stats,
+                      "coverage": coverage, "signals": signals, "total_signals": totals[0]["total"],
                       "config_hash": config_hash, "as_of_ms": now_ms})
 
     @app.get("/api/macro-rebound")

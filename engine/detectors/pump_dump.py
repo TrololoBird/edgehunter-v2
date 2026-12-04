@@ -491,7 +491,13 @@ def compute_pump_dump_features(
                 del state.bid_depth_history[:-60]
 
     piv_low, piv_high = _confirmed_pivots(bars_15m, cfg.swing_left, cfg.swing_right)
-    oi_usd = venue.get("oi_usd") if oi_coin is not None else None
+    oi_usd = venue.get("oi_usd")
+    if oi_usd is None and oi_coin is not None:
+        ref_px = float(mark_px) if isinstance(mark_px, (int, float)) and mark_px > 0 else snapshot.price
+        if ref_px is not None and math.isfinite(ref_px) and ref_px > 0:
+            oi_usd = float(oi_coin) * float(ref_px)
+    elif oi_coin is None:
+        oi_usd = None
     oi_to_adv = (
         oi_usd / snapshot.adv_24h
         if oi_usd is not None and snapshot.adv_24h is not None and snapshot.adv_24h > 0
@@ -514,7 +520,7 @@ def compute_pump_dump_features(
         eff_ratio=eff_ratio,
         upper_wick=upper_wick,
         oi_coin=oi_coin,
-        oi_usd=venue.get("oi_usd") if oi_coin is not None else None,
+        oi_usd=oi_usd,
         oi_chg_15m=oi_15m,
         oi_chg_1h=oi_1h,
         oi_chg_4h=oi_4h,

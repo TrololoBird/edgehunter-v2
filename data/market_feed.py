@@ -402,6 +402,8 @@ class MarketFeed(UniverseManager, GapRecovery):
             raw = number(rate.get("fundingRate"))
             next_funding = number((rate.get("info") or {}).get("nextFundingTime"))
             self._radar_funding[name] = (stamp, hours, raw, int(next_funding) if next_funding else None)
+            if name in self.hot_symbols and quote is not None:
+                self._metadata(name, quote, has_spot=name in self._all_spot_markets)
             move = abs(self._move_24h.get(name, 0))
             normalized = abs(raw or 0) * 8 / hours
             if move >= 18 or hours == 1 or normalized >= 0.0005:
@@ -410,17 +412,33 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     def phase_derivatives(self, symbol: str, stamp: int) -> dict:
         data = self.store.derivatives(symbol, as_of_ms=stamp) or {}
-        radar = self._radar_funding.get(symbol)
-        if radar is None or not 0 <= stamp - radar[0] <= 16 * 60_000:
-            return data
-        observed, hours, rate, next_funding = radar
         venues = dict(data.get("venues", {}))
-        venue = venues.get(BINANCE, {})
-        if observed >= (venue.get("funding_observed_at_ms") or 0):
-            venues[BINANCE] = {**venue, "funding_hours": hours, "funding": rate,
-                               "funding_observed_at_ms": observed, "next_funding_ms": next_funding,
-                               "funding_max_age_ms": 16 * 60_000}
-        return {**data, "venues": venues}
+        venue = dict(venues.get(BINANCE, {}))
+        radar = self._radar_funding.get(symbol)
+        if radar is not None and 0 <= stamp - radar[0] <= 16 * 60_000:
+            observed, hours, rate, next_funding = radar
+            if observed >= (venue.get("funding_observed_at_ms") or 0):
+                venue.update({
+                    "funding_hours": hours, "funding": rate,
+                    "funding_observed_at_ms": observed, "next_funding_ms": next_funding,
+                    "funding_max_age_ms": 16 * 60_000,
+                })
+        if venue.get("oi_usd") is None:
+            oi_series = self._binance_oi_qty.get(symbol)
+            if oi_series:
+                latest_ts = max(oi_series)
+                qty = oi_series[latest_ts]
+                market = self.store.latest_market(symbol)
+                px = market[1] if market is not None and market[1] is not None else None
+                if px is None:
+                    candle = self.store.latest_candle(symbol, "1m", as_of_ms=stamp, require_taker_buy_quote=False)
+                    px = candle.close if candle is not None else None
+                if px is not None and px > 0 and qty > 0:
+                    venue["oi_usd"] = float(qty) * float(px)
+        if venue:
+            venues[BINANCE] = venue
+            return {**data, "venues": venues}
+        return data
 
     async def warm_hot_history(self, symbol: str) -> None:
         _, volume = self._minute_quote_24h.get(symbol, (0, None))
@@ -430,6 +448,11 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._load_one(symbol, "1h", 120), self._load_oi(symbol),
         )
         await self._live_alert_oi(symbol, interactive=False)
+        if self.on_recovered_candles is not None:
+            bars_1m = self.store.candles(symbol, "1m", as_of_ms=now_ms(), max_items=120,
+                                         require_taker_buy_quote=False)
+            if bars_1m:
+                await self.on_recovered_candles(symbol, "1m", bars_1m)
 
 
     async def _load_one(self, symbol: str, timeframe: str, limit: int, *, interactive=False) -> None:
