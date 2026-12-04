@@ -10,21 +10,20 @@ from storage.sqlite_repo import SQLiteRepo
 from strategies.post_impulse import snapshot_post_impulse
 
 
-def test_candle_ring_buffer_reuses_immutable_candles_and_normalizes_nan():
+def test_candle_ring_buffer_bounded_memory_and_window_slicing():
     ring = CandleRingBuffer(16)
     nan_bar = Candle(60_000, 100.0, 105.0, 99.0, 102.0, 10.0, float("nan"), None)
     full_bar = Candle(120_000, 102.0, 106.0, 101.0, 104.0, 12.0, 1200.0, 700.0)
     assert ring.append(nan_bar) is True
     assert ring.append(full_bar) is True
+    # Must NOT retain duplicate per-slot Python Candle objects inside the ring buffer
+    assert not hasattr(ring, "_candles")
 
     all_no_req = ring.snapshot(as_of_ms=200_000, interval_ms=60_000, require_taker_buy_quote=False)
     assert len(all_no_req) == 2
     assert all_no_req[0].quote_volume is None and all_no_req[0].taker_buy_quote is None
     assert all_no_req[1] == full_bar
-
-    second_call = ring.snapshot(as_of_ms=200_000, interval_ms=60_000, require_taker_buy_quote=False)
-    assert all_no_req[1] is second_call[1]
-    assert ring.latest_closed(as_of_ms=200_000, interval_ms=60_000, require_taker_buy_quote=True) is second_call[1]
+    assert ring.latest_closed(as_of_ms=200_000, interval_ms=60_000, require_taker_buy_quote=True) == full_bar
 
     older = Candle(0, 98.0, 101.0, 97.0, 100.0, 8.0, 800.0, 400.0)
     assert ring.merge([older]) == 1

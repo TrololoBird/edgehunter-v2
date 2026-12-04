@@ -724,7 +724,7 @@ class EdgeHunterApp:
     async def _archive_market_updates(self, now_ms: int) -> None:
         assert self.feed is not None
         tracked = set(self.feed.symbols)
-        for symbol in tracked:
+        for idx, symbol in enumerate(tracked, start=1):
             for timeframe in TIMEFRAME_MS:
                 candle = self.feed.store.latest_candle(symbol, timeframe, as_of_ms=now_ms)
                 if candle is None:
@@ -745,6 +745,8 @@ class EdgeHunterApp:
             if latest is not None and latest.ts_ms > self._queued_flow.get(symbol, -1):
                 await self.recorder.record_flow(symbol, latest)
                 self._queued_flow[symbol] = latest.ts_ms
+            if idx % 15 == 0:
+                await asyncio.sleep(0)
 
     async def _minute_impulses(self):
         assert self.feed is not None
@@ -987,7 +989,7 @@ class EdgeHunterApp:
                     liquidations = tuple(self.feed.store.liquidation_points(symbol, as_of_ms=bar_close_ms))
                     data_gaps = self.feed.incomplete_signal_data(symbol, bar_close_ms)
                     trade_minutes, books = self.feed.diagnostic_market_inputs(symbol, bar_close_ms)
-                    diag = await asyncio.to_thread(thin_book_metrics, bars, trade_minutes, books)
+                    diag = thin_book_metrics(bars, trade_minutes, books)
                     checks = diag.get("book_checks") or {}
                     crossed = any(checks.get(venue) in {"crossed_book", "invalid_book"} for venue in ("binance", "bingx"))
                     spread = diag.get("spread_bps_binance")
@@ -1480,6 +1482,7 @@ class EdgeHunterApp:
                         self._ready_grid_assets.pop(asset, None)
             except Exception as exc:
                 self._record_error("pump_dump_eval", exc, symbol=symbol)
+            await asyncio.sleep(0)
 
     def _schedule_strategy(self, symbol: str) -> None:
         self._priority_symbols[symbol] = None

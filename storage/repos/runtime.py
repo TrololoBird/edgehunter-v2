@@ -1,36 +1,8 @@
 """Persist immutable latest-value engine snapshots."""
 
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass
 
 import orjson
-
-
-def _candle_dict(c) -> dict:
-    return {
-        "ts_ms": c.ts_ms, "open": c.open, "high": c.high, "low": c.low,
-        "close": c.close, "volume": c.volume,
-        "quote_volume": c.quote_volume, "taker_buy_quote": c.taker_buy_quote,
-    }
-
-
-def _flow_dict(p) -> dict:
-    return {
-        "ts_ms": p.ts_ms, "spot_cvd": p.spot_cvd,
-        "futures_cvd": p.futures_cvd, "oi_usd": p.oi_usd,
-    }
-
-
-def _flat_dict(obj):
-    if obj is None:
-        return None
-    if is_dataclass(obj):
-        return {f.name: _flat_dict(getattr(obj, f.name)) for f in fields(obj)}
-    if isinstance(obj, tuple):
-        return [_flat_dict(x) for x in obj]
-    if isinstance(obj, list):
-        return [_flat_dict(x) for x in obj]
-    return obj
-
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runtime_snapshots (
@@ -60,14 +32,15 @@ class CoinAnalysisSnapshot:
             "has_spot_market": snapshot.has_spot_market,
             "spot_cvd_15m": snapshot.spot_cvd_15m,
             "futures_cvd_15m": snapshot.futures_cvd_15m,
-            "live_candle_1d": _candle_dict(snapshot.live_candle_1d) if snapshot.live_candle_1d else None,
-            "flows": [_flow_dict(point) for point in flows[-500:]], "rvol": rvol,
-            "post_impulse": _flat_dict(post_impulse) if post_impulse is not None else None,
+            "live_candle_1d": snapshot.live_candle_1d,
+            "flows": flows[-500:],
+            "rvol": rvol,
+            "post_impulse": post_impulse,
             "source_venue": snapshot.source_venue,
             "coin_state": state.market_context(),
             "structure_trends": selection.structure_trends,
-            "zones": [_flat_dict(zone) for zone in selection.structure_levels],
-            "liquidation": _flat_dict(state.liquidation),
+            "zones": selection.structure_levels,
+            "liquidation": state.liquidation,
             "structure_decisions": decisions,
             **(market or {}),
         }

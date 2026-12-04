@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import Counter
-from dataclasses import asdict, replace
+from dataclasses import replace
 from typing import Any
 
 from core.math_utils import round_to_tick
@@ -39,7 +39,7 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
     if repo is not None:
         await repo.replace_active_zones(snapshot.symbol, selection.zones)
     oi_samples = feed.pump_dump_oi(snapshot.symbol)
-    anomalies = await asyncio.to_thread(detect_market_anomalies, snapshot, selection.zones, oi_samples)
+    anomalies = detect_market_anomalies(snapshot, selection.zones, oi_samples)
     if repo is not None:
         for anomaly in anomalies:
             if anomaly.nearest_zone_id is not None:
@@ -63,7 +63,7 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
     macro_window = any(isinstance(row, dict) and isinstance(row.get("ts_ms"), (int, float))
                        and -15 * 60_000 <= row["ts_ms"] - snapshot.as_of_ms <= 30 * 60_000 for row in events)
     weekend, cme_closed = cme_weekend(snapshot.as_of_ms)
-    keltner = await asyncio.to_thread(daily_keltner, snapshot)
+    keltner = daily_keltner(snapshot)
     tags = {
         **tags, "macro_window": macro_window, "btc_change_15m": _btc_changes(snapshot, feed.store)[0],
         "weekend_cme_cohort": weekend, "weekend_cme_closed": cme_closed,
@@ -105,26 +105,23 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
                 if magnet is not None:
                     stop_risks[row["signal_id"]] = magnet
 
-        def build_coin_snapshot():
-            context = flow_confirmation(snapshot, flows, oi_qty_samples=oi_samples)
-            impulse = snapshot_post_impulse(snapshot)
-            thin_book = thin_book_metrics(snapshot.candles_1m or (), trade_minutes, books)
-            market = {
-                **thin_book,
-                "risk_tags": ["THIN_BOOK_RISK"] if thin_book["thin_book_risk"] else [],
-                "stop_liquidation_magnets": stop_risks,
-                "spread_bps": spread, "derivatives": derivatives, "live_candles": live,
-                "price_ts_ms": snapshot.price_ts_ms, "flow_anchor_issues": context.anchor_issues,
-                "latest_anomaly": asdict(max(anomalies, key=lambda item: item.ts_ms)) if anomalies else None,
-                "checklist": {"price": snapshot.price is not None, "atr": snapshot.atr_15m is not None,
-                              "orderbook": spread is not None, "oi": context.oi_change_pct is not None},
-                "universe": {"symbol_contour": state.universe},
-            }
-            return CoinAnalysisSnapshot.from_analysis(
-                snapshot, state, selection, decisions, flows, rvol=context.rvol, post_impulse=impulse, market=market,
-            )
-
-        await publish_snapshot(await asyncio.to_thread(build_coin_snapshot))
+        context = flow_confirmation(snapshot, flows, oi_qty_samples=oi_samples)
+        impulse = snapshot_post_impulse(snapshot)
+        thin_book = thin_book_metrics(snapshot.candles_1m or (), trade_minutes, books)
+        market = {
+            **thin_book,
+            "risk_tags": ["THIN_BOOK_RISK"] if thin_book["thin_book_risk"] else [],
+            "stop_liquidation_magnets": stop_risks,
+            "spread_bps": spread, "derivatives": derivatives, "live_candles": live,
+            "price_ts_ms": snapshot.price_ts_ms, "flow_anchor_issues": context.anchor_issues,
+            "latest_anomaly": max(anomalies, key=lambda item: item.ts_ms) if anomalies else None,
+            "checklist": {"price": snapshot.price is not None, "atr": snapshot.atr_15m is not None,
+                          "orderbook": spread is not None, "oi": context.oi_change_pct is not None},
+            "universe": {"symbol_contour": state.universe},
+        }
+        await publish_snapshot(CoinAnalysisSnapshot.from_analysis(
+            snapshot, state, selection, decisions, flows, rvol=context.rvol, post_impulse=impulse, market=market,
+        ))
 
     if state.data_gaps:
         await publish([])

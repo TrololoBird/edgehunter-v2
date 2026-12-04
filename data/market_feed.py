@@ -13,7 +13,13 @@ from dataclasses import asdict, dataclass, replace
 
 from core.math_utils import wilder_atr
 from core.types import Candle, MarketSnapshot
-from data.binance_ws import BinanceGlobalStream, BinanceMinuteFirehose
+from data.binance_ws import (
+    BinanceFuturesHotStream,
+    BinanceGlobalStream,
+    BinanceMacroKlinesStream,
+    BinanceMinuteFirehose,
+    BinanceSpotTradesStream,
+)
 from data.ccxt_transport import (
     DerivativePoint,
     MultiExchangeTransport,
@@ -149,6 +155,9 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._invalid_candles = 0
         self._stream_keys: set[str] = set()
         self._scheduled_stream_keys: set[str] = set()
+        self._stream_conn_counts: Counter = Counter()
+        self._force_order_seen: set[tuple] = set()
+        self._force_order_ring: deque[tuple] = deque(maxlen=1024)
         self._trade_cursors: dict[tuple[str, str], tuple[int, set]] = {}
         self._last_book: dict[tuple[str, str], float] = {}
         self._diagnostic_trade_minutes: dict[tuple[str, str], dict[int, tuple[float, float]]] = {}
@@ -1196,79 +1205,194 @@ class MarketFeed(UniverseManager, GapRecovery):
         quote, delta = buckets.get(minute, (0.0, 0.0))
         buckets[minute] = quote + value, delta + signed
 
+    def _picows_connected(self, venue: str, key: str) -> None:
+        self._stream_conn_counts[key] += 1
+        self._stream_keys.add(key)
+        self._record_stream_update(venue, key, now_ms())
+
+    def _picows_disconnected(self, key: str) -> None:
+        if self._stream_conn_counts[key] > 0:
+            self._stream_conn_counts[key] -= 1
+        if self._stream_conn_counts[key] <= 0:
+            self._stream_conn_counts.pop(key, None)
+            self._stream_keys.discard(key)
+
+    def _picows_heartbeat(self, venue: str, key: str) -> None:
+        self._stream_keys.add(key)
+        self._record_stream_update(venue, key, now_ms())
+
+    def _on_picows_macro_kline(self, row: dict, _event_ms: int | None) -> None:
+        self._messages += 1
+        if row.get("x") is True:
+            self._on_closed_candle(row)
+        else:
+            self._on_live_candle(row)
+
+    def _on_picows_futures_trade(
+        self, shard_key: str, symbol: str, stamp: int, agg_id: int, price: float, qty: float, side: str,
+    ) -> None:
+        self._messages += 1
+        self.received[BINANCE, "trades"] += 1
+        self._stream_keys.add(shard_key)
+        self._record_stream_update(BINANCE, shard_key, now_ms())
+        self._ingest_trade(BINANCE, symbol, stamp, agg_id, price, qty, price * qty, side)
+
+    def _on_picows_spot_trade(
+        self, shard_key: str, symbol: str, stamp: int, agg_id: int, price: float, qty: float, side: str,
+    ) -> None:
+        self._messages += 1
+        self.received["binance-spot", "trades"] += 1
+        self._stream_keys.add(shard_key)
+        self._record_stream_update("binance-spot", shard_key, now_ms())
+        self._ingest_trade("binance-spot", symbol, stamp, agg_id, price, qty, price * qty, side)
+
+    def _on_picows_depth20(
+        self,
+        symbol: str,
+        stamp: int,
+        bids: tuple[tuple[float, float], ...],
+        asks: tuple[tuple[float, float], ...],
+    ) -> None:
+        if self._ingest_book(BINANCE, symbol, stamp or now_ms(), bids, asks):
+            self._messages += 1
+            self.received[BINANCE, "books"] += 1
+
+    def _on_picows_force_order(self, msg: dict) -> None:
+        order = msg.get("o")
+        if not isinstance(order, dict):
+            return
+        name = order.get("s")
+        if not name or name not in self.symbols:
+            return
+        raw_side = order.get("S")
+        if raw_side not in {"BUY", "SELL"}:
+            return
+        ap = number(order.get("ap"))
+        price = ap if ap is not None and ap > 0 else number(order.get("p"))
+        qty = number(order.get("z"))
+        if qty is None or qty <= 0:
+            qty = number(order.get("l"))
+        if qty is None or qty <= 0:
+            qty = number(order.get("q"))
+        ts_val = order.get("T") or msg.get("E")
+        if price is None or price <= 0 or qty is None or qty <= 0 or ts_val is None:
+            return
+        ts_ms = int(ts_val)
+        dedupe_key = (name, ts_ms, raw_side, price, qty)
+        if dedupe_key in self._force_order_seen:
+            return
+        if len(self._force_order_ring) == self._force_order_ring.maxlen:
+            self._force_order_seen.discard(self._force_order_ring[0])
+        self._force_order_ring.append(dedupe_key)
+        self._force_order_seen.add(dedupe_key)
+        self.store.append_liquidation(
+            name, ts_ms=ts_ms, price=price, notional_usd=price * qty,
+            side="long" if raw_side == "SELL" else "short", venue=BINANCE,
+        )
+        self.received[BINANCE, "liquidation_events"] += 1
+        self._messages += 1
+
+    def _ingest_trade(
+        self,
+        venue: str,
+        symbol: str,
+        stamp: int,
+        identity: object,
+        price: float | None,
+        amount: float | None,
+        value: float | None,
+        side: str,
+    ) -> None:
+        if value is None and price is not None and amount is not None:
+            value = price * amount
+        if not symbol or stamp is None or value is None or side not in {"buy", "sell"}:
+            return
+        if not math.isfinite(value):
+            return
+        key = venue, symbol
+        last, seen = self._trade_cursors.get(key, (0, set()))
+        if stamp < last or (stamp == last and identity in seen):
+            return
+        if stamp > last:
+            seen = set()
+        seen.add(identity)
+        self._trade_cursors[key] = (stamp, seen)
+        signed = value if side == "buy" else -value
+        if value > 0:
+            self._accumulate_diagnostic_trade(key, stamp, value, signed)
+        if venue not in {BINANCE, "binance-spot"}:
+            return
+        self._latest_ws_delay = max(0, now_ms() - stamp)
+        if venue == BINANCE:
+            self.last_binance_trade_ms = max(self.last_binance_trade_ms or 0, stamp)
+            self.trade_touches.observe(symbol, stamp, identity, price)
+        totals = self._spot_cvd if venue == "binance-spot" else self._futures_cvd
+        if venue == BINANCE:
+            cutoff = self._cvd_seed_cutoffs.get(symbol)
+            if cutoff is not None and stamp < cutoff:
+                return
+            if cutoff is None:
+                pending = self._unseeded_trade_minutes.setdefault(symbol, {})
+                minute = stamp // 60_000 * 60_000
+                pending[minute] = pending.get(minute, 0.0) + signed
+                if len(pending) > 120:
+                    del pending[min(pending)]
+        if venue == "binance-spot":
+            cutoff = self._spot_seed_cutoffs.get(symbol)
+            if cutoff is not None and stamp < cutoff:
+                return
+            if cutoff is None:
+                pending = self._unseeded_spot_minutes.setdefault(symbol, {})
+                minute = stamp // 60_000 * 60_000
+                delta, quote = pending.get(minute, (0., 0.))
+                pending[minute] = delta + signed, quote + value
+                if len(pending) > 120:
+                    del pending[min(pending)]
+                return
+        totals[symbol] = totals.get(symbol, 0.0) + signed
+        if venue == "binance-spot":
+            self._spot_turnover[symbol] = self._spot_turnover.get(symbol, 0.0) + value
+            self._spot_cvd_trade_ts[symbol] = max(self._spot_cvd_trade_ts.get(symbol, 0), stamp)
+        elif venue == BINANCE:
+            self._futures_cvd_trade_ts[symbol] = max(self._futures_cvd_trade_ts.get(symbol, 0), stamp)
+
     def _trades(self, venue, rows, names):
         for row in rows:
             symbol = names.get(row.get("symbol"))
             stamp = row.get("timestamp")
             side, value = row.get("side"), number(row.get("cost"))
-            if value is None:
-                price, amount = number(row.get("price")), number(row.get("amount"))
-                value = price * amount if price is not None and amount is not None else None
-            if not symbol or stamp is None or value is None or side not in {"buy", "sell"}:
-                continue
-            key = venue, symbol
-            last, seen = self._trade_cursors.get(key, (0, set()))
+            price, amount = number(row.get("price")), number(row.get("amount"))
             identity = row.get("id") or (side, row.get("price"), row.get("amount"))
-            if stamp < last or (stamp == last and identity in seen):
+            if not symbol or stamp is None or side not in {"buy", "sell"}:
                 continue
-            if stamp > last:
-                seen = set()
-            seen.add(identity)
-            self._trade_cursors[key] = (stamp, seen)
-            signed = value if side == "buy" else -value
-            if value > 0:
-                self._accumulate_diagnostic_trade(key, stamp, value, signed)
-            if venue not in {BINANCE, "binance-spot"}:
-                continue
-            self._latest_ws_delay = max(0, now_ms() - stamp)
-            if venue == BINANCE:
-                self.last_binance_trade_ms = max(self.last_binance_trade_ms or 0, stamp)
-                self.trade_touches.observe(symbol, stamp, row.get("id"), number(row.get("price")))
-            totals = self._spot_cvd if venue == "binance-spot" else self._futures_cvd
-            if venue == BINANCE:
-                cutoff = self._cvd_seed_cutoffs.get(symbol)
-                if cutoff is not None and stamp < cutoff:
-                    continue
-                if cutoff is None:
-                    pending = self._unseeded_trade_minutes.setdefault(symbol, {})
-                    minute = stamp // 60_000 * 60_000
-                    pending[minute] = pending.get(minute, 0.0) + signed
-                    if len(pending) > 120:
-                        del pending[min(pending)]
-            if venue == "binance-spot":
-                cutoff = self._spot_seed_cutoffs.get(symbol)
-                if cutoff is not None and stamp < cutoff:
-                    continue
-                if cutoff is None:
-                    pending = self._unseeded_spot_minutes.setdefault(symbol, {})
-                    minute = stamp // 60_000 * 60_000
-                    delta, quote = pending.get(minute, (0., 0.))
-                    pending[minute] = delta + signed, quote + value
-                    if len(pending) > 120:
-                        del pending[min(pending)]
-                    continue
-            totals[symbol] = totals.get(symbol, 0.0) + signed
-            if venue == "binance-spot":
-                self._spot_turnover[symbol] = self._spot_turnover.get(symbol, 0.0) + value
-                self._spot_cvd_trade_ts[symbol] = max(self._spot_cvd_trade_ts.get(symbol, 0), stamp)
-            elif venue == BINANCE:
-                self._futures_cvd_trade_ts[symbol] = max(self._futures_cvd_trade_ts.get(symbol, 0), stamp)
+            self._ingest_trade(venue, symbol, stamp, identity, price, amount, value, side)
+
+    def _ingest_book(
+        self,
+        venue: str,
+        name: str,
+        stamp: int,
+        bids: tuple[tuple[float, float], ...],
+        asks: tuple[tuple[float, float], ...],
+    ) -> bool:
+        key = venue, name
+        current = time.monotonic()
+        if current - self._last_book.get(key, 0) < 0.35:
+            return False
+        self._last_book[key] = current
+        if venue == BINANCE:
+            self.store.append_book(name, stamp, bids, asks)
+        else:
+            self._secondary_market[venue, name, "book"] = {"ts_ms": stamp, "bids": bids, "asks": asks}
+        return True
 
     def _book(self, venue, book, names):
         name = names.get(book.get("symbol"))
         if not name:
             return
-        key = venue, name
-        current = time.monotonic()
-        if current - self._last_book.get(key, 0) < 0.35:
-            return
-        self._last_book[key] = current
-        bids, asks = tuple(map(tuple, book["bids"][:20])), tuple(map(tuple, book["asks"][:20]))
-        stamp = book.get("timestamp") or now_ms()
-        if venue == BINANCE:
-            self.store.append_book(name, stamp, bids, asks)
-        else:
-            self._secondary_market[venue, name, "book"] = {"ts_ms": stamp, "bids": bids, "asks": asks}
+        bids = tuple(map(tuple, book["bids"][:20]))
+        asks = tuple(map(tuple, book["asks"][:20]))
+        self._ingest_book(venue, name, book.get("timestamp") or now_ms(), bids, asks)
 
     def _on_global_tickers(self, rows: list[dict]) -> None:
         stamp = now_ms()
@@ -1485,7 +1609,7 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     async def _flush_flow(self):
         while not self._stop.is_set():
-            for symbol in self.symbols:
+            for idx, symbol in enumerate(self.symbols, start=1):
                 futures_cvd = self._futures_cvd.get(symbol) if symbol in self._cvd_seed_cutoffs else None
                 stamp = now_ms()
                 spot_cvd = self._spot_cvd.get(symbol)
@@ -1501,6 +1625,8 @@ class MarketFeed(UniverseManager, GapRecovery):
                 if spot_cvd is not None:
                     self._spot_flow.setdefault(symbol, deque(maxlen=1800)).append(
                         (stamp, spot_cvd, self._spot_turnover.get(symbol, 0.0)))
+                if idx % 18 == 0:
+                    await asyncio.sleep(0)
             await asyncio.sleep(1)
 
     async def run(self, *, duration_s=None, rotation_interval_s: float = CORE_ROTATION_SECONDS):
@@ -1539,6 +1665,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._futures_trade_streams.clear()
             self._spot_trade_streams.clear()
             self._stream_keys.clear()
+            self._stream_conn_counts.clear()
             self._stream_updates.clear()
             self._trade_stream_heartbeats.clear()
             self._last_book.clear()
@@ -1580,6 +1707,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         binance.on_live_candle = self._on_live_candle
         binance.on_minute_update = self._observe_minute
         refs = {self.transport.instruments[BINANCE][s].asset: s for s in reversed(self.symbols)}
+        direct_keys: list[str] = []
         try:
             for venue, client in self.transport.clients.items():
                 instruments = []
@@ -1598,24 +1726,14 @@ class MarketFeed(UniverseManager, GapRecovery):
                 if not symbols:
                     continue
                 jobs.append(self._start_task(self._poll_derivatives(venue, instruments, names)))
-                if client.has.get("watchLiquidationsForSymbols"):
-                    start(venue, "liquidations", client.watch_liquidations_for_symbols, (symbols,),
-                          lambda rows, v=venue, n=names: self._liquidations(v, rows, n))
-                elif client.has.get("watchLiquidations"):
-                    for symbol in symbols:
-                        start(venue, "liquidations", client.watch_liquidations, (symbol,),
+                if venue != BINANCE:
+                    if client.has.get("watchLiquidationsForSymbols"):
+                        start(venue, "liquidations", client.watch_liquidations_for_symbols, (symbols,),
                               lambda rows, v=venue, n=names: self._liquidations(v, rows, n))
-                if venue == BINANCE:
-                    for start_at in range(0, len(symbols), 20):
-                        shard = symbols[start_at:start_at + 20]
-                        pairs = [[sym, tf] for sym in shard for tf in ("1d", "1w")]
-                        start(venue, "candles", client.watch_ohlcv_for_symbols, (pairs,), lambda _: None)
-                        trade_key = start(venue, "trades", client.watch_trades_for_symbols, (shard,),
-                                           lambda rows, n=names: self._trades(BINANCE, rows, n))
-                        self._futures_trade_streams.update((names[code], trade_key) for code in shard)
-                        start(venue, "books", client.watch_order_book_for_symbols, (shard, 20, {"watchOrderBookRate": "500"}),
-                              lambda book, n=names: self._book(BINANCE, book, n))
-                else:
+                    elif client.has.get("watchLiquidations"):
+                        for symbol in symbols:
+                            start(venue, "liquidations", client.watch_liquidations, (symbol,),
+                                  lambda rows, v=venue, n=names: self._liquidations(v, rows, n))
                     # Canary subscriptions bound the cost of four secondary feeds; prioritize anchors.
                     anchor_order = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
                     ordered_syms = sorted(
@@ -1634,25 +1752,67 @@ class MarketFeed(UniverseManager, GapRecovery):
             global_stream = BinanceGlobalStream(
                 on_mark_prices=self._on_global_marks,
                 on_tickers=self._on_global_tickers,
+                on_force_order=self._on_picows_force_order,
             )
-            self._direct_streams = (firehose, global_stream)
+            futures_hot = BinanceFuturesHotStream(
+                self.symbols,
+                on_agg_trade=self._on_picows_futures_trade,
+                on_depth20=self._on_picows_depth20,
+                on_connected=lambda k: self._picows_connected(BINANCE, k),
+                on_disconnected=self._picows_disconnected,
+                on_heartbeat=lambda k: self._picows_heartbeat(BINANCE, k),
+                chunk_size=35,
+            )
+            for key, shard in zip(futures_hot.shard_keys, futures_hot.shards):
+                self._scheduled_stream_keys.add(key)
+                direct_keys.append(key)
+                self._futures_trade_streams.update((sym, key) for sym in shard)
+
+            macro_klines = BinanceMacroKlinesStream(
+                self.symbols,
+                on_kline=self._on_picows_macro_kline,
+                on_connected=lambda k: self._picows_connected(BINANCE, k),
+                on_disconnected=self._picows_disconnected,
+                chunk_size=90,
+            )
+            for key in macro_klines.shard_keys:
+                self._scheduled_stream_keys.add(key)
+                direct_keys.append(key)
+
+            spot = await self.transport.binance_spot() if self.spot_market_symbols else None
+            spot_id_to_native: dict[str, str] = {}
+            for native, code in self.spot_market_symbols.items():
+                spot_id = str(spot.market(code)["id"] if spot is not None and hasattr(spot, "market")
+                              else code.replace("/", "")).upper()
+                spot_id_to_native[spot_id] = native
+            spot_trades = BinanceSpotTradesStream(
+                spot_id_to_native,
+                on_agg_trade=self._on_picows_spot_trade,
+                on_connected=lambda k: self._picows_connected("binance-spot", k),
+                on_disconnected=self._picows_disconnected,
+                on_heartbeat=lambda k: self._picows_heartbeat("binance-spot", k),
+                chunk_size=90,
+            )
+            for key, shard in zip(spot_trades.shard_keys, spot_trades.shards):
+                self._scheduled_stream_keys.add(key)
+                direct_keys.append(key)
+                self._spot_trade_streams.update((spot_id_to_native[spot_id], key) for spot_id in shard)
+
+            self._direct_streams = (firehose, global_stream, futures_hot, macro_klines, spot_trades)
             jobs.append(self._start_task(firehose.run()))
             jobs.append(self._start_task(global_stream.run()))
+            jobs.append(self._start_task(futures_hot.run()))
+            jobs.append(self._start_task(macro_klines.run()))
+            jobs.append(self._start_task(spot_trades.run()))
             jobs.append(self._start_task(self._gap_recovery_loop()))
             jobs.append(self._start_task(self._hot_refresh_loop()))
             extra = [s for s in self.minute_symbols if s not in self.symbols]
             jobs.append(self._start_task(self._warm_minute_history(extra)))
-            spot = await self.transport.binance_spot()
-            spot_names = {code: native for native, code in self.spot_market_symbols.items()}
-            all_spot = list(spot_names)
-            for start_at in range(0, len(all_spot), 20):
-                shard = all_spot[start_at:start_at + 20]
-                key = start("binance-spot", "trades", spot.watch_trades_for_symbols, (shard,),
-                            lambda rows: self._trades("binance-spot", rows, spot_names))
-                self._spot_trade_streams.update((spot_names[code], key) for code in shard)
             jobs.append(self._start_task(self._supervise_flow()))
             await self._stop.wait()
         finally:
+            for key in direct_keys:
+                self._scheduled_stream_keys.discard(key)
             for stream in self._direct_streams:
                 stream.stop()
                 self._direct_reconnects += stream.errors
