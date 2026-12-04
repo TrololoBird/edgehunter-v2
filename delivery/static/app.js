@@ -42,6 +42,14 @@
     return true;
   }
   const freshnessLabel = value => value === 'WEAKENED' ? 'WATCH' : value;
+  const strategyLabels = {
+    TREND_BREAKOUT: 'Структурный пробой',
+    ABSORPTION_BOUNCE: 'Структурный отбой от границы диапазона',
+    SFP_REVERSAL: 'Разворот после ложного пробоя',
+  };
+  const strategyLabel = id => strategyLabels[id] ?? id;
+  const setupLabel = (kind, strategy) => kind === 'RANGE' ?
+    strategyLabels.ABSORPTION_BOUNCE : kind || strategyLabel(strategy);
   const planGeometry = plan => plan?.geometry ?? plan?.context_snapshot?.geometry ?? {};
   const zoneColor = zone => zone.structure?.freshness === 'WEAKENED' ? C.amber
     : zone.legacy || zone.structure?.freshness === 'USED' ? C.muted
@@ -117,7 +125,7 @@
     const score = Number.isFinite(Number(zone.score)) ? `★${Number(zone.score).toFixed(1)}` : '';
     return [side, tf, fvg, score].filter(Boolean).join(' ');
   };
-  const STATS_PARAM_KEYS = ['period', 'logic_version', 'strategy_id', 'stats_tf', 'stats_symbol', 'stats_direction'];
+  const STATS_PARAM_KEYS = ['period', 'logic_version', 'strategy_id', 'stats_tf', 'stats_symbol', 'stats_direction', 'profile_method', 'entry_mode'];
   function syncUrl({ push = false } = {}) {
     const url = new URL(location.href);
     for (const key of ['tab', 'symbol', 'tf', 'direction']) url.searchParams.set(key, state[key]);
@@ -128,7 +136,7 @@
       const form = $('stats-filters');
       if (form) {
         const filters = new FormData(form);
-        const mapping = { period: 'period', logic_version: 'logic_version', strategy_id: 'strategy_id', tf: 'stats_tf', symbol: 'stats_symbol', direction: 'stats_direction' };
+        const mapping = { period: 'period', logic_version: 'logic_version', strategy_id: 'strategy_id', tf: 'stats_tf', symbol: 'stats_symbol', direction: 'stats_direction', profile_method: 'profile_method', entry_mode: 'entry_mode' };
         for (const [field, param] of Object.entries(mapping)) {
           const val = String(filters.get(field) || '').trim();
           if (val && !(field === 'period' && val === 'start')) {
@@ -187,6 +195,8 @@
     setField('tf', params.get('stats_tf') ?? '');
     setField('symbol', params.get('stats_symbol') ?? '');
     setField('direction', params.get('stats_direction') ?? '');
+    setField('profile_method', params.get('profile_method') ?? '');
+    setField('entry_mode', params.get('entry_mode') ?? '');
   }
 
   function restoreUrl() {
@@ -603,7 +613,7 @@
     const rr = plan.rr_net ?? geometry.rr ?? priceRR(plan.entry, plan.sl, plan.tp2);
     const price = value => fmtTickPrice(value, tickSize);
     const content = `<span class="dir-badge ${side === 'LONG' ? 'long' : 'short'}">${esc(side)}</span>
-      <strong>${esc(plan.setup_kind || plan.strategy_id || scenario.strategy_id)} · ${esc(plan.structure_tf || scenario.structure?.timeframe || timeframe)}${geometry.freshness ? ` · ${esc(freshnessLabel(geometry.freshness))}` : ''}</strong>
+      <strong>${esc(setupLabel(plan.setup_kind, plan.strategy_id || scenario.strategy_id))} · ${esc(plan.structure_tf || scenario.structure?.timeframe || timeframe)}${geometry.freshness ? ` · ${esc(freshnessLabel(geometry.freshness))}` : ''}</strong>
       <span>Вход <b>${price(entry)}</b> · SL <b>${price(plan.sl)}</b> (${percent(risk)}) · TP2 <b>${price(plan.tp2)}</b> (${fmt(rr, 2)} R:R)</span>
       <button type="button" id="scenario-more" class="sym-link">Подробнее ↓</button>`;
     updateHtml(strip, content);
@@ -613,7 +623,7 @@
     const plan = scenario?.plan;
     const geometry = planGeometry(plan);
     const fresh = freshnessLabel(geometry.freshness || scenario?.freshness);
-    const context = [direction, plan?.setup_kind || plan?.strategy_id, plan?.structure_tf, fresh, tradeState(scenario?.state)].filter(Boolean);
+    const context = [direction, setupLabel(plan?.setup_kind, plan?.strategy_id), plan?.structure_tf, fresh, tradeState(scenario?.state)].filter(Boolean);
     $('scenario-state').textContent = plan ? context.join(' · ') : 'Нет валидного плана';
     $('scenario-state').className = `badge ${fresh === 'WATCH' ? 'amber' : plan ? direction === 'LONG' ? 'green' : 'red' : ''}`;
     if (!plan) {
@@ -633,8 +643,8 @@
     const cancelText = plan.setup_kind !== 'RANGE' || geometry.protective_boundary == null ? '' : `<div>Отмена: 2 тела за <b>${priceText(geometry.protective_boundary)}</b></div>`;
     const zone = scenario.zone;
     const linkedZone = zone ? `<div class="muted">Зона сетапа ${priceText(zone.low)}–${priceText(zone.high)}${zone.is_active ? '' : ' · архивная'}</div>` : '';
-    const entryLabel = plan.entry_fill_px != null ? 'Вход по свече' :
-      plan.entry_mode === 'next_open' ? 'Ориентир на открытие' : 'Лимитный вход';
+    const entryLabel = plan.entry_fill_px != null ? 'Вход модели' :
+      plan.entry_mode === 'next_open' ? 'Вход по рынку / на открытии (next_open)' : 'Лимитный вход';
     const fields = [[entryLabel, plan.entry_fill_px ?? plan.entry, 'blue'], ['SL', plan.sl, 'red'],
       ...(plan.tp1 === plan.tp2 ? [['TP', plan.tp2, 'green']]
         : [[`TP1 · ${fmt(tp1r, 2)}R`, plan.tp1, 'green'], [`TP2 · ${fmt(tp2r, 2)}R`, plan.tp2, 'green']])];
@@ -767,12 +777,14 @@
       const d = data.diagnostics || {};
       const topRej = (d.top_rejections || []).slice(0, 6).map(r => `<span class="reject-chip"><b>${esc(r.code)}</b>: ${fmt(r.count, 0)} — ${esc(r.reason_ru || '')}</span>`).join('');
       $('funnel-diagnostics').innerHTML = `<div class="panel-head"><h1>Воронка и диагностика сигналов</h1><span class="muted">Окно оценок: ${d.window_ms ? `${Math.round(d.window_ms/60000)} мин` : '—'}</span></div><div class="stats-grid"><div class="metric-card"><small>Оценок</small><strong>${fmt(d.evaluations, 0)}</strong></div><div class="metric-card"><small>Совпадений</small><strong>${fmt(d.matched, 0)}</strong></div><div class="metric-card"><small>Отклонено</small><strong>${fmt(d.rejected, 0)}</strong></div><div class="metric-card"><small>Активных в БД за всё время</small><strong>${fmt(['FORMING', 'PENDING', 'IN_TRADE'].reduce((count, stage) => count + (data.stage_counts?.[stage] || 0), 0), 0)}</strong></div></div>${topRej ? `<div class="reject-chips">${topRej}</div>` : ''}`;
+      $('funnel-diagnostics').insertAdjacentHTML('beforeend',
+        `<div class="stats-grid">${metricsGrid(lifecycleMetrics(data.lifecycle_counts))}</div>`);
       const totals = data.stage_counts || {};
       const stages = $('funnel-content');
       const openDetails = new Map([...stages.querySelectorAll('details[open]')].map(item => [item.dataset.tradeId, item]));
       const nextStages = Object.entries(data.stages || {}).map(([stage, rows]) => {
         const section = document.createElement('article'); section.className = 'stage';
-        section.innerHTML = `<h2>${esc(stage)} <span class="badge">${fmt(totals[stage] || 0, 0)}</span></h2>${rows.length ? rows.slice(0, 20).map(x => `<div class="signal-card"><strong>${planLink({ symbol: x.symbol, signal_id: x.signal_id, direction: x.direction, tf: x.setup?.structure_tf })} · ${esc([x.setup?.setup_kind || x.strategy_id, x.setup?.structure_tf].filter(Boolean).join(' · '))} <span class="${x.direction === 'LONG' ? 'green' : 'red'}">${esc(x.direction || '')}</span></strong><span class="price-range">${fmtPrice(x.entry_fill_px ?? x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP1 ${fmtPrice(x.tp1_price)} / TP2 ${fmtPrice(x.tp2_price)} (${fmt(priceRR(x.entry_price, x.sl_price, x.tp2_price), 2)}R)</span><span class="muted">${esc(x.reject_reason_ru || new Date(x.formed_at_ms).toLocaleTimeString('ru-RU'))}</span>${timelineLink(x.signal_id)}</div>`).join('') : '<div class="empty">Нет сигналов в выборке</div>'}${(totals[stage] || 0) > Math.min(20,rows.length) ? `<small class="muted">Показано ${Math.min(20,rows.length)} из ${totals[stage]}</small>` : ''}`;
+        section.innerHTML = `<h2>${esc(stage)} <span class="badge">${fmt(totals[stage] || 0, 0)}</span></h2>${rows.length ? rows.slice(0, 20).map(x => `<div class="signal-card"><strong>${planLink({ symbol: x.symbol, signal_id: x.signal_id, direction: x.direction, tf: x.setup?.structure_tf })} · ${esc([setupLabel(x.setup?.setup_kind, x.strategy_id), x.setup?.structure_tf].filter(Boolean).join(' · '))} <span class="${x.direction === 'LONG' ? 'green' : 'red'}">${esc(x.direction || '')}</span></strong><span class="price-range">${fmtPrice(x.entry_fill_px ?? x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP1 ${fmtPrice(x.tp1_price)} / TP2 ${fmtPrice(x.tp2_price)} (${fmt(priceRR(x.entry_price, x.sl_price, x.tp2_price), 2)}R)</span><span class="muted">${esc(x.reject_reason_ru || new Date(x.formed_at_ms).toLocaleTimeString('ru-RU'))}</span>${timelineLink(x.signal_id)}</div>`).join('') : '<div class="empty">Нет сигналов в выборке</div>'}${(totals[stage] || 0) > Math.min(20,rows.length) ? `<small class="muted">Показано ${Math.min(20,rows.length)} из ${totals[stage]}</small>` : ''}`;
         return section;
       });
       const html = nextStages.map(section => section.outerHTML).join('');
@@ -879,10 +891,16 @@
           oi15: x.oi_chg_15m !== null && x.oi_chg_15m !== undefined ? `${fmt(x.oi_chg_15m, 2)}%` : '—',
           f8h: x.funding_8h_norm !== null && x.funding_8h_norm !== undefined ? `${fmt(x.funding_8h_norm * 100, 3)}%` : '—',
           score: x.soft_score,
+          telegram: x.tg_ack_ms ? dateTime(x.tg_ack_ms) : x.tg_delivery_status,
           outcome: outcomeStr,
         };
       });
-      $('pump-dump-content').innerHTML = table([['Время','ts'],['Символ','symbol'],['Сигнал','type'],['Цена','price'],['План','plan'],['Движение от базы','pump'],['RVOL','rvol'],['ΔOI 15m¹','oi15'],['Funding 8h','f8h'],['Правила','score'],['MFE / MAE / закрытие','outcome']], rows, new Set(['symbol','outcome'])) + '<p class="muted">¹ Binance для сигналов новой методики.</p>';
+      const cohorts = (data.event_stats || []).map(x => ({
+        ...x, mfe: percent(x.mfe_pct, 2), mae: percent(x.mae_pct, 2), ret: percent(x.ret_close_pct, 2),
+      }));
+      const byType = table([['Тип события','signal_type'],['Горизонт','horizon'],['События','samples'],
+        ['MFE','mfe'],['MAE','mae'],['К закрытию','ret']], cohorts);
+      $('pump-dump-content').innerHTML = '<h2>Движение по типам событий</h2>' + byType + table([['Время','ts'],['Символ','symbol'],['Сигнал','type'],['Цена','price'],['План','plan'],['Движение от базы','pump'],['RVOL','rvol'],['ΔOI 15m¹','oi15'],['Funding 8h','f8h'],['Правила','score'],['Telegram','telegram'],['MFE / MAE / закрытие','outcome']], rows, new Set(['symbol','outcome'])) + '<p class="muted">¹ Binance для сигналов новой методики.</p>';
     } catch (error) {
       $('pump-dump-phases').replaceChildren();
       $('pump-dump-meta').textContent = 'Данные недоступны';
@@ -931,7 +949,7 @@
         direction: item.setup?.direction ?? item.watch?.direction,
         tf: item.setup?.plan.structure_tf ?? item.watch?.zone.structure?.timeframe,
       }) : symBtn(item.symbol),
-      setup_label: item.setup ? [item.setup.direction, item.setup.plan.setup_kind || item.setup.strategy_id,
+      setup_label: item.setup ? [item.setup.direction, setupLabel(item.setup.plan.setup_kind, item.setup.strategy_id),
         freshnessLabel(planGeometry(item.setup.plan).freshness), planGeometry(item.setup.plan).sniper_confluence ? 'SNIPER' : '']
         .filter(Boolean).join(' · ') : item.watch ? `${item.watch.direction} · WATCH` : '—',
       zone: (item.setup || item.watch) ? formatZoneLabel((item.setup || item.watch).zone) : '—',
@@ -967,6 +985,10 @@
     updateHtml($('scalp-content'), `<div class="scalp-desktop table-wrap">${desktop}</div><div class="scalp-mobile">${mobile}</div>`);
   }
   const metricsGrid = entries => entries.map(([label, value]) => `<div class="metric-card"><small>${esc(label)}</small><strong>${esc(value)}</strong></div>`).join('');
+  const lifecycleMetrics = (x = {}) => [
+    ['Допущено', x.admitted], ['Telegram вовремя', x.tg_timely], ['Модельный вход', x.model_filled],
+    ['VST принял', x.vst_accepted], ['VST исполнил', x.vst_filled],
+  ];
   const rate = value => value == null ? '—' : percent(value * 100, 1);
   let statsRequest = 0;
   async function loadStats() {
@@ -982,6 +1004,12 @@
     }
     const data = await api(`stats?${params}`);
     if (request !== statsRequest) return;
+    $('stats-lifecycle').innerHTML = metricsGrid(lifecycleMetrics(data.lifecycle_counts));
+    $('stats-lifecycle-cohorts').innerHTML = table([
+      ['Версия','logic_version'], ['Стратегия','strategy'], ['ТФ','tf'], ['Профиль','profile_method'],
+      ['Вход','entry_mode'], ['Допущено','admitted'], ['Telegram вовремя','tg_timely'],
+      ['Модельный вход','model_filled'], ['VST принял','vst_accepted'], ['VST исполнил','vst_filled'],
+    ], (data.lifecycle_cohorts || []).map(x => ({...x, strategy: strategyLabel(x.strategy_id)})));
     const m = data.cohort_summary || {};
     $('cohort-stats').innerHTML = metricsGrid([
       ['Планы', m.plans_total], ['Публикации', m.published_count], ['Входы', m.entered_count],
@@ -1002,7 +1030,7 @@
       ['PnL, VST', fmt(v.realized_pnl_usdt, 2)], ['Доля прибыльных', rate(v.win_rate)],
     ]);
     const rows = Object.entries(data.strategies || {}).map(([strategy, x]) => ({
-      strategy, n: x.n, n_eff: x.n_eff, bounds: `${fmt(x.expectancy_pess, 2)} … ${fmt(x.expectancy_opt, 2)}`,
+      strategy: strategyLabel(strategy), n: x.n, n_eff: x.n_eff, bounds: `${fmt(x.expectancy_pess, 2)} … ${fmt(x.expectancy_opt, 2)}`,
       ambiguous: rate(x.ambiguous_rate), a: fmt(x.track_a_mean_r, 2), b: fmt(x.track_b_mean_r, 2),
       mae: fmt(x.mae_p85_winners_r, 2), mfe: fmt(x.mfe_median_all_r, 2),
       loser_mfe: fmt(x.mfe_median_losers_r, 2), touch: percent(x.touch_only_fill_rate_pct),
@@ -1017,7 +1045,7 @@
         ['MFE медиана убыточных, R','loser_mfe'],['TOUCH_ONLY_FILL, %','touch'],['Выборка','sample']], rows, new Set(['sample']));
     $('failure-matrix').innerHTML = table(
       [['Стратегия','strategy_id'],['Причина','reason'],['N','n'],['Сделки','links']],
-      (data.failure_matrix || []).map(row => ({...row, links: (row.trades || []).map(planLink).join(' · ')})),
+      (data.failure_matrix || []).map(row => ({...row, strategy_id: strategyLabel(row.strategy_id), links: (row.trades || []).map(planLink).join(' · ')})),
       new Set(['links']),
     );
     $('calendar-cohorts').innerHTML = table(

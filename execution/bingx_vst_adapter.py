@@ -20,7 +20,7 @@ from yarl import URL
 from config import VST_BASE_URL
 from execution.signal_book import _activation_ms, _replay_limits
 from core.instruments import canonical_asset_key, symbol_multiplier
-from strategies.course import SIGNAL_LOGIC_VERSION, TARGET_NET_R
+from strategies.course import SIGNAL_LOGIC_VERSION, TARGET_NET_R, beyond_tp1_progress_limit
 
 logger = logging.getLogger(__name__)
 VST_HOST = "open-api-vst.bingx.com"
@@ -374,7 +374,7 @@ def _entry_rejection(mark, entry, stop, tp1, tp2, cost, *, sign, mode):
     if not (min(entry, stop, tp1, tp2) > 0 and risk > 0 and cost is not None and cost >= 0
             and sign * (tp1 - reference) > 0 and sign * (mark - stop) > 0 and sign * (tp1 - mark) > 0):
         return "VST_GEOMETRY_REJECTED"
-    if mode == "limit" and sign * (mark - entry) > Decimal("0.45") * sign * (tp1 - entry):
+    if mode == "limit" and beyond_tp1_progress_limit(mark, entry, tp1, sign):
         return "VST_TOO_CLOSE_TO_TP1"
     net_risk = risk / reference + cost
     net_reward = sign * (tp2 - reference) / reference - cost
@@ -422,8 +422,9 @@ def _price_event(kind, stamp, *, track="", price=None, qty=None, reason=None, de
 
 
 class BingXVSTAdapter:
-    def __init__(self, client, repository, settings, status, *, signal_data_complete):
+    def __init__(self, client, repository, settings, status, *, signal_data_complete, observed_entry_touch=None):
         self.signal_data_complete = signal_data_complete
+        self.observed_entry_touch = observed_entry_touch
         self.client = client
         self.repo = repository
         self.settings = settings
@@ -471,10 +472,12 @@ class BingXVSTAdapter:
             except (VSTRejected, VSTUnavailable) as exc:
                 issues.append({"symbol": row["symbol"], "code": str(exc)})
 
-    async def _skip_candidate(self, row, stamp, reason, contract=None):
+    async def _skip_candidate(self, row, stamp, reason, contract=None, *, mark=None):
         symbol = contract.symbol if contract else row["symbol"].removesuffix("USDT") + "-USDT"
-        await self.repo.skip_vst_trade(row["signal_id"], stamp, reason,
-                                       client_id=entry_client_id(row["signal_id"]), symbol=symbol)
+        await self.repo.skip_vst_trade(
+            row["signal_id"], stamp, reason, client_id=entry_client_id(row["signal_id"]),
+            symbol=symbol, mark_price=float(mark) if mark is not None else None,
+        )
         logger.info("BingX VST entry skipped: symbol=%s reason=%s", row["symbol"], reason)
 
     async def _submit_candidate(self, row, view, contracts, busy):
@@ -504,7 +507,7 @@ class BingXVSTAdapter:
         execution, reason = make_entry(row, contract, view.dual_side, mark,
                                        self.settings.bingx_vst_order_margin_usdt, self.settings.bingx_vst_leverage)
         if execution is None:
-            await self._skip_candidate(row, stamp, reason, contract)
+            await self._skip_candidate(row, stamp, reason, contract, mark=mark)
             return
         request = execution["request"]
         try:
@@ -514,7 +517,7 @@ class BingXVSTAdapter:
         except VSTRejected as exc:
             if exc.code in MUTATION_UNCERTAIN:
                 raise
-            await self._skip_candidate(row, stamp, str(exc), contract)
+            await self._skip_candidate(row, stamp, str(exc), contract, mark=mark)
             return
         if not isinstance(result, dict) or decimal(result.get("leverage")) != execution["leverage"]:
             raise VSTUnavailable("leverage not confirmed")
@@ -526,9 +529,9 @@ class BingXVSTAdapter:
                                                  symbol=contract.symbol, execution=execution):
             return
         busy.add(contract.symbol)
-        await self._post_entry(row["signal_id"], row["symbol"], execution, view)
+        await self._post_entry(row["signal_id"], row["symbol"], execution, view, mark=mark)
 
-    async def _post_entry(self, signal_id, symbol, execution, view):
+    async def _post_entry(self, signal_id, symbol, execution, view, *, mark):
         stamp = now_ms()
         if stamp >= execution["entry_expires_ms"] or not self.signal_data_complete(symbol):
             return
@@ -538,7 +541,15 @@ class BingXVSTAdapter:
         if not self.signal_data_complete(symbol):
             return
         request = execution["request"]
-        order, reason = await self.client.place_entry(request)
+        attempt_ms = now_ms()
+        touch_ms = self.observed_entry_touch(signal_id, symbol) if self.observed_entry_touch is not None else None
+        entry_attempt = (attempt_ms, float(mark), touch_ms)
+        try:
+            order, reason = await self.client.place_entry(request)
+        except (VSTUnavailable, VSTRejected, asyncio.CancelledError):
+            await self.repo.save_vst_trade(signal_id, now_ms(), {}, entry_attempt=entry_attempt)
+            raise
+        response_ms = now_ms() if order is not None or reason else None
         if order is None:
             status = "REJECTED" if reason else "VERIFY"
             changes = {"entry_order_status": status, "state": status, "reason": reason}
@@ -548,14 +559,15 @@ class BingXVSTAdapter:
                 events = tuple(_price_event(kind, closed, reason=reason)
                                for kind in ("ORDER_REJECTED", "NO_FILL_CLOSED"))
                 logger.warning("BingX VST entry rejected: symbol=%s reason=%s", symbol, reason)
-            await self.repo.save_vst_trade(signal_id, now_ms(), changes, events)
+            await self.repo.save_vst_trade(signal_id, now_ms(), changes, events,
+                                           entry_attempt=entry_attempt, response_ms=response_ms)
             return
         view.orders[order_id(order)] = order
         status = order_status(order) or "NEW"
         event = _price_event("ORDER_OPEN", timestamp(order, stamp), price=numeric(request.get("price")))
         await self.repo.save_vst_trade(signal_id, now_ms(), {
             "entry_order_id": order_id(order), "entry_order_status": status, "state": "ORDER_OPEN",
-        }, (event,) if status in ORDER_ACTIVE else ())
+        }, (event,) if status in ORDER_ACTIVE else (), entry_attempt=entry_attempt, response_ms=response_ms)
 
     @staticmethod
     def _position_qty(position) -> Decimal:
@@ -641,10 +653,13 @@ class BingXVSTAdapter:
         original_execution = row["execution_json"]
         legs = execution["legs"]
         entry = view.orders.get(row["entry_order_id"]) or view.match_entry(row["client_order_id"])
+        entry_response_ms = stamp if entry is not None else None
         if entry is None and row["entry_order_id"]:
             entry = await self.client.lookup(symbol, oid=row["entry_order_id"])
         if entry is None:
             entry = await self.client.lookup(symbol, client_id=row["client_order_id"])
+        if entry is not None and entry_response_ms is None:
+            entry_response_ms = now_ms()
         if entry is None:
             if row["entry_order_id"] and row["filled_qty"] and row["entry_order_status"] in ORDER_ACTIVE | ORDER_TERMINAL:
                 entry = {"orderId": row["entry_order_id"], "status": row["entry_order_status"],
@@ -816,7 +831,7 @@ class BingXVSTAdapter:
                 updates["state"] = "CLOSED"
         if json.dumps(execution) != original_execution:
             updates["execution_json"] = execution
-        await self.repo.save_vst_trade(signal_id, stamp, updates, events, order_ids)
+        await self.repo.save_vst_trade(signal_id, stamp, updates, events, order_ids, response_ms=entry_response_ms)
         if self.settings.bingx_vst_readonly_only:
             return None
         if status in ORDER_ACTIVE and expired:
@@ -916,8 +931,13 @@ class BingXVSTAdapter:
             cost = decimal(execution.get("cost_pct", 0))
             sign = 1 if row["direction"] == "LONG" else -1
             if reason := _entry_rejection(mark, entry, stop, tp1, tp2, cost, sign=sign, mode=mode):
+                if (execution.get("retry_rejection") or {}).get("reason") != reason:
+                    execution["retry_rejection"] = {
+                        "mark_price": float(mark), "reason": reason, "observed_at_ms": now_ms(),
+                    }
+                    await self.repo.save_vst_trade(sid, stamp, {"execution_json": execution})
                 return reason
-            await self._post_entry(sid, row["symbol"], execution, view)
+            await self._post_entry(sid, row["symbol"], execution, view, mark=mark)
             return None
         if not live and not conflict and (
             execution["entry_attempts"] == 0 or stamp >= execution["entry_expires_ms"] + 300_000

@@ -103,6 +103,7 @@ class VstRepository:
 
     async def skip_vst_trade(
         self, signal_id: str, stamp: int, reason: str, *, client_id: str, symbol: str,
+        mark_price: float | None = None,
     ) -> None:
         def write():
             with self._connection() as db:
@@ -115,6 +116,10 @@ class VstRepository:
                     ON CONFLICT(signal_id,source) DO NOTHING
                 """, (stamp, stamp, reason, client_id, symbol, signal_id))
                 if changed.rowcount:
+                    db.execute("""
+                        UPDATE signals SET vst_mark_price=COALESCE(?,vst_mark_price),terminal_reason=?
+                        WHERE signal_id=?
+                    """, (mark_price, reason, signal_id))
                     state = "EXPIRED" if reason == "VST_ENTRY_WINDOW_EXPIRED" else "FAILED"
                     db.execute("""
                         INSERT INTO vst_demo_orders (signal_id,client_order_id,exchange_symbol,state,completion_json)
@@ -158,7 +163,6 @@ class VstRepository:
         trade = db.execute("""
             SELECT w.*,s.direction FROM working_trades w JOIN signals s USING(signal_id)
             WHERE w.signal_id=? AND w.source='bingx_vst' AND w.execution_json IS NOT NULL
-              AND w.state NOT IN ('EXIT_CLEANUP','CLOSED','NO_FILL_CLOSED','REJECTED')
         """, (signal_id,)).fetchone()
         if trade is None:
             return
@@ -171,6 +175,23 @@ class VstRepository:
         request = execution["request"]
         expected = _positive_number(request.get("quantity"))
         filled = expected is not None and fill["qty"] >= expected * (1 - 1e-9)
+        full_at = None
+        if filled:
+            full_at = db.execute("""
+                SELECT MIN(fill_ts_ms) FROM (
+                    SELECT fill_ts_ms,SUM(quantity) OVER (ORDER BY fill_ts_ms,fill_id) AS cum_qty
+                    FROM vst_fills WHERE signal_id=? AND order_id=?
+                ) WHERE cum_qty>=?
+            """, (signal_id, order_id, expected * (1 - 1e-9))).fetchone()[0]
+        db.execute("""
+            UPDATE signals
+            SET vst_first_fill_ms=MIN(COALESCE(vst_first_fill_ms,?),?),
+                vst_full_fill_ms=COALESCE(?,vst_full_fill_ms),
+                vst_avg_fill_price=?
+            WHERE signal_id=?
+        """, (fill["first_at"], fill["first_at"], full_at, fill["avg_px"], signal_id))
+        if trade["state"] in {"EXIT_CLEANUP", "CLOSED", "NO_FILL_CLOSED", "REJECTED"}:
+            return
         status = "FILLED" if filled else "PARTIALLYFILLED"
         state = "FILLED" if filled else "OPEN"
         ref_px = _positive_number(execution.get("reference_price") or request.get("price"))
@@ -242,7 +263,9 @@ class VstRepository:
                     self._record_vst_entry_fill(db, signal_id, order_id, stamp)
         await self._run_write(write)
 
-    async def save_vst_trade(self, signal_id: str, stamp: int, changes: dict, events=(), order_ids=()) -> None:
+    async def save_vst_trade(self, signal_id: str, stamp: int, changes: dict, events=(), order_ids=(), *,
+                             entry_attempt: tuple[int, float, int | None] | None = None,
+                             response_ms: int | None = None) -> None:
         fields = ("state", "entered_at_ms", "closed_at_ms", "reason", "vst_fill_px", "entry_order_id",
                   "entry_order_status", "position_status", "filled_qty", "realized_pnl_usdt", "execution_json",
                   "vst_fee_usdt", "vst_slippage_bps")
@@ -257,6 +280,24 @@ class VstRepository:
                     f"UPDATE working_trades SET updated_at_ms=?{', ' + assignments if assignments else ''} "
                     "WHERE signal_id=? AND source='bingx_vst'", (stamp, *updates.values(), signal_id),
                 )
+                if entry_attempt is not None:
+                    attempt_ms, mark_price, touch_ms = entry_attempt
+                    if touch_ms is not None:
+                        self._record_first_touch(db, signal_id, touch_ms, "binanceusdm", "agg_trade")
+                    db.execute("""
+                        UPDATE signals
+                        SET vst_attempt_ms=?,vst_mark_price=?,
+                            vst_touched_before_submit=CASE WHEN first_touch_ms<? THEN 1 END
+                        WHERE signal_id=? AND vst_attempt_ms IS NULL
+                    """, (attempt_ms, mark_price, attempt_ms, signal_id))
+                if response_ms is not None:
+                    db.execute("""
+                        UPDATE signals SET vst_response_ms=COALESCE(vst_response_ms,?)
+                        WHERE signal_id=? AND vst_attempt_ms IS NOT NULL
+                    """, (response_ms, signal_id))
+                if updates.get("reason") and updates.get("state") in {"REJECTED", "NO_FILL_CLOSED"}:
+                    db.execute("UPDATE signals SET terminal_reason=? WHERE signal_id=?",
+                               (updates["reason"], signal_id))
                 for order_id in order_ids:
                     db.execute("""
                         UPDATE vst_fills SET signal_id=? WHERE signal_id IS NULL

@@ -15,7 +15,7 @@ from strategies.fsm import REJECT_REASONS_RU
 
 
 SETUPS = {"PP_EARLY": "Ранний ПП", "PP_TRUE": "Истинный ПП", "STOP_VOLUME": "Стоповый объём",
-          "FLIP_POC": "Зеркальный POC", "RANGE": "Диапазон", "POC": "POC"}
+          "FLIP_POC": "Зеркальный POC", "RANGE": "Структурный отбой от границы диапазона", "POC": "POC"}
 SOURCES = {"structure": "структура", "range_boundary": "граница диапазона", "pivot_wick": "тень ПП",
            "fixed_ohlcv_profile": "профиль", "atr_capped_parent": "база ATR", "local_break_swing": "свинг слома",
            "zone": "зона", "range": "диапазон", "swing": "свинг", "trend": "тренд"}
@@ -140,8 +140,9 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
     tf = setup.get("structure_tf")
     tf = tf if tf in {"15m", "1h", "4h", "5m"} else "15m"
     name = SETUPS.get(setup.get("setup_kind"), "Сценарий")
-    mode = "На открытии" if setup.get("entry_mode") == "next_open" else "Лимит"
-    verdict = "Модельный вход" if row.get("state") == "IN_TRADE" else mode
+    mode = "Вход по рынку / на открытии (next_open)" if setup.get("entry_mode") == "next_open" else "Лимит"
+    in_trade = row.get("state") == "IN_TRADE"
+    verdict = f"⚠️ УЖЕ В РАБОТЕ / НАБЛЮДЕНИЕ · {mode}" if in_trade else mode
     expiry = row.get("expires_at_ms")
     if expiry is None and row.get("formed_at_ms") is not None:
         expiry, _ = _replay_limits({**row, "setup_json": json.dumps(setup)})
@@ -149,7 +150,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
     entry = row.get("entry_price")
     atr = setup.get("structure_atr") or geometry.get("structure_atr")
     distance = ""
-    if market_price is not None and entry and entry > 0:
+    if not in_trade and market_price is not None and entry and entry > 0:
         gap = abs(market_price - entry)
         distance = f" · до Entry {_percent(100 * gap / entry)}"
         if atr and atr > 0:
@@ -224,7 +225,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
     ) if active]
     lines = [
         f"<b>{escape(symbol)} · {escape(tf)} · {escape(direction)} · {name}</b>",
-        f"<b>{verdict}</b> · до {until}{distance}",
+        f"<b>{verdict}</b>" + ("" if in_trade else f" · до {until}{distance}"),
         levels, risk_line, *alternative, escape(context_line),
     ]
     if caption_units("\n".join(lines)) > 668:
@@ -256,7 +257,7 @@ def render_trade_event_reply(event):
         "TRACK_CLOSED": "Трек закрыт", "PAIR_CLOSED": "Оба трека закрыты", "POSITION_CLOSED": "Позиция закрыта",
         "ORDER_CANCELLED": "Ордер отменён", "MISSED": "Вход пропущен", "EXPIRED": "Срок входа истёк",
         "INVALIDATED": "План отменён", "NO_FILL_CLOSED": "План закрыт без входа",
-        "ORDER_OPEN": "Лимитный ордер выставлен",
+        "ORDER_OPEN": "Ордер выставлен",
         "ORDER_REJECTED": "Ордер отклонён",
     }
     tracks = {"TRACK_A_BE": "A · TP1 + безубыток", "TRACK_B_HOLD": "B · удержание"}

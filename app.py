@@ -32,6 +32,7 @@ from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFee
 from data.live_touch_tracker import may_touch_plan, needs_intraminute_order, validated_path
 from data.market_feed import MarketFeed, put_drop_oldest
 from delivery.course_card import render_course_card, render_trade_event_reply, with_market_context
+from delivery.outbox import TelegramOutbox
 from delivery.minute_card import (
     render_minute_card, render_zone_breakout_batch, render_zone_breakout_card, zone_breakout_batches,
 )
@@ -237,7 +238,6 @@ class EdgeHunterApp:
         await self.external_feeds.__aenter__()
         await self._persist_asset_metadata()
         if self.mode == "engine" and self.settings.telegram_chat_id and self.settings.telegram_token:
-            from delivery.outbox import TelegramOutbox
 
             self.bot = TelegramOutbox(chat_id=self.settings.telegram_chat_id,
                                       topic_ids=self.settings.telegram_topic_ids, repository=self.repo,
@@ -563,6 +563,14 @@ class EdgeHunterApp:
                 self.feed.trade_touches.set_active(row["symbol"] for row in active)
                 for row in active:
                     try:
+                        self._watch_course_entry(row)
+                        first = self.feed.trade_touches.entry_touch(row["signal_id"], row["symbol"])
+                        known = row.get("first_touch_ms")
+                        if first is not None and (known is None or first < known or
+                                                  (first == known and row.get("first_touch_source") == "candle_close_bound")):
+                            await self.repo.record_first_touch(
+                                row["signal_id"], first, exchange="binanceusdm", source="agg_trade",
+                            )
                         await self._replay_signal(row, now_ms)
                     except Exception as exc:
                         self._record_error("signal_lifecycle", exc, symbol=row["symbol"],
@@ -666,7 +674,16 @@ class EdgeHunterApp:
         reason = await self.repo.admit_signal(zone, plan, as_of_ms, context)
         if reason is None:
             self.feed.trade_touches.activate(plan.symbol)
+            row = await self.repo.get_signal(plan.signal_id)
+            if row is not None:
+                self._watch_course_entry(row)
         return reason
+
+    def _watch_course_entry(self, row):
+        if row.get("admitted_at_ms") is not None and row.get("entry_price"):
+            self.feed.trade_touches.watch_entry(
+                row["signal_id"], row["symbol"], row["direction"], row["entry_price"], row["admitted_at_ms"],
+            )
 
     def _symbol_lock(self, symbol):
         return self._symbol_locks.setdefault(symbol, asyncio.Lock())
@@ -834,7 +851,8 @@ class EdgeHunterApp:
                 await asyncio.sleep(1)
 
     async def _deliver_market_event(self, symbol: str, body: str, *,
-                                    topic: str | None = MINUTE_ALERT_TOPIC, allow_hot: bool = False) -> bool:
+                                    topic: str | None = MINUTE_ALERT_TOPIC, allow_hot: bool = False,
+                                    phase_signal_id: str | None = None) -> bool:
         assert self.feed is not None and self.bot is not None
         now = time.time_ns() // 1_000_000
         if self.feed.incomplete_signal_data(symbol, now, allow_hot=allow_hot):
@@ -851,8 +869,11 @@ class EdgeHunterApp:
         )
         self.coin_states.publish(market)
         anomalies = await self.repo.recent_card_anomalies(symbol, now)
-        await self.bot.send(with_market_context(body, market.market_context(), anomalies=anomalies),
-                            topic=topic)
+        text = with_market_context(body, market.market_context(), anomalies=anomalies)
+        if phase_signal_id is not None and isinstance(self.bot, TelegramOutbox):
+            await self.bot.send(text, topic=topic, phase_signal_id=phase_signal_id)
+        else:
+            await self.bot.send(text, topic=topic)
         return True
 
     async def _major_moves_loop(self) -> None:
@@ -1271,7 +1292,9 @@ class EdgeHunterApp:
                             f"Движение: {pd_sig.pump_pct_from_base:+.1f}% · RVOL: {pd_sig.rvol_15m:.2f} · ΔOI Binance 15m: {oi15} · F8h: {f8}\n"
                             f"Score: {pd_sig.soft_score} · Funding window: {pd_sig.funding_window_tag}{tag_line}"
                         )
-                    await self._deliver_market_event(symbol, msg, topic=topic, allow_hot=True)
+                    await self._deliver_market_event(
+                        symbol, msg, topic=topic, allow_hot=True, phase_signal_id=pd_sig.signal_id,
+                    )
                 if self.bot is not None and (
                     state.phase in {"IGNITION", "EXPANSION", "DUMP", "POST_PUMP_BLEED"}
                     or "RE_IGNITION_WATCH" in state.tags
@@ -1570,6 +1593,7 @@ class EdgeHunterApp:
             adapter = BingXVSTAdapter(
                 client, self.repo, self.settings, self._vst_status,
                 signal_data_complete=lambda symbol: not self._core_data_gaps(symbol),
+                observed_entry_touch=self.feed.trade_touches.entry_touch,
             )
             while not self._stop.is_set():
                 try:

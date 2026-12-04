@@ -24,7 +24,9 @@ from core.instruments import binance_usdm_symbol, canonical_asset_key
 from core.types import MarketSnapshot
 from delivery.runtime_view import coin_view, distance_to_zone, read_snapshot, recent_snapshot_cutoff
 from snapshot.history_provider import CandleHistoryProvider
-from delivery.working_trades import SIGNALS, cohort_filter, model_summary, read_working_trades, vst_summary
+from delivery.working_trades import (
+    LIFECYCLE_FIELDS, SIGNALS, cohort_filter, lifecycle_summary, model_summary, read_working_trades, vst_summary,
+)
 from data.external_feeds import MACRO_SOURCES
 from engine.coin_state import CoinStates, build_coin_state, liquidity_pools
 from engine.course_structure import STRUCTURE_TFS
@@ -721,10 +723,19 @@ def create_app(
         return await make_coin(symbol, tf, direction, signal_id)
 
     @app.get("/api/funnel")
-    async def funnel() -> dict[str, Any]:
-        rows = await app.state.read_pool.fetch_all(
-            "SELECT signal_id,symbol,strategy_id,direction,state,formed_at_ms,triggered_at_ms,entered_at_ms,closed_at_ms,entry_price,sl_price,tp1_price,tp2_price,cost_pct,rr_net,zone_id,reject_reason,logic_version,setup_json,entry_fill_px FROM signals ORDER BY formed_at_ms DESC LIMIT 1000"
-        )
+    async def funnel(
+        logic_version: int | None = Query(None, ge=0, le=2**63-1), strategy_id: str | None = None,
+        tf: str | None = None, profile_method: str | None = None,
+        entry_mode: str | None = Query(None, pattern="^(limit|next_open)$"),
+    ) -> dict[str, Any]:
+        where, params = cohort_filter(logic_version=logic_version, strategy_id=strategy_id, tf=tf,
+                                      profile_method=profile_method, entry_mode=entry_mode)
+        rows = await app.state.read_pool.fetch_all(f"""
+            SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.formed_at_ms,s.triggered_at_ms,
+                   s.entered_at_ms,s.closed_at_ms,s.entry_price,s.sl_price,s.tp1_price,s.tp2_price,s.cost_pct,
+                   s.rr_net,s.zone_id,s.reject_reason,s.logic_version,s.setup_json,s.entry_fill_px,{LIFECYCLE_FIELDS}
+            FROM signals s WHERE {where} ORDER BY s.formed_at_ms DESC LIMIT 1000
+        """, params)
         for row in rows:
             row["setup"] = json.loads(row.pop("setup_json") or "null")
             if row["logic_version"] == SIGNAL_LOGIC_VERSION:
@@ -732,12 +743,13 @@ def create_app(
                 row["price_rr"] = geometry.get("rr_gross")
             row["reject_reason_ru"] = REJECT_REASONS_RU.get(row.get("reject_reason"), row.get("reject_reason"))
         grouped = {state: [row for row in rows if row["state"] == state] for state in STAGES}
-        counts = await app.state.read_pool.fetch_all("SELECT state, COUNT(*) AS n FROM signals GROUP BY state")
+        counts = await pool.fetch_all(f"SELECT state, COUNT(DISTINCT signal_id) AS n FROM signals s WHERE {where} GROUP BY state", params)
         stage_counts = {row["state"]: row["n"] for row in counts}
         diagnostics = (app.state.reject_diagnostics.snapshot(as_of_ms=_now_ms())
                        if app.state.reject_diagnostics is not None else None)
         return _safe({"items": rows, "stages": grouped, "stage_counts": stage_counts,
-                      "diagnostics": diagnostics, "reject_summary": diagnostics})
+                      "diagnostics": diagnostics, "reject_summary": diagnostics,
+                      **await lifecycle_summary(pool, where, params)})
 
     @app.get("/api/anomalies")
     async def anomalies(filter: str = "AT_ZONE", limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
@@ -935,6 +947,7 @@ def create_app(
         logic_version: str | None = None, since_start: bool = False, since_ms: int | None = Query(None, ge=0),
         source: str | None = Query(None, pattern="^(candle_simulation|bingx_vst)$"),
         strategy_id: str | None = None, tf: str | None = None, symbol: str | None = None,
+        profile_method: str | None = None, entry_mode: str | None = Query(None, pattern="^(limit|next_open)$"),
         direction: str | None = Query(None, pattern="^(LONG|SHORT)$"),
     ) -> dict[str, Any]:
         if tf and tf not in TIMEFRAME_MS:
@@ -954,7 +967,9 @@ def create_app(
             if not -(2**63) <= version < 2**63:
                 raise HTTPException(422, detail="Версия логики вне допустимого диапазона")
         where, params = cohort_filter(since_ms=cutoff, logic_version=version, strategy_id=strategy_id,
-                                      tf=tf, symbol=_normalize_symbol(symbol) if symbol else None, direction=direction)
+                                      tf=tf, symbol=_normalize_symbol(symbol) if symbol else None, direction=direction,
+                                      profile_method=profile_method, entry_mode=entry_mode)
+        lifecycle = await lifecycle_summary(pool, where, params)
         vst_rows = await pool.fetch_all(f"""
             SELECT w.state,w.entered_at_ms,w.position_status,w.realized_pnl_usdt,w.entry_order_status
             FROM working_trades w JOIN signals s USING(signal_id)
@@ -963,7 +978,7 @@ def create_app(
         vst = vst_summary(vst_rows)
         if source == "bingx_vst":
             return _safe({"source": source, "logic_version": version, "since_ms": cutoff,
-                          "cohort_summary": vst, "bingx_vst": vst})
+                          "cohort_summary": vst, "bingx_vst": vst, **lifecycle})
         plans, all_outcomes, hit_rows, missed_gaps, failures = await asyncio.gather(
             pool.fetch_all(SIGNALS + f" WHERE {where}", params),
             pool.fetch_all(f"""
@@ -987,14 +1002,16 @@ def create_app(
                 WHERE e.source='candle_simulation' AND e.kind='MISSED' AND s.state='MISSED' AND {where}
             """, params),
             pool.fetch_all(f"""
-                WITH ranked AS (
-                    SELECT s.strategy_id,tag.value AS reason,s.signal_id,s.symbol,s.direction,
+                WITH unique_plans AS (
+                    SELECT DISTINCT s.strategy_id,tag.value AS reason,s.signal_id,s.symbol,s.direction,
                            json_extract(s.setup_json,'$.structure_tf') AS tf,
-                           COUNT(*) OVER (PARTITION BY s.strategy_id,tag.value) AS n,
-                           ROW_NUMBER() OVER (PARTITION BY s.strategy_id,tag.value
-                               ORDER BY COALESCE(s.closed_at_ms,s.formed_at_ms) DESC,s.signal_id) AS rank
+                           COALESCE(s.closed_at_ms,s.formed_at_ms) AS event_ms
                     FROM trades_outcomes o JOIN signals s USING(signal_id),json_each(o.diagnostic_tags_json) tag
                     WHERE {where}
+                ), ranked AS (
+                    SELECT *, COUNT(*) OVER (PARTITION BY strategy_id,reason) AS n,
+                           ROW_NUMBER() OVER (PARTITION BY strategy_id,reason
+                               ORDER BY event_ms DESC,signal_id) AS rank FROM unique_plans
                 )
                 SELECT * FROM ranked WHERE rank <= 5 ORDER BY strategy_id,reason,rank
             """, params),
@@ -1071,7 +1088,7 @@ def create_app(
                       "paired_tracks": {"count": len(outcomes), "methods": "overlap episodes and deterministic bounds",
                                         "be_whipsaw_rate": sum(int(row.get("be_whipsaw_flag") or 0) for row in outcomes) / len(outcomes) if outcomes else None},
                       "bingx_vst": vst, "failure_matrix": list(failure_matrix.values()),
-                      "reject_summary": diagnostics})
+                      "reject_summary": diagnostics, **lifecycle})
 
     @app.websocket("/ws/live")
     async def ws_live(websocket: WebSocket) -> None:

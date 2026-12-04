@@ -7,8 +7,12 @@ from statistics import mean
 from strategies.course import SIGNAL_LOGIC_VERSION
 from strategies.fsm import REJECT_REASONS_RU
 
-ADMITTED = """MAX(s.formed_at_ms, COALESCE(s.triggered_at_ms,0),
-              COALESCE(CAST(SUBSTR(s.snapshot_ref,10) AS INTEGER),0))"""
+ADMITTED = """COALESCE(s.admitted_at_ms, MAX(s.formed_at_ms, COALESCE(s.triggered_at_ms,0),
+              COALESCE(CAST(SUBSTR(s.snapshot_ref,10) AS INTEGER),0)))"""
+LIFECYCLE_FIELDS = """s.structural_candle_close_ms,s.admitted_at_ms,s.tg_ack_ms,s.first_touch_ms,
+    s.first_touch_exchange,s.first_touch_source,s.vst_attempt_ms,s.vst_mark_price,s.vst_touched_before_submit,
+    s.vst_response_ms,s.vst_first_fill_ms,s.vst_full_fill_ms,s.vst_avg_fill_price,s.terminal_reason"""
+LIFECYCLE_COUNTS = ("admitted", "tg_timely", "model_filled", "vst_accepted", "vst_filled")
 SIGNALS = f"""
     SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.logic_version,
            json_extract(s.setup_json,'$.structure_tf') AS structure_tf,
@@ -20,11 +24,13 @@ SIGNALS = f"""
               AND e.kind='ENTRY_FILLED' AND json_type(e.details_json,'$.touch_only_fill') IN ('true','false')
             ORDER BY e.event_ts_ms,e.id LIMIT 1) AS touch_only_fill,
            s.tg_published_at_ms,(s.tg_root_msg_id IS NOT NULL) AS published
+    ,{LIFECYCLE_FIELDS.replace("s.admitted_at_ms,", "", 1)}
     FROM signals s
 """
 
 
-def cohort_filter(*, since_ms, logic_version, strategy_id, tf, symbol, direction):
+def cohort_filter(*, since_ms=None, logic_version=None, strategy_id=None, tf=None, symbol=None,
+                  direction=None, profile_method=None, entry_mode=None):
     fields = {
         ADMITTED: (">=", since_ms),
         "s.logic_version": ("=", logic_version),
@@ -32,9 +38,33 @@ def cohort_filter(*, since_ms, logic_version, strategy_id, tf, symbol, direction
         "json_extract(s.setup_json,'$.structure_tf')": ("=", tf),
         "s.symbol": ("=", symbol),
         "s.direction": ("=", direction),
+        "json_extract(s.setup_json,'$.profile_method')": ("=", profile_method),
+        "json_extract(s.setup_json,'$.entry_mode')": ("=", entry_mode),
     }
     choices = [(f"{field}{op}?", value) for field, (op, value) in fields.items() if value is not None]
     return (" AND ".join(clause for clause, _ in choices) or "1=1", tuple(value for _, value in choices))
+
+
+async def lifecycle_summary(pool, where, params):
+    rows = await pool.fetch_all(f"""
+        SELECT s.logic_version,s.strategy_id,json_extract(s.setup_json,'$.structure_tf') AS tf,
+               json_extract(s.setup_json,'$.profile_method') AS profile_method,
+               json_extract(s.setup_json,'$.entry_mode') AS entry_mode,
+               COUNT(DISTINCT s.signal_id) AS admitted,
+               COUNT(DISTINCT CASE WHEN s.tg_ack_ms IS NOT NULL
+                    AND (s.first_touch_ms IS NULL OR s.tg_ack_ms<s.first_touch_ms) THEN s.signal_id END) AS tg_timely,
+               COUNT(DISTINCT CASE WHEN s.entered_at_ms IS NOT NULL THEN s.signal_id END) AS model_filled,
+               COUNT(DISTINCT CASE WHEN o.order_id IS NOT NULL THEN s.signal_id END) AS vst_accepted,
+               COUNT(DISTINCT CASE WHEN s.vst_first_fill_ms IS NOT NULL OR w.entered_at_ms IS NOT NULL
+                    THEN s.signal_id END) AS vst_filled
+        FROM signals s LEFT JOIN vst_demo_orders o USING(signal_id)
+        LEFT JOIN working_trades w ON w.signal_id=s.signal_id AND w.source='bingx_vst'
+        WHERE {where}
+        GROUP BY s.logic_version,s.strategy_id,tf,profile_method,entry_mode
+        ORDER BY s.logic_version DESC,s.strategy_id,tf,profile_method,entry_mode
+    """, params)
+    return {"lifecycle_counts": {name: sum(row[name] for row in rows) for name in LIFECYCLE_COUNTS},
+            "lifecycle_cohorts": rows}
 
 
 def geometry(row, *, fill=None):

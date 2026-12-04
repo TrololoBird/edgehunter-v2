@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from decimal import Decimal
 
 from core.math_utils import round_to_tick
 from core.types import MarketSnapshot, SignalPlan, Zone
@@ -168,6 +169,11 @@ def _nested_geometry(zone, levels, sign, atr, tick, fraction, entry, stop, tp2, 
     return result
 
 
+def beyond_tp1_progress_limit(price, entry, tp1, sign: int) -> bool:
+    price, entry, tp1 = (Decimal(str(value)) for value in (price, entry, tp1))
+    return sign * (price - entry) > Decimal("0.45") * sign * (tp1 - entry)
+
+
 def price_admission(snapshot: MarketSnapshot, plan: SignalPlan) -> str | None:
     price = snapshot.price
     if price is None or not math.isfinite(price) or price <= 0:
@@ -175,10 +181,10 @@ def price_admission(snapshot: MarketSnapshot, plan: SignalPlan) -> str | None:
     sign = 1 if plan.direction == "LONG" else -1
     if sign * (price - plan.sl) <= 0:
         return "STOP_ALREADY_REACHED"
-    if plan.entry_mode == "limit" and sign * (price - plan.entry) > 0.45 * sign * (plan.tp1 - plan.entry):
-        return "COURSE_TOO_CLOSE_TO_TP1"
     if sign * (price - plan.tp1) >= 0:
         return "TP1_ALREADY_REACHED"
+    if plan.entry_mode == "limit" and beyond_tp1_progress_limit(price, plan.entry, plan.tp1, sign):
+        return "COURSE_TOO_CLOSE_TO_TP1"
     if plan.entry_mode == "next_open":
         if net_reward_risk(price, plan.sl, plan.tp2, sign, plan.cost_pct or 0.0) < TARGET_NET_R:
             return "CHASE_REJECTED"
@@ -411,6 +417,8 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             if in_wick:
                 metrics["geometry"]["wick_trap_1d"] = True
         reason = price_admission(snapshot, plan)
+        if reason in {"TP1_ALREADY_REACHED", "COURSE_TOO_CLOSE_TO_TP1"}:
+            metrics["decision_price"] = snapshot.price
         return (None, reason) if reason else (plan, None)
 
     for zone in levels:

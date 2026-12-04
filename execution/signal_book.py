@@ -180,6 +180,11 @@ class SignalBook:
         long_side = plan.direction == "LONG"
         sign = 1 if long_side else -1
         min_gap = None
+        existing_touch_ms = row.get("first_touch_ms")
+        touch_to_record = (
+            row.get("admitted_at_ms")
+            if existing_touch_ms is None or row.get("first_touch_source") == "candle_close_bound" else None
+        )
         try:
             for candle in candles:
                 if candle.ts_ms < cursor:
@@ -188,6 +193,19 @@ class SignalBook:
                     break
                 close = cursor + MINUTE_MS
                 path = (trade_paths or {}).get(cursor, ())
+                if (touch_to_record is not None and (existing_touch_ms is None or cursor < existing_touch_ms)
+                        and sign * ((candle.low if long_side else candle.high) - plan.entry) <= 0):
+                    touch_stamp = next((stamp for stamp, price in path
+                                        if stamp >= touch_to_record and sign * (price - plan.entry) <= 0), None)
+                    source = "agg_trade"
+                    if (touch_stamp is None and existing_touch_ms is None and not path
+                            and cursor >= touch_to_record):
+                        touch_stamp, source = close, "candle_close_bound"
+                    if touch_stamp is not None:
+                        await self.repository.record_first_touch(
+                            plan.signal_id, touch_stamp, exchange="binanceusdm", source=source,
+                        )
+                        touch_to_record = None
                 entry_touch = None
                 if entered is None:
                     if close > expires:

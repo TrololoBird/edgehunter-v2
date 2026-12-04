@@ -146,9 +146,13 @@ def base_profile(bars, low, high, width_ms, minutes):
             if low <= location <= high:
                 weights[min(47, int((location - low) / width))] += bar.quote_volume
         if result := _profile_levels(weights, low, width):
-            return result, "typical_price_1m_quote_volume"
+            return result, "typical_price_1m_quote_volume", 100.0
     fallback = fixed_profile(bars, low, high)
-    return (fallback, "body70_wicks30") if fallback is not None else None
+    if fallback is None:
+        return None
+    smaller, larger = sorted((timestamps, minutes), key=len)
+    covered = sum(stamp in larger for stamp in smaller)
+    return fallback, "body70_wicks30", 100 * covered / len(timestamps)
 
 
 def _two_bodies(a: Candle, b: Candle, boundary: float, sign: int) -> bool:
@@ -357,10 +361,10 @@ def range_levels(snapshot: MarketSnapshot, tf: str, bars: tuple[Candle, ...],
                 full_high = max(bar.high for bar in full_base)
                 if j not in used and (result := base_profile(full_base, full_low, full_high, width, minutes or {})):
                     used.add(j)
-                    (poc, val, vah, share), method = result
+                    (poc, val, vah, share), method, coverage = result
                     meta = StructureLevel(tf, "POC", "LONG" if sign > 0 else "SHORT",
                                           full_base[0].ts_ms, bars[j].ts_ms + width, full_low, full_high,
-                                          poc, val, vah, count, share, method)
+                                          poc, val, vah, count, share, method, minute_coverage_pct=coverage)
                     levels.extend(_poc_zones(snapshot.symbol, meta, bars[j+1:], sign, bars[:j+1]))
                 break
             break
@@ -546,10 +550,10 @@ def stop_volume_levels(symbol: str, tf: str, bars: tuple[Candle, ...],
             profile = base_profile(base, low, high, width, minutes or {})
             if profile is None:
                 continue
-            (poc, val, vah, share), method = profile
+            (poc, val, vah, share), method, coverage = profile
             meta = StructureLevel(tf, "STOP_VOLUME", direction, base[0].ts_ms, b.ts_ms + width,
                                   low, high, poc, val, vah, count, share, method,
-                                  parent_zone_id=parent.zone_id, setup_origin=kind)
+                                  parent_zone_id=parent.zone_id, setup_origin=kind, minute_coverage_pct=coverage)
             levels.extend(_poc_zones(symbol, meta, bars[j+1:], sign, bars[:j+1]))
             used.add((base[0].ts_ms, direction))
             break

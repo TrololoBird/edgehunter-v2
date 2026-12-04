@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sqlite3
+import time
 from dataclasses import asdict
 from typing import Any, Optional
 from core.types import SignalPlan, Zone
@@ -96,7 +97,8 @@ class SignalsRepository:
                 superseded = self._superseded_pending(connection, plan)
                 if superseded is not None:
                     connection.execute("""
-                        UPDATE signals SET state='INVALIDATED',closed_at_ms=?,reject_reason='SUPERSEDED_BY_HTF'
+                        UPDATE signals SET state='INVALIDATED',closed_at_ms=?,reject_reason='SUPERSEDED_BY_HTF',
+                            terminal_reason=COALESCE(terminal_reason,'SUPERSEDED_BY_HTF')
                         WHERE signal_id=? AND state='PENDING' AND entered_at_ms IS NULL
                     """, (as_of_ms, superseded))
                     trade_journal.sync_model(connection, superseded)
@@ -114,7 +116,11 @@ class SignalsRepository:
                 snapshot["breakout_watch"] = [row for row in events if row["family"] == "breakout"]
                 snapshot["minute_impulses"] = [row for row in events if row["family"] == "minute"]
             self._insert_signal_row(connection, plan, None, None, None, None, f"as_of_ms:{as_of_ms}",
-                                    version, snapshot, (zone.low, zone.high))
+                                    version, snapshot, (zone.low, zone.high), structure=zone.structure)
+            if plan.setup_kind:
+                connection.execute("""
+                    UPDATE signals SET structural_candle_close_ms=?,admitted_at_ms=? WHERE signal_id=?
+                """, (plan.formed_at_ms, time.time_ns() // 1_000_000, plan.signal_id))
             return None
 
     async def signal_blocker(self, zone: Zone, plan: SignalPlan) -> Optional[str]:
@@ -187,7 +193,8 @@ class SignalsRepository:
         return None
 
     @staticmethod
-    def _insert_signal_row(connection, plan, entered, closed, topic, root, snapshot, logic_version=None, context=None, zone_bounds=None) -> None:
+    def _insert_signal_row(connection, plan, entered, closed, topic, root, snapshot, logic_version=None,
+                           context=None, zone_bounds=None, *, structure=None) -> None:
         setup = None
         if plan.setup_kind:
             setup = json.dumps({
@@ -195,6 +202,8 @@ class SignalsRepository:
                     "setup_kind", "structure_tf", "trigger_tf", "entry_mode", "invalidation_low", "invalidation_high",
                     "structure_atr",
                 )},
+                "profile_method": structure.profile_method if structure else None,
+                "minute_coverage_pct": structure.minute_coverage_pct if structure else None,
                 "context_snapshot": context or {}, "zone_bounds": zone_bounds,
             }, allow_nan=False)
             logic_version = SIGNAL_LOGIC_VERSION
@@ -258,9 +267,11 @@ class SignalsRepository:
                    entered_at_ms=COALESCE(?, entered_at_ms),
                    closed_at_ms=COALESCE(?, closed_at_ms),
                    entry_fill_px=COALESCE(entry_fill_px, ?),
-                   reject_reason=COALESCE(?, reject_reason)
+                   reject_reason=COALESCE(?, reject_reason),
+                   terminal_reason=COALESCE(terminal_reason,?)
                    WHERE signal_id=?""",
-                (new_state, triggered, entered, closed, entry_fill_px, reject_reason, signal_id),
+                (new_state, triggered, entered, closed, entry_fill_px, reject_reason,
+                 (reject_reason or new_state) if new_state in {"MISSED", "EXPIRED", "INVALIDATED"} else None, signal_id),
             )
             if new_state == "IN_TRADE":
                 connection.execute("""
@@ -302,7 +313,8 @@ class SignalsRepository:
         def write():
             with self._connection() as db:
                 changed = db.execute("""
-                    UPDATE signals SET state='INVALIDATED',closed_at_ms=?,reject_reason='DATA_DEGRADED'
+                    UPDATE signals SET state='INVALIDATED',closed_at_ms=?,reject_reason='DATA_DEGRADED',
+                        terminal_reason=COALESCE(terminal_reason,'DATA_DEGRADED')
                     WHERE symbol=? AND logic_version=? AND state='PENDING' AND entered_at_ms IS NULL
                       AND tg_root_msg_id IS NULL
                       AND json_extract(setup_json,'$.context_snapshot.data_complete')=0
@@ -317,9 +329,10 @@ class SignalsRepository:
         def write():
             with self._connection() as connection:
                 changed = connection.execute(
-                    """UPDATE signals SET state='INVALIDATED', closed_at_ms=?, reject_reason=?
+                    """UPDATE signals SET state='INVALIDATED', closed_at_ms=?, reject_reason=?,
+                       terminal_reason=COALESCE(terminal_reason,?)
                        WHERE signal_id=? AND state='PENDING' AND logic_version=?""",
-                    (cutoff, reason, signal_id, SIGNAL_LOGIC_VERSION),
+                    (cutoff, reason, reason, signal_id, SIGNAL_LOGIC_VERSION),
                 )
                 if changed.rowcount:
                     trade_journal.sync_model(connection, signal_id)
@@ -363,7 +376,25 @@ class SignalsRepository:
         def write():
             with self._connection() as connection:
                 connection.execute("""
-                    UPDATE signals SET tg_topic_id=?,tg_root_msg_id=?,tg_chat_id=?,tg_published_at_ms=?
+                    UPDATE signals SET tg_topic_id=?,tg_root_msg_id=?,tg_chat_id=?,tg_published_at_ms=?,tg_ack_ms=?
                     WHERE signal_id=? AND tg_root_msg_id IS NULL
-                """, (topic_id, message_id, chat_id, published_at_ms, signal_id))
+                """, (topic_id, message_id, chat_id, published_at_ms, published_at_ms, signal_id))
+        await self._run_write(write)
+
+    @staticmethod
+    def _record_first_touch(connection, signal_id: str, stamp: int, exchange: str, source: str) -> None:
+        connection.execute("""
+            UPDATE signals
+            SET first_touch_ms=?,first_touch_exchange=?,first_touch_source=?,
+                vst_touched_before_submit=CASE
+                    WHEN ?<vst_attempt_ms THEN 1 ELSE vst_touched_before_submit
+                END
+            WHERE signal_id=? AND (first_touch_ms IS NULL OR first_touch_ms>?
+                  OR (first_touch_ms=? AND first_touch_source='candle_close_bound' AND ?='agg_trade'))
+        """, (stamp, exchange, source, stamp, signal_id, stamp, stamp, source))
+
+    async def record_first_touch(self, signal_id: str, stamp: int, *, exchange: str, source: str) -> None:
+        def write():
+            with self._connection() as connection:
+                self._record_first_touch(connection, signal_id, stamp, exchange, source)
         await self._run_write(write)

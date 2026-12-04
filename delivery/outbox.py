@@ -14,11 +14,11 @@ CLAIM_TIMEOUT_S = 300
 class TelegramOutbox(TelegramBot):
     """Expose topic configuration and persist sends on the engine side."""
 
-    async def send(self, text, *, topic, reply_to=None, parse_mode="HTML"):
-        await self.repository.enqueue_delivery({
+    async def send(self, text, *, topic, reply_to=None, parse_mode="HTML", phase_signal_id=None):
+        outbox_id = await self.repository.enqueue_delivery({
             "text": text, "topic": topic, "reply_to": reply_to, "parse_mode": parse_mode,
-        })
-        return {"queued": True}
+        }, phase_signal_id=phase_signal_id)
+        return {"queued": True, "outbox_id": outbox_id}
 
 
 async def dispatch_outbox(bot, repo):
@@ -40,4 +40,4 @@ async def dispatch_outbox(bot, repo):
                 raise
             logger.warning("Telegram outbox result ambiguous for row %s: %s", row["id"], type(exc).__name__)
         else:
-            await repo.finish_delivery(row["id"], "SENT")
+            await repo.finish_delivery(row["id"], "SENT", ack_ms=time.time_ns() // 1_000_000)

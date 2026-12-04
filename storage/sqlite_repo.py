@@ -320,13 +320,28 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                 runtime.save(db, kind, key, as_of_ms, payload_json)
         await self._run_write(write)
 
-    async def enqueue_delivery(self, payload: dict) -> None:
+    async def enqueue_delivery(self, payload: dict, *, phase_signal_id: str | None = None) -> int:
         def write():
             stamp = time.time_ns() // 1_000_000
             with self._connection() as db:
-                db.execute("INSERT INTO delivery_outbox(created_at_ms,payload_json) VALUES(?,?)",
-                           (stamp, json.dumps(payload, allow_nan=False)))
-        await self._run_write(write)
+                db.execute("BEGIN IMMEDIATE")
+                if phase_signal_id is not None:
+                    phase = db.execute("""
+                        SELECT outbox_id FROM microstructure_events WHERE family='phase' AND signal_id=?
+                    """, (phase_signal_id,)).fetchone()
+                    if phase is None:
+                        raise ValueError(f"Unknown Pump/Dump event: {phase_signal_id}")
+                    if phase["outbox_id"] is not None:
+                        return phase["outbox_id"]
+                outbox_id = db.execute("INSERT INTO delivery_outbox(created_at_ms,payload_json) VALUES(?,?)",
+                                       (stamp, json.dumps(payload, allow_nan=False))).lastrowid
+                if phase_signal_id is not None:
+                    db.execute("""
+                        UPDATE microstructure_events SET outbox_id=?,tg_delivery_status='PENDING'
+                        WHERE family='phase' AND signal_id=?
+                    """, (outbox_id, phase_signal_id))
+                return outbox_id
+        return await self._run_write(write)
 
     async def claim_delivery(self) -> dict | None:
         def write():
@@ -337,23 +352,38 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                     WHERE id=(SELECT id FROM delivery_outbox WHERE state='PENDING' ORDER BY id LIMIT 1)
                     RETURNING id,created_at_ms,payload_json,sending_started_at_ms
                 """, (time.time_ns() // 1_000_000,)).fetchone()
+                if row:
+                    self._update_phase_delivery(db, row["id"], "SENDING")
                 return dict(row) if row else None
         return await self._run_write(write)
+
+    @staticmethod
+    def _update_phase_delivery(db, row_id, state, ack_ms=None):
+        db.execute("""
+            UPDATE microstructure_events SET tg_delivery_status=?,tg_ack_ms=?
+            WHERE family='phase' AND outbox_id=?
+        """, (state, ack_ms, row_id))
 
     async def recover_delivery_claims(self, cutoff_ms: int | None = None) -> int:
         def write():
             with self._connection() as db:
-                return db.execute("""
+                rows = db.execute("""
                     UPDATE delivery_outbox SET state='AMBIGUOUS'
                     WHERE state='SENDING' AND (? IS NULL OR sending_started_at_ms IS NULL
                                               OR sending_started_at_ms<=?)
-                """, (cutoff_ms, cutoff_ms)).rowcount
+                    RETURNING id
+                """, (cutoff_ms, cutoff_ms)).fetchall()
+                for row in rows:
+                    self._update_phase_delivery(db, row["id"], "AMBIGUOUS")
+                return len(rows)
         return await self._run_write(write)
 
-    async def finish_delivery(self, row_id: int, state: str) -> None:
+    async def finish_delivery(self, row_id: int, state: str, *, ack_ms: int | None = None) -> None:
         def write():
             with self._connection() as db:
-                db.execute("UPDATE delivery_outbox SET state=? WHERE id=? AND state='SENDING'", (state, row_id))
+                changed = db.execute("UPDATE delivery_outbox SET state=? WHERE id=? AND state='SENDING'", (state, row_id))
+                if changed.rowcount:
+                    self._update_phase_delivery(db, row_id, state, ack_ms)
         await self._run_write(write)
 
     async def sync_macro_events(self, events: list[dict], now_ms: int) -> None:
@@ -415,9 +445,9 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 7:
+            if version > 8:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
-            if version == 7:
+            if version == 8:
                 return
             if version:
                 if version == 1:
@@ -429,8 +459,10 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                     self._migrate_indexes(connection)
                 if version < 6:
                     self._migrate_outbox_claims(connection)
-                self._migrate_pump_observations(connection)
-                connection.execute("PRAGMA user_version=7")
+                if version < 7:
+                    self._migrate_pump_observations(connection)
+                self._migrate_signal_lifecycle(connection)
+                connection.execute("PRAGMA user_version=8")
                 return
             _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
             event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
@@ -515,7 +547,29 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             self._migrate_indexes(connection)
             self._migrate_outbox_claims(connection)
             self._migrate_pump_observations(connection)
-            connection.execute("PRAGMA user_version=7")
+            self._migrate_signal_lifecycle(connection)
+            connection.execute("PRAGMA user_version=8")
+
+    @staticmethod
+    def _migrate_signal_lifecycle(connection: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(signals)")}
+        for name, dtype in (
+            ("structural_candle_close_ms", "INTEGER"), ("admitted_at_ms", "INTEGER"), ("tg_ack_ms", "INTEGER"),
+            ("first_touch_ms", "INTEGER"), ("first_touch_exchange", "TEXT"), ("first_touch_source", "TEXT"),
+            ("vst_attempt_ms", "INTEGER"), ("vst_mark_price", "REAL"), ("vst_touched_before_submit", "INTEGER"),
+            ("vst_response_ms", "INTEGER"), ("vst_first_fill_ms", "INTEGER"), ("vst_full_fill_ms", "INTEGER"),
+            ("vst_avg_fill_price", "REAL"), ("terminal_reason", "TEXT"),
+        ):
+            if name not in columns:
+                connection.execute(f"ALTER TABLE signals ADD COLUMN {name} {dtype}")
+        extend_phase_schema(connection, (
+            ("outbox_id", "INTEGER"), ("tg_delivery_status", "TEXT"), ("tg_ack_ms", "INTEGER"),
+            ("bar_close_ms", "INTEGER"), ("lag_move_pct", "REAL"),
+        ))
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_phase_outbox ON microstructure_events(outbox_id)
+            WHERE family='phase' AND outbox_id IS NOT NULL
+        """)
 
     @staticmethod
     def _migrate_pump_observations(connection: sqlite3.Connection) -> None:

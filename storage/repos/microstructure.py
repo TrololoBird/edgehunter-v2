@@ -317,7 +317,8 @@ class MicrostructureRepository:
 
             connection.execute("""
                 UPDATE microstructure_events
-                SET bar_close_ms=?,lag_move_pct=?,oi_adv_available=?,observation_kind=?,is_trade_entry=?
+                SET bar_close_ms=?,lag_move_pct=?,oi_adv_available=?,observation_kind=?,is_trade_entry=?,
+                    tg_delivery_status=COALESCE(tg_delivery_status,'NOT_QUEUED')
                 WHERE family='phase' AND signal_id=?
             """, (signal.bar_close_ms, signal.lag_move_pct, signal.oi_adv_available,
                   signal.observation_kind, signal.is_trade_entry, signal.signal_id))

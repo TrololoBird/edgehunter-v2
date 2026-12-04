@@ -1,10 +1,20 @@
 """Bounded intraminute paths for instruments with active statistical plans."""
 
 from collections import OrderedDict
+from dataclasses import dataclass
 import math
 
 MINUTE_MS = 60_000
 _PATH_LIMIT = 32_000
+
+
+@dataclass(slots=True)
+class _EntryWatch:
+    signal_id: str
+    sign: int
+    price: float
+    admitted_at_ms: int
+    first_touch_ms: int | None = None
 
 
 def validated_path(candle, trades):
@@ -23,6 +33,7 @@ def validated_path(candle, trades):
 class ActiveTradeTouchTracker:
     def __init__(self):
         self._by_symbol = {}
+        self._entry_watches = {}
 
     def activate(self, symbol):
         self._by_symbol.setdefault(symbol, OrderedDict())
@@ -30,6 +41,19 @@ class ActiveTradeTouchTracker:
     def set_active(self, symbols):
         active = set(symbols)
         self._by_symbol = {symbol: self._by_symbol.get(symbol, OrderedDict()) for symbol in active}
+        self._entry_watches = {symbol: watch for symbol, watch in self._entry_watches.items() if symbol in active}
+
+    def watch_entry(self, signal_id: str, symbol: str, direction: str, entry: float, admitted_at_ms: int) -> None:
+        self.activate(symbol)
+        current = self._entry_watches.get(symbol)
+        if current is None or current.signal_id != signal_id:
+            self._entry_watches[symbol] = _EntryWatch(
+                signal_id, 1 if direction == "LONG" else -1, entry, admitted_at_ms,
+            )
+
+    def entry_touch(self, signal_id: str, symbol: str) -> int | None:
+        watch = self._entry_watches.get(symbol)
+        return watch.first_touch_ms if watch is not None and watch.signal_id == signal_id else None
 
     def observe(self, symbol, stamp, trade_id, price):
         minutes = self._by_symbol.get(symbol)
@@ -39,6 +63,11 @@ class ActiveTradeTouchTracker:
             trade_id = int(trade_id)
         except (TypeError, ValueError):
             return
+        watch = self._entry_watches.get(symbol)
+        if (watch is not None and stamp >= watch.admitted_at_ms
+                and watch.sign * (price - watch.price) <= 0
+                and (watch.first_touch_ms is None or stamp < watch.first_touch_ms)):
+            watch.first_touch_ms = stamp
         minute = stamp // MINUTE_MS * MINUTE_MS
         if minutes and minute < next(reversed(minutes)):
             return

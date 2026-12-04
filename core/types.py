@@ -45,6 +45,7 @@ class StructureLevel:
     setup_origin: Optional[str] = None
     freshness: Optional[str] = None
     freshness_at_ms: Optional[int] = None
+    minute_coverage_pct: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)
