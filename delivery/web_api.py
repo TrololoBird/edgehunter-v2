@@ -16,6 +16,7 @@ from typing import Any, Callable, Mapping, Optional
 from urllib.parse import urlencode
 
 import aiohttp
+import orjson
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -1400,22 +1401,13 @@ def _scalp_setup(row):
     }
 
 
-async def scalp_projection(fetch_all, now_ms):
-    rows = await fetch_all(SCALP_SIGNAL_SELECT + """
-        WHERE s.state IN ('FORMING','PENDING','IN_TRADE') AND s.logic_version=?
-        ORDER BY CASE s.state WHEN 'IN_TRADE' THEN 0 WHEN 'PENDING' THEN 1 ELSE 2 END,
-                 s.formed_at_ms DESC,s.signal_id
-    """, (SIGNAL_LOGIC_VERSION,))
+def _build_scalp_projection(rows, snapshots, now_ms):
     setups = {}
     for row in rows:
         setups.setdefault(row["symbol"], _scalp_setup(row))
-    snapshots = await fetch_all("""
-        SELECT payload_json FROM runtime_snapshots
-        WHERE kind='coin' AND as_of_ms>=? ORDER BY snapshot_key
-    """, (recent_snapshot_cutoff(now_ms),))
     items = []
     for row in snapshots:
-        coin = json.loads(row["payload_json"])
+        coin = orjson.loads(row["payload_json"])
         setup = setups.get(coin["symbol"])
         market = coin["coin_state"]
         watch = None
@@ -1444,6 +1436,19 @@ async def scalp_projection(fetch_all, now_ms):
             "top_magnet": (market["top_magnet"] or {}).get("price"),
         })
     return {"items": items, "as_of_ms": now_ms}
+
+
+async def scalp_projection(fetch_all, now_ms):
+    rows = await fetch_all(SCALP_SIGNAL_SELECT + """
+        WHERE s.state IN ('FORMING','PENDING','IN_TRADE') AND s.logic_version=?
+        ORDER BY CASE s.state WHEN 'IN_TRADE' THEN 0 WHEN 'PENDING' THEN 1 ELSE 2 END,
+                 s.formed_at_ms DESC,s.signal_id
+    """, (SIGNAL_LOGIC_VERSION,))
+    snapshots = await fetch_all("""
+        SELECT payload_json FROM runtime_snapshots
+        WHERE kind='coin' AND as_of_ms>=? ORDER BY snapshot_key
+    """, (recent_snapshot_cutoff(now_ms),))
+    return await asyncio.to_thread(_build_scalp_projection, rows, snapshots, now_ms)
 
 
 def _scalp_item(store, symbol, setup, positions, as_of_ms, oi_samples=(), market=None):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import statistics
+from bisect import bisect_right
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
@@ -292,13 +293,15 @@ def snapshot_post_impulse(snapshot: MarketSnapshot) -> Optional[PostImpulseResul
         rvol.append(volume * 96 / adv if volume is not None and adv else None)
     daily = sorted((bar for bar in (snapshot.candles_1d or ())
                     if bar.ts_ms + TIMEFRAME_MS["1d"] <= snapshot.as_of_ms), key=lambda bar: bar.ts_ms)
+    daily_close_ms = [row.ts_ms + TIMEFRAME_MS["1d"] for row in daily]
+    daily_closes = [row.close for row in daily]
     trends: list[Optional[str]] = []
     for bar in bars:
-        closed_daily = [row for row in daily if row.ts_ms + TIMEFRAME_MS["1d"] <= bar.ts_ms + 900_000]
-        if len(closed_daily) < 3:
+        closed_count = bisect_right(daily_close_ms, bar.ts_ms + 900_000)
+        if closed_count < 3:
             trends.append(None)
             continue
-        closes = [row.close for row in closed_daily[-5:]]
+        closes = daily_closes[max(0, closed_count - 5):closed_count]
         mean_close = sum(closes) / len(closes)
         relative = closes[-1] / mean_close - 1 if mean_close > 0 else 0.0
         trends.append("UP" if relative > 0.005 else "DOWN" if relative < -0.005 else "SIDE")

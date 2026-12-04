@@ -39,7 +39,7 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
     if repo is not None:
         await repo.replace_active_zones(snapshot.symbol, selection.zones)
     oi_samples = feed.pump_dump_oi(snapshot.symbol)
-    anomalies = detect_market_anomalies(snapshot, selection.zones, oi_samples)
+    anomalies = await asyncio.to_thread(detect_market_anomalies, snapshot, selection.zones, oi_samples)
     if repo is not None:
         for anomaly in anomalies:
             if anomaly.nearest_zone_id is not None:
@@ -63,11 +63,12 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
     macro_window = any(isinstance(row, dict) and isinstance(row.get("ts_ms"), (int, float))
                        and -15 * 60_000 <= row["ts_ms"] - snapshot.as_of_ms <= 30 * 60_000 for row in events)
     weekend, cme_closed = cme_weekend(snapshot.as_of_ms)
+    keltner = await asyncio.to_thread(daily_keltner, snapshot)
     tags = {
         **tags, "macro_window": macro_window, "btc_change_15m": _btc_changes(snapshot, feed.store)[0],
         "weekend_cme_cohort": weekend, "weekend_cme_closed": cme_closed,
         "session_tag": session_tag_utc(snapshot.as_of_ms),
-        "daily_keltner": daily_keltner(snapshot),
+        "daily_keltner": keltner,
         "course_htf": {tf: trend for tf, trend in (selection.structure_trends or {}).items()
                        if tf in {"1h", "4h", "1d"}},
     }
@@ -81,8 +82,6 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
         if publish_snapshot is None:
             return
         flows = feed.store.flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms, max_items=500)
-        context = flow_confirmation(snapshot, flows, oi_qty_samples=oi_samples)
-        impulse = await asyncio.to_thread(snapshot_post_impulse, snapshot)
         bid, ask = (snapshot.bids or ((0, 0),))[0][0], (snapshot.asks or ((0, 0),))[0][0]
         spread = 20_000 * (ask - bid) / (ask + bid) if 0 < bid <= ask else None
         live = {
@@ -96,7 +95,6 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
             and bar.ts_ms <= snapshot.as_of_ms < bar.ts_ms + TIMEFRAME_MS[tf]
         }
         trade_minutes, books = feed.diagnostic_market_inputs(snapshot.symbol, snapshot.as_of_ms)
-        thin_book = await asyncio.to_thread(thin_book_metrics, snapshot.candles_1m or (), trade_minutes, books)
         stop_risks = {}
         if repo is not None and state.liquidation.bins:
             for row in await repo.active_signals(snapshot.symbol):
@@ -106,20 +104,27 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
                 )
                 if magnet is not None:
                     stop_risks[row["signal_id"]] = magnet
-        market = {
-            **thin_book,
-            "risk_tags": ["THIN_BOOK_RISK"] if thin_book["thin_book_risk"] else [],
-            "stop_liquidation_magnets": stop_risks,
-            "spread_bps": spread, "derivatives": derivatives, "live_candles": live,
-            "price_ts_ms": snapshot.price_ts_ms, "flow_anchor_issues": context.anchor_issues,
-            "latest_anomaly": asdict(max(anomalies, key=lambda item: item.ts_ms)) if anomalies else None,
-            "checklist": {"price": snapshot.price is not None, "atr": snapshot.atr_15m is not None,
-                          "orderbook": spread is not None, "oi": context.oi_change_pct is not None},
-            "universe": {"symbol_contour": state.universe},
-        }
-        await publish_snapshot(CoinAnalysisSnapshot.from_analysis(
-            snapshot, state, selection, decisions, flows, rvol=context.rvol, post_impulse=impulse, market=market,
-        ))
+
+        def build_coin_snapshot():
+            context = flow_confirmation(snapshot, flows, oi_qty_samples=oi_samples)
+            impulse = snapshot_post_impulse(snapshot)
+            thin_book = thin_book_metrics(snapshot.candles_1m or (), trade_minutes, books)
+            market = {
+                **thin_book,
+                "risk_tags": ["THIN_BOOK_RISK"] if thin_book["thin_book_risk"] else [],
+                "stop_liquidation_magnets": stop_risks,
+                "spread_bps": spread, "derivatives": derivatives, "live_candles": live,
+                "price_ts_ms": snapshot.price_ts_ms, "flow_anchor_issues": context.anchor_issues,
+                "latest_anomaly": asdict(max(anomalies, key=lambda item: item.ts_ms)) if anomalies else None,
+                "checklist": {"price": snapshot.price is not None, "atr": snapshot.atr_15m is not None,
+                              "orderbook": spread is not None, "oi": context.oi_change_pct is not None},
+                "universe": {"symbol_contour": state.universe},
+            }
+            return CoinAnalysisSnapshot.from_analysis(
+                snapshot, state, selection, decisions, flows, rvol=context.rvol, post_impulse=impulse, market=market,
+            )
+
+        await publish_snapshot(await asyncio.to_thread(build_coin_snapshot))
 
     if state.data_gaps:
         await publish([])

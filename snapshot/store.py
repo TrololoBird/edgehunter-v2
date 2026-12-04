@@ -90,6 +90,7 @@ class CandleRingBuffer:
             raise ValueError("capacity должен быть положительным")
         self.capacity = capacity
         self._rows = np.empty(capacity, dtype=_CANDLE_DTYPE)
+        self._candles: list[Optional[Candle]] = [None] * capacity
         self._head = 0
         self._count = 0
         self.revision = 0
@@ -117,12 +118,19 @@ class CandleRingBuffer:
             self._count = min(self._count + 1, self.capacity)
         quote_valid = candle.quote_volume is not None and math.isfinite(candle.quote_volume)
         taker_valid = candle.taker_buy_quote is not None and math.isfinite(candle.taker_buy_quote)
+        qv = float(candle.quote_volume) if quote_valid else None
+        tv = float(candle.taker_buy_quote) if taker_valid else None
+        stored = Candle(
+            int(candle.ts_ms), float(candle.open), float(candle.high), float(candle.low),
+            float(candle.close), float(candle.volume), qv, tv,
+        )
         self._rows[index] = (
-            candle.ts_ms, candle.open, candle.high, candle.low, candle.close, candle.volume,
-            candle.quote_volume if quote_valid else np.nan,
-            candle.taker_buy_quote if taker_valid else np.nan,
+            stored.ts_ms, stored.open, stored.high, stored.low, stored.close, stored.volume,
+            qv if quote_valid else np.nan,
+            tv if taker_valid else np.nan,
             quote_valid, taker_valid,
         )
+        self._candles[index] = stored
         self.revision += 1
         return True
 
@@ -139,14 +147,10 @@ class CandleRingBuffer:
         start = (self._head - self._count) % self.capacity
         indices = (start + np.arange(self._count)) % self.capacity
         by_ts: dict[int, Candle] = {}
-        for row in self._rows[indices]:
-            ts = int(row["ts_ms"])
-            qv = float(row["quote_volume"]) if bool(row["quote_valid"]) else None
-            tv = float(row["taker_buy_quote"]) if bool(row["taker_valid"]) else None
-            by_ts[ts] = Candle(
-                ts, float(row["open"]), float(row["high"]), float(row["low"]),
-                float(row["close"]), float(row["volume"]), qv, tv,
-            )
+        for idx in indices:
+            existing = self._candles[int(idx)]
+            if existing is not None:
+                by_ts[existing.ts_ms] = existing
         before = len(by_ts)
         for candle in candles:
             values = (candle.open, candle.high, candle.low, candle.close, candle.volume)
@@ -189,12 +193,12 @@ class CandleRingBuffer:
         if max_items is not None:
             collected: list[Candle] = []
             for offset in range(1, self._count + 1):
-                row = self._rows[(self._head - offset) % self.capacity]
-                if int(row["ts_ms"]) > cutoff:
+                candle = self._candles[(self._head - offset) % self.capacity]
+                if candle is None or candle.ts_ms > cutoff:
                     continue
-                if require_taker_buy_quote and (not bool(row["quote_valid"]) or not bool(row["taker_valid"])):
+                if require_taker_buy_quote and (candle.quote_volume is None or candle.taker_buy_quote is None):
                     continue
-                collected.append(self._row_to_candle(row))
+                collected.append(candle)
                 if len(collected) >= max_items:
                     break
             collected.reverse()
@@ -211,7 +215,8 @@ class CandleRingBuffer:
         eligible = rows["ts_ms"] <= cutoff
         if require_taker_buy_quote:
             eligible &= rows["quote_valid"] & rows["taker_valid"]
-        result = tuple(self._row_to_candle(row) for row in rows[eligible])
+        candles = self._candles
+        result = tuple(candles[idx] for idx in indices[eligible].tolist())  # type: ignore[misc]
         if cutoff >= latest_ts:
             self._full_cache[cache_key] = (self.revision, latest_ts, result)
         return result
@@ -222,15 +227,12 @@ class CandleRingBuffer:
             raise ValueError("interval_ms должен быть положительным")
         cutoff = as_of_ms - interval_ms
         for offset in range(1, self._count + 1):
-            row = self._rows[(self._head - offset) % self.capacity]
-            ts = int(row["ts_ms"])
-            quote_valid, taker_valid = bool(row["quote_valid"]), bool(row["taker_valid"])
-            if ts > cutoff or (require_taker_buy_quote and (not quote_valid or not taker_valid)):
+            candle = self._candles[(self._head - offset) % self.capacity]
+            if candle is None or candle.ts_ms > cutoff:
                 continue
-            return Candle(ts, float(row["open"]), float(row["high"]), float(row["low"]),
-                          float(row["close"]), float(row["volume"]),
-                          float(row["quote_volume"]) if quote_valid else None,
-                          float(row["taker_buy_quote"]) if taker_valid else None)
+            if require_taker_buy_quote and (candle.quote_volume is None or candle.taker_buy_quote is None):
+                continue
+            return candle
         return None
 
 

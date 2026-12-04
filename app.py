@@ -1528,7 +1528,10 @@ class EdgeHunterApp:
                     await self.repo.publish_runtime_snapshot("system", "macro", macro.as_of_ms,
                                                              json.dumps(payload, allow_nan=False))
                 scalp = await scalp_projection(pool.fetch_all, stamp)
-                await self.repo.publish_runtime_snapshot("system", "scalp", stamp, orjson.dumps(scalp, option=orjson.OPT_NON_STR_KEYS).decode())
+                scalp_json = await asyncio.to_thread(
+                    lambda: orjson.dumps(scalp, option=orjson.OPT_NON_STR_KEYS).decode(),
+                )
+                await self.repo.publish_runtime_snapshot("system", "scalp", stamp, scalp_json)
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=30)
                 except TimeoutError:
