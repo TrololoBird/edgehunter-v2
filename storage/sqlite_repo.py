@@ -322,7 +322,16 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                 runtime.save(db, kind, key, as_of_ms, payload_json)
         await self._run_write(write)
 
-    async def enqueue_delivery(self, payload: dict, *, phase_signal_id: str | None = None) -> int:
+    async def enqueue_delivery(
+        self,
+        payload: dict,
+        *,
+        phase_signal_id: str | None = None,
+        rebound_signal_id: str | None = None,
+    ) -> int:
+        if phase_signal_id is not None and rebound_signal_id is not None:
+            raise ValueError("Only one of phase_signal_id or rebound_signal_id may be specified")
+
         def write():
             stamp = time.time_ns() // 1_000_000
             with self._connection() as db:
@@ -335,6 +344,14 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                         raise ValueError(f"Unknown Pump/Dump event: {phase_signal_id}")
                     if phase["outbox_id"] is not None:
                         return phase["outbox_id"]
+                if rebound_signal_id is not None:
+                    rebound = db.execute("""
+                        SELECT outbox_id FROM macro_rebound_events WHERE signal_id=?
+                    """, (rebound_signal_id,)).fetchone()
+                    if rebound is None:
+                        raise ValueError(f"Unknown V-rebound event: {rebound_signal_id}")
+                    if rebound["outbox_id"] is not None:
+                        return rebound["outbox_id"]
                 outbox_id = db.execute("INSERT INTO delivery_outbox(created_at_ms,payload_json) VALUES(?,?)",
                                        (stamp, json.dumps(payload, allow_nan=False))).lastrowid
                 if phase_signal_id is not None:
@@ -342,6 +359,11 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                         UPDATE microstructure_events SET outbox_id=?,tg_delivery_status='PENDING'
                         WHERE family='phase' AND signal_id=?
                     """, (outbox_id, phase_signal_id))
+                if rebound_signal_id is not None:
+                    db.execute("""
+                        UPDATE macro_rebound_events SET outbox_id=?,tg_delivery_status='PENDING'
+                        WHERE signal_id=?
+                    """, (outbox_id, rebound_signal_id))
                 return outbox_id
         return await self._run_write(write)
 
@@ -364,6 +386,10 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
         db.execute("""
             UPDATE microstructure_events SET tg_delivery_status=?,tg_ack_ms=?
             WHERE family='phase' AND outbox_id=?
+        """, (state, ack_ms, row_id))
+        db.execute("""
+            UPDATE macro_rebound_events SET tg_delivery_status=?,tg_ack_ms=?
+            WHERE outbox_id=?
         """, (state, ack_ms, row_id))
 
     async def recover_delivery_claims(self, cutoff_ms: int | None = None) -> int:
@@ -447,9 +473,9 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 8:
+            if version > 9:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
-            if version == 8:
+            if version == 9:
                 return
             if version:
                 if version == 1:
@@ -463,8 +489,10 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                     self._migrate_outbox_claims(connection)
                 if version < 7:
                     self._migrate_pump_observations(connection)
-                self._migrate_signal_lifecycle(connection)
-                connection.execute("PRAGMA user_version=8")
+                if version < 8:
+                    self._migrate_signal_lifecycle(connection)
+                self._migrate_macro_rebound(connection)
+                connection.execute("PRAGMA user_version=9")
                 return
             _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
             event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
@@ -550,7 +578,60 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             self._migrate_outbox_claims(connection)
             self._migrate_pump_observations(connection)
             self._migrate_signal_lifecycle(connection)
-            connection.execute("PRAGMA user_version=8")
+            self._migrate_macro_rebound(connection)
+            connection.execute("PRAGMA user_version=9")
+
+    @staticmethod
+    def _migrate_macro_rebound(connection: sqlite3.Connection) -> None:
+        _execute_schema(connection, """
+CREATE TABLE IF NOT EXISTS macro_rebound_events (
+    signal_id TEXT PRIMARY KEY,
+    ts_ms INTEGER NOT NULL,
+    symbol TEXT NOT NULL,
+    pair_symbol TEXT,
+    subtype TEXT NOT NULL CHECK (subtype IN ('SYNC_V_REBOUND','SINGLE_V_REBOUND','SHORT_COVER_ONLY')),
+    send_to_telegram INTEGER NOT NULL CHECK (send_to_telegram IN (0,1)),
+    observation_kind TEXT NOT NULL DEFAULT 'V_REBOUND',
+    is_trade_entry INTEGER NOT NULL DEFAULT 0 CHECK (is_trade_entry IN (0,1)),
+    direction TEXT NOT NULL DEFAULT 'LONG',
+    entry_price REAL NOT NULL,
+    flush_high REAL NOT NULL,
+    flush_low REAL NOT NULL,
+    flush_low_ts_ms INTEGER NOT NULL,
+    reclaim_ratio REAL NOT NULL,
+    bounce_pct REAL NOT NULL,
+    dp_15m REAL,
+    dp_30m REAL,
+    price_z_30m REAL,
+    delta_cvd_spot REAL,
+    delta_cvd_perp REAL,
+    oi_flush_chg_pct REAL,
+    oi_bounce_chg_pct REAL,
+    obi_binance REAL,
+    obi_bingx REAL,
+    spread_bps REAL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    pair_status_json TEXT,
+    outbox_id INTEGER,
+    tg_delivery_status TEXT,
+    tg_ack_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_macro_rebound_ts ON macro_rebound_events(ts_ms DESC, signal_id DESC);
+CREATE INDEX IF NOT EXISTS idx_macro_rebound_symbol_ts ON macro_rebound_events(symbol, ts_ms DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_macro_rebound_outbox
+    ON macro_rebound_events(outbox_id) WHERE outbox_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS macro_rebound_outcomes (
+    signal_id TEXT NOT NULL,
+    horizon TEXT NOT NULL,
+    evaluated_at_ms INTEGER NOT NULL,
+    entry_price REAL NOT NULL,
+    mfe_pct REAL NOT NULL,
+    mae_pct REAL NOT NULL,
+    ret_close_pct REAL NOT NULL,
+    failure_tag TEXT NOT NULL,
+    PRIMARY KEY (signal_id, horizon)
+);
+""")
 
     @staticmethod
     def _migrate_signal_lifecycle(connection: sqlite3.Connection) -> None:

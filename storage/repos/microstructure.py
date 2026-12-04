@@ -360,3 +360,74 @@ class MicrostructureRepository:
                 (signal_id, horizon, int(evaluated_at_ms), float(entry_price),
                  float(mfe_pct), float(mae_pct), float(ret_close_pct), failure_tag),
             )
+
+    async def save_macro_rebound_event(self, event: Any) -> None:
+        await self._run_write(self._save_macro_rebound_event_sync, event)
+
+    def _save_macro_rebound_event_sync(self, event: Any) -> None:
+        tags_json = _json_value(list(event.tags), "[]")
+        pair_status_json = (
+            _json_value(event.pair_status, None) if event.pair_status is not None else None
+        )
+        tg_status = None if event.send_to_telegram else "NOT_QUEUED"
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT OR IGNORE INTO macro_rebound_events (
+                    signal_id,ts_ms,symbol,pair_symbol,subtype,send_to_telegram,
+                    observation_kind,is_trade_entry,direction,entry_price,
+                    flush_high,flush_low,flush_low_ts_ms,reclaim_ratio,bounce_pct,
+                    dp_15m,dp_30m,price_z_30m,delta_cvd_spot,delta_cvd_perp,
+                    oi_flush_chg_pct,oi_bounce_chg_pct,obi_binance,obi_bingx,spread_bps,
+                    tags_json,pair_status_json,tg_delivery_status
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    event.signal_id, int(event.ts_ms), event.symbol, event.pair_symbol,
+                    event.subtype, int(bool(event.send_to_telegram)), event.observation_kind,
+                    int(bool(event.is_trade_entry)), event.direction, float(event.entry_price),
+                    float(event.flush_high), float(event.flush_low), int(event.flush_low_ts_ms),
+                    float(event.reclaim_ratio), float(event.bounce_pct),
+                    event.dp_15m, event.dp_30m, event.price_z_30m,
+                    event.delta_cvd_spot, event.delta_cvd_perp,
+                    event.oi_flush_chg_pct, event.oi_bounce_chg_pct,
+                    event.obi_binance, event.obi_bingx, event.spread_bps,
+                    tags_json, pair_status_json, tg_status,
+                ),
+            )
+
+    async def pending_macro_rebound_signals(self, *, since_ms: int) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._pending_macro_rebound_signals_sync, since_ms)
+
+    def _pending_macro_rebound_signals_sync(self, since_ms: int) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT e.signal_id,e.ts_ms,e.symbol,e.direction,e.entry_price,
+                          GROUP_CONCAT(o.horizon) AS done_horizons
+                   FROM macro_rebound_events e
+                   LEFT JOIN macro_rebound_outcomes o ON o.signal_id = e.signal_id
+                   WHERE e.ts_ms >= ?
+                   GROUP BY e.signal_id HAVING COUNT(o.horizon) < 3""",
+                (since_ms,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    async def record_macro_rebound_outcome(
+        self, signal_id: str, horizon: str, evaluated_at_ms: int,
+        entry_price: float, mfe_pct: float, mae_pct: float, ret_close_pct: float, failure_tag: str,
+    ) -> None:
+        await self._run_write(
+            self._record_macro_rebound_outcome_sync,
+            signal_id, horizon, evaluated_at_ms, entry_price, mfe_pct, mae_pct, ret_close_pct, failure_tag,
+        )
+
+    def _record_macro_rebound_outcome_sync(
+        self, signal_id: str, horizon: str, evaluated_at_ms: int,
+        entry_price: float, mfe_pct: float, mae_pct: float, ret_close_pct: float, failure_tag: str,
+    ) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT OR IGNORE INTO macro_rebound_outcomes (
+                    signal_id,horizon,evaluated_at_ms,entry_price,mfe_pct,mae_pct,ret_close_pct,failure_tag
+                ) VALUES (?,?,?,?,?,?,?,?)""",
+                (signal_id, horizon, int(evaluated_at_ms), float(entry_price),
+                 float(mfe_pct), float(mae_pct), float(ret_close_pct), failure_tag),
+            )

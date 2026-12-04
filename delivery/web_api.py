@@ -34,6 +34,7 @@ from engine.course_structure import STRUCTURE_TFS
 from engine.levels import LevelEngine
 from engine.liq_map import LiquidationMapEngine, cex_input_from_binance_quantity, stop_liquidation_magnet
 from engine.market_diagnostics import trajectory_metrics
+from engine.detectors.macro_rebound import MACRO_REBOUND_HORIZONS
 from engine.microstructure import (
     OUTCOME_HORIZONS,
     detect_market_anomalies,
@@ -907,6 +908,56 @@ def create_app(
                       "minute_status": minute_status,
                       "minute_delivery_1h": delivery[0], "phases": phases, "event_stats": event_stats, "signals": signals, "total_signals": totals[0]["total"],
                       "config_hash": config_hash, "as_of_ms": now_ms})
+
+    @app.get("/api/macro-rebound")
+    async def macro_rebound() -> dict[str, Any]:
+        now_ms = _now_ms()
+        events = await app.state.read_pool.fetch_all(
+            "SELECT * FROM macro_rebound_events ORDER BY ts_ms DESC, signal_id DESC LIMIT 100",
+        )
+        totals = await app.state.read_pool.fetch_all("SELECT COUNT(*) AS total FROM macro_rebound_events")
+        signal_ids = [ev["signal_id"] for ev in events]
+        outcomes = await app.state.read_pool.fetch_all(
+            """SELECT signal_id, horizon, evaluated_at_ms, mfe_pct, mae_pct, ret_close_pct, failure_tag
+               FROM macro_rebound_outcomes WHERE signal_id IN (SELECT value FROM json_each(?))""",
+            (json.dumps(signal_ids),),
+        )
+        by_sig: dict[str, dict[str, Any]] = {}
+        for row in outcomes:
+            by_sig.setdefault(row["signal_id"], {})[row["horizon"]] = {
+                "evaluated_at_ms": row["evaluated_at_ms"],
+                "mfe_pct": row["mfe_pct"],
+                "mae_pct": row["mae_pct"],
+                "ret_close_pct": row["ret_close_pct"],
+                "failure_tag": row["failure_tag"],
+            }
+        for ev in events:
+            ev["outcomes"] = by_sig.get(ev["signal_id"], {})
+            ev["observation_only"] = not ev.get("is_trade_entry")
+            for json_field, dest, default in (
+                ("tags_json", "tags", []),
+                ("pair_status_json", "pair_status", None),
+            ):
+                raw = ev.get(json_field)
+                try:
+                    ev[dest] = json.loads(raw) if isinstance(raw, str) and raw else default
+                except ValueError:
+                    ev[dest] = default
+        event_stats = await app.state.read_pool.fetch_all("""
+            SELECT e.subtype, o.horizon, COUNT(DISTINCT e.signal_id) AS samples,
+                   AVG(o.mfe_pct) AS mfe_pct, AVG(o.mae_pct) AS mae_pct,
+                   AVG(o.ret_close_pct) AS ret_close_pct,
+                   AVG(CASE WHEN o.ret_close_pct > 0 THEN 100.0 ELSE 0.0 END) AS win_rate_pct
+            FROM macro_rebound_events e LEFT JOIN macro_rebound_outcomes o USING(signal_id)
+            GROUP BY e.subtype, o.horizon ORDER BY e.subtype, o.horizon
+        """)
+        return _safe({
+            "events": events,
+            "event_stats": event_stats,
+            "total": totals[0]["total"] if totals else 0,
+            "horizons": list(MACRO_REBOUND_HORIZONS),
+            "as_of_ms": now_ms,
+        })
 
     @app.get("/api/liquidations")
     async def liquidations(symbol: str = "BTCUSDT") -> dict[str, Any]:

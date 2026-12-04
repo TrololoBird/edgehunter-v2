@@ -34,13 +34,24 @@ from data.market_feed import MarketFeed, put_drop_oldest
 from delivery.course_card import render_course_card, render_trade_event_reply, with_market_context
 from delivery.outbox import TelegramOutbox
 from delivery.minute_card import (
-    render_minute_card, render_zone_breakout_batch, render_zone_breakout_card, zone_breakout_batches,
+    render_macro_rebound_card,
+    render_minute_card,
+    render_zone_breakout_batch,
+    render_zone_breakout_card,
+    zone_breakout_batches,
 )
 from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot
 from engine.coin_state import CoinStates, build_coin_state
 from engine.course_structure import atr14, closed_series, structure_bounds
+from engine.detectors.macro_rebound import (
+    MACRO_REBOUND_HORIZONS,
+    MACRO_REBOUND_SYMBOLS,
+    MacroReboundEngine,
+    MacroReboundInput,
+)
 from engine.loop_lag import WINDOW_SECONDS, LoopLag
 from engine.liq_map import LiquidationMapEngine, cex_input_from_binance_quantity
+from engine.market_diagnostics import thin_book_metrics
 from engine.microstructure import (
     ALERT_PRIORITY,
     BREAKOUT_WATCH_TFS,
@@ -143,6 +154,9 @@ class EdgeHunterApp:
         self._history_ready = asyncio.Event()
         self._external_first_refresh = asyncio.Event()
         self.pump_dump_engine = PumpDumpEngine()
+        self.macro_rebound_engine = MacroReboundEngine()
+        self._last_macro_rebound_archive_check: Optional[int] = None
+        self._last_macro_rebound_outcome_ms: int = 0
         from engine.watchdog import WatchdogAlertMonitor
         self._watchdog_monitor = WatchdogAlertMonitor()
         self._prev_grid_rows: list[dict[str, Any]] = []
@@ -270,6 +284,7 @@ class EdgeHunterApp:
             self._start_supervised(self.feed.run, "v2-binance-streams", fatal=True),
             self._start_supervised(self._prime_history, "v2-history-prime", restart_on_return=False),
             self._start_supervised(self._phase_closes, "v2-phase-closes"),
+            self._start_supervised(self._macro_rebound_loop, "v2-macro-rebound"),
             self._start_supervised(self._minute_impulses, "v2-minute-impulses"),
             self._start_supervised(self._watch_breakouts, "v2-breakout-watch"),
             self._start_supervised(self.feed.refresh_hot_alert_oi, "v2-hot-alert-oi"),
@@ -915,6 +930,149 @@ class EdgeHunterApp:
                 await asyncio.wait_for(self._stop.wait(), timeout=5)
             except TimeoutError:
                 pass
+
+    def _has_macro_rebound_anchor(self, symbol: str, low_px: float, high_px: float, as_of_ms: int) -> bool:
+        market = self.coin_states.get(symbol, as_of_ms, max_age_ms=180_000)
+        if market is not None:
+            for zone in getattr(market, "active_zones", ()):
+                if getattr(zone, "side", None) != "support":
+                    continue
+                tf = getattr(getattr(zone, "structure", None), "timeframe", None)
+                tags = getattr(zone, "tags", ()) or ()
+                if tf not in {"1h", "4h"} and "DOUBLE_TRAP" not in tags:
+                    continue
+                if zone.low <= high_px and zone.high >= low_px:
+                    return True
+        for watch in self._zone_watches.get(symbol, {}).values():
+            if watch.side == "support" and watch.tf in {"1h", "4h"} and watch.status in {"RECLAIMED", "SWEEP_PENDING"}:
+                low_bound = min(watch.boundary, watch.outer_boundary) if watch.outer_boundary is not None else watch.boundary
+                high_bound = max(watch.boundary, watch.outer_boundary) if watch.outer_boundary is not None else watch.boundary
+                if low_bound <= high_px and high_bound >= low_px:
+                    return True
+        return False
+
+    async def _dispatch_macro_rebound_events(self, events) -> None:
+        for event in events:
+            await self.repo.save_macro_rebound_event(event)
+            if not event.send_to_telegram or self.bot is None:
+                continue
+            card = render_macro_rebound_card(event)
+            topic = self.bot.zone_alert_topic()
+            if isinstance(self.bot, TelegramOutbox):
+                await self.bot.send(card, topic=topic, rebound_signal_id=event.signal_id)
+            else:
+                await self.bot.send(card, topic=topic)
+
+    async def _macro_rebound_loop(self) -> None:
+        assert self.feed is not None
+        await self._history_ready.wait()
+        logger.info("v2-macro-rebound detector registered for %s", ",".join(MACRO_REBOUND_SYMBOLS))
+        last_checked: dict[str, int] = {}
+        while not self._stop.is_set():
+            now_ms = time.time_ns() // 1_000_000
+            events = []
+            for symbol in MACRO_REBOUND_SYMBOLS:
+                try:
+                    latest = self.feed.store.latest_candle(
+                        symbol, "1m", as_of_ms=now_ms, require_taker_buy_quote=False,
+                    )
+                    if latest is None or latest.ts_ms <= last_checked.get(symbol, -1) or now_ms - latest.ts_ms > 2 * MINUTE:
+                        continue
+                    bar_close_ms = latest.ts_ms + MINUTE
+                    bars = tuple(self.feed.store.candles(
+                        symbol, "1m", as_of_ms=bar_close_ms, max_items=120, require_taker_buy_quote=False,
+                    ))
+                    flows = tuple(self.feed.store.flow_points(symbol, as_of_ms=bar_close_ms))
+                    oi_samples = tuple(self.feed.pump_dump_oi(symbol))
+                    liquidations = tuple(self.feed.store.liquidation_points(symbol, as_of_ms=bar_close_ms))
+                    data_gaps = self.feed.incomplete_signal_data(symbol, bar_close_ms)
+                    trade_minutes, books = self.feed.diagnostic_market_inputs(symbol, bar_close_ms)
+                    diag = await asyncio.to_thread(thin_book_metrics, bars, trade_minutes, books)
+                    checks = diag.get("book_checks") or {}
+                    crossed = any(checks.get(venue) in {"crossed_book", "invalid_book"} for venue in ("binance", "bingx"))
+                    spread = diag.get("spread_bps_binance")
+                    if spread is None:
+                        spread = diag.get("spread_bps_bingx")
+                    low_bound = min((b.low for b in bars[-15:]), default=latest.low)
+                    state_now = self.macro_rebound_engine.get_state(symbol)
+                    if state_now.flush_low is not None:
+                        low_bound = min(low_bound, state_now.flush_low)
+                    anchor = self._has_macro_rebound_anchor(symbol, low_bound, latest.close, bar_close_ms)
+                    inp = MacroReboundInput(
+                        symbol=symbol,
+                        bar_close_ms=bar_close_ms,
+                        bars_1m=bars,
+                        flows=flows,
+                        oi_samples=oi_samples,
+                        liquidations=liquidations,
+                        obi_binance=diag.get("obi_binance"),
+                        obi_bingx=diag.get("obi_bingx"),
+                        spread_bps=spread,
+                        thin_book_risk=bool(diag.get("thin_book_risk")),
+                        crossed_book=crossed,
+                        data_gaps=tuple(data_gaps),
+                        structural_anchor=anchor,
+                    )
+                    events.extend(self.macro_rebound_engine.step_symbol(inp))
+                    last_checked[symbol] = latest.ts_ms
+                except Exception as exc:
+                    self._record_error("macro_rebound", exc, symbol=symbol, as_of_ms=now_ms)
+            try:
+                events.extend(self.macro_rebound_engine.flush_pending(now_ms))
+                if events:
+                    await self._dispatch_macro_rebound_events(events)
+                if now_ms - self._last_macro_rebound_outcome_ms >= MINUTE:
+                    self._last_macro_rebound_outcome_ms = now_ms
+                    await self._evaluate_macro_rebound_outcomes(now_ms)
+            except Exception as exc:
+                self._record_error("macro_rebound_dispatch", exc, as_of_ms=now_ms)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=5)
+            except TimeoutError:
+                pass
+
+    async def _evaluate_macro_rebound_outcomes(self, now_ms: int) -> None:
+        assert self.feed is not None
+        recent_ms = now_ms - 26 * 3_600_000
+        check_archive = (
+            self._last_macro_rebound_archive_check is None
+            or now_ms - self._last_macro_rebound_archive_check >= 3_600_000
+        )
+        if check_archive:
+            self._last_macro_rebound_archive_check = now_ms
+        since_ms = now_ms - 7 * 24 * 3_600_000 if check_archive else recent_ms
+        pending = await self.repo.pending_macro_rebound_signals(since_ms=since_ms)
+        archive_rows = {}
+        for row in pending:
+            done = set((row.get("done_horizons") or "").split(","))
+            ts_ms = row["ts_ms"]
+            for label, h_ms in MACRO_REBOUND_HORIZONS.items():
+                start, end = outcome_window(ts_ms, h_ms, legacy=False)
+                if label in done or now_ms < end:
+                    continue
+                try:
+                    symbol = row["symbol"]
+                    if ts_ms >= recent_ms:
+                        window = await self.feed.signal_candles(symbol, start_ms=start, end_ms=end, history=self.history)
+                        candles = window.candles
+                    else:
+                        if symbol not in archive_rows:
+                            archive_rows[symbol] = await asyncio.to_thread(
+                                read_closed_candles, Path(self.parquet_path), symbol, "1m", since_ms, now_ms,
+                            )
+                        candles = archive_rows[symbol]
+                except Exception as exc:
+                    self._record_error("macro_rebound_outcome_candles", exc, symbol=row["symbol"])
+                    continue
+                outcome = evaluate_outcome_horizon(
+                    direction=row["direction"], entry_price=row["entry_price"],
+                    candles_1m=candles, ts_ms=ts_ms, horizon_ms=h_ms,
+                    sl_price=None, tp1_price=None, legacy_window=False,
+                )
+                if outcome is not None:
+                    await self.repo.record_macro_rebound_outcome(
+                        row["signal_id"], label, now_ms, row["entry_price"], *outcome,
+                    )
 
     def promote_to_core_hot(self, symbol):
         if self.feed.promote_hot(symbol):

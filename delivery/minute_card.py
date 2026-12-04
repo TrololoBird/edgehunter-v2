@@ -5,6 +5,7 @@ from html import escape
 from math import isfinite
 
 from core.math_utils import round_to_tick
+from delivery.tg_bot import TelegramBot
 from engine.microstructure import LABELS as ZONE_LABELS
 
 LABELS = {
@@ -95,3 +96,90 @@ def render_minute_card(row):
         "Наблюдение за движением · до запроса Telegram "
         f"{max(0, row.get('send_started_ms', 0) - row.get('received_ms', 0)) / 1000:.1f} с"
     )
+
+
+def _signed_usd(value):
+    if value is None or not isfinite(value):
+        return "—"
+    abs_val = abs(value)
+    sign = "+" if value >= 0 else "-"
+    if abs_val >= 1_000_000:
+        return f"{sign}${abs_val / 1_000_000:.2f}M"
+    if abs_val >= 1_000:
+        return f"{sign}${abs_val / 1_000:.0f}k"
+    return f"{sign}${abs_val:.0f}"
+
+
+def _signed_pct(value, decimals=2):
+    if value is None or not isfinite(value):
+        return "—"
+    return f"{value:+.{decimals}f}%"
+
+
+def _signed_num(value, decimals=2):
+    if value is None or not isfinite(value):
+        return "—"
+    return f"{value:+.{decimals}f}"
+
+
+def render_macro_rebound_card(event) -> str:
+    """Render concise V-rebound Telegram HTML card capped at 750 caption units."""
+    get = event.get if isinstance(event, dict) else lambda k, d=None: getattr(event, k, d)
+    symbol = escape(str(get("symbol") or ""))
+    pair_symbol = get("pair_symbol")
+    subtype = str(get("subtype") or "SINGLE_V_REBOUND")
+    if subtype == "SYNC_V_REBOUND" and pair_symbol:
+        header = f"🟢 <b>SYNC V-REBOUND · {symbol} + {escape(str(pair_symbol))}</b>"
+    elif subtype == "SINGLE_V_REBOUND":
+        header = f"🔵 <b>V-REBOUND · {symbol} (одиночный)</b>"
+    else:
+        header = f"🟡 <b>{escape(subtype)} · {symbol}</b>"
+
+    entry_px = get("entry_price")
+    f_high = get("flush_high")
+    f_low = get("flush_low")
+    bounce = get("bounce_pct")
+    reclaim = get("reclaim_ratio")
+    line_price = (
+        f"Цена: {entry_px:,.1f} · Flush {f_high:,.1f}→{f_low:,.1f} · "
+        f"Отскок {_signed_pct(bounce)} · Reclaim {reclaim * 100:.0f}%"
+    ).replace(",", " ")
+
+    imp_parts = []
+    if get("dp_15m") is not None:
+        imp_parts.append(f"15м {_signed_pct(get('dp_15m'))}")
+    if get("dp_30m") is not None:
+        imp_parts.append(f"30м {_signed_pct(get('dp_30m'))}")
+    if get("price_z_30m") is not None:
+        imp_parts.append(f"z30 {get('price_z_30m'):+.2f}")
+    line_imp = "Пролив: " + (" · ".join(imp_parts) if imp_parts else "—")
+
+    line_flow = (
+        f"ΔCVD spot/perp: {_signed_usd(get('delta_cvd_spot'))} / {_signed_usd(get('delta_cvd_perp'))} · "
+        f"ΔOI flush/bounce: {_signed_pct(get('oi_flush_chg_pct'))} / {_signed_pct(get('oi_bounce_chg_pct'))}"
+    )
+
+    spread = f"{get('spread_bps'):.1f} bps" if get("spread_bps") is not None else "—"
+    line_book = (
+        f"OBI bin/bx: {_signed_num(get('obi_binance'))} / {_signed_num(get('obi_bingx'))} · "
+        f"Spread {spread}"
+    )
+
+    lines = [header, line_price, line_imp, line_flow, line_book]
+    pair_status = get("pair_status")
+    if isinstance(pair_status, dict) and (pair_status.get("pair_symbol") or pair_symbol):
+        p_sym = escape(str(pair_status.get("pair_symbol") or pair_symbol))
+        p_rec = pair_status.get("reclaim_ratio")
+        p_rec_txt = f"{p_rec * 100:.0f}%" if isinstance(p_rec, (int, float)) and isfinite(p_rec) else "—"
+        p_spot = _signed_usd(pair_status.get("delta_cvd_spot"))
+        if pair_status.get("synced"):
+            lines.append(f"Пара {p_sym}: синхронно (Reclaim {p_rec_txt} · ΔCVD spot {p_spot})")
+        else:
+            p_phase = escape(str(pair_status.get("phase") or "IDLE"))
+            lines.append(f"Пара {p_sym} ({p_phase}): Reclaim {p_rec_txt} · ΔCVD spot {p_spot}")
+
+    tags = get("tags") or ()
+    if tags:
+        lines.append("Теги: " + escape(", ".join(str(t) for t in tags[:6])))
+    lines.append("Наблюдение V_REBOUND · ручной контекст (без авто-торговли)")
+    return TelegramBot.trim_caption("\n".join(lines), limit=750)

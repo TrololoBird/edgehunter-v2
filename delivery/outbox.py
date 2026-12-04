@@ -14,10 +14,11 @@ CLAIM_TIMEOUT_S = 300
 class TelegramOutbox(TelegramBot):
     """Expose topic configuration and persist sends on the engine side."""
 
-    async def send(self, text, *, topic, reply_to=None, parse_mode="HTML", phase_signal_id=None):
+    async def send(self, text, *, topic, reply_to=None, parse_mode="HTML",
+                   phase_signal_id=None, rebound_signal_id=None):
         outbox_id = await self.repository.enqueue_delivery({
             "text": text, "topic": topic, "reply_to": reply_to, "parse_mode": parse_mode,
-        }, phase_signal_id=phase_signal_id)
+        }, phase_signal_id=phase_signal_id, rebound_signal_id=rebound_signal_id)
         return {"queued": True, "outbox_id": outbox_id}
 
 
