@@ -13,6 +13,7 @@ import picows
 logger = logging.getLogger(__name__)
 
 _FSTREAM_WS = "wss://fstream.binance.com/market/ws"
+_FSTREAM_DEPTH_WS = "wss://fstream.binance.com/ws"
 _SPOT_WS = "wss://stream.binance.com:9443/ws"
 _ROTATE_AFTER_S = 23 * 3600.0
 _OVERLAP_S = 10.0
@@ -325,31 +326,27 @@ async def _subscribe_batched(listener, transport, params: Sequence[str]) -> None
 
 
 class BinanceFuturesHotStream:
-    """Direct sharded picows client for Binance USD-M aggTrade + depth20@500ms."""
+    """Direct sharded picows client for Binance USD-M @aggTrade on /market/ws."""
 
     def __init__(
         self,
         symbols: Sequence[str],
         *,
         on_agg_trade: Callable[[str, str, int, int, float, float, str], None],
-        on_depth20: Callable[[str, int, tuple[tuple[float, float], ...], tuple[tuple[float, float], ...]], None],
         on_connected: Callable[[str], None] | None = None,
         on_disconnected: Callable[[str], None] | None = None,
         on_heartbeat: Callable[[str], None] | None = None,
         shard_keys: Sequence[str] | None = None,
-        chunk_size: int = 35,
-        depth_rate_ms: int = 500,
+        chunk_size: int = 70,
         rotate_after_s: float = _ROTATE_AFTER_S,
         overlap_s: float = _OVERLAP_S,
     ) -> None:
         self.symbols = tuple(dict.fromkeys(s.upper() for s in symbols if s))
         self._on_agg_trade = on_agg_trade
-        self._on_depth20 = on_depth20
         self._on_connected = on_connected
         self._on_disconnected = on_disconnected
         self._on_heartbeat = on_heartbeat
-        self._chunk_size = max(1, min(chunk_size, 90))
-        self._depth_rate_ms = depth_rate_ms
+        self._chunk_size = max(1, min(chunk_size, 180))
         self._rotate_after_s = rotate_after_s
         self._overlap_s = overlap_s
         self.shards = [self.symbols[i:i + self._chunk_size] for i in range(0, len(self.symbols), self._chunk_size)]
@@ -374,41 +371,24 @@ class BinanceFuturesHotStream:
         if not isinstance(msg, dict):
             return
         data = msg.get("data") if "data" in msg else msg
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or data.get("e") != "aggTrade":
             return
-        ev = data.get("e")
-        if ev == "aggTrade":
-            symbol = data.get("s")
-            agg_id = data.get("a")
-            ts_ms = data.get("T")
-            if not symbol or agg_id is None or ts_ms is None:
-                return
-            price = float(data["p"])
-            qty = float(data["q"])
-            side = "sell" if data.get("m") else "buy"
-            self.messages += 1
-            self._on_agg_trade(shard_key, symbol, int(ts_ms), int(agg_id), price, qty, side)
-        elif ev == "depthUpdate":
-            symbol = data.get("s")
-            raw_bids = data.get("b")
-            raw_asks = data.get("a")
-            if not symbol or raw_bids is None or raw_asks is None:
-                return
-            ts_ms = int(data.get("T") or data.get("E") or 0)
-            bids = tuple((float(p), float(q)) for p, q in raw_bids[:20])
-            asks = tuple((float(p), float(q)) for p, q in raw_asks[:20])
-            self.messages += 1
-            self._on_depth20(symbol, ts_ms, bids, asks)
+        symbol = data.get("s")
+        agg_id = data.get("a")
+        ts_ms = data.get("T")
+        if not symbol or agg_id is None or ts_ms is None:
+            return
+        price = float(data["p"])
+        qty = float(data["q"])
+        side = "sell" if data.get("m") else "buy"
+        self.messages += 1
+        self._on_agg_trade(shard_key, symbol, int(ts_ms), int(agg_id), price, qty, side)
 
     def _dispatch(self, msg: object) -> None:
         self._dispatch_message(self.shard_keys[0] if self.shard_keys else "binanceusdm:hot:0", msg)
 
     async def _run_shard(self, shard_key: str, shard: Sequence[str]) -> None:
-        params: list[str] = []
-        for sym in shard:
-            low = sym.lower()
-            params.append(f"{low}@aggTrade")
-            params.append(f"{low}@depth20@{self._depth_rate_ms}ms")
+        params = [f"{sym.lower()}@aggTrade" for sym in shard]
 
         async def subscribe(listener, transport):
             await _subscribe_batched(listener, transport, params)
@@ -419,6 +399,99 @@ class BinanceFuturesHotStream:
             f"futures hot shard {shard_key} ({len(shard)} symbols)",
             url=_FSTREAM_WS,
             on_message=lambda msg, k=shard_key: self._dispatch_message(k, msg),
+            on_heartbeat=(lambda k=shard_key: self._on_heartbeat(k)) if self._on_heartbeat is not None else None,
+            on_connected=(lambda k=shard_key: self._on_connected(k)) if self._on_connected is not None else None,
+            on_disconnected=(lambda k=shard_key: self._on_disconnected(k)) if self._on_disconnected is not None else None,
+        )
+
+    async def run(self) -> None:
+        if not self.shards:
+            await self._stop.wait()
+            return
+        tasks = [
+            asyncio.create_task(self._run_shard(key, shard))
+            for key, shard in zip(self.shard_keys, self.shards)
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+class BinanceFuturesDepthStream:
+    """Direct sharded picows client for Binance USD-M @depth20 on /ws."""
+
+    def __init__(
+        self,
+        symbols: Sequence[str],
+        *,
+        on_depth20: Callable[[str, int, tuple[tuple[float, float], ...], tuple[tuple[float, float], ...]], None],
+        on_connected: Callable[[str], None] | None = None,
+        on_disconnected: Callable[[str], None] | None = None,
+        on_heartbeat: Callable[[str], None] | None = None,
+        shard_keys: Sequence[str] | None = None,
+        chunk_size: int = 35,
+        depth_rate_ms: int = 500,
+        rotate_after_s: float = _ROTATE_AFTER_S,
+        overlap_s: float = _OVERLAP_S,
+    ) -> None:
+        self.symbols = tuple(dict.fromkeys(s.upper() for s in symbols if s))
+        self._on_depth20 = on_depth20
+        self._on_connected = on_connected
+        self._on_disconnected = on_disconnected
+        self._on_heartbeat = on_heartbeat
+        self._chunk_size = max(1, min(chunk_size, 180))
+        self._depth_rate_ms = depth_rate_ms
+        self._rotate_after_s = rotate_after_s
+        self._overlap_s = overlap_s
+        self.shards = [self.symbols[i:i + self._chunk_size] for i in range(0, len(self.symbols), self._chunk_size)]
+        self.shard_keys = tuple(shard_keys) if shard_keys is not None else tuple(
+            f"binanceusdm:depth:{idx}" for idx in range(len(self.shards))
+        )
+        self._stop = asyncio.Event()
+        self.messages = 0
+        self.errors = 0
+        self.connections = 0
+        self.message_errors = 0
+
+    def _message_failed(self) -> None:
+        self.message_errors += 1
+        if self.message_errors & (self.message_errors - 1) == 0:
+            logger.exception("Binance futures depth WS processing failed (%d)", self.message_errors)
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _dispatch(self, msg: object) -> None:
+        if not isinstance(msg, dict):
+            return
+        data = msg.get("data") if "data" in msg else msg
+        if not isinstance(data, dict) or data.get("e") != "depthUpdate":
+            return
+        symbol = data.get("s")
+        raw_bids = data.get("b")
+        raw_asks = data.get("a")
+        if not symbol or raw_bids is None or raw_asks is None:
+            return
+        ts_ms = int(data.get("T") or data.get("E") or 0)
+        bids = tuple((float(p), float(q)) for p, q in raw_bids[:20])
+        asks = tuple((float(p), float(q)) for p, q in raw_asks[:20])
+        self.messages += 1
+        self._on_depth20(symbol, ts_ms, bids, asks)
+
+    async def _run_shard(self, shard_key: str, shard: Sequence[str]) -> None:
+        params = [f"{sym.lower()}@depth20@{self._depth_rate_ms}ms" for sym in shard]
+
+        async def subscribe(listener, transport):
+            await _subscribe_batched(listener, transport, params)
+
+        await _run_socket(
+            self,
+            subscribe,
+            f"futures depth shard {shard_key} ({len(shard)} symbols)",
+            url=_FSTREAM_DEPTH_WS,
             on_heartbeat=(lambda k=shard_key: self._on_heartbeat(k)) if self._on_heartbeat is not None else None,
             on_connected=(lambda k=shard_key: self._on_connected(k)) if self._on_connected is not None else None,
             on_disconnected=(lambda k=shard_key: self._on_disconnected(k)) if self._on_disconnected is not None else None,

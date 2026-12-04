@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, replace
 from core.math_utils import wilder_atr
 from core.types import Candle, MarketSnapshot
 from data.binance_ws import (
+    BinanceFuturesDepthStream,
     BinanceFuturesHotStream,
     BinanceGlobalStream,
     BinanceMacroKlinesStream,
@@ -1780,16 +1781,27 @@ class MarketFeed(UniverseManager, GapRecovery):
             futures_hot = BinanceFuturesHotStream(
                 self.symbols,
                 on_agg_trade=self._on_picows_futures_trade,
+                on_connected=lambda k: self._picows_connected(BINANCE, k),
+                on_disconnected=self._picows_disconnected,
+                on_heartbeat=lambda k: self._picows_heartbeat(BINANCE, k),
+                chunk_size=70,
+            )
+            for key, shard in zip(futures_hot.shard_keys, futures_hot.shards):
+                self._scheduled_stream_keys.add(key)
+                direct_keys.append(key)
+                self._futures_trade_streams.update((sym, key) for sym in shard)
+
+            futures_depth = BinanceFuturesDepthStream(
+                self.symbols,
                 on_depth20=self._on_picows_depth20,
                 on_connected=lambda k: self._picows_connected(BINANCE, k),
                 on_disconnected=self._picows_disconnected,
                 on_heartbeat=lambda k: self._picows_heartbeat(BINANCE, k),
                 chunk_size=35,
             )
-            for key, shard in zip(futures_hot.shard_keys, futures_hot.shards):
+            for key in futures_depth.shard_keys:
                 self._scheduled_stream_keys.add(key)
                 direct_keys.append(key)
-                self._futures_trade_streams.update((sym, key) for sym in shard)
 
             macro_klines = BinanceMacroKlinesStream(
                 self.symbols,
@@ -1821,10 +1833,11 @@ class MarketFeed(UniverseManager, GapRecovery):
                 direct_keys.append(key)
                 self._spot_trade_streams.update((spot_id_to_native[spot_id], key) for spot_id in shard)
 
-            self._direct_streams = (firehose, global_stream, futures_hot, macro_klines, spot_trades)
+            self._direct_streams = (firehose, global_stream, futures_hot, futures_depth, macro_klines, spot_trades)
             jobs.append(self._start_task(firehose.run()))
             jobs.append(self._start_task(global_stream.run()))
             jobs.append(self._start_task(futures_hot.run()))
+            jobs.append(self._start_task(futures_depth.run()))
             jobs.append(self._start_task(macro_klines.run()))
             jobs.append(self._start_task(spot_trades.run()))
             jobs.append(self._start_task(self._gap_recovery_loop()))

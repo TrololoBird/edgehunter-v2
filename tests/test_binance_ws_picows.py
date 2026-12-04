@@ -2,6 +2,7 @@ import json
 
 from core.types import Candle, MarketSnapshot
 from data.binance_ws import (
+    BinanceFuturesDepthStream,
     BinanceFuturesHotStream,
     BinanceGlobalStream,
     BinanceMacroKlinesStream,
@@ -23,10 +24,15 @@ def test_picows_futures_hot_stream_parses_agg_trade_and_depth20():
         on_agg_trade=lambda key, sym, ts, agg_id, px, qty, side: trades.append(
             (key, sym, ts, agg_id, px, qty, side)
         ),
+        chunk_size=1,
+    )
+    depth_stream = BinanceFuturesDepthStream(
+        ["BTCUSDT", "ETHUSDT"],
         on_depth20=lambda sym, ts, bids, asks: books.append((sym, ts, bids, asks)),
         chunk_size=1,
     )
     assert stream.shard_keys == ("binanceusdm:hot:0", "binanceusdm:hot:1")
+    assert depth_stream.shard_keys == ("binanceusdm:depth:0", "binanceusdm:depth:1")
     stream._dispatch_message("binanceusdm:hot:0", {
         "e": "aggTrade", "s": "BTCUSDT", "a": 42, "p": "95000.5", "q": "0.25", "T": 1700000000100, "m": True,
     })
@@ -40,7 +46,7 @@ def test_picows_futures_hot_stream_parses_agg_trade_and_depth20():
 
     raw_bids = [[f"{95000 - i}", f"{1.0 + i}"] for i in range(25)]
     raw_asks = [[f"{95001 + i}", f"{2.0 + i}"] for i in range(25)]
-    stream._dispatch_message("binanceusdm:hot:0", {
+    depth_stream._dispatch({
         "e": "depthUpdate", "s": "BTCUSDT", "T": 1700000000500, "b": raw_bids, "a": raw_asks,
     })
     assert len(books) == 1
@@ -102,7 +108,7 @@ def test_market_feed_picows_ingestion_and_blue_green_refcounting():
     feed._picows_connected("binance-spot", "binance-spot:trades:0")
     feed._picows_disconnected("binance-spot:trades:0")
     assert "binance-spot:trades:0" in feed._stream_keys
-    assert feed.spot_freshness(stamp)[0] == 0
+    assert feed.spot_freshness(now_ms())[0] == 0
 
     # Ingest picows futures trade, spot trade, depth20, and forceOrder (with dedupe)
     feed._on_picows_futures_trade("binanceusdm:hot:0", "BTCUSDT", stamp, 1001, 95_000.0, 0.5, "buy")
