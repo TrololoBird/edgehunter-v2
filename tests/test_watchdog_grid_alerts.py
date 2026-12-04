@@ -127,12 +127,14 @@ def test_watchdog_lifecycle_fsm_suppresses_warmup_spam_and_correlates_root_cause
         "spot_stale_anchors": ["BTCUSDT", "ETHUSDT"],
     }, 60_000) == []
 
-    # 3. Exceeding warmup_sla_ms triggers single WARMUP_TIMEOUT
+    # 3. Exceeding warmup_sla_ms triggers single WARMUP_TIMEOUT with missing_by_type causes
     due_timeout = monitor.check({
         "ok": False, "lifecycle_state": "WARMING_UP",
-        "warmup_elapsed_s": 365.0, "ready_core_count": 10, "course_core_count": 70,
+        "warmup_elapsed_s": 365.0, "ready_core_count": 0, "course_core_count": 70,
+        "missing_by_type": {"orderbook": ["BTCUSDT"] * 70},
     }, 365_000)
     assert len(due_timeout) == 1 and due_timeout[0][0] == "warmup_timeout"
+    assert "orderbook=70" in due_timeout[0][1]
 
     # 4. Warmup completes -> READY
     r_ready = monitor.record_readiness(

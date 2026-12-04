@@ -965,8 +965,8 @@ class EdgeHunterApp:
                                  allow_sol=self.settings.tg_send_sol_major_moves,
                              )), None)
                 if move is not None:
-                    price = f"{move.price:,.1f}".replace(",", " ")
-                    before = f"{move.start_price:,.1f}".replace(",", " ")
+                    price = f"{move.price:,.1f}".replace(",", "\u00a0")
+                    before = f"{move.start_price:,.1f}".replace(",", "\u00a0")
                     body = f"⚡ <b>{symbol} {move.change_pct:+.1f}% за {move.minutes}м</b> · {price} (было {before})"
                     if not await self._deliver_market_event(symbol, body, topic=self.bot.zone_alert_topic()):
                         continue

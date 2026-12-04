@@ -165,7 +165,7 @@ def render_macro_rebound_card(event) -> str:
     line_price = (
         f"Цена: {entry_px:,.1f} · Flush {f_high:,.1f}→{f_low:,.1f} · "
         f"Отскок {_signed_pct(bounce)} · Reclaim {reclaim * 100:.0f}%"
-    ).replace(",", " ")
+    ).replace(",", "\u00a0")
 
     imp_parts = []
     if get("dp_15m") is not None:

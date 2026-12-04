@@ -143,6 +143,21 @@ class WatchdogAlertMonitor:
             "recovery_ms": self._recovery_ms,
         }
 
+    @staticmethod
+    def _format_causes(health: dict) -> str:
+        missing_by_type = (
+            (health.get("watchdog") or {}).get("readiness", {}).get("missing_by_type")
+            or health.get("missing_by_type")
+            or {}
+        )
+        parts: list[str] = []
+        spot_stale = health.get("spot_stale_count") or 0
+        if spot_stale > 0:
+            parts.append(f"spot_stale={spot_stale}")
+        for kind, syms in sorted(missing_by_type.items(), key=lambda x: -len(x[1]))[:3]:
+            parts.append(f"{kind}={len(syms)}")
+        return ", ".join(parts)
+
     def check(self, health: dict, now_ms: int) -> list[tuple[str, str]]:
         lifecycle = health.get("lifecycle_state")
         if lifecycle is None:
@@ -158,11 +173,13 @@ class WatchdogAlertMonitor:
                 prev_sent = self._last_sent_ms.get("warmup_timeout")
                 if prev_sent is None or now_ms - prev_sent >= self.cooldown_ms:
                     self._last_sent_ms["warmup_timeout"] = now_ms
+                    causes = self._format_causes(health)
+                    cause_line = f" · причины: {causes}" if causes else ""
                     return [(
                         "warmup_timeout",
                         f"⚠️ <b>Watchdog · WARMUP_TIMEOUT</b>\n"
                         f"state={lifecycle} · elapsed={elapsed_ms / 1000:.0f}s >= {self.warmup_sla_ms // 1000}s · "
-                        f"ready_core={health.get('ready_core_count')}/{health.get('course_core_count')}",
+                        f"ready_core={health.get('ready_core_count')}/{health.get('course_core_count')}{cause_line}",
                     )]
             return []
 
@@ -183,11 +200,6 @@ class WatchdogAlertMonitor:
             )]
 
         if ok is False or spot_stale > 0:
-            missing_by_type = (
-                (health.get("watchdog") or {}).get("readiness", {}).get("missing_by_type")
-                or health.get("missing_by_type")
-                or {}
-            )
             if spot_stale > 0:
                 anchors = ", ".join(health.get("spot_stale_anchors") or ())
                 anchor_txt = f" ({anchors})" if anchors else ""
@@ -199,9 +211,7 @@ class WatchdogAlertMonitor:
                     f"Первопричина: spot_stale={spot_stale}/{core or spot_stale}{anchor_txt}{cascade}",
                 ))
             else:
-                causes = ", ".join(
-                    f"{k}={len(v)}" for k, v in sorted(missing_by_type.items(), key=lambda x: -len(x[1]))[:3]
-                )
+                causes = self._format_causes(health)
                 cause_line = f" · причины: {causes}" if causes else ""
                 alerts.append((
                     "incident",
