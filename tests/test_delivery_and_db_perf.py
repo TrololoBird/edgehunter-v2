@@ -6,20 +6,36 @@ from delivery import web_api
 
 def test_sqlite_indexes_and_explain_query_plan_grid_history(repo):
     with sqlite3.connect(repo.db_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
         eqp = db.execute(
             "EXPLAIN QUERY PLAN SELECT symbol,as_of_ms FROM screener_grid_dca_history "
             "WHERE as_of_ms >= 1000 ORDER BY symbol,as_of_ms,id"
         ).fetchall()
         plan_text = " ".join(str(row) for row in eqp)
         assert "idx_grid_history_as_of_ms" in plan_text or "idx_grid_dca_history" in plan_text
+
+        eqp_signals = db.execute(
+            "EXPLAIN QUERY PLAN SELECT signal_id FROM signals WHERE logic_version=15 ORDER BY formed_at_ms DESC"
+        ).fetchall()
+        plan_sig = " ".join(str(row) for row in eqp_signals)
+        assert "idx_signals_version_formed" in plan_sig
+        assert "TEMP B-TREE" not in plan_sig
+
+        eqp_minute = db.execute(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM minute_alert_candidates WHERE received_ms >= 1000"
+        ).fetchall()
+        plan_min = " ".join(str(row) for row in eqp_minute)
+        assert "idx_minute_alert_received" in plan_min
+
         indexes = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         for expected in (
             "idx_grid_history_as_of_ms",
             "idx_signals_state_formed",
+            "idx_signals_version_formed",
             "idx_working_trades_signal_source",
             "idx_trade_events_signal_ts",
             "idx_minute_alert_ts",
+            "idx_minute_alert_received",
         ):
             assert expected in indexes
 

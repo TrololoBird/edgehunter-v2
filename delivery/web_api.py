@@ -288,6 +288,8 @@ def create_app(
                 ws_decode_errors = payload.get("decode_errors")
             return {
                 **payload, "status": "ok" if healthy else "degraded", "ok": healthy,
+                "lifecycle_state": payload.get("lifecycle_state") or ("READY" if healthy else "BOOTING"),
+                "warmup_elapsed_s": payload.get("warmup_elapsed_s"),
                 "data_quality_ok": healthy, "rss_bytes": app.state.health_resources["rss_bytes"],
                 "delivery_pid": os.getpid(),
                 "uptime_sec": round(time.monotonic() - started, 3),
@@ -336,6 +338,8 @@ def create_app(
             "structure_trends": coin.structure_trends if coin is not None else {},
             "status": status,
             "ok": status == "ok",
+            "lifecycle_state": "READY" if status == "ok" else "WARMING_UP",
+            "warmup_elapsed_s": round(time.monotonic() - app.state.started_monotonic, 1),
             "fresh_tickers": fresh_tickers,
             "binance_trade_age_ms": trade_age,
             "data_quality_ok": quality,

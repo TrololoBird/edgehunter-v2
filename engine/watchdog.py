@@ -47,57 +47,169 @@ async def audit_runtime(fetch_all, feed, recorder, db_path, now_ms):
 
 
 class WatchdogAlertMonitor:
-    """Track sustained runtime anomalies and emit deduplicated Telegram alerts."""
+    """Track engine lifecycle state, root causes, and emit deduplicated Telegram alerts."""
 
-    def __init__(self, *, cooldown_ms: int = 20 * 60_000) -> None:
+    def __init__(
+        self,
+        *,
+        cooldown_ms: int = 20 * 60_000,
+        warmup_sla_ms: int = 360_000,
+        started_at_ms: int | None = None,
+    ) -> None:
         self.cooldown_ms = cooldown_ms
+        self.warmup_sla_ms = warmup_sla_ms
+        self.started_at_ms = started_at_ms
+        self.lifecycle_state = "BOOTING"
+        self._ready_reached = False
+        self._warmup_duration_s: float | None = None
         self._last_sent_ms: dict[str, int] = {}
         self._lag_streak = 0
         self._lag_window_end_ms: int | None = None
         self._degraded_since_ms: int | None = None
         self._recovery_ms: int | None = None
+        self._incident_active = False
+        self._pending_recovery_ms: int | None = None
         self._last_breaker_openings: dict[str, int] = {}
 
-    def record_readiness(self, now_ms, gaps, *, other_ready, just_closed_1m_pending):
+    def record_readiness(
+        self,
+        now_ms,
+        gaps,
+        *,
+        other_ready,
+        just_closed_1m_pending,
+        booting: bool = False,
+        warming: bool = False,
+    ):
+        if self.started_at_ms is None:
+            self.started_at_ms = now_ms
         btc_gaps = gaps.get("BTCUSDT", ())
-        grace = (now_ms % 60_000 < MINUTE_BOUNDARY_GRACE_MS and just_closed_1m_pending
-                 and btc_gaps == ("1m",) and self._degraded_since_ms is None)
+        grace = (
+            now_ms % 60_000 < MINUTE_BOUNDARY_GRACE_MS
+            and just_closed_1m_pending
+            and btc_gaps == ("1m",)
+            and self._degraded_since_ms is None
+        )
         ok = other_ready and (not btc_gaps or grace)
         by_type = defaultdict(list)
         for symbol, missing in gaps.items():
             for kind in missing:
                 by_type[kind].append(symbol)
-        if not ok and self._degraded_since_ms is None:
-            self._degraded_since_ms = now_ms
-            self._recovery_ms = None
-            logger.warning("Watchdog data degraded: btc_gaps=%s dependencies_ready=%s missing_by_type=%s",
-                           btc_gaps, other_ready, dict(by_type))
-        elif ok and self._degraded_since_ms is not None:
-            self._recovery_ms = max(0, now_ms - self._degraded_since_ms)
-            self._degraded_since_ms = None
-            logger.info("Watchdog data recovered: recovery_ms=%d", self._recovery_ms)
-        return {"ok": ok, "minute_boundary_grace": grace and other_ready,
-                "btc_ready": not btc_gaps, "btc_gaps": btc_gaps, "missing_by_type": dict(by_type),
-                "dependencies_ready": other_ready, "degraded_since_ms": self._degraded_since_ms,
-                "recovery_ms": self._recovery_ms}
+
+        if not self._ready_reached:
+            if booting:
+                self.lifecycle_state = "BOOTING"
+                ok = False
+            elif warming or not ok:
+                self.lifecycle_state = "WARMING_UP"
+                ok = False
+            else:
+                self._ready_reached = True
+                self._warmup_duration_s = round(max(0, now_ms - self.started_at_ms) / 1000.0, 1)
+                self.lifecycle_state = "READY"
+                logger.info("Watchdog engine lifecycle READY after %.1fs", self._warmup_duration_s)
+        else:
+            if not ok:
+                self.lifecycle_state = "DEGRADED"
+                if self._degraded_since_ms is None:
+                    self._degraded_since_ms = now_ms
+                    self._recovery_ms = None
+                    logger.warning("Watchdog data degraded: btc_gaps=%s dependencies_ready=%s missing_by_type=%s",
+                                   btc_gaps, other_ready, dict(by_type))
+            else:
+                self.lifecycle_state = "READY"
+                if self._degraded_since_ms is not None:
+                    self._recovery_ms = max(0, now_ms - self._degraded_since_ms)
+                    self._degraded_since_ms = None
+                    if self._incident_active:
+                        self._pending_recovery_ms = self._recovery_ms
+                    logger.info("Watchdog data recovered: recovery_ms=%d", self._recovery_ms)
+
+        warmup_elapsed_s = (
+            self._warmup_duration_s
+            if self._ready_reached and self._warmup_duration_s is not None
+            else round(max(0, now_ms - self.started_at_ms) / 1000.0, 1)
+        )
+        return {
+            "ok": ok,
+            "lifecycle_state": self.lifecycle_state,
+            "warmup_elapsed_s": warmup_elapsed_s,
+            "minute_boundary_grace": grace and other_ready and self._ready_reached,
+            "btc_ready": not btc_gaps,
+            "btc_gaps": btc_gaps,
+            "missing_by_type": dict(by_type),
+            "dependencies_ready": other_ready,
+            "degraded_since_ms": self._degraded_since_ms,
+            "recovery_ms": self._recovery_ms,
+        }
 
     def check(self, health: dict, now_ms: int) -> list[tuple[str, str]]:
+        lifecycle = health.get("lifecycle_state")
+        if lifecycle is None:
+            lifecycle = "READY" if health.get("ok", True) else "DEGRADED"
+
+        if lifecycle in {"BOOTING", "WARMING_UP"}:
+            elapsed_s = health.get("warmup_elapsed_s")
+            if elapsed_s is None and self.started_at_ms is not None:
+                elapsed_ms = max(0, now_ms - self.started_at_ms)
+            else:
+                elapsed_ms = int((elapsed_s or 0.0) * 1000)
+            if elapsed_ms >= self.warmup_sla_ms:
+                prev_sent = self._last_sent_ms.get("warmup_timeout")
+                if prev_sent is None or now_ms - prev_sent >= self.cooldown_ms:
+                    self._last_sent_ms["warmup_timeout"] = now_ms
+                    return [(
+                        "warmup_timeout",
+                        f"⚠️ <b>Watchdog · WARMUP_TIMEOUT</b>\n"
+                        f"state={lifecycle} · elapsed={elapsed_ms / 1000:.0f}s >= {self.warmup_sla_ms // 1000}s · "
+                        f"ready_core={health.get('ready_core_count')}/{health.get('course_core_count')}",
+                    )]
+            return []
+
         alerts: list[tuple[str, str]] = []
         ok = health.get("ok")
-        if ok is False:
-            alerts.append(("degraded", (
-                f"⚠️ <b>Watchdog · Система degraded</b>\n"
-                f"ready_core={health.get('ready_core_count')}/{health.get('course_core_count')} · "
-                f"spot_stale={health.get('spot_stale_count')}"
-            )))
         spot_stale = health.get("spot_stale_count") or 0
-        if spot_stale > 0:
-            anchors = ", ".join(health.get("spot_stale_anchors") or ())
-            suffix = f" ({anchors})" if anchors else ""
-            alerts.append(("spot_stale", (
-                f"⚠️ <b>Watchdog · Просрочка спота</b>\n"
-                f"spot_stale_count={spot_stale}{suffix}"
-            )))
+        ready = health.get("ready_core_count")
+        core = health.get("course_core_count")
+
+        if self._pending_recovery_ms is not None and ok is True and spot_stale == 0:
+            rec_ms = self._pending_recovery_ms
+            self._pending_recovery_ms = None
+            self._incident_active = False
+            return [(
+                "recovered",
+                f"✅ <b>Watchdog · Восстановлено</b>\n"
+                f"Состояние: READY (recovery_ms={rec_ms}) · ready_core={ready}/{core}",
+            )]
+
+        if ok is False or spot_stale > 0:
+            missing_by_type = (
+                (health.get("watchdog") or {}).get("readiness", {}).get("missing_by_type")
+                or health.get("missing_by_type")
+                or {}
+            )
+            if spot_stale > 0:
+                anchors = ", ".join(health.get("spot_stale_anchors") or ())
+                anchor_txt = f" ({anchors})" if anchors else ""
+                title = "Инцидент: просрочка спота" if ok is False else "Просрочка спота"
+                cascade = f" → готовность CORE {ready}/{core}" if ready is not None and core is not None else ""
+                alerts.append((
+                    "incident",
+                    f"⚠️ <b>Watchdog · {title}</b>\n"
+                    f"Первопричина: spot_stale={spot_stale}/{core or spot_stale}{anchor_txt}{cascade}",
+                ))
+            else:
+                causes = ", ".join(
+                    f"{k}={len(v)}" for k, v in sorted(missing_by_type.items(), key=lambda x: -len(x[1]))[:3]
+                )
+                cause_line = f" · причины: {causes}" if causes else ""
+                alerts.append((
+                    "incident",
+                    f"⚠️ <b>Watchdog · Система degraded</b>\n"
+                    f"ready_core={ready}/{core}{cause_line}",
+                ))
+            self._incident_active = True
+
         lag_p95 = health.get("loop_lag_p95_ms")
         window_end_ms = health.get("loop_lag_window_end_ms", now_ms)
         if lag_p95 is not None and (self._lag_window_end_ms is None

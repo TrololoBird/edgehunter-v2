@@ -473,9 +473,9 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 9:
+            if version > 10:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
-            if version == 9:
+            if version == 10:
                 return
             if version:
                 if version == 1:
@@ -491,8 +491,10 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                     self._migrate_pump_observations(connection)
                 if version < 8:
                     self._migrate_signal_lifecycle(connection)
-                self._migrate_macro_rebound(connection)
-                connection.execute("PRAGMA user_version=9")
+                if version < 9:
+                    self._migrate_macro_rebound(connection)
+                self._migrate_indexes_v10(connection)
+                connection.execute("PRAGMA user_version=10")
                 return
             _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
             event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
@@ -579,7 +581,16 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             self._migrate_pump_observations(connection)
             self._migrate_signal_lifecycle(connection)
             self._migrate_macro_rebound(connection)
-            connection.execute("PRAGMA user_version=9")
+            self._migrate_indexes_v10(connection)
+            connection.execute("PRAGMA user_version=10")
+
+    @staticmethod
+    def _migrate_indexes_v10(connection: sqlite3.Connection) -> None:
+        for stmt in (
+            "CREATE INDEX IF NOT EXISTS idx_signals_version_formed ON signals(logic_version, formed_at_ms DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_minute_alert_received ON minute_alert_candidates(received_ms)",
+        ):
+            connection.execute(stmt)
 
     @staticmethod
     def _migrate_macro_rebound(connection: sqlite3.Connection) -> None:

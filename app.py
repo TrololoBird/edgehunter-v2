@@ -158,7 +158,7 @@ class EdgeHunterApp:
         self._last_macro_rebound_archive_check: Optional[int] = None
         self._last_macro_rebound_outcome_ms: int = 0
         from engine.watchdog import WatchdogAlertMonitor
-        self._watchdog_monitor = WatchdogAlertMonitor()
+        self._watchdog_monitor = WatchdogAlertMonitor(started_at_ms=self._process_start_ms)
         self._prev_grid_rows: list[dict[str, Any]] = []
         self._ready_grid_assets: dict[str, dict[str, Any]] = {}
         self._last_screener_seen_ms: int = 0
@@ -1607,6 +1607,8 @@ class EdgeHunterApp:
                     and writer["worker_running"] and not writer["retrying"]
                     and spot_stale_count <= 10 and not spot_stale_anchors,
                     just_closed_1m_pending=bool(previous_btc and previous_btc.ts_ms == stamp // MINUTE * MINUTE - 2 * MINUTE),
+                    booting=not bool(self.feed.symbols),
+                    warming=not self._history_ready.is_set(),
                 )
                 if stamp - audit.get("as_of_ms", 0) >= 180_000:
                     previous_audit = audit
@@ -1622,6 +1624,8 @@ class EdgeHunterApp:
                         venue: breaker.openings for venue, breaker in self.feed.transport.rest_breakers.items()
                     },
                     "watchdog": {**audit, "readiness": readiness}, "engine_pid": os.getpid(),
+                    "lifecycle_state": readiness["lifecycle_state"],
+                    "warmup_elapsed_s": readiness["warmup_elapsed_s"],
                     "venues": self.feed.venue_stats(), **asdict(self.feed.stats), "as_of_ms": stamp,
                     "ok": readiness["ok"],
                     "queue_drops_total": self.feed.queue_drops_total,

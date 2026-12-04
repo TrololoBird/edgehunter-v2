@@ -94,3 +94,77 @@ def test_empty_completed_grid_cycle_removes_pairs_and_persists_scan_time(repo):
             assert db.execute("SELECT COUNT(*) FROM screener_grid_dca_history").fetchone()[0] == 1
 
     asyncio.run(exercise())
+
+
+def test_watchdog_lifecycle_fsm_suppresses_warmup_spam_and_correlates_root_cause():
+    monitor = WatchdogAlertMonitor(warmup_sla_ms=360_000, started_at_ms=0)
+
+    # 1. BOOTING (before symbols load) -> zero runtime alerts
+    r_boot = monitor.record_readiness(
+        5_000, {"BTCUSDT": ("history_warmup",)},
+        other_ready=False, just_closed_1m_pending=False, booting=True, warming=True,
+    )
+    assert r_boot["lifecycle_state"] == "BOOTING"
+    assert not r_boot["ok"]
+    assert monitor.check({
+        "ok": False, "lifecycle_state": r_boot["lifecycle_state"],
+        "warmup_elapsed_s": r_boot["warmup_elapsed_s"],
+        "ready_core_count": 0, "course_core_count": 70, "spot_stale_count": 70,
+        "loop_lag_p95_ms": 250.0,
+    }, 5_000) == []
+
+    # 2. WARMING_UP (spot_stale=70, ready_core=0/70) -> suppressed below SLA
+    r_warm = monitor.record_readiness(
+        60_000, {"BTCUSDT": ("history_warmup", "binance_oi")},
+        other_ready=False, just_closed_1m_pending=False, booting=False, warming=True,
+    )
+    assert r_warm["lifecycle_state"] == "WARMING_UP"
+    assert r_warm["warmup_elapsed_s"] == 60.0
+    assert monitor.check({
+        "ok": False, "lifecycle_state": r_warm["lifecycle_state"],
+        "warmup_elapsed_s": r_warm["warmup_elapsed_s"],
+        "ready_core_count": 0, "course_core_count": 70, "spot_stale_count": 70,
+        "spot_stale_anchors": ["BTCUSDT", "ETHUSDT"],
+    }, 60_000) == []
+
+    # 3. Exceeding warmup_sla_ms triggers single WARMUP_TIMEOUT
+    due_timeout = monitor.check({
+        "ok": False, "lifecycle_state": "WARMING_UP",
+        "warmup_elapsed_s": 365.0, "ready_core_count": 10, "course_core_count": 70,
+    }, 365_000)
+    assert len(due_timeout) == 1 and due_timeout[0][0] == "warmup_timeout"
+
+    # 4. Warmup completes -> READY
+    r_ready = monitor.record_readiness(
+        180_000, {}, other_ready=True, just_closed_1m_pending=False, booting=False, warming=False,
+    )
+    assert r_ready["lifecycle_state"] == "READY"
+    assert r_ready["ok"] is True
+
+    # 5. Outage after READY -> DEGRADED emits ONE correlated root-cause alert (no duplicate spot_stale)
+    r_deg = monitor.record_readiness(
+        240_000, {"BTCUSDT": ("spot_flow",)}, other_ready=False, just_closed_1m_pending=False,
+    )
+    assert r_deg["lifecycle_state"] == "DEGRADED"
+    incident = monitor.check({
+        "ok": False, "lifecycle_state": "DEGRADED",
+        "ready_core_count": 0, "course_core_count": 70, "spot_stale_count": 70,
+        "spot_stale_anchors": ["BTCUSDT", "ETHUSDT"],
+        "watchdog": {"readiness": r_deg},
+    }, 240_000)
+    assert len(incident) == 1
+    assert incident[0][0] == "incident"
+    assert "spot_stale=70/70" in incident[0][1]
+    assert "0/70" in incident[0][1]
+
+    # 6. Recovery back to READY emits single recovered notification
+    r_rec = monitor.record_readiness(
+        270_000, {}, other_ready=True, just_closed_1m_pending=False,
+    )
+    assert r_rec["lifecycle_state"] == "READY"
+    rec_alerts = monitor.check({
+        "ok": True, "lifecycle_state": "READY",
+        "ready_core_count": 70, "course_core_count": 70, "spot_stale_count": 0,
+    }, 270_000)
+    assert len(rec_alerts) == 1 and rec_alerts[0][0] == "recovered"
+    assert "recovery_ms=30000" in rec_alerts[0][1]
