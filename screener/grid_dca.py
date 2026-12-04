@@ -213,58 +213,76 @@ def classify_direction(metrics: ScreenerMetrics) -> str:
 
 _KILL_SWITCH_REASONS = frozenset({
     "PUMP_DUMP_REGIME", "RE_IGNITION_WATCH", "POST_PUMP_BLEED", "FUNDING_1H_CAP",
-    "GRID_ADX", "GRID_ER", "RANGE_POS_OUT_OF_BOUNDS", "GRID_OI_CHANGE",
+    "GRID_ADX", "GRID_ER", "GRID_OI_CHANGE",
 })
+_GRID_READY = {"GRID_READY", "BOTH_READY"}
+
+
+def _grid_value(row, name, default):
+    value = row.get(name)
+    if value is None and row.get(name + "_json"):
+        try:
+            value = json.loads(str(row[name + "_json"]))
+        except (TypeError, ValueError):
+            return default
+    return default if value is None else value
+
+
+def _grid_range_position(row):
+    metrics = _grid_value(row, "metrics", {})
+    return metrics.get("range_pos_pct") if isinstance(metrics, dict) else None
 
 
 def detect_grid_kill_switches(
     previous_rows: Sequence[Mapping[str, object]],
     current_rows: Sequence[Mapping[str, object]],
 ) -> list[dict[str, object]]:
-    """Identify pairs exiting GRID_READY/BOTH_READY into risky/breakout regimes."""
-    prev_by_symbol = {
-        str(row["symbol"]): row
-        for row in previous_rows
-        if row.get("symbol") and row.get("classification") in {"GRID_READY", "BOTH_READY"}
-    }
-    events: list[dict[str, object]] = []
-    for row in current_rows:
-        symbol = str(row.get("symbol") or "")
-        prev = prev_by_symbol.get(symbol)
-        if prev is None:
+    current = {row["symbol"]: row for row in current_rows}
+    events = []
+    for previous in previous_rows:
+        symbol = previous.get("symbol")
+        if not symbol or previous.get("classification") not in _GRID_READY:
             continue
-        curr_class = str(row.get("classification") or "")
-        if curr_class in {"GRID_READY", "BOTH_READY"}:
+        row = current.get(symbol, {})
+        classification = row.get("classification") or "SCAN_MISSING"
+        if classification in _GRID_READY:
             continue
-        reasons = row.get("reject_reasons")
-        if reasons is None and row.get("reject_reasons_json"):
-            try:
-                reasons = json.loads(str(row["reject_reasons_json"]))
-            except (TypeError, ValueError):
-                reasons = ()
-        reason_list = [str(item) for item in (reasons or ()) if item]
-        matched = [item for item in reason_list if item in _KILL_SWITCH_REASONS]
-        if matched or curr_class == "SKIP":
-            events.append({
-                "symbol": symbol,
-                "previous_classification": prev.get("classification"),
-                "current_classification": curr_class,
-                "reasons": matched or reason_list or [curr_class],
-                "as_of_ms": row.get("as_of_ms"),
-            })
+        reasons = _grid_value(row, "reject_reasons", []) or [classification]
+        direction = row.get("direction") or previous.get("direction") or "NEUTRAL"
+        risk = classification == "SKIP" and (
+            bool(_KILL_SWITCH_REASONS.intersection(reasons))
+            or (previous.get("direction") is not None and direction != previous.get("direction"))
+        )
+        position = _grid_range_position(row)
+        previous_position = _grid_range_position(previous) if position is None else None
+        events.append({
+            "symbol": symbol, "previous_classification": previous.get("classification"),
+            "current_classification": classification, "reasons": reasons,
+            "as_of_ms": row.get("as_of_ms"), "direction": direction,
+            "range_pos_pct": position if position is not None else previous_position,
+            "range_pos_from_scan": previous_position is not None,
+            "level": "KILL_SWITCH" if risk else "GRID_WARN",
+        })
     return events
 
 
 def format_grid_kill_switch_alert(event: Mapping[str, object]) -> str:
-    """Format a concise HTML Telegram alert for a Grid Kill-Switch transition."""
     symbol = escape(str(event.get("symbol") or ""))
     prev = escape(str(event.get("previous_classification") or "GRID_READY"))
     curr = escape(str(event.get("current_classification") or "SKIP"))
-    reasons = ", ".join(escape(str(r)) for r in (event.get("reasons") or ()))
+    reasons = ", ".join(escape("пара выпала из скана" if r == "SCAN_MISSING" else str(r))
+                        for r in (event.get("reasons") or ()))
+    critical = event.get("level") == "KILL_SWITCH"
+    title = "🛑 Grid Kill-Switch · KILL_SWITCH" if critical else "⚠️ GRID_WARN"
+    lo, hi = RANGE_POS_BOUNDS.get(str(event.get("direction")), RANGE_POS_BOUNDS["NEUTRAL"])
+    position = event.get("range_pos_pct")
+    display = f"{position:.2f}%" if isinstance(position, (int, float)) else "нет свежих данных"
+    source = " (последний скан)" if event.get("range_pos_from_scan") else ""
     return (
-        f"🛑 <b>Grid Kill-Switch · {symbol}</b>\n"
+        f"{title} · <b>{symbol}</b>\n"
         f"Режим: {prev} → <b>{curr}</b>\n"
-        f"Причина: {reasons or 'выход из безопасного диапазона'}"
+        f"Причина: {reasons or curr}\n"
+        f"range_pos_pct: {display}{source} · допустимо {lo:g}–{hi:g}%"
     )
 
 

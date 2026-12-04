@@ -9,7 +9,10 @@ from storage.repos.json_values import _json_value
 
 class ScreenerRepository:
     async def latest_screener_update_ms(self) -> int | None:
-        rows = await asyncio.to_thread(self._read_rows, "SELECT MAX(updated_at_ms) FROM screener_grid_dca_latest")
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM service_state WHERE key='grid_scan_completed_ms'),
+                            MAX(updated_at_ms)) FROM screener_grid_dca_latest
+        """)
         return rows[0][0]
 
     async def save_screener_cycle(
@@ -21,11 +24,13 @@ class ScreenerRepository:
     def _save_screener_cycle_sync(
         self, rows: list[dict[str, Any]], now_ms: int, history_hours: int, interval_minutes: int = 20
     ) -> None:
-        if not rows:
-            return
         history_limit = now_ms - history_hours * 60 * 60 * 1000
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            connection.execute("""
+                INSERT INTO service_state(key,value) VALUES ('grid_scan_completed_ms',?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """, (str(now_ms),))
             connection.execute("DELETE FROM screener_grid_dca_latest")
             for row in rows:
                 values = self._latest_values(row)

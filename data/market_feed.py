@@ -325,6 +325,10 @@ class MarketFeed(UniverseManager, GapRecovery):
         core = self.symbols
         return sum(not self.incomplete_signal_data(symbol, stamp) for symbol in core), len(core)
 
+    def core_signal_gaps(self, stamp: int) -> dict[str, tuple[str, ...]]:
+        return {symbol: missing for symbol in self.symbols
+                if (missing := self.incomplete_signal_data(symbol, stamp))}
+
     def secondary_market(self, symbol: str) -> dict:
         result = {}
         for (venue, name, kind), value in self._secondary_market.items():

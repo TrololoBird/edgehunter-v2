@@ -201,7 +201,8 @@ def test_feed_oi_retention_pump_oi_adv_grid_kill_switch_and_watchdog():
     # Watchdog deduplication + 2x lag streak
     monitor = WatchdogAlertMonitor(cooldown_ms=1_200_000)
     assert monitor.check({"ok": True, "spot_stale_count": 0, "loop_lag_p95_ms": 250.0}, 10_000) == []
-    due = monitor.check({"ok": True, "spot_stale_count": 0, "loop_lag_p95_ms": 260.0}, 40_000)
+    assert monitor.check({"ok": True, "spot_stale_count": 0, "loop_lag_p95_ms": 260.0}, 40_000) == []
+    due = monitor.check({"ok": True, "spot_stale_count": 0, "loop_lag_p95_ms": 260.0}, 70_000)
     assert len(due) == 1 and due[0][0] == "loop_lag"
     assert monitor.check({"ok": True, "spot_stale_count": 0, "loop_lag_p95_ms": 260.0}, 100_000) == []
 

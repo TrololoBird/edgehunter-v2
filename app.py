@@ -39,7 +39,7 @@ from delivery.minute_card import (
 from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot
 from engine.coin_state import CoinStates, build_coin_state
 from engine.course_structure import atr14, closed_series, structure_bounds
-from engine.loop_lag import LoopLag
+from engine.loop_lag import WINDOW_SECONDS, LoopLag
 from engine.liq_map import LiquidationMapEngine, cex_input_from_binance_quantity
 from engine.microstructure import (
     ALERT_PRIORITY,
@@ -146,21 +146,24 @@ class EdgeHunterApp:
         from engine.watchdog import WatchdogAlertMonitor
         self._watchdog_monitor = WatchdogAlertMonitor()
         self._prev_grid_rows: list[dict[str, Any]] = []
-        self._ready_grid_assets: dict[str, str] = {}
+        self._ready_grid_assets: dict[str, dict[str, Any]] = {}
         self._last_screener_seen_ms: int = 0
-        self._grid_kill_cooldowns: dict[str, int] = {}
+        self._grid_kill_cooldowns: dict[tuple[str, str], int] = {}
 
     async def _send_grid_kill_switch(self, event: dict[str, Any], now_ms: int) -> None:
         if self.bot is None:
             return
-        key = str(event.get("symbol") or "")
-        if not key or now_ms - self._grid_kill_cooldowns.get(key, 0) < 2 * 3_600_000:
+        symbol = str(event.get("symbol") or "")
+        key = (symbol, str(event.get("level") or "KILL_SWITCH"))
+        last = self._grid_kill_cooldowns.get(key)
+        if not symbol or (last is not None and now_ms - last < 2 * 3_600_000):
             return
-        self._grid_kill_cooldowns[key] = now_ms
         try:
             await self.bot.send(format_grid_kill_switch_alert(event), topic="Демо / Сервис")
         except Exception as exc:
-            self._record_error("grid_kill_switch_alert", exc, symbol=key)
+            self._record_error("grid_kill_switch_alert", exc, symbol=symbol)
+        else:
+            self._grid_kill_cooldowns[key] = now_ms
 
     def _record_error(self, source: str, exc: Exception, *, symbol: str = "—",
                       as_of_ms: int | None = None, signal_id: str = "—") -> None:
@@ -1296,20 +1299,23 @@ class EdgeHunterApp:
                         symbol, msg, topic=topic, allow_hot=True, phase_signal_id=pd_sig.signal_id,
                     )
                 if self.bot is not None and (
-                    state.phase in {"IGNITION", "EXPANSION", "DUMP", "POST_PUMP_BLEED"}
+                    state.phase in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP", "POST_PUMP_BLEED"}
                     or "RE_IGNITION_WATCH" in state.tags
                 ):
                     try:
                         asset = canonical_asset_key(symbol)
                     except ValueError:
                         asset = symbol
-                    prev_class = self._ready_grid_assets.get(asset)
-                    if prev_class in {"GRID_READY", "BOTH_READY"}:
+                    previous = self._ready_grid_assets.get(asset)
+                    if previous is not None:
                         reasons = [r for r in (state.phase, *(state.tags or ())) if r]
                         await self._send_grid_kill_switch({
                             "symbol": asset,
-                            "previous_classification": prev_class,
-                            "current_classification": "PUMP_DUMP_REGIME",
+                            "previous_classification": previous["classification"],
+                            "current_classification": "PUMP_DUMP_REGIME", "level": "KILL_SWITCH",
+                            "direction": previous["direction"],
+                            "range_pos_pct": previous["range_pos_pct"],
+                            "range_pos_from_scan": True,
                             "reasons": list(dict.fromkeys(reasons)),
                             "as_of_ms": now_ms,
                         }, now_ms)
@@ -1429,8 +1435,18 @@ class EdgeHunterApp:
             while not self._stop.is_set():
                 stamp = time.time_ns() // 1_000_000
                 writer = self.recorder.status()
-                readiness = self.feed.core_signal_readiness(stamp)
+                gaps = self.feed.core_signal_gaps(stamp)
                 spot_stale_count, spot_stale_anchors = self.feed.spot_freshness(stamp)
+                previous_btc = self.feed.store.latest_candle(
+                    "BTCUSDT", "1m", as_of_ms=stamp, require_taker_buy_quote=False,
+                ) if gaps.get("BTCUSDT") == ("1m",) else None
+                readiness = self._watchdog_monitor.record_readiness(
+                    stamp, gaps,
+                    other_ready=self._history_ready.is_set() and bool(self.feed.symbols)
+                    and writer["worker_running"] and not writer["retrying"]
+                    and spot_stale_count <= 10 and not spot_stale_anchors,
+                    just_closed_1m_pending=bool(previous_btc and previous_btc.ts_ms == stamp // MINUTE * MINUTE - 2 * MINUTE),
+                )
                 if stamp - audit.get("as_of_ms", 0) >= 180_000:
                     previous_audit = audit
                     audit = await audit_runtime(pool.fetch_all, self.feed, self.recorder, self.db_path, stamp)
@@ -1438,19 +1454,19 @@ class EdgeHunterApp:
                         key: audit[key] - previous_audit[key] if key in previous_audit else None
                         for key in ("wal_bytes", "vst_snapshots", "queue_drops_total")
                     }
+                lag_now = asyncio.get_running_loop().time()
                 health = {
-                    **self._loop_lag.metrics(asyncio.get_running_loop().time()),
+                    **self._loop_lag.metrics(lag_now),
                     "rest_circuit_breaker_openings": {
                         venue: breaker.openings for venue, breaker in self.feed.transport.rest_breakers.items()
                     },
-                    "watchdog": audit, "engine_pid": os.getpid(), "venues": self.feed.venue_stats(), **asdict(self.feed.stats), "as_of_ms": stamp,
-                    "ok": self._history_ready.is_set() and not self._core_data_gaps("BTCUSDT")
-                          and writer["worker_running"] and not writer["retrying"]
-                          and spot_stale_count <= 10 and not spot_stale_anchors,
+                    "watchdog": {**audit, "readiness": readiness}, "engine_pid": os.getpid(),
+                    "venues": self.feed.venue_stats(), **asdict(self.feed.stats), "as_of_ms": stamp,
+                    "ok": readiness["ok"],
                     "queue_drops_total": self.feed.queue_drops_total,
-                    "course_core_count": readiness[1],
+                    "course_core_count": len(self.feed.symbols),
                     "core_symbols": self.feed.symbols,
-                    "ready_core_count": readiness[0],
+                    "ready_core_count": len(self.feed.symbols) - len(gaps),
                     "fresh_tickers": self.feed.fresh_ticker_count(stamp),
                     "spot_stale_count": spot_stale_count,
                     "spot_stale_anchors": spot_stale_anchors,
@@ -1473,32 +1489,39 @@ class EdgeHunterApp:
                 }
                 await self.repo.publish_runtime_snapshot("system", "health", stamp, json.dumps(health, allow_nan=False))
                 if self.bot is not None:
-                    health_eval = {**health, "status": "ok" if health["ok"] else "degraded"}
+                    health_eval = {**health, "loop_lag_window_end_ms": int(lag_now * 1000)}
+                    if self._loop_lag.started_at is None or lag_now - self._loop_lag.started_at < WINDOW_SECONDS:
+                        health_eval["loop_lag_p95_ms"] = None
                     for alert_key, alert_msg in self._watchdog_monitor.check(health_eval, stamp):
                         try:
                             await self.bot.send(alert_msg, topic="Демо / Сервис")
                         except Exception as exc:
                             self._record_error(f"watchdog_alert_{alert_key}", exc)
                 try:
-                    grid_rows = await pool.fetch_all(
-                        "SELECT symbol, classification, reject_reasons_json, as_of_ms FROM screener_grid_dca_latest"
-                    )
+                    scan = await pool.fetch_all("""
+                        WITH scan AS (SELECT COALESCE(
+                            (SELECT CAST(value AS INTEGER) FROM service_state WHERE key='grid_scan_completed_ms'),
+                            MAX(as_of_ms),0) AS completed_ms FROM screener_grid_dca_latest)
+                        SELECT scan.completed_ms,grid.symbol,grid.classification,grid.direction,
+                               grid.reject_reasons_json,grid.as_of_ms,grid.metrics_json,
+                               json_extract(grid.metrics_json,'$.range_pos_pct') AS range_pos_pct
+                        FROM scan LEFT JOIN screener_grid_dca_latest grid ON 1=1
+                    """)
                 except Exception as exc:
                     self._record_error("grid_kill_switch_poll", exc)
-                    grid_rows = []
-                if grid_rows:
-                    max_as_of = max((int(row.get("as_of_ms") or 0) for row in grid_rows), default=0)
-                    if max_as_of > self._last_screener_seen_ms:
-                        if self._prev_grid_rows and self.bot is not None:
-                            for ev in detect_grid_kill_switches(self._prev_grid_rows, grid_rows):
-                                await self._send_grid_kill_switch(ev, stamp)
+                else:
+                    completed = scan[0]["completed_ms"]
+                    if completed > self._last_screener_seen_ms:
+                        grid_rows = [row for row in scan if row["symbol"]]
+                        if self.bot is not None:
+                            for event in detect_grid_kill_switches(self._prev_grid_rows, grid_rows):
+                                await self._send_grid_kill_switch(event, stamp)
                         self._prev_grid_rows = grid_rows
-                        self._last_screener_seen_ms = max_as_of
-                    self._ready_grid_assets = {
-                        str(row["symbol"]): str(row["classification"])
-                        for row in grid_rows
-                        if row.get("classification") in {"GRID_READY", "BOTH_READY"}
-                    }
+                        self._last_screener_seen_ms = completed
+                        self._ready_grid_assets = {
+                            row["symbol"]: row for row in grid_rows
+                            if row["classification"] in {"GRID_READY", "BOTH_READY"}
+                        }
                 macro = self.external_snapshot
                 if macro is not None:
                     payload = {"as_of_ms": macro.as_of_ms, "metrics": macro.macro, "freshness": macro.macro_freshness}

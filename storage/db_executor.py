@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
+from time import perf_counter
 
 logger = logging.getLogger(__name__)
 
@@ -13,10 +13,20 @@ class SQLiteWriter:
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite-writer")
         self._shutdown: asyncio.Task | None = None
 
-    async def run(self, operation, *args):
+    async def run(self, operation, *args, report_timing=None):
         if self._shutdown is not None:
             raise RuntimeError("SQLite writer is closing")
-        future = asyncio.get_running_loop().run_in_executor(self._pool, partial(operation, *args))
+        queued_at = perf_counter()
+
+        def execute():
+            started_at = perf_counter()
+            try:
+                return operation(*args)
+            finally:
+                if report_timing is not None:
+                    report_timing((started_at - queued_at) * 1000, (perf_counter() - started_at) * 1000)
+
+        future = asyncio.get_running_loop().run_in_executor(self._pool, execute)
         try:
             return await asyncio.shield(future)
         except asyncio.CancelledError:

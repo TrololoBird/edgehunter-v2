@@ -5,16 +5,20 @@ import math
 from collections import deque
 
 
+WINDOW_SECONDS = 60
+
+
 class LoopLag:
     def __init__(self):
         self.samples = deque()
+        self.started_at: float | None = None
 
     def observe(self, expected: float, now: float) -> None:
         self.samples.append((now, max(0.0, (now - expected) * 1000)))
         self._expire(now)
 
     def _expire(self, now: float) -> None:
-        while self.samples and self.samples[0][0] <= now - 60:
+        while self.samples and self.samples[0][0] <= now - WINDOW_SECONDS:
             self.samples.popleft()
 
     def metrics(self, now: float) -> dict:
@@ -27,6 +31,7 @@ class LoopLag:
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
+        self.started_at = loop.time()
         while True:
             expected = loop.time() + 1.0
             await asyncio.sleep(1.0)

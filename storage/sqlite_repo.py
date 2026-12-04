@@ -302,17 +302,19 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
 
     async def _run_write(self, operation: Any, *args: Any) -> Any:
         """Serialize this repository's writes while keeping SQLite off the event loop."""
-        started = time.perf_counter()
+        logger = logging.getLogger(__name__)
+
+        def report_timing(queue_wait_ms: float, exec_ms: float) -> None:
+            if queue_wait_ms + exec_ms > 250.0:
+                logger.warning("Slow SQLite write on %s: queue_wait_ms=%.1f exec_ms=%.1f",
+                               self.db_path.name, queue_wait_ms, exec_ms)
+
         try:
-            result = await self._writer.run(operation, *args)
+            return await self._writer.run(operation, *args, report_timing=report_timing)
         except sqlite3.OperationalError as exc:
             if "locked" in str(exc).lower():
-                logging.getLogger(__name__).warning("SQLite write contention (%s): %s", self.db_path.name, exc)
+                logger.warning("SQLite write contention (%s): %s", self.db_path.name, exc)
             raise
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
-        if elapsed_ms > 250.0:
-            logging.getLogger(__name__).warning("Slow SQLite write %.1fms on %s", elapsed_ms, self.db_path.name)
-        return result
 
     async def publish_runtime_snapshot(self, kind: str, key: str, as_of_ms: int, payload_json: str) -> None:
         def write():
