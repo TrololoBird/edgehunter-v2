@@ -603,6 +603,10 @@
     const strip = $('scenario-strip');
     const plan = scenario?.plan;
     if (!plan) {
+      if (coinPending && !data.as_of_ms) {
+        updateHtml(strip, '<span class="badge">Загрузка</span><span>Загрузка сценария…</span>');
+        return;
+      }
       updateHtml(strip, `<span class="badge ${scenario?.freshness === 'WEAKENED' ? 'amber' : ''}">${scenario?.freshness === 'WEAKENED' ? 'WATCH' : 'Нет плана'}</span><span>${esc(scenario?.reject_reason_ru || 'Нет подтверждённого сценария')}</span>`);
       return;
     }
@@ -624,9 +628,13 @@
     const geometry = planGeometry(plan);
     const fresh = freshnessLabel(geometry.freshness || scenario?.freshness);
     const context = [direction, setupLabel(plan?.setup_kind, plan?.strategy_id), plan?.structure_tf, fresh, tradeState(scenario?.state)].filter(Boolean);
-    $('scenario-state').textContent = plan ? context.join(' · ') : 'Нет валидного плана';
+    $('scenario-state').textContent = (coinPending && !plan && !scenario) ? 'Загрузка…' : plan ? context.join(' · ') : 'Нет валидного плана';
     $('scenario-state').className = `badge ${fresh === 'WATCH' ? 'amber' : plan ? direction === 'LONG' ? 'green' : 'red' : ''}`;
     if (!plan) {
+      if (coinPending && !scenario) {
+        updateHtml($('scenario-body'), 'Загрузка данных инструмента…');
+        return;
+      }
       const reject = scenario?.reject_reason_ru || 'Нет подтверждённого сценария';
       const missing = (scenario?.missing_fields || []).length ? ` · нет: ${(scenario.missing_fields || []).join(', ')}` : '';
       const issues = (anchorIssues || []).length ? ` · поток: ${(anchorIssues || []).join(', ')}` : '';
@@ -889,7 +897,7 @@
           pump: percent(x.pump_pct_from_base, 1),
           rvol: fmt(x.rvol_15m, 2),
           oi15: x.oi_chg_15m !== null && x.oi_chg_15m !== undefined ? `${fmt(x.oi_chg_15m, 2)}%` : '—',
-          oi_adv: x.oi_adv_available ? 'Да' : 'Нет',
+          oi_adv: x.oi_adv_available === true ? 'Да' : x.oi_adv_available === false ? 'Нет' : '—',
           f8h: x.funding_8h_norm !== null && x.funding_8h_norm !== undefined ? `${fmt(x.funding_8h_norm * 100, 3)}%` : '—',
           score: x.soft_score,
           telegram: x.tg_ack_ms ? dateTime(x.tg_ack_ms) : x.tg_delivery_status,
@@ -907,16 +915,26 @@
         api('macro-rebound').catch(() => null),
       ]);
       if ($('bots-episodes')) {
+        const epStatus = {
+          OBSERVING: 'Активен',
+          EXIT_OBSERVED: 'Выход из диапазона',
+          WINDOW_COMPLETE: 'Окно завершено',
+          DATA_GAP: 'Разрыв данных',
+        };
         const epRows = (epRes?.items || []).map(e => ({
           symbol: symBtn(e.symbol),
           regime: `${e.classification} (${e.direction || 'NEUTRAL'})`,
           started: dateTime(e.started_at_ms),
-          ended: e.ended_at_ms ? dateTime(e.ended_at_ms) : 'Активен',
-          dur: e.duration_hours != null ? `${fmt(e.duration_hours, 1)} ч` : '—',
-          reason: e.end_reason || '—',
+          ended: e.first_observed_range_exit_ms
+            ? dateTime(e.first_observed_range_exit_ms)
+            : e.status === 'OBSERVING'
+              ? 'Активен'
+              : e.last_observed_at_ms ? dateTime(e.last_observed_at_ms) : '—',
+          dur: e.minutes_to_range_exit != null ? `${fmt(e.minutes_to_range_exit, 1)} мин` : '—',
+          reason: epStatus[e.status] || e.status || '—',
         }));
         $('bots-episodes').innerHTML = epRows.length
-          ? table([['Символ','symbol'],['Режим','regime'],['Начало','started'],['Конец','ended'],['Длит.','dur'],['Причина','reason']], epRows, new Set(['symbol']))
+          ? table([['Символ','symbol'],['Режим','regime'],['Начало','started'],['Завершён / Выход','ended'],['Длит.','dur'],['Статус','reason']], epRows, new Set(['symbol']))
           : '<div class="empty">Эпизодов Grid/DCA пока нет</div>';
       }
       if ($('bots-v-rebound')) {
@@ -1051,23 +1069,32 @@
       ['Ожидание · B, R', fmt(m.expectancy_r, 2)], ['Profit factor · B', fmt(m.profit_factor, 2)],
       ['Просадка · B, R', fmt(m.max_drawdown_r, 2)], ['MFE / MAE, R', `${fmt(m.mfe_r, 2)} / ${fmt(m.mae_r, 2)}`],
     ]);
-    $('cohort-tracks').innerHTML = table([['Трек','track'],['Закрыто','closed'],['TP1','tp1'],['TP2','tp2'],['SL','sl'],['BE','be']],
-      Object.entries(m.tracks || {}).map(([track, x]) => ({
-        track: track.toUpperCase(), closed: x.closed_count, tp1: rate(x.tp1_rate), tp2: rate(x.tp2_rate), sl: rate(x.sl_rate), be: rate(x.be_rate),
-      }))) + Object.entries(m.missed_by_reason || {}).map(([code, n]) => `<span class="reject-chip">${esc(code)} · ${n}</span>`).join('');
+    const trackRows = Object.entries(m.tracks || {}).map(([track, x]) => ({
+      track: track.toUpperCase(), closed: x.closed_count,
+      mean_r: track.toLowerCase().includes('a') ? fmt(m.track_a_mean_r, 2) : fmt(m.track_b_mean_r, 2),
+      tp1: rate(x.tp1_rate), tp2: rate(x.tp2_rate), sl: rate(x.sl_rate), be: rate(x.be_rate),
+    }));
     const tc = data.track_c_be_1r || {};
-    if ($('cohort-tracks')) {
-      $('cohort-tracks').innerHTML = table(
-        [['Трек','track'],['Сделки','n'],['Средний R','mean_r'],['BE','be'],['TP2','tp2'],['SL','sl']],
-        [{
-          track: 'Track C (BE после +1R)',
-          n: tc.n ?? 0,
-          mean_r: tc.mean_r != null ? fmt(tc.mean_r, 2) : '—',
-          be: tc.be_exits ?? 0,
-          tp2: tc.tp2_exits ?? 0,
-          sl: tc.sl_exits ?? 0,
-        }],
-      );
+    const tcN = tc.n ?? 0;
+    trackRows.push({
+      track: 'TRACK_C_BE_1R (BE +1R)',
+      closed: tcN,
+      mean_r: tc.mean_r != null ? fmt(tc.mean_r, 2) : '—',
+      tp1: '—',
+      tp2: tcN ? rate((tc.tp2_exits ?? 0) / tcN) : '—',
+      sl: tcN ? rate((tc.sl_exits ?? 0) / tcN) : '—',
+      be: tcN ? rate((tc.be_exits ?? 0) / tcN) : '—',
+    });
+    $('cohort-tracks').innerHTML = table(
+      [['Трек','track'],['Закрыто','closed'],['Средний R','mean_r'],['TP1','tp1'],['TP2','tp2'],['SL','sl'],['BE','be']],
+      trackRows,
+    ) + Object.entries(m.missed_by_reason || {}).map(([code, n]) => `<span class="reject-chip">${esc(code)} · ${n}</span>`).join('');
+    if ($('diagnostics-rejects')) {
+      const rd = data.reject_summary || {};
+      const topRej = (rd.top_rejections || []).slice(0, 8).map(r => `<span class="reject-chip"><b>${esc(r.code)}</b>: ${fmt(r.count, 0)} — ${esc(r.reason_ru || '')}</span>`).join('');
+      $('diagnostics-rejects').innerHTML = `<div class="stats-grid">${metricsGrid([
+        ['Оценок', rd.evaluations ?? 0], ['Совпадений', rd.matched ?? 0], ['Отклонено', rd.rejected ?? 0],
+      ])}</div>${topRej ? `<div class="reject-chips">${topRej}</div>` : '<div class="empty">Нет данных об отклонениях</div>'}`;
     }
     const v = data.bingx_vst || {};
     $('vst-stats').innerHTML = metricsGrid([
@@ -1083,12 +1110,14 @@
       sample: x.sample_label ? `<span class="badge amber">${esc(x.sample_label)}</span>` : '',
     }));
     const cohorts = data.publication_cohorts || {};
+    const hasCompleted = rows.some(r => (r.n || 0) > 0);
     $('stats-content').innerHTML = metricsGrid([['PUBLISHED', cohorts.PUBLISHED ?? 0],
-      ['UNPUBLISHED_15M', cohorts.UNPUBLISHED_15M ?? 0], ['N_eff', m.n_eff ?? 0]]) +
-      table([['Стратегия','strategy'],['N','n'],['N_eff','n_eff'],['Ожидание, R','bounds'],
-        ['AMBIGUOUS, %','ambiguous'],['A, R','a'],['B, R','b']], rows) +
-      table([['Стратегия','strategy'],['MAE p85 победителей, R','mae'],['MFE медиана, R','mfe'],
-        ['MFE медиана убыточных, R','loser_mfe'],['TOUCH_ONLY_FILL, %','touch'],['Выборка','sample']], rows, new Set(['sample']));
+      ['UNPUBLISHED_15M', cohorts.UNPUBLISHED_15M ?? 0], ['N_eff', m.n_eff ?? 0]]) + (hasCompleted
+      ? table([['Стратегия','strategy'],['N','n'],['N_eff','n_eff'],['Ожидание, R','bounds'],
+          ['AMBIGUOUS, %','ambiguous'],['A, R','a'],['B, R','b']], rows) +
+        table([['Стратегия','strategy'],['MAE p85 победителей, R','mae'],['MFE медиана, R','mfe'],
+          ['MFE медиана убыточных, R','loser_mfe'],['TOUCH_ONLY_FILL, %','touch'],['Выборка','sample']], rows, new Set(['sample']))
+      : '<div class="empty">Нет завершённых сделок в выбранной когорте</div>');
     $('failure-matrix').innerHTML = table(
       [['Стратегия','strategy_id'],['Причина','reason'],['N','n'],['Сделки','links']],
       (data.failure_matrix || []).map(row => ({...row, strategy_id: strategyLabel(row.strategy_id), links: (row.trades || []).map(planLink).join(' · ')})),
@@ -1130,7 +1159,7 @@
     const [data, exchangeData] = await Promise.all([api('health'), state.tab === 'system' ? api('market-venues') : {}]);
     $('health-dot').style.background = data.ok && data.data_quality_ok ? C.green : data.status === 'degraded' ? C.amber : C.red;
     $('health-dot').title = data.ok ? 'Система · OK' : 'Система · требуется проверка';
-    const entries = [['API',data.status], ['Engine PID',data.engine_pid], ['Delivery PID',data.delivery_pid],
+    const entries = [['Состояние', data.lifecycle_state || data.status], ['API',data.status], ['Engine PID',data.engine_pid], ['Delivery PID',data.delivery_pid],
       ['Engine RSS / PSS MiB', `${data.engine_rss_bytes == null ? '—' : fmt(data.engine_rss_bytes/1048576,1)} / ${data.engine_pss_bytes == null ? '—' : fmt(data.engine_pss_bytes/1048576,1)}`],
       ['Engine CPU / MainThread', `${data.engine_cpu_pct == null ? '—' : fmt(data.engine_cpu_pct,1)}% / ${data.engine_main_thread_cpu_pct == null ? '—' : fmt(data.engine_main_thread_cpu_pct,1)}%`],
       ['Engine Threads', fmt(data.engine_threads, 0)],
@@ -1160,7 +1189,7 @@
       {name:'BingX VST',status:vst.authenticated ? `Сверка ${dateTime(vst.last_reconcile_ms)} · позиции ${vst.open_positions_count ?? vst.open_positions ?? '—'} · открытые ордера ${vst.open_orders_count ?? vst.open_orders ?? '—'}` : vst.enabled ? 'Ожидание авторизации' : 'Ключи VST недоступны или интеграция выключена'},
       {name:'Universe',status:`Course ${data.universe?.course_core_count ?? 0} · Radar ${data.universe?.pump_dump_radar_count ?? 0} · Hot ${data.universe?.hot_tracked_count ?? 0}`},
       {name:'Макро',status:`Недоступно источников: ${(macro.unavailable_metrics || []).length} · ошибок: ${macro.feed_errors ?? 0}`},
-      {name:'Hyperliquid',status:hl.public_info_available ? `Ошибки последней пачки кошельков: ${hl.last_batch_failed_wallets ?? 0}` : 'Данные недоступны'},
+      {name:'Hyperliquid (киты/позиции)',status:hl.public_info_available ? `Ошибки последней пачки кошельков: ${hl.last_batch_failed_wallets ?? 0}` : 'Позиции не активны / отключены'},
       {name:'Ошибки сервиса',status:runtime || 'Нет с запуска'},
     ]);
     $('venues-content').innerHTML = table([['Биржа','venue'],['Рынки','markets'],['Данные с запуска','data'],['Срезы OI','oi'],['События ликвидации','liquidations'],['HTTP 429','limited']], venues);

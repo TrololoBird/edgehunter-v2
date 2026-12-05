@@ -21,6 +21,7 @@
     <button data-tab="scanner">Сканер</button>
     <button data-tab="bots">Пампы / Боты</button>
     <button data-tab="diagnostics">Диагностика</button>
+    <button data-tab="system">Система</button>
   </nav>
   <main>
     <section id="view-terminal" class="view active">
@@ -77,8 +78,8 @@
         </div>
         <div id="screener-content" class="table-wrap"><div class="empty">Загрузка…</div></div>
       </div>
-    <div class="panel"><div class="panel-head"><h1>Эпизоды Grid / DCA</h1><span class="muted">История смены режимов</span></div><div id="bots-episodes" class="table-wrap"></div></div>
-    <div class="panel"><div class="panel-head"><h1>V-rebound (BTC / ETH)</h1><span class="muted">Отскоки после резких проливов</span></div><div id="bots-v-rebound" class="table-wrap"></div></div>
+    <details class="panel"><summary>Эпизоды Grid / DCA</summary><div class="panel-head"><span class="muted">История смены режимов</span></div><div id="bots-episodes" class="table-wrap"></div></details>
+    <details class="panel"><summary>V-rebound (BTC / ETH)</summary><div class="panel-head"><span class="muted">Отскоки после резких проливов</span></div><div id="bots-v-rebound" class="table-wrap"></div></details>
     <div class="panel"><div class="panel-head"><h1>Детектор пампов / дампов</h1><span id="pump-dump-meta" class="muted">Микроструктура перпетуалов</span></div><div id="pump-dump-phases" class="stats-grid" style="margin-bottom:14px"></div><div id="pump-dump-content" class="table-wrap"></div></div>
     </section>
     <section id="view-diagnostics" class="view"><div class="panel">
@@ -96,7 +97,7 @@
       </form>
       <h3>Жизненный цикл планов</h3><div id="stats-lifecycle" class="stats-grid"></div><div id="stats-lifecycle-cohorts" class="table-wrap"></div>
       <h3>Модель · 1m Binance</h3><div id="cohort-stats" class="stats-grid"></div><div id="cohort-tracks" class="table-wrap"></div>
-      <h3>Результаты по стратегиям</h3><div id="stats-content" class="table-wrap"></div><h3>Будни и выходные · CME</h3><div id="calendar-cohorts" class="table-wrap"></div><h3>Торговые сессии (UTC)</h3><div id="session-cohorts" class="table-wrap"></div><details><summary>Причины поломок</summary><div id="failure-matrix" class="table-wrap"></div></details><h3>Накопленный результат B, R</h3><div id="equity-empty" class="empty" hidden>Пока нет завершённых исходов B</div><div id="equity-chart" hidden></div></div>
+      <h3>Результаты по стратегиям</h3><div id="stats-content" class="table-wrap"></div><h3>Будни и выходные · CME</h3><div id="calendar-cohorts" class="table-wrap"></div><h3>Торговые сессии (UTC)</h3><div id="session-cohorts" class="table-wrap"></div><details><summary>Причины отклонений (Course)</summary><div id="diagnostics-rejects" class="panel"></div></details><details><summary>Причины поломок</summary><div id="failure-matrix" class="table-wrap"></div></details><h3>Накопленный результат B, R</h3><div id="equity-empty" class="empty" hidden>Пока нет завершённых исходов B</div><div id="equity-chart" hidden></div></div>
       <div class="panel"><h2>BingX VST (демо)</h2><div id="vst-stats" class="stats-grid"></div></div>
     </section>
     <section id="view-system" class="view"><div class="panel"><h1>Система</h1><div id="health-content" class="health-grid"></div><h3>Биржи</h3><div id="venues-content" class="table-wrap"></div><h3>Интеграции</h3><div id="integration-health" class="table-wrap"></div></div></section>
