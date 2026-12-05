@@ -1,15 +1,9 @@
 #!/usr/bin/env bash
-# Configure the authenticated HTTPS reverse proxy after install.sh.
+# Configure the public read-only HTTPS reverse proxy after install.sh.
 set -euo pipefail
 
 IP="$(curl --proto '=https' -s4 https://api.ipify.org)"
 HOST="${IP//./-}.sslip.io"
-: "${EDGEHUNTER_WEB_AUTH_HASH:?Set a Caddy password hash in EDGEHUNTER_WEB_AUTH_HASH}"
-EDGEHUNTER_WEB_AUTH_USER=${EDGEHUNTER_WEB_AUTH_USER:-edgehunter}
-if [[ ! "$EDGEHUNTER_WEB_AUTH_USER" =~ ^[a-zA-Z0-9_-]+$ || ! "$EDGEHUNTER_WEB_AUTH_HASH" =~ ^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$ ]]; then
-  echo "Expected a simple username and a bcrypt password hash" >&2
-  exit 1
-fi
 
 # Caddy from its official repository
 if ! command -v caddy >/dev/null; then
@@ -33,9 +27,6 @@ cat > /etc/caddy/Caddyfile <<EOF
 
 $HOST {
 	encode gzip
-	basic_auth {
-		$EDGEHUNTER_WEB_AUTH_USER $EDGEHUNTER_WEB_AUTH_HASH
-	}
 	reverse_proxy 127.0.0.1:8765
 }
 EOF

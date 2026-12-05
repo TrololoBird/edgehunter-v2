@@ -107,3 +107,14 @@ def test_health_exposes_engine_metrics_separately_from_delivery(tmp_path, repo):
             assert payload["delivery_rss_bytes"] > 0
 
     asyncio.run(seed_and_query())
+
+
+def test_delivery_app_exposes_only_read_only_http_routes(tmp_path):
+    app = web_api.create_app(
+        db_path=tmp_path / "ro.db", parquet_dir=tmp_path,
+        initialize_db=False, projections_only=True,
+    )
+    mutating_methods = {"POST", "PUT", "DELETE", "PATCH"}
+    for route in app.routes:
+        methods = getattr(route, "methods", None) or set()
+        assert not (methods & mutating_methods), f"Unexpected mutating route: {getattr(route, 'path', route)} {methods}"
