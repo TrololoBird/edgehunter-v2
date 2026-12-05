@@ -727,11 +727,15 @@
         showCourseIndicators(indicators);
         return;
       }
-      const reject = scenario?.reject_reason_ru || 'Нет подтверждённого сценария';
+      const retestTooFar = scenario?.reject_reason === 'COURSE_WATCH_CONFIRMATION'
+        && scenario.watch_confirmation?.state === 'retest_too_far';
+      const reject = retestTooFar ? 'Защищённый ретест есть · закрытие дальше 0,35 ATR от POC'
+        : scenario?.reject_reason_ru || 'Нет подтверждённого сценария';
       const missing = (scenario?.missing_fields || []).length ? ` · нет: ${(scenario.missing_fields || []).join(', ')}` : '';
+      const preview = scenario?.geometry?.preview ? ' · геометрия предварительная' : '';
       const issues = anchorIssues?.length
         ? ` · <span class="muted" tabindex="0" title="${esc(anchorIssues.join(' · '))}">Диагностика потока</span>` : '';
-      updateHtml($('scenario-body'), `${esc(reject + missing)}${issues} · чеклист: ${esc(Object.entries(checks || {}).map(([k,v]) => `${k} ${v ? '✓' : '—'}`).join(' / '))}`);
+      updateHtml($('scenario-body'), `${esc(reject + missing + preview)}${issues} · чеклист: ${esc(Object.entries(checks || {}).map(([k,v]) => `${k} ${v ? '✓' : '—'}`).join(' / '))}`);
       showCourseIndicators(indicators);
       return;
     }
@@ -877,7 +881,7 @@
       const data = await api('funnel');
       const d = data.diagnostics || {};
       const topRej = (d.top_rejections || []).slice(0, 6).map(r => `<span class="reject-chip"><b>${esc(r.code)}</b>: ${fmt(r.count, 0)} — ${esc(r.reason_ru || '')}</span>`).join('');
-      $('funnel-diagnostics').innerHTML = `<div class="panel-head"><h1>Воронка и диагностика сигналов</h1><span class="muted">Окно оценок: ${d.window_ms ? `${Math.round(d.window_ms/60000)} мин` : '—'}</span></div><div class="stats-grid"><div class="metric-card"><small>Оценок</small><strong>${fmt(d.evaluations, 0)}</strong></div><div class="metric-card"><small>Совпадений</small><strong>${fmt(d.matched, 0)}</strong></div><div class="metric-card"><small>Отклонено</small><strong>${fmt(d.rejected, 0)}</strong></div><div class="metric-card"><small>Активных в БД за всё время</small><strong>${fmt(['FORMING', 'PENDING', 'IN_TRADE'].reduce((count, stage) => count + (data.stage_counts?.[stage] || 0), 0), 0)}</strong></div></div>${topRej ? `<div class="reject-chips">${topRej}</div>` : ''}`;
+      $('funnel-diagnostics').innerHTML = `<div class="panel-head"><h1>Воронка и диагностика сигналов</h1><span class="muted">Окно оценок: ${d.window_ms ? `${Math.round(d.window_ms/60000)} мин` : '—'}</span></div><div class="stats-grid"><div class="metric-card"><small>Оценок с повторами</small><strong>${fmt(d.evaluations, 0)}</strong></div><div class="metric-card"><small>Уникальных зон</small><strong>${fmt(d.unique_zones?.evaluated, 0)}</strong></div><div class="metric-card"><small>Совпадений</small><strong>${fmt(d.matched, 0)}</strong></div><div class="metric-card"><small>Отклонено</small><strong>${fmt(d.rejected, 0)}</strong></div><div class="metric-card"><small>Активных в БД за всё время</small><strong>${fmt(['FORMING', 'PENDING', 'IN_TRADE'].reduce((count, stage) => count + (data.stage_counts?.[stage] || 0), 0), 0)}</strong></div></div>${topRej ? `<div class="reject-chips">${topRej}</div>` : ''}`;
       $('funnel-diagnostics').insertAdjacentHTML('beforeend',
         `<div class="stats-grid">${metricsGrid(lifecycleMetrics(data.lifecycle_counts))}</div>`);
       const totals = data.stage_counts || {};
@@ -1117,7 +1121,7 @@
       }) : symBtn(item.symbol),
       setup_label: item.setup ? [item.setup.direction, setupLabel(item.setup.plan.setup_kind, item.setup.strategy_id),
         freshnessLabel(planGeometry(item.setup.plan).freshness), planGeometry(item.setup.plan).sniper_confluence ? 'SNIPER' : '']
-        .filter(Boolean).join(' · ') : item.watch ? `${item.watch.direction} · WATCH` : '—',
+        .filter(Boolean).join(' · ') : item.watch ? [item.watch.direction, 'WATCH', item.watch.reject_reason_ru].filter(Boolean).join(' · ') : '—',
       zone: (item.setup || item.watch) ? formatZoneLabel((item.setup || item.watch).zone) : '—',
       anomaly: item.latest_anomaly ? `${item.latest_anomaly.kind} · z ${fmt(item.latest_anomaly.z_score, 1)}` : '—',
       next: ({WATCH:'Ждёт закрытия с подтверждением', FORMING:'Условия ещё формируются',

@@ -120,7 +120,7 @@ def _targets(zone, levels, entry, sign, bars=(), atr=None):
     return intermediate, target
 
 
-def _zone_tier(reason: str | None, *, risk_atr: float | None = None, risk_pct: float | None = None, tf: str = "15m") -> str | None:
+def course_zone_tier(reason: str | None, *, risk_atr: float | None = None, risk_pct: float | None = None, tf: str = "15m") -> str | None:
     if reason is None:
         return "LIMIT_READY"
     if reason == "COURSE_USED_LEVEL":
@@ -190,7 +190,7 @@ def _nested_geometry(zone, levels, sign, atr, tick, fraction, entry, stop, tp2, 
         protected = round_to_tick(outer - sign * bob_buffer, tick, rounding)
         if protected > 0 and sign * (stop - protected) > 0:
             result["base_on_base"] = {
-                "zone_id": zone_id, "sl": protected, "distance_atr": distance / atr,
+                "zone_id": zone_id, "sl": protected, "boundary": outer, "distance_atr": distance / atr,
                 "poc": base.poc, "short_stop_warning": True,
                 "risk_pct": 100 * sign * (entry - protected) / entry,
                 "rr_net": net_reward_risk(entry, protected, tp2, sign, cost),
@@ -282,6 +282,17 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
     short_oi_flush = oi_chg_15m is not None and oi_chg_15m >= oi_threshold and futures is not None and futures > 0
     long_oi_flush = oi_chg_15m is not None and oi_chg_15m <= -oi_threshold and futures is not None and futures < 0
 
+    def limit_entry_rejection(meta, entry, atr, sign):
+        distance = abs(price - entry)
+        entry_limit = ENTRY_DIST_ATR_LIMIT[meta.timeframe] * atr
+        if meta.kind == "RANGE" and distance > min(entry_limit, (meta.base_high - meta.base_low) / 4):
+            return "COURSE_RANGE_TOO_FAR"
+        if distance > entry_limit:
+            return "COURSE_ENTRY_TOO_FAR"
+        if sign * (price - entry) <= 0:
+            return "COURSE_LEVEL_CROSSED"
+        return None
+
     def _evaluate_inner(zone):
         meta = zone.structure
         tf = meta.timeframe
@@ -306,8 +317,14 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         retest_now = is_pp and meta.retest_at_ms == close
         freshness = meta.freshness or ("USED" if zone.touches or meta.reacted else "FRESH")
         confirmed_watch = freshness == "WEAKENED" and meta.retest_at_ms == close
-        mode = ("next_open" if (retest_now or confirmed_watch)
-                and abs(bars[-1].close - meta.poc) <= 0.35 * atr else "limit")
+        retest_near_poc = abs(bars[-1].close - meta.poc) <= 0.35 * atr
+        mode = "next_open" if (retest_now or confirmed_watch) and retest_near_poc else "limit"
+        if freshness == "WEAKENED":
+            metrics["watch_confirmation"] = {
+                "state": ("confirmed" if mode == "next_open" else
+                          "retest_too_far" if confirmed_watch else "awaiting_retest"),
+                "retest_at_ms": meta.retest_at_ms,
+            }
         session_tag = session_tag_utc(close)
         matching_pz = [
             event for event in price_z_events
@@ -381,13 +398,8 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if mode == "limit":
             if freshness == "WEAKENED":
                 return None, "COURSE_WATCH_CONFIRMATION"
-            entry_limit = ENTRY_DIST_ATR_LIMIT.get(tf, 2.0) * atr
-            if meta.kind == "RANGE" and abs(price - entry) > min(entry_limit, (meta.base_high - meta.base_low) / 4):
-                return None, "COURSE_RANGE_TOO_FAR"
-            if abs(price - entry) > entry_limit:
-                return None, "COURSE_ENTRY_TOO_FAR"
-            if sign * (price - entry) <= 0:
-                return None, "COURSE_LEVEL_CROSSED"
+            if reason := limit_entry_rejection(meta, entry, atr, sign):
+                return None, reason
         if is_pp:
             bases = [other.structure for other in levels if other.is_active and other.structure is not None
                      and other.structure.kind in {"STOP_VOLUME", "RANGE"}
@@ -436,21 +448,16 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         tp1 = round_to_tick(target1, tick, rounding)
         if not 0 < sign * (tp1 - entry) < sign * (tp2 - entry):
             return None, "COURSE_INVALID_TP1"
-        opposing_wall = "ask" if sign > 0 else "bid"
-        blocking_walls = [wall for wall in orderbook_walls
-                          if (wall.get("role") == "target_obstacle"
-                              or (wall.get("role") is None and wall.get("side") == opposing_wall))
-                          and 0 < sign * (wall["price"] - entry) < sign * (tp1 - entry)]
-        if blocking_walls:
-            metrics["wall_age_s"] = max((wall.get("age_s", 0) for wall in blocking_walls), default=None)
-        wall_warning = (metrics.get("wall_age_s") or 0) >= 90
-        target_distance = abs(tp2 - entry) / atr
         weekend_formed = cme_weekend(meta.started_at_ms)[0] and cme_weekend(meta.breakout_at_ms)[0]
         weekend_cme_warning = (tf in {"5m", "15m", "1h"} and weekend_now) or weekend_formed
         nested = _nested_geometry(zone, levels, sign, atr, tick, buffer_fraction, entry, stop, tp2, cost)
         if meta.kind == "PP_EARLY" and (nested.get("base_on_base") or {}).get("short_stop_warning"):
             bob = nested["base_on_base"]
-            bob_entry = round_to_tick(bob["poc"], tick, "nearest")
+            bob_entry = round_to_tick(bob["poc"], tick, "nearest") if mode == "limit" else entry
+            metrics["entry_dist_atr"] = abs(price - bob_entry) / atr
+            if mode == "limit" and (reason := limit_entry_rejection(meta, bob_entry, atr, sign)):
+                metrics["revised_entry"] = bob_entry
+                return None, reason
             bob_stop = round_to_tick(bob["sl"], tick, rounding)
             bob_risk = sign * (bob_entry - bob_stop)
             if (min(bob_entry, bob_stop) <= 0 or bob_risk <= 0
@@ -462,6 +469,9 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             if bob_reward <= 0 or abs(tp2 - bob_entry) / bob_entry > TP2_MAX_FRACTION[tf] or bob_rr < TARGET_NET_R:
                 return None, "COURSE_PP_EARLY_UNDER_STRONG_BASE"
             entry, stop, risk, reward, rr = bob_entry, bob_stop, bob_risk, bob_reward, bob_rr
+            boundary, protection_source = bob["boundary"], "base_on_base"
+            buffer = abs(boundary - stop)
+            low, high = (boundary, high) if sign > 0 else (low, boundary)
             distance_fraction = abs(tp2 - entry) / entry
             target1, tf1, kind1 = min(
                 (item for item in intermediate
@@ -474,6 +484,17 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             metrics.update(risk_pct=100 * risk / entry, risk_atr=risk / atr,
                            rr_gross=reward / risk, rr_net=rr)
             nested = _nested_geometry(zone, levels, sign, atr, tick, buffer_fraction, entry, stop, tp2, cost)
+            nested["base_on_base"] = {**bob, "short_stop_warning": False, "applied": True,
+                                      "risk_pct": metrics["risk_pct"], "rr_net": rr}
+        opposing_wall = "ask" if sign > 0 else "bid"
+        blocking_walls = [wall for wall in orderbook_walls
+                          if (wall.get("role") == "target_obstacle"
+                              or (wall.get("role") is None and wall.get("side") == opposing_wall))
+                          and 0 < sign * (wall["price"] - entry) < sign * (tp1 - entry)]
+        if blocking_walls:
+            metrics["wall_age_s"] = max((wall.get("age_s", 0) for wall in blocking_walls), default=None)
+        wall_warning = (metrics.get("wall_age_s") or 0) >= 90
+        target_distance = abs(tp2 - entry) / atr
         counter_trend = any(item.get("direction") and item["direction"] != meta.direction for item in htf)
         metrics["geometry"] = {
             "freshness": freshness,
@@ -523,9 +544,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         tf = meta.timeframe
         bars, atr = grouped[tf], atrs[tf]
         metrics = diagnostics.setdefault(zone.zone_id, {}) if diagnostics is not None else {}
-        tier = _zone_tier(reason, risk_atr=metrics.get("risk_atr"), risk_pct=metrics.get("risk_pct"), tf=tf)
+        tier = course_zone_tier(reason, risk_atr=metrics.get("risk_atr"), risk_pct=metrics.get("risk_pct"), tf=tf)
         metrics["zone_tier"] = tier
-        if "geometry" not in metrics and tick and tick > 0 and math.isfinite(tick) and atr and reason != "COURSE_INVALID_GEOMETRY":
+        if ("geometry" not in metrics and "revised_entry" not in metrics
+                and tick and tick > 0 and math.isfinite(tick) and atr and reason != "COURSE_INVALID_GEOMETRY"):
             sign = 1 if meta.direction == "LONG" else -1
             entry_px = round_to_tick(meta.poc, tick, "nearest")
             low_b, high_b = structure_bounds(meta)
@@ -543,16 +565,17 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                           if tp2_px and tp2_px > 0 else None)
                 metrics["geometry"] = {
                     "freshness": metrics.get("freshness"),
+                    "preview": True,
                     "entry": entry_px,
                     "sl": stop_px,
                     "tp2": tp2_px,
-                    "risk_pct": metrics["risk_pct"],
-                    "risk_atr": metrics["risk_atr"],
+                    "risk_pct": 100 * risk_px / entry_px,
+                    "risk_atr": risk_px / atr,
                     "rr": rr_val,
                     "structure_atr": atr,
                     "zone_tier": tier,
                 }
-                tier = _zone_tier(reason, risk_atr=metrics.get("risk_atr"), risk_pct=metrics.get("risk_pct"), tf=tf)
+                tier = course_zone_tier(reason, risk_atr=metrics.get("risk_atr"), risk_pct=metrics.get("risk_pct"), tf=tf)
                 metrics["zone_tier"] = tier
                 metrics["geometry"]["zone_tier"] = tier
         elif isinstance(metrics.get("geometry"), dict):

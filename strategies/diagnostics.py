@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict, deque
-from typing import Mapping
+from typing import Iterable, Mapping
 
 from strategies.fsm import REJECT_REASONS_RU
 
@@ -17,6 +17,7 @@ class StrategyRejectDiagnostics:
             raise ValueError("window_ms должен быть положительным")
         self.window_ms = window_ms
         self._buckets: deque[tuple[int, dict[str, Counter[str]], dict[str, Counter[str]]]] = deque()
+        self._latest_zone_decisions: OrderedDict[str, tuple[int, str | None]] = OrderedDict()
         self.last_run_ms: int | None = None
 
     def record(
@@ -24,6 +25,7 @@ class StrategyRejectDiagnostics:
         ts_ms: int,
         counts: Mapping[str, Mapping[str, int]],
         degraded_fields: Mapping[str, Mapping[str, int]] | None = None,
+        zone_decisions: Iterable[Mapping[str, object]] = (),
     ) -> None:
         if self._buckets and ts_ms < self._buckets[-1][0]:
             return
@@ -44,15 +46,27 @@ class StrategyRejectDiagnostics:
             for name, count in fields.items():
                 if count > 0:
                     counter[name] += int(count)
+        for decision in zone_decisions:
+            zone_id = str(decision["zone_id"])
+            reason = decision.get("reject_reason")
+            self._latest_zone_decisions[zone_id] = (ts_ms, str(reason) if reason else None)
+            self._latest_zone_decisions.move_to_end(zone_id)
         self.last_run_ms = ts_ms
         cutoff = ts_ms - self.window_ms
         while self._buckets and self._buckets[0][0] < cutoff:
             self._buckets.popleft()
+        self._prune_zone_decisions(cutoff)
+
+    def _prune_zone_decisions(self, cutoff: int) -> None:
+        while self._latest_zone_decisions and next(iter(self._latest_zone_decisions.values()))[0] < cutoff:
+            self._latest_zone_decisions.popitem(last=False)
 
     def snapshot(self, *, as_of_ms: int) -> dict[str, object]:
         cutoff = as_of_ms - self.window_ms
         while self._buckets and self._buckets[0][0] < cutoff:
             self._buckets.popleft()
+        self._prune_zone_decisions(cutoff)
+        unique = Counter(reason for _, reason in self._latest_zone_decisions.values() if reason is not None)
         totals: dict[str, Counter[str]] = {}
         degraded_by_strategy: dict[str, Counter[str]] = {}
         for _, strategies, fields_by_strategy in self._buckets:
@@ -92,6 +106,14 @@ class StrategyRejectDiagnostics:
             "matched": total_matched,
             "rejected": total_evaluations - total_matched,
             "by_strategy": by_strategy,
+            "unique_zones": {
+                "evaluated": len(self._latest_zone_decisions),
+                "matched": len(self._latest_zone_decisions) - sum(unique.values()),
+                "top_rejections": [
+                    {"code": code, "count": count, "reason_ru": _reason_ru(code)}
+                    for code, count in sorted(unique.items(), key=lambda item: (-item[1], item[0]))[:3]
+                ],
+            },
             "degraded_fields": {
                 "total": sum(degraded_by_field.values()),
                 "by_field": dict(sorted(degraded_by_field.items(),

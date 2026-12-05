@@ -19,7 +19,7 @@ from engine.microstructure import detect_market_anomalies
 from storage.repos.runtime import CoinAnalysisSnapshot
 from storage.sqlite_repo import SQLiteRepo
 from strategies.course import STRATEGIES as COURSE_STRATEGIES
-from strategies.course import course_decisions
+from strategies.course import course_decisions, course_zone_tier
 from strategies.course_context import (
     _btc_changes, cme_weekend, course_admission_context, daily_keltner, indicator_context,
     market_indicator_context, session_tag_utc,
@@ -188,17 +188,22 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
         if plan is not None and repo is not None:
             admit = admit_course or repo.admit_signal
             reason = await admit(zone, plan, snapshot.as_of_ms, lambda: context(plan, zone))
+        metrics = diagnostics.get(zone.zone_id, {})
+        if plan is not None and reason:
+            metrics["zone_tier"] = course_zone_tier(reason)
+            if isinstance(metrics.get("geometry"), dict):
+                metrics["geometry"]["zone_tier"] = metrics["zone_tier"]
         if reason:
-            record_course_rejection(snapshot, zone, strategy, reason, diagnostics.get(zone.zone_id, {}))
-        if publish_snapshot is not None:
-            snapshot_decisions.append({
-                "zone_id": zone.zone_id, "direction": zone.structure.direction,
-                "strategy_id": strategy, "reject_reason": reason,
-                "matched": reason is None, "signal_id": plan.signal_id if plan and reason is None else None,
-                "freshness": zone.structure.freshness,
-                "zone_tier": diagnostics.get(zone.zone_id, {}).get("zone_tier"),
-                "geometry": diagnostics.get(zone.zone_id, {}).get("geometry"),
-            })
+            record_course_rejection(snapshot, zone, strategy, reason, metrics)
+        snapshot_decisions.append({
+            "zone_id": zone.zone_id, "direction": zone.structure.direction,
+            "strategy_id": strategy, "reject_reason": reason,
+            "matched": reason is None, "signal_id": plan.signal_id if plan and reason is None else None,
+            "freshness": zone.structure.freshness,
+            "zone_tier": metrics.get("zone_tier"),
+            "geometry": metrics.get("geometry"),
+            "watch_confirmation": metrics.get("watch_confirmation"),
+        })
         code = reason or "MATCHED"
         strategy_results[code] += 1
         strategy_results_by_strategy.setdefault(strategy, Counter())[code] += 1
@@ -212,4 +217,5 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
             strategy: dict(counts) for strategy, counts in strategy_results_by_strategy.items()
         },
         "degraded_fields_by_strategy": {},
+        "structure_decisions": snapshot_decisions,
     }

@@ -1554,10 +1554,14 @@ def _build_scalp_projection(rows, snapshots, now_ms):
         if setup is None:
             zone_by_id = {zone["zone_id"]: zone for zone in coin.get("zones", ())}
             for decision in coin.get("structure_decisions", ()):
-                if decision.get("reject_reason") == "COURSE_WATCH_CONFIRMATION":
+                if (decision.get("zone_tier") == "WATCH_BY_FACT"
+                        or decision.get("reject_reason") == "COURSE_WATCH_CONFIRMATION"):
                     zone = zone_by_id.get(decision["zone_id"])
                     if zone:
-                        watch = {"direction": decision["direction"], "zone": zone}
+                        reason = decision.get("reject_reason")
+                        watch = {"direction": decision["direction"], "zone": zone,
+                                 "reject_reason": reason, "reject_reason_ru": REJECT_REASONS_RU.get(reason, reason),
+                                 "watch_confirmation": decision.get("watch_confirmation")}
                         break
         zone = setup["zone"] if setup else (watch or {}).get("zone")
         oi_delta = market.get("oi_delta_15m_usd")

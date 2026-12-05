@@ -338,3 +338,78 @@ def test_course_v16_core_freshness_active_symbol_decoupling_and_track_c_be_1r(tm
     z_4h = Zone("z4_early", "BTCUSDT", 99.5, 100.5, "support", 1.0, (), (), 0, None, None, True, structure=pp_early_4h)
     res_4h = course_decisions(snap_4h, [z_4h], {"4h": 1})
     assert res_4h[0][1] is None and res_4h[0][2] == "COURSE_PP_EARLY_4H_DISABLED"
+
+
+def test_course_base_on_base_checks_the_final_limit_entry():
+    stamp = 3600_000 * 500
+    primary = _zone("BTCUSDT", StructureLevel(
+        "1h", "PP_EARLY", "LONG", stamp - 7_200_000, stamp - 3_600_000,
+        98.8, 102, 100, 99.5, 100.5, 4, .7, "fixture",
+    ), (), 1)
+    nested = _zone("BTCUSDT", StructureLevel(
+        "1h", "POC", "LONG", stamp - 10_800_000, stamp - 7_200_000,
+        95.8, 98.7, 98.4, 98.1, 98.6, 4, .7, "fixture",
+    ), (), 1)
+    target = _zone("BTCUSDT", StructureLevel(
+        "4h", "POC", "SHORT", stamp - 28_800_000, stamp - 14_400_000,
+        109, 113, 111, 110, 112, 4, .7, "fixture",
+    ), (), -1)
+    levels = [primary, nested, target]
+    valid_diag = {}
+    valid = next(item for item in course_decisions(
+        _snapshot(stamp, price=100.1), levels, {"4h": 1, "1d": 1}, diagnostics=valid_diag,
+    ) if item[0] == primary)
+    assert valid[2] is None
+    assert valid[1].entry == 98.4
+    geometry = valid_diag[primary.zone_id]["geometry"]
+    assert geometry["tp2_dist_atr"] == abs(valid[1].tp2 - valid[1].entry)
+    assert geometry["protective_boundary"] == 95.8
+    assert abs(valid[1].sl - (geometry["protective_boundary"] - geometry["stop_buffer"])) < 1e-8
+    blocked = next(item for item in course_decisions(
+        _snapshot(stamp, price=103), levels, {"4h": 1, "1d": 1},
+    ) if item[0] == primary)
+    assert blocked[1:] == (None, "COURSE_ENTRY_TOO_FAR")
+
+
+def test_course_weakened_waits_for_protected_retest_and_uses_next_open():
+    stamp = 3600_000 * 500
+    meta = StructureLevel(
+        "1h", "POC", "LONG", stamp-7_200_000, stamp-3_600_000, 98, 102, 100, 99.9, 100.15, 4, .7, "fixture",
+    )
+    t = _zone("BTCUSDT", StructureLevel(
+        "4h", "POC", "SHORT", stamp-28_800_000, stamp-14_400_000, 111, 114, 112, 111, 113, 4, .7, "fixture",
+    ), (), -1)
+    approach = Candle(stamp-7_200_000, 100.4, 100.7, 100.2, 100.3, 100)
+    retest = Candle(stamp-3_600_000, 100.3, 100.5, 99.9, 100.25, 100)
+    snap = _snapshot(stamp, price=100.3)
+    snap = replace(snap, candles_1h=(*snap.candles_1h[:-2], approach, retest))
+    z = _zone("BTCUSDT", meta, (approach, retest), 1)
+    assert z.structure.freshness == "WEAKENED" and z.structure.retest_at_ms == stamp
+    awaiting = replace(z, structure=replace(z.structure, retest_at_ms=None))
+    diag = {}
+    assert next(r for r in course_decisions(
+        snap, [awaiting, t], {"4h": 1, "1d": 1}, diagnostics=diag,
+    ) if r[0] == awaiting)[2] == "COURSE_WATCH_CONFIRMATION"
+    assert diag[awaiting.zone_id]["watch_confirmation"]["state"] == "awaiting_retest"
+    accepted = next(r for r in course_decisions(snap, [z, t], {"4h": 1, "1d": 1}) if r[0] == z)
+    assert accepted[2] is None
+    assert accepted[1].entry_mode == "next_open"
+
+
+def test_course_diagnostics_distinguishes_evaluations_and_latest_zone_decision():
+    from strategies.diagnostics import StrategyRejectDiagnostics
+
+    diag = StrategyRejectDiagnostics(window_ms=100)
+    first = {"zone_id": "one", "reject_reason": "COURSE_ENTRY_TOO_FAR"}
+    second = {"zone_id": "two", "reject_reason": "COURSE_WATCH_CONFIRMATION"}
+    diag.record(100, {"TREND_BREAKOUT": {"COURSE_ENTRY_TOO_FAR": 1}}, zone_decisions=[first])
+    diag.record(120, {"TREND_BREAKOUT": {"COURSE_ENTRY_TOO_FAR": 1}}, zone_decisions=[first])
+    diag.record(160, {"TREND_BREAKOUT": {"MATCHED": 1, "COURSE_WATCH_CONFIRMATION": 1}},
+                zone_decisions=[dict(first, reject_reason=None), second])
+    result = diag.snapshot(as_of_ms=160)
+    assert result["evaluations"] == 4
+    assert result["top_rejections"][0]["count"] == 2
+    assert result["unique_zones"]["evaluated"] == 2
+    assert result["unique_zones"]["matched"] == 1
+    assert [r["code"] for r in result["unique_zones"]["top_rejections"]] == ["COURSE_WATCH_CONFIRMATION"]
+    assert diag.snapshot(as_of_ms=261)["unique_zones"]["evaluated"] == 0

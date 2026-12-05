@@ -1693,6 +1693,7 @@ class EdgeHunterApp:
                         self.reject_diagnostics.record(
                             snapshot.as_of_ms, strategy_counts,
                             result.get("degraded_fields_by_strategy", {}),
+                            result.get("structure_decisions", ()),
                         )
                     except Exception as exc:
                         self._record_error("strategy_evaluation", exc, symbol=symbol, as_of_ms=now_ms)
