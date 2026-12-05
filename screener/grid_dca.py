@@ -233,6 +233,49 @@ def _grid_range_position(row):
     return metrics.get("range_pos_pct") if isinstance(metrics, dict) else None
 
 
+def _grid_price_bounds(row) -> tuple[float | None, float | None, float | None]:
+    metrics = _grid_value(row, "metrics", {})
+    if not isinstance(metrics, dict):
+        return None, None, None
+    return metrics.get("close"), metrics.get("range_low"), metrics.get("range_high")
+
+
+_GRID_CLASS_LABELS = {
+    "BOTH_READY": "Grid + DCA",
+    "GRID_READY": "Grid",
+    "DCA_READY": "DCA",
+    "SKIP": "Остановлен",
+    "DATA_INSUFFICIENT": "Недостаточно данных",
+    "SCAN_MISSING": "Выпал из скана",
+    "PUMP_DUMP_REGIME": "Режим памп/дамп",
+}
+
+_GRID_DIR_LABELS = {
+    "LONG": "Лонг",
+    "SHORT": "Шорт",
+    "NEUTRAL": "Нейтральный",
+}
+
+_GRID_REASON_LABELS = {
+    "SCAN_MISSING": "пара выпала из скана",
+    "RANGE_POS_OUT_OF_BOUNDS": "цена вышла за границы рабочего диапазона",
+    "GRID_NATR": "волатильность (NATR) вне коридора",
+    "GRID_ER": "слишком направленный рынок (ER)",
+    "GRID_ADX": "сильный тренд (ADX)",
+    "GRID_FUNDING": "экстремальный фандинг",
+    "GRID_OI": "резкое изменение OI",
+    "GRID_WICK": "слишком длинные тени",
+    "POST_DUMP_UNSTABILIZED": "рынок ещё не стабилизировался после пролива",
+    "IGNITION": "резкий импульс (Ignition)",
+    "EXPANSION": "фаза активного пампа",
+    "SHAKEOUT": "вытряхивание",
+    "CLIMAX": "кульминация роста",
+    "DUMP": "активный слив",
+    "POST_PUMP_BLEED": "сползание после пампа",
+    "RE_IGNITION_WATCH": "риск повторного пампа",
+}
+
+
 def detect_grid_kill_switches(
     previous_rows: Sequence[Mapping[str, object]],
     current_rows: Sequence[Mapping[str, object]],
@@ -255,10 +298,14 @@ def detect_grid_kill_switches(
         )
         position = _grid_range_position(row)
         previous_position = _grid_range_position(previous) if position is None else None
+        price, r_low, r_high = _grid_price_bounds(row)
+        if price is None:
+            price, r_low, r_high = _grid_price_bounds(previous)
         events.append({
             "symbol": symbol, "previous_classification": previous.get("classification"),
             "current_classification": classification, "reasons": reasons,
             "as_of_ms": row.get("as_of_ms"), "direction": direction,
+            "price": price, "range_low": r_low, "range_high": r_high,
             "range_pos_pct": position if position is not None else previous_position,
             "range_pos_from_scan": previous_position is not None,
             "level": "KILL_SWITCH" if risk else "GRID_WARN",
@@ -268,21 +315,31 @@ def detect_grid_kill_switches(
 
 def format_grid_kill_switch_alert(event: Mapping[str, object]) -> str:
     symbol = escape(str(event.get("symbol") or ""))
-    prev = escape(str(event.get("previous_classification") or "GRID_READY"))
-    curr = escape(str(event.get("current_classification") or "SKIP"))
-    reasons = ", ".join(escape("пара выпала из скана" if r == "SCAN_MISSING" else str(r))
+    prev_raw = str(event.get("previous_classification") or "GRID_READY")
+    curr_raw = str(event.get("current_classification") or "SKIP")
+    prev = escape(_GRID_CLASS_LABELS.get(prev_raw, prev_raw))
+    curr = escape(_GRID_CLASS_LABELS.get(curr_raw, curr_raw))
+    reasons = ", ".join(escape(_GRID_REASON_LABELS.get(str(r), str(r)))
                         for r in (event.get("reasons") or ()))
     critical = event.get("level") == "KILL_SWITCH"
-    title = "🛑 Grid Kill-Switch · KILL_SWITCH" if critical else "⚠️ GRID_WARN"
-    lo, hi = RANGE_POS_BOUNDS.get(str(event.get("direction")), RANGE_POS_BOUNDS["NEUTRAL"])
+    title = "🛑 Стоп-сигнал Grid" if critical else "⚠️ Предупреждение Grid"
+    dir_raw = str(event.get("direction") or "NEUTRAL")
+    dir_label = _GRID_DIR_LABELS.get(dir_raw, dir_raw)
+    lo, hi = RANGE_POS_BOUNDS.get(dir_raw, RANGE_POS_BOUNDS["NEUTRAL"])
     position = event.get("range_pos_pct")
-    display = f"{position:.2f}%" if isinstance(position, (int, float)) else "нет свежих данных"
-    source = " (последний скан)" if event.get("range_pos_from_scan") else ""
+    display = f"{position:.1f}%" if isinstance(position, (int, float)) else "нет свежих данных"
+    source = " (посл. скан)" if event.get("range_pos_from_scan") else ""
+    price = event.get("price")
+    r_low, r_high = event.get("range_low"), event.get("range_high")
+    price_line = f"Цена: <code>{price:.6g}</code> · Направление: {dir_label}" if isinstance(price, (int, float)) else f"Направление: {dir_label}"
+    if isinstance(r_low, (int, float)) and isinstance(r_high, (int, float)):
+        price_line += f" · Диапазон {r_low:.6g}–{r_high:.6g}"
     return (
         f"{title} · <b>{symbol}</b>\n"
-        f"Режим: {prev} → <b>{curr}</b>\n"
+        f"Статус: {prev} → <b>{curr}</b>\n"
+        f"{price_line}\n"
         f"Причина: {reasons or curr}\n"
-        f"range_pos_pct: {display}{source} · допустимо {lo:g}–{hi:g}%"
+        f"Позиция в диапазоне: {display}{source} (допустимо {lo:g}–{hi:g}%)"
     )
 
 

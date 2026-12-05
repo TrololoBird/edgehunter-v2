@@ -196,7 +196,10 @@ def test_feed_oi_retention_pump_oi_adv_grid_kill_switch_and_watchdog():
         [{"symbol": "UNI", "classification": "SKIP", "reject_reasons": ["RE_IGNITION_WATCH"], "as_of_ms": 200_000}],
     )
     assert len(kill_events) == 1
-    assert "Grid Kill-Switch" in format_grid_kill_switch_alert(kill_events[0])
+    alert_txt = format_grid_kill_switch_alert(kill_events[0])
+    assert "Стоп-сигнал Grid" in alert_txt
+    assert "BOTH_READY" not in alert_txt
+    assert "RE_IGNITION_WATCH" not in alert_txt
 
     # Watchdog deduplication + 2x lag streak
     monitor = WatchdogAlertMonitor(cooldown_ms=1_200_000)

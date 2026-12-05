@@ -36,6 +36,7 @@ from delivery.outbox import TelegramOutbox
 from delivery.minute_card import (
     render_macro_rebound_card,
     render_minute_card,
+    render_pump_dump_card,
     render_zone_breakout_batch,
     render_zone_breakout_card,
     zone_breakout_batches,
@@ -918,7 +919,8 @@ class EdgeHunterApp:
     async def _deliver_market_event(self, symbol: str, body: str, *,
                                     topic: str | None = MINUTE_ALERT_TOPIC, allow_hot: bool = False,
                                     phase_signal_id: str | None = None,
-                                    breakout_item: dict | None = None) -> bool:
+                                    breakout_item: dict | None = None,
+                                    show_oi: bool = True) -> bool:
         assert self.feed is not None and self.bot is not None
         now = time.time_ns() // 1_000_000
         if self.feed.incomplete_signal_data(symbol, now, allow_hot=allow_hot):
@@ -935,7 +937,10 @@ class EdgeHunterApp:
         )
         self.coin_states.publish(market)
         anomalies = await self.repo.recent_card_anomalies(symbol, now)
-        text = with_market_context(body, market.market_context(), anomalies=anomalies)
+        text = with_market_context(
+            body, market.market_context(), anomalies=anomalies,
+            show_oi=show_oi, market_price=snapshot.price,
+        )
         if phase_signal_id is not None and isinstance(self.bot, TelegramOutbox):
             await self.bot.send(text, topic=topic, phase_signal_id=phase_signal_id)
         else:
@@ -1510,28 +1515,10 @@ class EdgeHunterApp:
                         and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
                         and not self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True)):
                     topic = self.bot.zone_alert_topic()
-                    pd_tags = [tag for tag in dict.fromkeys((*pd_sig.rules_matched, *state.tags)) if tag in {
-                        "EARLY_IGNITION", "LATE_OI_MEATGRINDER", "SQUEEZE_FUEL_ACTIVE",
-                        "FUEL_EXHAUSTED", "RE_IGNITION_WATCH", "POST_PUMP_BLEED",
-                        "UNSUPPORTED_PUMP", "STRUCTURAL_PUMP", "CLIMAX_SHORT_WATCH", "SHORT_TRIGGER",
-                    }]
-                    tag_line = f"\nРежим: {escape(' · '.join(pd_tags))}" if pd_tags else ""
-                    if pd_sig.signal_type == "PRE_PUMP_COMPRESSION":
-                        msg = (
-                            f"<b>{escape(pd_sig.symbol)} · Сжатие</b>\n"
-                            f"Наблюдение за диапазоном {state.range_low:.6g}–{state.range_high:.6g}{tag_line}"
-                        )
-                    else:
-                        f8 = f"{pd_sig.funding_8h_norm * 100:.3f}%" if pd_sig.funding_8h_norm is not None else "—"
-                        oi15 = f"{pd_sig.oi_chg_15m:+.2f}%" if pd_sig.oi_chg_15m is not None else "—"
-                        msg = (
-                            f"<b>{escape(pd_sig.symbol)} · {escape(pd_sig.signal_type)}</b> ({pd_sig.direction})\n"
-                            f"Наблюдение · цена {pd_sig.price_last:.6g}\n"
-                            f"Движение: {pd_sig.pump_pct_from_base:+.1f}% · RVOL: {pd_sig.rvol_15m:.2f} · ΔOI Binance 15m: {oi15} · F8h: {f8}\n"
-                            f"Score: {pd_sig.soft_score} · Funding window: {pd_sig.funding_window_tag}{tag_line}"
-                        )
+                    msg = render_pump_dump_card(pd_sig, state)
                     await self._deliver_market_event(
-                        symbol, msg, topic=topic, allow_hot=True, phase_signal_id=pd_sig.signal_id,
+                        symbol, msg, topic=topic, allow_hot=True,
+                        phase_signal_id=pd_sig.signal_id, show_oi=False,
                     )
                 if self.bot is not None and (
                     state.phase in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP", "POST_PUMP_BLEED"}
@@ -1549,6 +1536,7 @@ class EdgeHunterApp:
                             "previous_classification": previous["classification"],
                             "current_classification": "PUMP_DUMP_REGIME", "level": "KILL_SWITCH",
                             "direction": previous["direction"],
+                            "price": pd_sig.price_last if pd_sig is not None else None,
                             "range_pos_pct": previous["range_pos_pct"],
                             "range_pos_from_scan": True,
                             "reasons": list(dict.fromkeys(reasons)),
@@ -1781,7 +1769,12 @@ class EdgeHunterApp:
                         health_eval["loop_lag_p95_ms"] = None
                     for alert_key, alert_msg in self._watchdog_monitor.check(health_eval, stamp):
                         try:
-                            await self.bot.send(alert_msg, topic="Демо / Сервис")
+                            await self.bot.send(
+                                alert_msg,
+                                topic="Демо / Сервис",
+                                chat_id=self.settings.telegram_system_chat_id,
+                                topic_id=self.settings.telegram_system_topic_id,
+                            )
                         except Exception as exc:
                             self._record_error(f"watchdog_alert_{alert_key}", exc)
                 try:

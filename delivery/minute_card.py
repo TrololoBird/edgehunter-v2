@@ -51,23 +51,23 @@ def render_zone_breakout_card(symbol, item, tick_size):
     extreme = item.get("sweep_extreme")
     if kind == "DISPLACED":
         body = (
-            f"<b>{escape(symbol)} · ПРОБОЙ ({level_tf}) · Истинный пробой {side}</b>\n"
-            f"Уровень {level_px} · Закрытие {close_px}"
+            f"<b>{escape(symbol)} · Пробой {level_tf} уровня ({side})</b>\n"
+            f"Уровень {level_tf}: {level_px} · Закрытие 1m: {close_px}"
         )
         if extreme is not None and _tick_price(extreme, tick_size) != close_px:
             body += f" · Экстремум {_tick_price(extreme, tick_size)}"
         return body
     if kind == "RECLAIMED":
         body = (
-            f"<b>{escape(symbol)} · RECLAIMED ({level_tf}) · Ложный пробой {side} (SFP)</b>\n"
-            f"Уровень {level_px} · Закрытие {close_px}"
+            f"<b>{escape(symbol)} · Ложный пробой {level_tf} уровня (SFP {side})</b>\n"
+            f"Уровень {level_tf}: {level_px} · Закрытие 1m: {close_px}"
         )
         if extreme is not None:
             body += f" · Сквиз до {_tick_price(extreme, tick_size)}"
         return body
     body = (
-        f"<b>{escape(symbol)} · SWEEP_WATCH ({level_tf}) · Наблюдение {side}</b>\n"
-        f"Уровень {level_px} · Закрытие {close_px}"
+        f"<b>{escape(symbol)} · Наблюдение у {level_tf} уровня ({side})</b>\n"
+        f"Уровень {level_tf}: {level_px} · Закрытие 1m: {close_px}"
     )
     if extreme is not None:
         body += f" · Экстремум {_tick_price(extreme, tick_size)}"
@@ -204,4 +204,88 @@ def render_macro_rebound_card(event) -> str:
     if tags:
         lines.append("Теги: " + escape(", ".join(str(t) for t in tags[:6])))
     lines.append("Наблюдение V_REBOUND · ручной контекст (без авто-торговли)")
+    return TelegramBot.trim_caption("\n".join(lines), limit=750)
+
+
+_PUMP_DUMP_TAG_LABELS = {
+    "EARLY_IGNITION": "ранний импульс",
+    "LATE_OI_MEATGRINDER": "поздний разгон на ликвидациях",
+    "SQUEEZE_FUEL_ACTIVE": "активное топливо сквиза",
+    "FUEL_EXHAUSTED": "топливо сквиза исчерпано",
+    "RE_IGNITION_WATCH": "наблюдение повторного импульса",
+    "POST_PUMP_BLEED": "сползание после пампа",
+    "UNSUPPORTED_PUMP": "без поддержки OI и спота",
+    "STRUCTURAL_PUMP": "поддержка OI/спота",
+    "CLIMAX_SHORT_WATCH": "перегрев у кульминации",
+    "SHORT_TRIGGER": "подтверждение слома",
+}
+
+_FUNDING_WINDOW_LABELS = {
+    "PRE_30M": "до фандинга до 30 мин",
+    "POST_15M": "после фандинга до 15 мин",
+}
+
+
+def render_pump_dump_card(pd_sig, state=None) -> str:
+    """Render human-readable Pump/Dump radar card with zero raw enums and single OI source."""
+    symbol = escape(str(getattr(pd_sig, "symbol", "")))
+    sig_type = str(getattr(pd_sig, "signal_type", ""))
+    rules = tuple(getattr(pd_sig, "rules_matched", ()) or ())
+    state_tags = tuple(getattr(state, "tags", ()) or ()) if state is not None else ()
+    all_tags = tuple(dict.fromkeys((*rules, *state_tags)))
+    pump_pct = getattr(pd_sig, "pump_pct_from_base", 0.0) or 0.0
+    oi_chg = getattr(pd_sig, "oi_chg_15m", None)
+    unsupported = "UNSUPPORTED_PUMP" in all_tags or (pump_pct >= 30.0 and (oi_chg is None or oi_chg <= 0.0))
+
+    if sig_type == "PRE_PUMP_COMPRESSION":
+        lo = getattr(state, "range_low", 0.0) if state is not None else 0.0
+        hi = getattr(state, "range_high", 0.0) if state is not None else 0.0
+        lines = [
+            f"<b>{symbol} · Сжатие перед импульсом · Наблюдение</b>",
+            f"Диапазон: {lo:.6g}–{hi:.6g}",
+        ]
+        human_tags = [_PUMP_DUMP_TAG_LABELS[t] for t in all_tags if t in _PUMP_DUMP_TAG_LABELS]
+        if human_tags:
+            lines.append("Контекст: " + escape(", ".join(human_tags[:3])))
+        return TelegramBot.trim_caption("\n".join(lines), limit=750)
+
+    if unsupported:
+        header = f"⚠️ <b>{symbol} · Перегретый памп (без поддержки OI/спота) · Наблюдение</b>"
+    elif sig_type == "ORGANIC_OR_RESTART_EXPANSION":
+        header = f"🚀 <b>{symbol} · Разгон импульса · Наблюдение</b>"
+    elif sig_type == "STRUCTURAL_PUMP":
+        header = f"📈 <b>{symbol} · Структурный рост · Наблюдение</b>"
+    elif sig_type == "SHAKEOUT_CONTINUATION":
+        header = f"⚡ <b>{symbol} · Вытряхивание и продолжение · Наблюдение</b>"
+    elif sig_type == "CLIMAX_SHORT_WATCH":
+        header = f"🔥 <b>{symbol} · Кульминация роста · Наблюдение в шорт</b>"
+    elif sig_type == "SHORT_TRIGGER":
+        header = f"🔻 <b>{symbol} · Слом пампа · Наблюдение в шорт</b>"
+    else:
+        header = f"<b>{symbol} · Памп/Дамп радар · Наблюдение</b>"
+
+    price_last = getattr(pd_sig, "price_last", 0.0) or 0.0
+    rvol = getattr(pd_sig, "rvol_15m", 0.0) or 0.0
+    f8_raw = getattr(pd_sig, "funding_8h_norm", None)
+    f8 = _signed_pct(f8_raw * 100.0, decimals=3) if f8_raw is not None else "—"
+    oi15 = _signed_pct(oi_chg, decimals=2)
+    score = getattr(pd_sig, "soft_score", None)
+    win_label = _FUNDING_WINDOW_LABELS.get(str(getattr(pd_sig, "funding_window_tag", "")))
+
+    meta_parts = []
+    if isinstance(score, int) and score > 0:
+        meta_parts.append(f"Сила сигнала: {score}/5")
+    if win_label:
+        meta_parts.append(win_label)
+    human_tags = [_PUMP_DUMP_TAG_LABELS[t] for t in all_tags if t in _PUMP_DUMP_TAG_LABELS and not (unsupported and t == "UNSUPPORTED_PUMP")]
+    if human_tags:
+        meta_parts.append(", ".join(human_tags[:3]))
+
+    lines = [
+        header,
+        f"Цена: {price_last:.6g} · Движение от базы: {_signed_pct(pump_pct, decimals=1)} · RVOL: {rvol:.2f}×",
+        f"ΔOI 15m (Binance): {oi15} · Фандинг 8h: {f8}",
+    ]
+    if meta_parts:
+        lines.append(" · ".join(meta_parts))
     return TelegramBot.trim_caption("\n".join(lines), limit=750)

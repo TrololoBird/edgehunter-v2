@@ -93,19 +93,48 @@ def _source(source):
     return escape(" ".join(str(SOURCES.get(source[key], source[key])) for key in ("kind", "tf") if source.get(key)))
 
 
-def with_market_context(body, ctx, *, include_events=False, anomalies=()):
+def _flow_interpretation(spot_cvd, perp_cvd) -> str | None:
+    if spot_cvd is None or perp_cvd is None or not (isfinite(spot_cvd) and isfinite(perp_cvd)):
+        return None
+    if spot_cvd < 0 and perp_cvd > 0:
+        return "Фьючерсный спрос без спота"
+    if spot_cvd > 0 and perp_cvd > 0:
+        return "Синхронные покупки спот+фьючерс"
+    if spot_cvd > 0 and perp_cvd < 0:
+        return "Спот выкупает продажи фьючерсов"
+    if spot_cvd < 0 and perp_cvd < 0:
+        return "Давление продаж спот+фьючерс"
+    return None
+
+
+def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_oi=True, market_price=None):
     oi = ctx.get("oi_chg_15m")
     parts = []
     phase = PHASES.get(ctx.get("phase"))
     if phase:
         parts.append(f"Фаза {phase}")
-    parts.append(f"ΔOI 15m {_percent(oi, signed=True)}")
+    if show_oi:
+        parts.append(f"ΔOI 15m {_percent(oi, signed=True)}")
+    ref_price = market_price if (market_price is not None and isfinite(market_price) and market_price > 0) else ctx.get("price")
     magnet_levels = tuple(ctx.get(key) or {} for key in ("bottom_magnet", "top_magnet"))
-    if any(level.get("price") is not None for level in magnet_levels):
-        magnets = " / ".join(_price(level.get("price")) for level in magnet_levels)
-        has_hl = any("hyperliquid_fact" in (level.get("layers") or ()) for level in magnet_levels)
-        magnet_source = "HL" if has_hl else "оценка OI"
-        parts.append(f"Магниты [{magnet_source}] {magnets}")
+    nearby_magnets = []
+    has_hl = False
+    for level in magnet_levels:
+        px = level.get("price")
+        if px is None or not isfinite(px) or px <= 0:
+            continue
+        if ref_price is not None and isfinite(ref_price) and ref_price > 0:
+            dist_pct = (px - ref_price) / ref_price * 100.0
+            if abs(dist_pct) > 5.0:
+                continue
+            nearby_magnets.append(f"{_price(px)} ({dist_pct:+.1f}%)")
+        else:
+            nearby_magnets.append(_price(px))
+        if "hyperliquid_fact" in (level.get("layers") or ()):
+            has_hl = True
+    if nearby_magnets:
+        magnet_source = "Hyperliquid" if has_hl else "оценка"
+        parts.append(f"Магниты ({magnet_source}): {' / '.join(nearby_magnets)}")
     event_line = ""
     if include_events:
         names = {"RECLAIMED": "SFP", "DISPLACED": "Пробой", "BREAKOUT": "Пробой 1m",
@@ -120,16 +149,32 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=()):
         impulses = events("minute_impulses")
         breakouts = events("breakout_watch")
         event_line = f"\nПробои: {breakouts or '—'} · Импульсы: {impulses or '—'}"
-    labels = {"price_z": "Цена", "oi_qty_5m_z": "OI 5m"}
     if anomalies:
-        summary = " · ".join(f"{labels[item['kind']]} z={item['z_score']:+.2f}" for item in anomalies)
-        event_line += f"\nАномалии 30 мин: {summary}"
-    return (
-        f"{body}\n<b>Рыночный фон</b>\n"
-        f"{' · '.join(parts)}\n"
-        f"ΔCVD 15m: Spot\u00a0{_money(ctx.get('spot_cvd_15m'), signed=True)} · "
-        f"Perp\u00a0{_money(ctx.get('futures_cvd_15m'), signed=True)}{event_line}"
-    )
+        labels = []
+        for item in anomalies:
+            kind = item.get("kind")
+            z = item.get("z_score")
+            if kind == "price_z" and isinstance(z, (int, float)):
+                labels.append("После резкого пролива (30м)" if z < 0 else "Резкий импульс цены (30м)")
+            elif kind == "oi_qty_5m_z":
+                labels.append("Всплеск OI (5м)")
+        if labels:
+            event_line += f"\nФон 30м: {' · '.join(dict.fromkeys(labels))}"
+    spot_cvd = ctx.get("spot_cvd_15m")
+    perp_cvd = ctx.get("futures_cvd_15m")
+    has_cvd = (spot_cvd is not None and isfinite(spot_cvd)) or (perp_cvd is not None and isfinite(perp_cvd))
+    lines = [f"{body}\n<b>Рыночный фон</b>"]
+    if parts:
+        lines.append(" · ".join(parts))
+    if has_cvd:
+        cvd_line = f"ΔCVD 15m: Spot\u00a0{_money(spot_cvd, signed=True)} · Perp\u00a0{_money(perp_cvd, signed=True)}"
+        interp = _flow_interpretation(spot_cvd, perp_cvd)
+        if interp:
+            cvd_line += f" ({interp})"
+        lines.append(cvd_line)
+    if event_line:
+        lines.append(event_line.lstrip("\n"))
+    return "\n".join(lines)
 
 
 def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, stop_magnet=None):

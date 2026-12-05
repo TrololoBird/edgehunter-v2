@@ -45,10 +45,13 @@ def test_grid_alerts_distinguish_lost_scan_data_and_risk():
     assert {symbol: event["level"] for symbol, event in found.items()} == {
         "LOST": "GRID_WARN", "STALE": "GRID_WARN", "DCA": "GRID_WARN", "REV": "KILL_SWITCH", "RANGE": "GRID_WARN",
     }
-    assert "12.00%" in format_grid_kill_switch_alert(found["RANGE"])
-    assert "55–85%" in format_grid_kill_switch_alert(found["RANGE"])
+    range_alert = format_grid_kill_switch_alert(found["RANGE"])
+    assert "12.0%" in range_alert
+    assert "55–85%" in range_alert
+    assert "RANGE_POS_OUT_OF_BOUNDS" not in range_alert
+    assert "BOTH_READY" not in range_alert
     lost = format_grid_kill_switch_alert(found["LOST"])
-    assert "выпала" in lost and "70.00% (последний скан)" in lost
+    assert "выпала" in lost and "70.0% (посл. скан)" in lost
 
 
 def test_real_sqlite_writer_reports_queue_and_execution_separately(tmp_path, caplog):

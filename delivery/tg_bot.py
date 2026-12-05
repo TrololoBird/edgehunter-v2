@@ -176,10 +176,11 @@ class TelegramBot:
         raise RuntimeError("Telegram retries exhausted")
 
     async def send(self, text: str, *, topic: str | int | None, reply_to: Optional[int] = None,
-                   parse_mode: str = "HTML") -> dict[str, Any]:
-        payload: dict[str, Any] = {"chat_id": self.chat_id, "text": self.trim_caption(text, 4096),
+                   parse_mode: str = "HTML", chat_id: Optional[str] = None,
+                   topic_id: Optional[int] = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"chat_id": chat_id or self.chat_id, "text": self.trim_caption(text, 4096),
                                    "parse_mode": parse_mode}
-        thread_id = self.topic_id(topic)
+        thread_id = topic_id if topic_id is not None else self.topic_id(topic)
         if thread_id is not None:
             payload["message_thread_id"] = thread_id
         if reply_to is not None:

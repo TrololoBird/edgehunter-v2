@@ -32,6 +32,8 @@ class RuntimeConfig:
     telegram_token: Optional[str] = field(default=None, repr=False)
     telegram_chat_id: Optional[str] = None
     telegram_topic_ids: Mapping[str, int] = field(default_factory=dict)
+    telegram_system_chat_id: Optional[str] = None
+    telegram_system_topic_id: Optional[int] = None
     telegram_trade_followup_enabled: bool = True
     reversal_short_oi_gate: bool = True
     course_stop_buffer_fraction: float = 0.15
@@ -104,6 +106,17 @@ def load_runtime_config(
             if value > 0:
                 topic_ids[topic] = value
 
+    system_chat_id = _first(env, "EDGEHUNTER_TG_SYSTEM_CHAT_ID")
+    system_topic_id: Optional[int] = None
+    raw_sys_topic = _first(env, "EDGEHUNTER_TG_SYSTEM_TOPIC_ID")
+    if raw_sys_topic is not None:
+        try:
+            val = int(raw_sys_topic)
+            if val > 0:
+                system_topic_id = val
+        except ValueError:
+            pass
+
     endpoints: dict[str, str] = {}
     macro = external.get("macro_endpoints")
     if isinstance(macro, dict):
@@ -157,6 +170,7 @@ def load_runtime_config(
         screener_write_token = _string(grid_dca.get("write_token")) or ""
     return RuntimeConfig(
         telegram_token=token, telegram_chat_id=chat_id, telegram_topic_ids=topic_ids,
+        telegram_system_chat_id=system_chat_id, telegram_system_topic_id=system_topic_id,
         course_stop_buffer_fraction=max(0.10, min(0.20, _positive_float(
             env.get("EDGEHUNTER_COURSE_STOP_BUFFER_FRACTION"), 0.15, allow_zero=False,
         ))),

@@ -4,7 +4,7 @@ import json
 from app import BREAKOUT_BATCH_MS, EdgeHunterApp
 from core.types import Candle
 from delivery.course_card import _money, _percent, with_market_context
-from delivery.minute_card import render_macro_rebound_card, render_zone_breakout_card
+from delivery.minute_card import render_macro_rebound_card, render_pump_dump_card, render_zone_breakout_card
 from delivery.tg_bot import caption_units
 from engine.detectors.minute_impulse import MajorMove, major_move_allowed
 from engine.detectors.pump_dump import PumpDumpEngine, PumpDumpFeatures
@@ -20,7 +20,8 @@ def test_zone_watch_separates_displaced_reclaimed_and_early_watch_cards():
     }, tick_size=0.0001)
     assert "WATCH" not in displaced_card
     assert "Сквиз до" not in displaced_card
-    assert "ПРОБОЙ (4h)" in displaced_card
+    assert "Пробой 4h уровня" in displaced_card
+    assert "Закрытие 1m: 0.5564" in displaced_card
     assert "Экстремум 0.5528" in displaced_card
 
     reclaimed_card = render_zone_breakout_card("ETHUSDT", {
@@ -28,14 +29,15 @@ def test_zone_watch_separates_displaced_reclaimed_and_early_watch_cards():
         "support": 3000.0, "price": 3015.0, "sweep_extreme": 2980.0,
     }, tick_size=0.1)
     assert "WATCH" not in reclaimed_card
-    assert "RECLAIMED (1h)" in reclaimed_card
+    assert "Ложный пробой 1h уровня" in reclaimed_card
+    assert "Закрытие 1m: 3015.0" in reclaimed_card
     assert "Сквиз до 2980.0" in reclaimed_card
 
     watch_card = render_zone_breakout_card("BTCUSDT", {
         "kind": "SWEEP_WATCH", "side": "resistance", "level_tf": "1h",
         "support": 95000.0, "price": 95100.0, "sweep_extreme": 95250.0,
     }, tick_size=0.1)
-    assert "SWEEP_WATCH (1h)" in watch_card
+    assert "Наблюдение у 1h уровня" in watch_card
 
     # 10s batch coalesce (eliminates 3-minute XX:03 lag)
     assert BREAKOUT_BATCH_MS == 10_000
@@ -146,3 +148,54 @@ def test_telegram_signs_use_non_breaking_joiners_and_bound_caption():
     })
     assert "-\u2060$\u2060120k" in card
     assert caption_units(card) <= 750
+
+
+def test_pump_dump_card_and_market_context_ux_fixes():
+    from types import SimpleNamespace
+
+    pd_sig = SimpleNamespace(
+        symbol="BTWUSDT",
+        signal_type="ORGANIC_OR_RESTART_EXPANSION",
+        direction="LONG",
+        price_last=0.04215,
+        pump_pct_from_base=80.5,
+        rvol_15m=3.42,
+        oi_chg_15m=-0.34,
+        funding_8h_norm=-0.0012,
+        soft_score=2,
+        funding_window_tag="POST_15M",
+        rules_matched=("UNSUPPORTED_PUMP", "EARLY_IGNITION"),
+    )
+    state = SimpleNamespace(tags=("UNSUPPORTED_PUMP",))
+    body = render_pump_dump_card(pd_sig, state)
+    full = with_market_context(
+        body,
+        {
+            "phase": "EXPANSION",
+            "oi_chg_15m": -0.76,
+            "spot_cvd_15m": None,
+            "futures_cvd_15m": None,
+            "bottom_magnet": {"price": 0.038, "layers": ("oi_estimate",)},  # >9% away -> filtered out
+            "top_magnet": {"price": 0.043, "layers": ("hyperliquid_fact",)},  # +2.0% -> kept
+        },
+        anomalies=[{"kind": "price_z", "z_score": -5.40}],
+        show_oi=False,
+        market_price=0.04215,
+    )
+    assert "(LONG)" not in full
+    assert "Перегретый памп" in full
+    assert "ORGANIC_OR_RESTART_EXPANSION" not in full
+    assert "UNSUPPORTED_PUMP" not in full
+    assert "POST_15M" not in full
+    assert "Score:" not in full
+    assert "Сила сигнала: 2/5" in full
+    assert "после фандинга до 15 мин" in full
+    assert full.count("ΔOI 15m") == 1
+    assert "-0.76%" not in full
+    assert "ΔCVD 15m" not in full
+    assert "[HL]" not in full and "[оценка OI]" not in full
+    assert "0.038" not in full
+    assert "0.043" in full and "Hyperliquid" in full
+    assert "z=-5.40" not in full
+    assert "После резкого пролива (30м)" in full
+    assert caption_units(full) <= 750
