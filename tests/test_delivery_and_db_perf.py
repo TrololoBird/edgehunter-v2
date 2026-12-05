@@ -6,7 +6,7 @@ from delivery import web_api
 
 def test_sqlite_indexes_and_explain_query_plan_grid_history(repo):
     with sqlite3.connect(repo.db_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 11
         eqp = db.execute(
             "EXPLAIN QUERY PLAN SELECT symbol,as_of_ms FROM screener_grid_dca_history "
             "WHERE as_of_ms >= 1000 ORDER BY symbol,as_of_ms,id"

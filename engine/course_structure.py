@@ -191,7 +191,9 @@ def on_active_side(zone: Zone, price: float | None) -> bool:
 def zone_freshness(meta: StructureLevel, bars: tuple[Candle, ...], sign: int) -> tuple[str, int | None]:
     """Classify closed-bar reactions using distance measured toward the favorable side."""
     near, far = sorted((sign * meta.value_low, sign * meta.value_high), reverse=True)
+    core_near = near - 0.15 * max(0.0, near - far)
     outer = sign * structure_bounds(meta)[0 if sign > 0 else 1]
+    min_reaction = max(0.0, (near - outer) * 1.5)
     state, swing, approach_extreme = "FRESH", None, near
     state_at = None
     width = TIMEFRAME_MS[meta.timeframe]
@@ -202,9 +204,9 @@ def zone_freshness(meta: StructureLevel, bars: tuple[Candle, ...], sign: int) ->
         favorable = sign * (bar.high if sign > 0 else bar.low)
         adverse = sign * (bar.low if sign > 0 else bar.high)
         close = sign * bar.close
-        if swing is not None and favorable > swing:
+        if swing is not None and favorable > swing and (favorable - near) >= min_reaction:
             return "USED", bar.ts_ms + width
-        if adverse <= near and favorable >= far:
+        if adverse <= core_near and favorable >= far:
             approach = sign * (prev.close if prev else bar.open)
             if state in {"FRESH", "DOUBLE_TRAP"} and approach > near and adverse < outer:
                 next_bar = bars[i + 1] if i + 1 < len(bars) else None

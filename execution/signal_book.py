@@ -348,6 +348,7 @@ class SignalBook:
             {
                 "TRACK_A_BE": _Track("TRACK_A_BE"),
                 "TRACK_B_HOLD": _Track("TRACK_B_HOLD"),
+                "TRACK_C_BE_1R": _Track("TRACK_C_BE_1R"),
             },
         )
 
@@ -417,11 +418,13 @@ class SignalBook:
         if closed:
             a = trade.tracks["TRACK_A_BE"].outcome
             b = trade.tracks["TRACK_B_HOLD"].outcome
+            c = trade.tracks["TRACK_C_BE_1R"].outcome
             assert a is not None and b is not None
             result = {
                 "signal_id": signal_id,
                 "track_a": a,
                 "track_b": b,
+                "track_c": c,
                 "delta_r": b.pnl_r_net - a.pnl_r_net,
                 "be_whipsaw_flag": a.exit_reason == "BE" and b.exit_reason == "TP2",
             }
@@ -430,6 +433,7 @@ class SignalBook:
                     signal_id=signal_id,
                     track_a=a.as_repository_dict(),
                     track_b=b.as_repository_dict(),
+                    track_c=c.as_repository_dict() if c is not None else None,
                     events=events,
                     **({"close_signal": True} if close_signal else {}),
                 )
@@ -478,7 +482,7 @@ class SignalBook:
         tp2_touched = candle.high >= tp2 if sign > 0 else candle.low <= tp2
 
         if plan.setup_kind:
-            active_stop = trade.be_price if track.track_type == "TRACK_A_BE" and track.tp1_seen else sl
+            active_stop = trade.be_price if track.track_type in {"TRACK_A_BE", "TRACK_C_BE_1R"} and track.tp1_seen else sl
             target = tp1 if track.track_type == "TRACK_A_BE" and not track.tp1_seen else tp2
             if sign * (candle.open - active_stop) <= 0:
                 reason = "BE" if active_stop == trade.be_price else "SL"
@@ -496,6 +500,31 @@ class SignalBook:
                 if not stop_touched and candle.low <= trade.be_price <= candle.high and not tp1_touched:
                     self._finish_leg(trade, track, track.remaining, trade.be_price, "STRUCTURE_BE", ts_ms)
                     return
+
+        if track.track_type == "TRACK_C_BE_1R":
+            one_r_price = trade.entry + sign * trade.risk_pct * trade.entry
+            one_r_touched = candle.high >= one_r_price if sign > 0 else candle.low <= one_r_price
+            if not track.tp1_seen:
+                if stop_touched:
+                    self._finish_leg(trade, track, 1.0, sl, "SL", ts_ms)
+                    return
+                if one_r_touched:
+                    track.tp1_seen = True
+                    if tp2_touched:
+                        self._finish_leg(trade, track, 1.0, tp2, "TP2", ts_ms)
+                        return
+                elif tp2_touched:
+                    self._finish_leg(trade, track, 1.0, tp2, "TP2", ts_ms)
+                    return
+            else:
+                be_touched = candle.low <= trade.be_price if sign > 0 else candle.high >= trade.be_price
+                if be_touched:
+                    self._finish_leg(trade, track, 1.0, trade.be_price, "BE", ts_ms)
+                    return
+                if tp2_touched:
+                    self._finish_leg(trade, track, 1.0, tp2, "TP2", ts_ms)
+                    return
+            return
 
         if not track.tp1_seen:
             if stop_touched and not (plan.setup_kind and track.track_type == "TRACK_A_BE" and open_through_target):

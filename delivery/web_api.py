@@ -1081,12 +1081,21 @@ def create_app(
         if source == "bingx_vst":
             return _safe({"source": source, "logic_version": version, "since_ms": cutoff,
                           "cohort_summary": vst, "bingx_vst": vst, **lifecycle})
-        plans, all_outcomes, hit_rows, missed_gaps, failures = await asyncio.gather(
+        plans, all_outcomes, track_c_rows, hit_rows, missed_gaps, failures = await asyncio.gather(
             pool.fetch_all(SIGNALS + f" WHERE {where}", params),
             pool.fetch_all(f"""
                 SELECT o.*,s.strategy_id,s.direction,s.logic_version,s.entered_at_ms,s.closed_at_ms,s.rr_net,s.formed_at_ms
                 FROM outcomes_ab o JOIN signals s USING(signal_id)
                 WHERE {where} ORDER BY COALESCE(o.track_b_exit_ts_ms,o.track_a_exit_ts_ms),s.signal_id
+            """, params),
+            pool.fetch_all(f"""
+                SELECT COUNT(DISTINCT o.signal_id) AS n,
+                       AVG(o.pnl_r_net) AS mean_r,
+                       SUM(CASE WHEN o.exit_reason='BE' THEN 1 ELSE 0 END) AS be_exits,
+                       SUM(CASE WHEN o.exit_reason='TP2' THEN 1 ELSE 0 END) AS tp2_exits,
+                       SUM(CASE WHEN o.exit_reason='SL' THEN 1 ELSE 0 END) AS sl_exits
+                FROM trades_outcomes o JOIN signals s USING(signal_id)
+                WHERE o.track_type='TRACK_C_BE_1R' AND {where}
             """, params),
             pool.fetch_all(f"""
                 SELECT e.signal_id,
@@ -1189,6 +1198,7 @@ def create_app(
                       "outcomes_source": "candle_simulation",
                       "paired_tracks": {"count": len(outcomes), "methods": "overlap episodes and deterministic bounds",
                                         "be_whipsaw_rate": sum(int(row.get("be_whipsaw_flag") or 0) for row in outcomes) / len(outcomes) if outcomes else None},
+                      "track_c_be_1r": track_c_rows[0] if track_c_rows else {"n": 0, "mean_r": None, "be_exits": 0, "tp2_exits": 0, "sl_exits": 0},
                       "bingx_vst": vst, "failure_matrix": list(failure_matrix.values()),
                       "reject_summary": diagnostics, **lifecycle})
 

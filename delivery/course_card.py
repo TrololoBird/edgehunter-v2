@@ -261,6 +261,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
             f" · CORE S/R {_percent(breadth.get('support_pct'))}/{_percent(breadth.get('resistance_pct'))}"
         )
     risks = [label for label, active in (
+        ("Контртренд", geometry.get("counter_trend")),
         ("1D Wick Trap", geometry.get("wick_trap_1d")),
         ("ADVERSE_FLUSH_CONTEXT", geometry.get("adverse_flush_context")),
         ("Wall", geometry.get("opposing_wall_warning")),

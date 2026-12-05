@@ -161,11 +161,24 @@ class SignalsRepository:
             """, (plan.symbol, plan.direction, SIGNAL_LOGIC_VERSION, plan.formed_at_ms - 4 * width,
                   plan.formed_at_ms, plan.entry, .25 * plan.structure_atr, plan.setup_kind, plan.structure_tf)).fetchone():
                 return "COURSE_DUPLICATE_LEVEL"
-            if connection.execute(
-                "SELECT 1 FROM signals WHERE symbol=? AND state IN ('PENDING','IN_TRADE') LIMIT 1",
-                (plan.symbol,),
-            ).fetchone() and SignalsRepository._superseded_pending(connection, plan) is None:
-                return "COURSE_ACTIVE_SYMBOL"
+            active_rows = connection.execute("""
+                SELECT signal_id, state, entry_price,
+                       json_extract(setup_json,'$.structure_tf') AS tf,
+                       json_extract(setup_json,'$.structure_atr') AS atr
+                FROM signals WHERE symbol=? AND state IN ('PENDING','IN_TRADE')
+            """, (plan.symbol,)).fetchall()
+            if active_rows and SignalsRepository._superseded_pending(connection, plan) is None:
+                allow_1h_alongside_far_4h = (
+                    len(active_rows) == 1
+                    and plan.structure_tf == "1h"
+                    and active_rows[0]["state"] == "PENDING"
+                    and active_rows[0]["tf"] == "4h"
+                    and active_rows[0]["atr"] is not None
+                    and active_rows[0]["atr"] > 0
+                    and abs(plan.entry - active_rows[0]["entry_price"]) >= 3.0 * active_rows[0]["atr"]
+                )
+                if not allow_1h_alongside_far_4h:
+                    return "COURSE_ACTIVE_SYMBOL"
             last_use = connection.execute(
                 "SELECT MAX(activated_at_ms) FROM signal_zone_uses u JOIN signals s USING(signal_id) WHERE u.symbol=? AND u.zone_id=? AND s.entered_at_ms IS NOT NULL",
                 (plan.symbol, zone.zone_id),
@@ -274,6 +287,15 @@ class SignalsRepository:
                  (reject_reason or new_state) if new_state in {"MISSED", "EXPIRED", "INVALIDATED"} else None, signal_id),
             )
             if new_state == "IN_TRADE":
+                sym_row = connection.execute("SELECT symbol FROM signals WHERE signal_id=?", (signal_id,)).fetchone()
+                if sym_row is not None:
+                    connection.execute("""
+                        UPDATE signals SET state='INVALIDATED',
+                            closed_at_ms=COALESCE(closed_at_ms, ?),
+                            reject_reason=COALESCE(reject_reason, 'CONFLICTING_SIGNAL_FILLED'),
+                            terminal_reason=COALESCE(terminal_reason, 'CONFLICTING_SIGNAL_FILLED')
+                        WHERE symbol=? AND signal_id<>? AND state='PENDING'
+                    """, (entered, sym_row["symbol"], signal_id))
                 connection.execute("""
                     INSERT OR IGNORE INTO signal_zone_uses
                     SELECT s.signal_id,s.symbol,s.zone_id,

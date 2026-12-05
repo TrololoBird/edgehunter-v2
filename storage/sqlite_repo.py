@@ -132,7 +132,7 @@ ON signal_zone_uses(symbol, activated_at_ms DESC);
 CREATE TABLE IF NOT EXISTS trades_outcomes (
     id INTEGER PRIMARY KEY,
     signal_id TEXT NOT NULL REFERENCES signals(signal_id),
-    track_type TEXT NOT NULL CHECK (track_type IN ('TRACK_A_BE','TRACK_B_HOLD')),
+    track_type TEXT NOT NULL CHECK (track_type IN ('TRACK_A_BE','TRACK_B_HOLD','TRACK_C_BE_1R')),
     exit_ts_ms INTEGER NOT NULL,
     exit_price REAL NOT NULL,
     exit_reason TEXT NOT NULL,
@@ -473,9 +473,9 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 10:
+            if version > 11:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
-            if version == 10:
+            if version == 11:
                 return
             if version:
                 if version == 1:
@@ -493,8 +493,11 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                     self._migrate_signal_lifecycle(connection)
                 if version < 9:
                     self._migrate_macro_rebound(connection)
-                self._migrate_indexes_v10(connection)
-                connection.execute("PRAGMA user_version=10")
+                if version < 10:
+                    self._migrate_indexes_v10(connection)
+                if version < 11:
+                    self._migrate_track_c_v11(connection)
+                connection.execute("PRAGMA user_version=11")
                 return
             _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
             event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
@@ -582,7 +585,70 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             self._migrate_signal_lifecycle(connection)
             self._migrate_macro_rebound(connection)
             self._migrate_indexes_v10(connection)
-            connection.execute("PRAGMA user_version=10")
+            self._migrate_track_c_v11(connection)
+            connection.execute("PRAGMA user_version=11")
+
+    @staticmethod
+    def _migrate_track_c_v11(connection: sqlite3.Connection) -> None:
+        row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='trades_outcomes'",
+        ).fetchone()
+        if row is None or "TRACK_C_BE_1R" in (row["sql"] or ""):
+            return
+        connection.execute("DROP VIEW IF EXISTS outcomes_ab")
+        connection.execute("""
+            CREATE TABLE trades_outcomes_v11 (
+                id INTEGER PRIMARY KEY,
+                signal_id TEXT NOT NULL REFERENCES signals(signal_id),
+                track_type TEXT NOT NULL CHECK (track_type IN ('TRACK_A_BE','TRACK_B_HOLD','TRACK_C_BE_1R')),
+                exit_ts_ms INTEGER NOT NULL,
+                exit_price REAL NOT NULL,
+                exit_reason TEXT NOT NULL,
+                pnl_pct_net REAL,
+                pnl_r_net REAL,
+                mfe_r REAL,
+                mae_r REAL,
+                bingx_order_id TEXT,
+                vst_order_id TEXT,
+                vst_fill_px REAL,
+                vst_slippage_bps REAL,
+                vst_pnl_usdt REAL,
+                diagnostic_tags_json TEXT,
+                UNIQUE(signal_id, track_type)
+            )
+        """)
+        cols = [r["name"] for r in connection.execute("PRAGMA table_info(trades_outcomes)")]
+        col_list = ", ".join(cols)
+        connection.execute(f"INSERT INTO trades_outcomes_v11 ({col_list}) SELECT {col_list} FROM trades_outcomes")
+        connection.execute("DROP TABLE trades_outcomes")
+        connection.execute("ALTER TABLE trades_outcomes_v11 RENAME TO trades_outcomes")
+        connection.execute("""
+            CREATE VIEW IF NOT EXISTS outcomes_ab AS
+            SELECT a.signal_id AS signal_id,
+                   s.symbol AS symbol,
+                   a.exit_ts_ms AS track_a_exit_ts_ms,
+                   a.exit_price AS track_a_exit_price,
+                   a.exit_reason AS track_a_exit_reason,
+                   a.pnl_pct_net AS track_a_pct,
+                   a.pnl_r_net AS track_a_r,
+                   b.exit_ts_ms AS track_b_exit_ts_ms,
+                   b.exit_price AS track_b_exit_price,
+                   b.exit_reason AS track_b_exit_reason,
+                   b.pnl_pct_net AS track_b_pct,
+                   b.pnl_r_net AS track_b_r,
+                   b.pnl_r_net - a.pnl_r_net AS delta_r,
+                   CASE WHEN a.exit_reason = 'BE' AND b.exit_reason = 'TP2' THEN 1 ELSE 0 END AS be_whipsaw_flag,
+                   v.order_id AS bingx_order_id,
+                   MAX(a.mfe_r, b.mfe_r) AS mfe_r,
+                   MIN(a.mae_r, b.mae_r) AS mae_r
+            FROM trades_outcomes AS a
+            JOIN trades_outcomes AS b
+              ON a.signal_id = b.signal_id
+             AND a.track_type = 'TRACK_A_BE'
+             AND b.track_type = 'TRACK_B_HOLD'
+            JOIN signals AS s ON s.signal_id = a.signal_id
+            LEFT JOIN vst_demo_orders AS v ON v.signal_id = a.signal_id
+        """)
 
     @staticmethod
     def _migrate_indexes_v10(connection: sqlite3.Connection) -> None:

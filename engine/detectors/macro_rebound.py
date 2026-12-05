@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
@@ -9,6 +10,8 @@ from typing import Optional, Sequence
 from core.math_utils import modified_zscore
 from core.types import Candle
 from snapshot.store import TIMEFRAME_MS, FlowPoint, LiquidationPoint
+
+logger = logging.getLogger(__name__)
 
 MINUTE_MS = 60_000
 MACRO_REBOUND_SYMBOLS = ("BTCUSDT", "ETHUSDT")
@@ -504,6 +507,10 @@ class MacroReboundEngine:
 
         assert st.flush_high is not None and st.flush_low is not None and st.flush_low_ts_ms is not None
         if inp.bar_close_ms - st.flush_low_ts_ms > cfg.arm_ttl_ms:
+            logger.info(
+                "MacroRebound %s FLUSH_ARMED expired: flush_high=%.2f flush_low=%.2f",
+                symbol, st.flush_high, st.flush_low,
+            )
             self._reset_armed(st)
             self._live_metrics[symbol] = self._snapshot_metrics(symbol, inp, st)
             return self.flush_pending(inp.bar_close_ms)
@@ -539,6 +546,12 @@ class MacroReboundEngine:
             and not inp.data_gaps
         )
         if not (gate_a and gate_c):
+            if reclaim_ratio >= cfg.reclaim_min:
+                logger.info(
+                    "MacroRebound %s skipped at reclaim=%.2f bounce=%.2f%%: gate_a=%s gate_c=%s spread=%s thin=%s gaps=%s",
+                    symbol, reclaim_ratio, bounce_pct, gate_a, gate_c,
+                    inp.spread_bps, inp.thin_book_risk, inp.data_gaps,
+                )
             return self.flush_pending(inp.bar_close_ms)
 
         spot_now, perp_now = _latest_cvd_at(inp.flows, inp.bar_close_ms)

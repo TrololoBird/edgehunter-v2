@@ -117,14 +117,16 @@ class JournalRepository:
         signal_id: str,
         track_a: dict[str, Any],
         track_b: dict[str, Any],
+        track_c: dict[str, Any] | None = None,
         close_signal: bool = False,
         events=(),
     ) -> None:
         """Persist paired track outcomes and the final events in one transaction."""
-        await self._run_write(self._record_ab_outcomes_sync, signal_id, track_a, track_b, close_signal, events)
+        await self._run_write(self._record_ab_outcomes_sync, signal_id, track_a, track_b, track_c, close_signal, events)
 
     def _record_ab_outcomes_sync(
-        self, signal_id: str, track_a: dict[str, Any], track_b: dict[str, Any], close_signal: bool, events,
+        self, signal_id: str, track_a: dict[str, Any], track_b: dict[str, Any],
+        track_c: dict[str, Any] | None, close_signal: bool, events,
     ) -> None:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -139,10 +141,10 @@ class JournalRepository:
                 if changed.rowcount != 1:
                     raise ValueError(f"Сигнал не находится в IN_TRADE: {signal_id}")
                 trade_journal.sync_model(connection, signal_id)
-            for track_type, outcome in (
-                ("TRACK_A_BE", track_a),
-                ("TRACK_B_HOLD", track_b),
-            ):
+            tracks_to_save = [("TRACK_A_BE", track_a), ("TRACK_B_HOLD", track_b)]
+            if track_c is not None:
+                tracks_to_save.append(("TRACK_C_BE_1R", track_c))
+            for track_type, outcome in tracks_to_save:
                 connection.execute(
                     """INSERT INTO trades_outcomes (
                         signal_id, track_type, exit_ts_ms, exit_price, exit_reason,

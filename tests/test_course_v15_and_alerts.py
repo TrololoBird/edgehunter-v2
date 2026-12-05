@@ -49,7 +49,7 @@ def _snapshot(as_of_ms: int, *, price: float = 104.0, tf_price: float = 100.0, c
 
 
 def test_course_v15_flush_catch22_distance_and_bob_cap():
-    assert SIGNAL_LOGIC_VERSION == 15
+    assert SIGNAL_LOGIC_VERSION == 16
     cfg = load_runtime_config(environ={"EDGEHUNTER_COURSE_ADVERSE_FLUSH_OI_PCT": "1.8"})
     assert cfg.course_adverse_flush_oi_pct == 1.8
 
@@ -231,3 +231,86 @@ def test_stats_session_cohorts_and_card_rendering(tmp_path):
     }, tick_size=0.01, market_price=102)
     assert "ADVERSE_FLUSH_CONTEXT" in card
     assert "NY_OPEN" in card
+
+
+def test_course_v16_core_freshness_active_symbol_decoupling_and_track_c_be_1r(tmp_path):
+    from core.types import Candle, SignalPlan, StructureLevel, Zone
+    from delivery.tg_bot import caption_units
+    from engine.course_structure import zone_freshness
+    from execution.signal_book import SignalBook
+
+    # 1. Core-touch freshness: outer-edge touch (<15% into VA) preserves FRESH; core touch -> WEAKENED; reaction >=1.5W -> USED
+    meta = StructureLevel(
+        timeframe="1h", kind="POC", direction="LONG",
+        poc=100.0, value_low=99.0, value_high=101.0, base_low=98.0, base_high=102.0,
+        contacts=4, volume_share=0.7,
+        wick_low=98.0, wick_high=102.0, started_at_ms=0, breakout_at_ms=3_600_000,
+        profile_method="typical_price_1m_quote_volume", minute_coverage_pct=100.0,
+    )
+    # Outer edge touch at 100.9 (> core_near = 100.7) -> stays FRESH
+    st1, _ = zone_freshness(meta, (Candle(3_600_000, 102.0, 103.0, 100.9, 102.5, 10.0),), 1)
+    assert st1 == "FRESH"
+    # Core touch at 100.2 (<= 100.7) -> WEAKENED
+    st2, _ = zone_freshness(meta, (Candle(3_600_000, 102.0, 102.5, 100.2, 101.5, 10.0),), 1)
+    assert st2 == "WEAKENED"
+    # Confirmed reaction >= 1.5 * (101 - 98) = 4.5 above 101 -> 105.6 -> USED
+    st3, _ = zone_freshness(meta, (
+        Candle(3_600_000, 102.0, 102.5, 100.2, 101.5, 10.0),
+        Candle(7_200_000, 101.5, 106.0, 101.4, 105.5, 10.0),
+    ), 1)
+    assert st3 == "USED"
+
+    # 2. COURSE_ACTIVE_SYMBOL decoupling: 1h PENDING allowed alongside far 4h PENDING (>=3 ATR), cancelled on fill
+    async def exercise_decoupling_and_track_c():
+        repo = SQLiteRepo(tmp_path / "v16.db")
+        await repo.initialize()
+        try:
+            z4 = Zone("z4", "BTCUSDT", 90.0, 91.0, "support", 1.0, (), (), 0, None, None, True, structure=meta)
+            p4 = SignalPlan(
+                "sig4h", "BTCUSDT", "TREND_BREAKOUT", "LONG", "PENDING",
+                1000, 1000, 90.0, 88.0, 94.0, 98.0, 0.001, 3.5, "z4", None,
+                "POC", "4h", "4h", "limit", 88.0, 92.0, 2.0,
+            )
+            ctx = lambda: {"data_complete": True, "data_gaps": [], "geometry": {"freshness": "FRESH"}}  # noqa: E731
+            assert await repo.admit_signal(z4, p4, 1000, context=ctx) is None
+            z1 = Zone("z1", "BTCUSDT", 99.0, 101.0, "support", 1.0, (), (), 0, None, None, True, structure=meta)
+            p1 = SignalPlan(
+                "sig1h", "BTCUSDT", "TREND_BREAKOUT", "LONG", "PENDING",
+                2000, 2000, 100.0, 98.0, 104.0, 108.0, 0.001, 3.5, "z1", None,
+                "POC", "1h", "1h", "limit", 98.0, 102.0, 1.0,
+            )
+            # Distance |100 - 90| = 10 >= 3 * 2.0 (4h ATR) -> admitted!
+            assert await repo.admit_signal(z1, p1, 2000, context=ctx) is None
+            assert len(await repo.active_signals("BTCUSDT")) == 2
+
+            # SignalBook TRACK_C_BE_1R: reaches +1R (102.1) -> arms BE -> retraces to be_price -> BE exit (0.0 R)
+            book = SignalBook(repo)
+            await repo.update_signal_state("sig1h", "IN_TRADE", entered_at_ms=3000, entry_fill_px=100.0)
+            active = await repo.active_signals("BTCUSDT")
+            assert len(active) == 1 and active[0]["signal_id"] == "sig1h"  # sig4h invalidated on fill!
+            from dataclasses import replace as dc_replace
+            book.open_trade(dc_replace(p1, state="IN_TRADE"), entry_ms=3000, entry_price=100.0, deadline_ms=86_400_000, timeframe_ms=60_000)
+            # Bar 1: hits +1.2R (102.5) without hitting TP1 (104) or TP2 (108)
+            await book.on_closed_candle("sig1h", Candle(60_000, 100.5, 102.5, 100.2, 102.0, 10.0), as_of_ms=120_000)
+            # Bar 2: drops to 99.5 (hits be_price=100.1 for TRACK_C, does NOT hit SL=98 for TRACK_A/B)
+            await book.on_closed_candle("sig1h", Candle(120_000, 102.0, 102.0, 99.5, 99.6, 10.0), as_of_ms=180_000)
+            # Bar 3: hits TP2=108 for TRACK_A/B
+            res = await book.on_closed_candle("sig1h", Candle(180_000, 99.6, 108.5, 99.5, 108.2, 10.0), as_of_ms=240_000)
+            assert res is not None
+            assert res["track_c"].exit_reason == "BE"
+            assert res["track_b"].exit_reason == "TP2"
+        finally:
+            await repo.close()
+
+    asyncio.run(exercise_decoupling_and_track_c())
+
+    # 3. COUNTER_TREND card rendering
+    ct_card = render_course_card({
+        "signal_id": "v16-ct", "symbol": "ETHUSDT", "direction": "LONG", "state": "PENDING",
+        "formed_at_ms": 60_000, "triggered_at_ms": 60_000, "entry_price": 3000, "sl_price": 2950,
+        "tp1_price": 3100, "tp2_price": 3200, "rr_net": 3.8,
+        "setup": {"setup_kind": "POC", "structure_tf": "1h", "entry_mode": "limit",
+                  "context_snapshot": {"geometry": {"counter_trend": True}, "context_tags": {}}},
+    }, tick_size=0.1, market_price=3020)
+    assert "Контртренд" in ct_card
+    assert caption_units(ct_card) <= 750

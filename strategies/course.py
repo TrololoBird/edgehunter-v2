@@ -11,7 +11,7 @@ from engine.course_structure import TF_RANK, atr14, closed_series, range_wick_in
 from snapshot.store import TIMEFRAME_MS
 from strategies.course_context import cme_weekend, session_tag_utc
 
-SIGNAL_LOGIC_VERSION = 15
+SIGNAL_LOGIC_VERSION = 16
 TRADE_TFS = ("15m", "1h", "4h")
 ENTRY_DIST_ATR_LIMIT = {"15m": 2.0, "1h": 4.0, "4h": 5.0}
 TP2_MAX_FRACTION = {"15m": .15, "1h": .25, "4h": .30}
@@ -386,9 +386,40 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         target_distance = abs(tp2 - entry) / atr
         weekend_formed = cme_weekend(meta.started_at_ms)[0] and cme_weekend(meta.breakout_at_ms)[0]
         weekend_cme_warning = (tf in {"5m", "15m", "1h"} and weekend_now) or weekend_formed
+        nested = _nested_geometry(zone, levels, sign, atr, tick, buffer_fraction, entry, stop, tp2, cost)
+        if meta.kind == "PP_EARLY" and (nested.get("base_on_base") or {}).get("short_stop_warning"):
+            bob = nested["base_on_base"]
+            bob_entry = round_to_tick(bob["poc"], tick, "nearest")
+            bob_stop = round_to_tick(bob["sl"], tick, rounding)
+            bob_risk = sign * (bob_entry - bob_stop)
+            if (min(bob_entry, bob_stop) <= 0 or bob_risk <= 0
+                    or bob_risk < max(MIN_STOP_ATR * atr, MIN_STOP_PCT[tf] * bob_entry)
+                    or bob_risk > min(MAX_STOP_ATR * atr, MAX_STOP_PCT[tf] * bob_entry)):
+                return None, "COURSE_PP_EARLY_UNDER_STRONG_BASE"
+            bob_reward = sign * (tp2 - bob_entry)
+            bob_rr = net_reward_risk(bob_entry, bob_stop, tp2, sign, cost)
+            if bob_reward <= 0 or abs(tp2 - bob_entry) / bob_entry > TP2_MAX_FRACTION[tf] or bob_rr < TARGET_NET_R:
+                return None, "COURSE_PP_EARLY_UNDER_STRONG_BASE"
+            entry, stop, risk, reward, rr = bob_entry, bob_stop, bob_risk, bob_reward, bob_rr
+            distance_fraction = abs(tp2 - entry) / entry
+            target1, tf1, kind1 = min(
+                (item for item in intermediate
+                 if risk <= sign * (round_to_tick(item[0], tick, rounding) - entry) <= .70 * reward),
+                key=lambda item: abs(item[0] - entry), default=(entry + sign * 1.5 * risk, None, "1.5R"),
+            )
+            tp1 = round_to_tick(target1, tick, rounding)
+            if not 0 < sign * (tp1 - entry) < sign * (tp2 - entry):
+                return None, "COURSE_PP_EARLY_UNDER_STRONG_BASE"
+            metrics.update(risk_pct=100 * risk / entry, risk_atr=risk / atr,
+                           rr_gross=reward / risk, rr_net=rr)
+            nested = _nested_geometry(zone, levels, sign, atr, tick, buffer_fraction, entry, stop, tp2, cost)
+        counter_trend = any(item.get("direction") and item["direction"] != meta.direction for item in htf)
         metrics["geometry"] = {
             "freshness": freshness,
-            **_nested_geometry(zone, levels, sign, atr, tick, buffer_fraction, entry, stop, tp2, cost),
+            "profile_method": meta.profile_method,
+            "minute_coverage_pct": meta.minute_coverage_pct,
+            "counter_trend": counter_trend,
+            **nested,
             "opposing_wall_warning": wall_warning, "wall_age_s": metrics.get("wall_age_s"),
             "weekend_formed": weekend_formed, "weekend_cme_warning": weekend_cme_warning,
             "adverse_flush_context": adverse_flush_context, "adverse_flush_flags": adverse_flush_flags,
