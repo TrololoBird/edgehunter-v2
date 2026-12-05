@@ -268,6 +268,9 @@ class EdgeHunterApp:
         self.external_feeds.hyperliquid.transport = self.feed.transport
         await self.external_feeds.__aenter__()
         await self._persist_asset_metadata()
+        for symbol, st in self.pump_dump_engine.states.items():
+            if st.phase in {"COMPRESSION", "EXPANSION", "SHAKEOUT"}:
+                self.promote_to_core_hot(symbol)
         if self.mode == "engine" and self.settings.telegram_chat_id and self.settings.telegram_token:
 
             self.bot = TelegramOutbox(chat_id=self.settings.telegram_chat_id,
@@ -804,7 +807,8 @@ class EdgeHunterApp:
                     if observed and channel == "telegram" and not (opened and event is winner):
                         reason = ("wave_latched" if wave is not None else
                                   "wave_rearmed" if previous is not None else "wave_atr_unavailable")
-                    rows.append((event, observed, reason, channel, episode))
+                    if observed or channel == "telegram":
+                        rows.append((event, observed, reason, channel, episode))
                 if rows or wave != previous:
                     stamp = bar.ts_ms + MINUTE if closed else evaluated
                     _, oi15, _, _ = quantity_oi_deltas(self.feed.pump_dump_oi(symbol), stamp)
@@ -1052,7 +1056,9 @@ class EdgeHunterApp:
                     flows = tuple(self.feed.store.flow_points(symbol, as_of_ms=bar_close_ms))
                     oi_samples = tuple(self.feed.pump_dump_oi(symbol))
                     liquidations = tuple(self.feed.store.liquidation_points(symbol, as_of_ms=bar_close_ms))
-                    data_gaps = self.feed.incomplete_signal_data(symbol, bar_close_ms)
+                    data_gaps = self.feed.incomplete_signal_data(symbol, now_ms)
+                    if "last_price" in data_gaps and now_ms - latest.ts_ms <= 2 * MINUTE and latest.close > 0:
+                        data_gaps = tuple(gap for gap in data_gaps if gap != "last_price")
                     trade_minutes, books = self.feed.diagnostic_market_inputs(symbol, bar_close_ms)
                     diag = thin_book_metrics(bars, trade_minutes, books)
                     checks = diag.get("book_checks") or {}
@@ -1513,6 +1519,10 @@ class EdgeHunterApp:
                 except Exception:
                     self.pump_dump_engine.states[symbol] = SymbolPumpDumpState(**rollback) if rollback else original
                     raise
+                if state.phase in {"COMPRESSION", "EXPANSION", "SHAKEOUT"}:
+                    self.promote_to_core_hot(symbol)
+                elif state.phase == "NEUTRAL" and previous != "NEUTRAL":
+                    self.feed.demote_hot(symbol)
                 if (pd_sig is None and anchor is not None and state.last_bar_ts_ms == anchor - width
                         and now_ms < anchor + width and not all(coverage)):
                     self._phase_waiting_oi[symbol] = (anchor, previous, coverage)

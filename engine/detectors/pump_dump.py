@@ -38,7 +38,17 @@ class PumpDumpConfig:
     funding_8h_reload: float = -0.0010
     pre_funding_sec: int = 1800
     post_funding_sec: int = 900
-    min_pump_pct: float = 35.0
+    min_pump_pct: float = 25.0
+    early_ignition_min_pct: float = 5.0
+    early_ignition_max_pct: float = 25.0
+    early_ignition_rvol_min: float = 3.0
+    early_ignition_oi_15m_min: float = 1.5
+    early_ignition_oi_1h_min: float = 5.0
+    squeeze_warning_min_pct: float = 25.0
+    squeeze_warning_funding_8h_max: float = -0.003
+    pump_exhaustion_min_pct: float = 25.0
+    pump_exhaustion_oi_15m_max: float = -0.5
+    min_active_rvol: float = 1.5
     shakeout_min_pct: float = 8.0
     shakeout_max_pct: float = 22.0
     upper_wick_min: float = 0.45
@@ -51,6 +61,8 @@ class PumpDumpConfig:
     cooldown_ignition_ms: int = 2 * 3600_000
     cooldown_shakeout_ms: int = 3600_000
     cooldown_climax_ms: int = 1800_000
+    cooldown_squeeze_ms: int = 1800_000
+    cooldown_exhaustion_ms: int = 1800_000
     cooldown_dump_ms: int = 2 * 3600_000
     standalone_dump_pct: float = 8.0
     late_overextended_pct: float = 30.0
@@ -739,6 +751,44 @@ class PumpDumpEngine:
                 self.reset_phase(st)
                 invalidated_compression = True
 
+        if st.phase in {"NEUTRAL", "COMPRESSION"} and feat.impulse_24h:
+            window = feat.impulse_24h
+            trough_index = min(range(len(window)), key=lambda i: window[i].low)
+            impulse = window[trough_index:]
+            low = impulse[0].low
+            volume = sum(item.volume for item in impulse)
+            notional = sum(_bar_notional(item) for item in impulse)
+            move_pct = ((feat.price_last / low - 1.0) * 100.0) if low > 0 else 0.0
+            oi_supported = (
+                (feat.oi_chg_15m is not None and feat.oi_chg_15m > cfg.early_ignition_oi_15m_min)
+                or (feat.oi_chg_1h is not None and feat.oi_chg_1h > cfg.early_ignition_oi_1h_min)
+            )
+            cvd_supported = (
+                (feat.perp_norm_delta_15m or 0.0) > 0
+                and (feat.spot_norm_delta_15m is None or feat.spot_norm_delta_15m > 0)
+            )
+            if (cfg.early_ignition_min_pct <= move_pct < cfg.early_ignition_max_pct
+                    and feat.rvol_15m >= cfg.early_ignition_rvol_min
+                    and oi_supported and cvd_supported
+                    and volume > 0 and feat.price_last > notional / volume
+                    and self._cooldown_ok(st, "EARLY_IGNITION", feat.as_of_ms, cfg.cooldown_ignition_ms)):
+                st.phase = "EXPANSION"
+                st.had_expansion_or_dump_ts = feat.as_of_ms
+                st.pump_character = "STRUCTURAL_PUMP"
+                for tag in ("STRUCTURAL_PUMP", "EARLY_IGNITION"):
+                    if tag not in st.tags:
+                        st.tags.append(tag)
+                st.base_price = low
+                st.impulse_high = max(item.high for item in impulse)
+                st.last_protected_hl = feat.piv_low if feat.piv_low and low < feat.piv_low < bar.close else low
+                st.cum_pv, st.cum_v = notional, volume
+                st.imp_vwap = notional / volume
+                st.peak_oi_coin = feat.oi_coin
+                st.poc_bars = [(item.low, item.high, item.volume) for item in impulse]
+                st.imp_poc = _impulse_poc(st.poc_bars)
+                return self._emit(st, feat, "EARLY_IGNITION", "LONG", prev_state, 4,
+                                  ("EARLY_IGNITION", "RVOL_3X", "OI_RISE", "POS_CVD"))
+
         if (st.phase == "NEUTRAL" and feat.impulse_24h
                 and (feat.rvol_15m >= 2 or (feat.oi_chg_4h or 0) >= 10)):
             window = feat.impulse_24h
@@ -862,11 +912,12 @@ class PumpDumpEngine:
             holds_vwap = bar.close >= st.imp_vwap * 0.99
             holds_hl = bar.close > st.last_protected_hl
             delta_ok = (feat.perp_norm_delta_15m or 0.0) > cfg.perp_norm_delta_min
+            active_flow = feat.rvol_15m >= cfg.min_active_rvol or abs(feat.oi_chg_15m or 0.0) >= 0.5
             if (cfg.shakeout_min_pct <= pullback_pct <= max_shakeout
                     and (squeeze_fuel or (holds_vwap and holds_hl and delta_ok))
                     and (feat.funding_8h_norm or 0.0) <= cfg.funding_8h_shakeout):
                 st.phase = "SHAKEOUT"
-                if self._cooldown_ok(st, "SHAKEOUT_CONTINUATION", feat.as_of_ms, cfg.cooldown_shakeout_ms):
+                if active_flow and self._cooldown_ok(st, "SHAKEOUT_CONTINUATION", feat.as_of_ms, cfg.cooldown_shakeout_ms):
                     shake_rules = ["NEG_FUNDING"]
                     if holds_vwap:
                         shake_rules.append("HOLD_VWAP")
@@ -941,6 +992,25 @@ class PumpDumpEngine:
                     sig = self._emit(st, feat, "DUMP_CONFIRMATION", "SHORT", prev_state, len(rules), tuple(rules))
                     st.last_dump_signal_id = sig.signal_id
                     return sig
+
+        # 7b. Exhaustion / Squeeze Warning when DUMP did not confirm
+        if st.phase in {"EXPANSION", "SHAKEOUT", "CLIMAX"} and pump_pct > cfg.pump_exhaustion_min_pct:
+            exhaustion_cvd = (
+                feat.perp_norm_delta_15m is not None and feat.perp_norm_delta_15m < 0
+                and (feat.spot_norm_delta_15m is None or feat.spot_norm_delta_15m < 0)
+            )
+            if (feat.oi_chg_15m is not None and feat.oi_chg_15m < cfg.pump_exhaustion_oi_15m_max
+                    and exhaustion_cvd and feat.rvol_15m >= cfg.min_active_rvol
+                    and self._cooldown_ok(st, "PUMP_EXHAUSTION", feat.as_of_ms, cfg.cooldown_exhaustion_ms)):
+                return self._emit(st, feat, "PUMP_EXHAUSTION", "SHORT", prev_state, 3,
+                                  ("OI_DROP", "NEG_CVD", "ACTIVE_RVOL"))
+            if (pump_pct > cfg.squeeze_warning_min_pct
+                    and feat.funding_8h_norm is not None
+                    and feat.funding_8h_norm <= cfg.squeeze_warning_funding_8h_max
+                    and ((feat.oi_chg_15m is not None and feat.oi_chg_15m >= 0) or feat.rvol_15m >= 2.0)
+                    and self._cooldown_ok(st, "SQUEEZE_WARNING", feat.as_of_ms, cfg.cooldown_squeeze_ms)):
+                return self._emit(st, feat, "SQUEEZE_WARNING", "NEUTRAL", prev_state, 3,
+                                  ("EXTREME_NEG_FUNDING", "SQUEEZE_PRESSURE"))
 
         # POST_PUMP_BLEED: closed support break, episode OI drawdown and fading volume.
         if (st.phase in {"EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP"}

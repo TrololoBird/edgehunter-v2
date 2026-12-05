@@ -73,17 +73,20 @@ class RestBreaker:
         return True
 
     def finish(self, now: float, *, network_failure: bool = False) -> None:
-        if self.until and not self.probe:
+        was_open = bool(self.until)
+        if was_open and not self.probe:
             return
         self.probe = False
         if network_failure:
             self.failures += 1
             if self.failures >= 3:
-                self.until = now + 30
-                self.openings += 1
-                logger.warning("CCXT %s REST circuit opened for 30s (failures=%d)", self.venue, self.failures)
+                backoff_s = min(120, 30 * (1 + max(0, self.failures - 3)))
+                self.until = now + backoff_s
+                if not was_open:
+                    self.openings += 1
+                    logger.warning("CCXT %s REST circuit opened for %ds (failures=%d)", self.venue, backoff_s, self.failures)
         else:
-            if self.until:
+            if was_open:
                 logger.info("CCXT %s REST circuit closed", self.venue)
             self.failures = 0
             self.until = 0.0

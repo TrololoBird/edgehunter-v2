@@ -448,6 +448,18 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._load_one(symbol, "1m", 120), self._load_one(symbol, "15m", 160),
             self._load_one(symbol, "1h", 120), self._load_oi(symbol),
         )
+        instrument = self.transport.instruments.get(BINANCE, {}).get(symbol)
+        if instrument is not None:
+            try:
+                rate = await self.transport.rest(BINANCE, "fetch_funding_rate", instrument.symbol, weight=1)
+                if isinstance(rate, dict):
+                    stamp = now_ms()
+                    hours = funding_hours(rate) or 8.0
+                    raw = number(rate.get("fundingRate"))
+                    next_funding = number((rate.get("info") or {}).get("nextFundingTime"))
+                    self._radar_funding[symbol] = (stamp, hours, raw, int(next_funding) if next_funding else None)
+            except Exception:
+                pass
         await self._live_alert_oi(symbol, interactive=False)
         if self.on_recovered_candles is not None:
             bars_1m = self.store.candles(symbol, "1m", as_of_ms=now_ms(), max_items=120,

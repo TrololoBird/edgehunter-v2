@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
+import pytest
+
 from core.types import Candle, MarketSnapshot, StructureLevel, Zone
 from strategies.course import course_decisions
+
+AUDIT_DIR = Path("/tmp/edgehunter_visual_audit")
 
 
 def _make_bars(tf_ms: int, count: int, *, base_ts: int, open_: float, high: float, low: float, close: float,
@@ -239,3 +246,75 @@ def test_range_invalid_geometry_and_zone_tiers():
 
     assert res[zone_used.zone_id] == (None, "COURSE_USED_LEVEL")
     assert diag[zone_used.zone_id]["zone_tier"] == "USED_RETEST"
+
+
+def _load_audit_case(filename: str):
+    data = json.loads((AUDIT_DIR / filename).read_text())
+
+    def to_zone(zd: dict) -> Zone:
+        st = zd.get("structure")
+        meta = StructureLevel(**st) if st else None
+        return Zone(
+            zone_id=zd["zone_id"], symbol=zd["symbol"], low=zd["low"], high=zd["high"],
+            side=zd["side"], score=zd["score"], sources=tuple(zd["sources"]),
+            tags=tuple(zd.get("tags") or ()), touches=zd["touches"],
+            extreme_ts=zd["extreme_ts"], confirmed_at=zd["confirmed_at"],
+            is_active=zd["is_active"], structure=meta,
+        )
+
+    zone = to_zone(data["zone"])
+    levels = [zone] + [to_zone(rz) for rz in (data.get("related_zones") or []) if rz.get("zone_id") != zone.zone_id]
+    tf = data["tf"]
+    bars = tuple(
+        Candle(ts_ms=c["ts_ms"], open=c["open"], high=c["high"], low=c["low"], close=c["close"], volume=c.get("volume", 1.0))
+        for c in data["browser"]["candles"]
+    )
+    tick = data.get("tick")
+    if not tick:
+        s = str(zone.structure.poc)
+        tick = 10 ** (-len(s.split(".")[1])) if "." in s else 0.01
+    snap = MarketSnapshot(
+        symbol=data["symbol"], as_of_ms=data["snapshot_ms"], price=data["price"],
+        price_ts_ms=data["snapshot_ms"], tick_size=tick, **{f"candles_{tf}": bars},
+    )
+    diag: dict = {}
+    res = course_decisions(snap, levels, data.get("trends") or {}, diagnostics=diag)
+    _, plan, reason = next(item for item in res if item[0].zone_id == zone.zone_id)
+    return plan, reason, diag[zone.zone_id]
+
+
+@pytest.mark.skipif(not AUDIT_DIR.exists(), reason="Visual audit snapshots not present in /tmp")
+def test_real_visual_audit_snapshots():
+    plan_xrp, reason_xrp, diag_xrp = _load_audit_case("XRPUSDT_1h_COURSE_NO_STRUCTURAL_TARGET.json")
+    assert reason_xrp != "COURSE_NO_STRUCTURAL_TARGET"
+    assert diag_xrp["geometry"]["tp2"] == 0.7056
+    assert diag_xrp["geometry"]["rr"] > 3.0
+
+    plan_tao, reason_tao, diag_tao = _load_audit_case("TAOUSDT_4h_COURSE_NO_STRUCTURAL_TARGET.json")
+    assert reason_tao != "COURSE_NO_STRUCTURAL_TARGET"
+    assert diag_tao["geometry"]["tp2"] == 162.0
+    assert diag_tao["geometry"]["rr"] > 3.0
+
+    _, reason_render, diag_render = _load_audit_case("RENDERUSDT_1h_STOP_TOO_WIDE.json")
+    assert reason_render != "STOP_TOO_WIDE"
+    assert diag_render["geometry"]["sl"] == 1.262
+
+    plan_jup, reason_jup, diag_jup = _load_audit_case("JUPUSDT_1h_STOP_TOO_WIDE.json")
+    assert plan_jup is None and reason_jup == "STOP_TOO_WIDE"
+    assert diag_jup["zone_tier"] is None
+
+    for fname in ("APTUSDT_15m_COURSE_INVALID_GEOMETRY.json", "DOGEUSDT_4h_COURSE_INVALID_GEOMETRY.json"):
+        plan_r, reason_r, diag_r = _load_audit_case(fname)
+        assert plan_r is None and reason_r == "COURSE_INVALID_GEOMETRY"
+        assert diag_r["zone_tier"] is None
+
+    for fname in ("ALGOUSDT_1h_COURSE_HTF_CONFLICT.json", "PAXGUSDT_4h_COURSE_HTF_CONFLICT.json"):
+        plan_h, reason_h, diag_h = _load_audit_case(fname)
+        assert plan_h is None and reason_h == "COURSE_HTF_CONFLICT"
+        assert diag_h["zone_tier"] == "WATCH_BY_FACT"
+        assert diag_h["geometry"]["entry"] > 0
+
+    for fname in ("BNBUSDT_1h_COURSE_ENTRY_TOO_FAR.json", "HYPEUSDT_15m_COURSE_ENTRY_TOO_FAR.json"):
+        plan_e, reason_e, diag_e = _load_audit_case(fname)
+        assert plan_e is None and reason_e == "COURSE_ENTRY_TOO_FAR"
+        assert diag_e["zone_tier"] is None

@@ -132,6 +132,12 @@ class UniverseManager:
             if expiry <= stamp:
                 del self.hot_symbols[symbol]
 
+    def demote_hot(self, symbol: str) -> bool:
+        if symbol in self.symbols or symbol not in self.hot_symbols:
+            return False
+        del self.hot_symbols[symbol]
+        return True
+
     def promote_hot(self, symbol: str, *, ttl_sec: float = CORE_ROTATION_SECONDS) -> bool:
         self.prune_hot()
         ticker_ms, turnover = self._minute_quote_24h.get(symbol, (0, None))
@@ -142,7 +148,8 @@ class UniverseManager:
             self.hot_symbols[symbol] = time.monotonic() + ttl_sec
             return False
         if len(self.hot_symbols) >= HOT_CAPACITY:
-            return False
+            oldest = min(self.hot_symbols, key=self.hot_symbols.get)
+            del self.hot_symbols[oldest]
         self.hot_symbols[symbol] = time.monotonic() + ttl_sec
         return True
 

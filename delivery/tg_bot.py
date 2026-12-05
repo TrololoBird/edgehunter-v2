@@ -47,6 +47,11 @@ class TelegramBot:
         self.chat_id = chat_id or os.getenv("EDGEHUNTER_V2_TG_CHAT_ID")
         self.topic_ids = {key: int((topic_ids or {}).get(key, os.getenv(f"EDGEHUNTER_TG_TOPIC_{i+1}", "0")))
                           for i, key in enumerate(TOPICS)}
+        self.stream_topics = {
+            "COURSE_SIGNALS": int(os.getenv("EDGEHUNTER_TG_COURSE_TOPIC_ID", "0") or 0),
+            "RADAR_CONTEXT": int(os.getenv("EDGEHUNTER_TG_RADAR_TOPIC_ID", "0") or 0),
+            "WATCHDOG_TECH": int(os.getenv("EDGEHUNTER_TG_WATCHDOG_TOPIC_ID", "0") or 0),
+        }
         self.repository = repository
         self.send_minute_alerts_to_main = send_minute_alerts_to_main
         self.command_handlers = dict(command_handlers or {})
@@ -114,16 +119,35 @@ class TelegramBot:
             if 0 <= topic < len(TOPICS):
                 return self.topic_ids[TOPICS[topic]] or None
             raise ValueError("topic index должен быть 0..6")
+        if topic in self.stream_topics:
+            if self.stream_topics[topic] > 0:
+                return self.stream_topics[topic]
+            fallback = {
+                "COURSE_SIGNALS": "Скальп",
+                "RADAR_CONTEXT": "Новости и макро / Календарь",
+                "WATCHDOG_TECH": "Демо / Сервис",
+            }[topic]
+            return self.topic_ids.get(fallback) or None
         if topic not in self.topic_ids:
             raise ValueError(f"Неизвестный Telegram topic: {topic}")
         value = self.topic_ids[topic]
         return value or None
 
+    def stream_topic(self, stream: str) -> str | None:
+        return stream if self.topic_id(stream) is not None else None
+
     def minute_alerts_enabled(self) -> bool:
-        return bool(self.topic_id(MINUTE_ALERT_TOPIC) or self.send_minute_alerts_to_main)
+        return bool(
+            self.topic_id(MINUTE_ALERT_TOPIC)
+            or self.topic_id("RADAR_CONTEXT")
+            or self.send_minute_alerts_to_main
+            or self.chat_id
+        )
 
     def zone_alert_topic(self) -> str | None:
-        return MINUTE_ALERT_TOPIC if self.topic_id(MINUTE_ALERT_TOPIC) else None
+        if self.topic_id(MINUTE_ALERT_TOPIC):
+            return MINUTE_ALERT_TOPIC
+        return "RADAR_CONTEXT" if self.topic_id("RADAR_CONTEXT") else None
 
     async def _throttle(self, chat_id: str | None = None) -> None:
         async with self._rate_lock:

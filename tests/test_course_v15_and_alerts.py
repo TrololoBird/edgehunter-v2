@@ -49,7 +49,7 @@ def _snapshot(as_of_ms: int, *, price: float = 104.0, tf_price: float = 100.0, c
 
 
 def test_course_v15_flush_catch22_distance_and_bob_cap():
-    assert SIGNAL_LOGIC_VERSION == 16
+    assert SIGNAL_LOGIC_VERSION == 17
     cfg = load_runtime_config(environ={"EDGEHUNTER_COURSE_ADVERSE_FLUSH_OI_PCT": "1.8"})
     assert cfg.course_adverse_flush_oi_pct == 1.8
 

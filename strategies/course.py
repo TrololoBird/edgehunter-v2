@@ -11,7 +11,7 @@ from engine.course_structure import TF_RANK, atr14, closed_series, range_wick_in
 from snapshot.store import TIMEFRAME_MS
 from strategies.course_context import cme_weekend, session_tag_utc
 
-SIGNAL_LOGIC_VERSION = 16
+SIGNAL_LOGIC_VERSION = 17
 TRADE_TFS = ("15m", "1h", "4h")
 ENTRY_DIST_ATR_LIMIT = {"15m": 2.0, "1h": 4.0, "4h": 5.0}
 TP2_MAX_FRACTION = {"15m": .15, "1h": .25, "4h": .30}

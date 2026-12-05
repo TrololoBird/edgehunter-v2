@@ -36,13 +36,15 @@ def test_lifecycle_counts_unique_plans_and_accepts_profile_filter(tmp_path):
         await repo.initialize()
         try:
             with repo._connection() as db:
+                from strategies.course import SIGNAL_LOGIC_VERSION
+
                 db.execute("""
                     INSERT INTO signals(signal_id,symbol,strategy_id,direction,state,formed_at_ms,
                                         logic_version,setup_json,admitted_at_ms,tg_ack_ms,first_touch_ms,entered_at_ms)
-                    VALUES ('s1','BTCUSDT','TREND_BREAKOUT','LONG','IN_TRADE',1,16,
+                    VALUES ('s1','BTCUSDT','TREND_BREAKOUT','LONG','IN_TRADE',1,?,
                             '{"structure_tf":"1h","profile_method":"body70_wicks30","entry_mode":"limit"}',
                             10,12,20,21)
-                """)
+                """, (SIGNAL_LOGIC_VERSION,))
                 db.executemany("""
                     INSERT INTO trades_outcomes(signal_id,track_type,exit_ts_ms,exit_price,exit_reason,pnl_pct_net,pnl_r_net)
                     VALUES ('s1',?,25,1,'SL',-1,-1)

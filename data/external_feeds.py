@@ -143,7 +143,8 @@ class HyperliquidFeed:
                         {"position": p["info"].get("position", p["info"])} for p in positions
                     ]}
                 except Exception as exc:
-                    self._record_error(type(exc).__name__)
+                    if type(exc).__name__ != "RestCircuitOpen":
+                        self._record_error(type(exc).__name__)
                     return None
                 self._last_poll[wallet] = time.monotonic()
                 return payload
@@ -175,7 +176,7 @@ class HyperliquidFeed:
                     coin=str(position.get("coin", "")).upper() or None,
                 ))
             self._position_cache[wallet] = (fetched_at, tuple(wallet_positions))
-        cache_ttl = 20 * 60
+        cache_ttl = 40 * 60 if not successful and self._position_cache else 20 * 60
         self._position_cache = {wallet: row for wallet, row in self._position_cache.items()
                                 if fetched_at - row[0] <= cache_ttl}
         for _, wallet_positions in self._position_cache.values():

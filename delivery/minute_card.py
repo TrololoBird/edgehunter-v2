@@ -237,7 +237,14 @@ def render_pump_dump_card(pd_sig, state=None) -> str:
     all_tags = tuple(dict.fromkeys((*rules, *state_tags)))
     pump_pct = getattr(pd_sig, "pump_pct_from_base", 0.0) or 0.0
     oi_chg = getattr(pd_sig, "oi_chg_15m", None)
-    unsupported = "UNSUPPORTED_PUMP" in all_tags or (pump_pct >= 30.0 and (oi_chg is None or oi_chg <= 0.0))
+    perp_delta = getattr(pd_sig, "perp_norm_delta_15m", None)
+    spot_delta = getattr(pd_sig, "spot_norm_delta_15m", None)
+    has_oi_cvd_support = (oi_chg is not None and oi_chg > 0.0) and (
+        (perp_delta is not None and perp_delta > 0.0) or (spot_delta is not None and spot_delta > 0.0)
+    )
+    unsupported = not has_oi_cvd_support and (
+        "UNSUPPORTED_PUMP" in all_tags or (pump_pct >= 30.0 and (oi_chg is None or oi_chg <= 0.0))
+    )
 
     if sig_type == "PRE_PUMP_COMPRESSION":
         lo = getattr(state, "range_low", 0.0) if state is not None else 0.0
@@ -251,7 +258,17 @@ def render_pump_dump_card(pd_sig, state=None) -> str:
             lines.append("Контекст: " + escape(", ".join(human_tags[:3])))
         return TelegramBot.trim_caption("\n".join(lines), limit=750)
 
-    if unsupported:
+    action_line = None
+    if sig_type == "EARLY_IGNITION":
+        header = f"🚀 <b>{symbol} · Старт разгона · LONG-радар</b>"
+        action_line = "Старт разгона: подтверждён объёмом, ростом OI и положительным CVD"
+    elif sig_type == "SQUEEZE_WARNING":
+        header = f"⚠️ <b>{symbol} · Активный шорт-сквиз · Защита</b>"
+        action_line = "Активный шорт-сквиз: не шортить до расчёта фандинга и разворота OI/CVD"
+    elif sig_type == "PUMP_EXHAUSTION":
+        header = f"🔻 <b>{symbol} · Истощение пампа · SHORT-радар</b>"
+        action_line = "Топливо сквиза выдыхается — искать слом 5m/15m в SHORT"
+    elif unsupported:
         header = f"⚠️ <b>{symbol} · Перегретый памп (без поддержки OI/спота) · Наблюдение</b>"
     elif sig_type in {"ORGANIC_OR_RESTART_EXPANSION", "EARLY_EXPANSION"}:
         header = f"🚀 <b>{symbol} · Разгон импульса · Наблюдение</b>"
@@ -292,6 +309,8 @@ def render_pump_dump_card(pd_sig, state=None) -> str:
         f"Цена: {price_last:.6g} · Движение от базы: {_signed_pct(pump_pct, decimals=1)} · RVOL: {rvol:.2f}×",
         f"ΔOI 15m (Binance): {oi15} · Фандинг 8h: {f8}",
     ]
+    if action_line:
+        lines.append(action_line)
     if meta_parts:
         lines.append(" · ".join(meta_parts))
     return TelegramBot.trim_caption("\n".join(lines), limit=750)
