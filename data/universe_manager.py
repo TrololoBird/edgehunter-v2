@@ -141,7 +141,7 @@ class UniverseManager:
         del self.hot_symbols[symbol]
         return True
 
-    def promote_hot(self, symbol: str, *, ttl_sec: float = CORE_ROTATION_SECONDS) -> bool:
+    def promote_hot(self, symbol: str, *, ttl_sec: float = CORE_ROTATION_SECONDS, evict: bool = True) -> bool:
         self.prune_hot()
         ticker_ms, turnover = self._minute_quote_24h.get(symbol, (0, None))
         if (symbol in self.symbols or symbol not in self.minute_symbols
@@ -151,6 +151,8 @@ class UniverseManager:
             self.hot_symbols[symbol] = time.monotonic() + ttl_sec
             return False
         if len(self.hot_symbols) >= HOT_CAPACITY:
+            if not evict:
+                return False
             oldest = min(self.hot_symbols, key=self.hot_symbols.get)
             del self.hot_symbols[oldest]
             logger.info("HOT_TRANSITION symbol=%s action=demote reason=capacity", oldest)

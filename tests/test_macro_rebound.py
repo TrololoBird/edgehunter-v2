@@ -350,7 +350,7 @@ def test_macro_rebound_sqlite_migration_outbox_outcomes_and_api(tmp_path):
     migrated = SQLiteRepo(db_path)
     asyncio.run(migrated.initialize())
     with sqlite3.connect(db_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 14
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"macro_rebound_events", "macro_rebound_outcomes"}.issubset(tables)
 
