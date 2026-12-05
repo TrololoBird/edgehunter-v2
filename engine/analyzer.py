@@ -189,6 +189,7 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
                 "strategy_id": strategy, "reject_reason": reason,
                 "matched": reason is None, "signal_id": plan.signal_id if plan and reason is None else None,
                 "freshness": zone.structure.freshness,
+                "zone_tier": diagnostics.get(zone.zone_id, {}).get("zone_tier"),
                 "geometry": diagnostics.get(zone.zone_id, {}).get("geometry"),
             })
         code = reason or "MATCHED"

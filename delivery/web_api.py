@@ -498,7 +498,11 @@ def create_app(
                 decision = next((item for item in payload["structure_decisions"]
                                  if item["direction"] == direction and item["reject_reason"]), None)
                 if decision:
-                    scenario = {**decision, "reject_reason_ru": REJECT_REASONS_RU.get(decision["reject_reason"])}
+                    linked_zone = next((z for z in payload.get("zones", ()) if z.get("zone_id") == decision.get("zone_id")), None)
+                    scenario = {**decision, "zone": linked_zone, "reject_reason_ru": REJECT_REASONS_RU.get(decision["reject_reason"], decision["reject_reason"])}
+            for item in payload.get("structure_decisions") or ():
+                if item.get("reject_reason") and not item.get("reject_reason_ru"):
+                    item["reject_reason_ru"] = REJECT_REASONS_RU.get(item["reject_reason"], item["reject_reason"])
             plan = (scenario or {}).get("plan") or {}
             if scenario and scenario.get("state") in {"PENDING", "IN_TRADE"}:
                 magnet = (payload.get("stop_liquidation_magnets") or {}).get(scenario["signal_id"])
@@ -639,6 +643,8 @@ def create_app(
                                       "geometry": diagnostics[zone.zone_id]["geometry"]}
                                       if plan and not reason else None),
                                   "reject_reason": reason, "reject_reason_ru": REJECT_REASONS_RU.get(reason),
+                                  "zone_tier": diagnostics.get(zone.zone_id, {}).get("zone_tier"),
+                                  "geometry": diagnostics.get(zone.zone_id, {}).get("geometry"),
                                   "missing_fields": []})
             active = await pool.fetch_all(
                 SCALP_SIGNAL_SELECT + """

@@ -2,7 +2,7 @@
   'use strict';
   const C = { bg: '#0B111B', card: '#131B29', border: '#1E293B', text: '#E6EDF7', muted: '#8A99B2', green: '#10B981', red: '#EF4444', amber: '#F59E0B', blue: '#3B82F6', purple: '#8B5CF6' };
   const $ = (id) => document.getElementById(id);
-  const state = { symbol: 'BTCUSDT', tf: '15m', direction: 'LONG', tab: 'terminal', signalId: null, coin: null, charts: null, allZones: false };
+  const state = { symbol: 'BTCUSDT', tf: '15m', direction: 'LONG', tab: 'terminal', signalId: null, selectedZoneId: null, coin: null, charts: null, allZones: false };
   const esc = (value) => String(value ?? '—').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
   const priceRR = (entry, stop, target) => {
     if (![entry, stop, target].every(p => Number.isFinite(p) && p > 0)) return null;
@@ -271,13 +271,15 @@
       this.chart = chart;
       this.series = series;
       this.zones = [];
+      this.selectedZoneId = null;
       this.view = { zOrder: () => 'bottom', renderer: () => ({ draw: target => this.draw(target) }) };
     }
     attached(param) { this.requestUpdate = param.requestUpdate; }
     paneViews() { return [this.view]; }
-    setZones(zones, barTimes) {
+    setZones(zones, barTimes, selectedZoneId = null) {
       this.zones = zones;
       this.barTimes = barTimes || [];
+      this.selectedZoneId = selectedZoneId;
       this.requestUpdate?.();
     }
     draw(target) {
@@ -288,16 +290,30 @@
           const meta = zone.structure || {};
           const start = this.barTimes.find(time => time >= (meta.started_at_ms ?? 0) / 1000);
           const x = start == null ? null : scale.timeToCoordinate(start);
-          const top = this.series.priceToCoordinate(zone.high);
-          const bottom = this.series.priceToCoordinate(zone.low);
+          const isSelected = Boolean(this.selectedZoneId && zone.zone_id === this.selectedZoneId);
+          const rangeCollapsed = meta.kind === 'RANGE' && zone.low === zone.high
+            && Number.isFinite(meta.base_low) && Number.isFinite(meta.base_high) && meta.base_high > meta.base_low;
+          const areaHigh = rangeCollapsed ? meta.base_high : zone.high;
+          const areaLow = rangeCollapsed ? meta.base_low : zone.low;
+          const top = this.series.priceToCoordinate(areaHigh);
+          const bottom = this.series.priceToCoordinate(areaLow);
           if (x == null || top == null || bottom == null) continue;
           const left = Math.max(0, x);
           if (left >= mediaSize.width) continue;
           const length = mediaSize.width - left;
           const color = zoneColor(zone);
-          context.fillStyle = color + (zone.legacy ? '12' : '26');
-          context.fillRect(left, Math.min(top, bottom), length, Math.max(1, Math.abs(bottom - top)));
+          const rectTop = Math.min(top, bottom);
+          const rectHeight = Math.max(1, Math.abs(bottom - top));
+          context.fillStyle = color + (isSelected ? '3d' : zone.legacy ? '12' : rangeCollapsed ? '1a' : '26');
+          context.fillRect(left, rectTop, length, rectHeight);
+          if (isSelected) {
+            context.strokeStyle = color;
+            context.lineWidth = 2;
+            context.setLineDash([]);
+            context.strokeRect(left, rectTop, length, rectHeight);
+          }
           context.strokeStyle = color;
+          context.lineWidth = isSelected ? 1.5 : 1;
           for (const [level, dashed] of [[meta.poc, false], [meta.wick_low, true], [meta.wick_high, true]]) {
             if (!Number.isFinite(level)) continue;
             const y = this.series.priceToCoordinate(level);
@@ -440,6 +456,14 @@
         ? `<span class="tele-pill amber-text" title="${esc(feedScope + ' Локальные пропуски: ' + (market.data_gaps || []).join(', '))}">Неполные потоки · эта пара</span>` : '',
       data.has_spot_market === false ? `<span class="tele-pill amber-text">PERP-ONLY</span>` : '',
     ].filter(Boolean).join(''));
+    const defaultZoneId = data.scenario?.zone_id || data.scenario?.zone?.zone_id || null;
+    const hasSelected = Boolean(state.selectedZoneId && (
+      (data.zones || []).some(z => z.zone_id === state.selectedZoneId)
+      || (data.structure_decisions || []).some(d => d.zone_id === state.selectedZoneId)
+      || defaultZoneId === state.selectedZoneId
+    ));
+    if (!hasSelected) state.selectedZoneId = defaultZoneId;
+    const activeScenario = selectedZoneScenario(data);
     drawTimeframeContext(data);
     drawZoneList(data);
     const hasSpotPts = (data.flows || []).some(x => x.spot_cvd !== null && x.spot_cvd !== undefined);
@@ -449,8 +473,8 @@
       spotLeg.innerHTML = `<i style="background:${noSpot ? C.muted : C.green}"></i>${noSpot ? 'Spot CVD (нет на Binance)' : 'Spot CVD'}`;
       spotLeg.classList.toggle('muted', noSpot);
     }
-    drawScenarioStrip(data.scenario, data.scenario_direction, data.timeframe, data.tick_size);
-    drawScenario(data.scenario, data.checklist, data.scenario_direction, data.flow_anchor_issues, data.indicator_context, data.tick_size);
+    drawScenarioStrip(activeScenario, data.scenario_direction, data.timeframe, data.tick_size);
+    drawScenario(activeScenario, data.checklist, data.scenario_direction, data.flow_anchor_issues, data.indicator_context, data.tick_size);
     drawLiquidation(data.liquidation, data.coin_state?.liquidation_empty_reason);
     drawRiskContext(data);
     const impulse = data.post_impulse;
@@ -532,13 +556,37 @@
     ].join('');
   }
 
+  function selectedZoneScenario(data) {
+    if (!data) return null;
+    const base = data.scenario;
+    const baseZoneId = base?.zone_id || base?.zone?.zone_id || null;
+    const targetId = state.selectedZoneId || baseZoneId;
+    if (!targetId || targetId === baseZoneId) {
+      if (!base) return null;
+      if (base.zone || !base.zone_id) return base;
+      const linked = (data.zones || []).find(z => z.zone_id === base.zone_id) || null;
+      return { ...base, zone: linked };
+    }
+    const dec = (data.structure_decisions || []).find(d => d.zone_id === targetId);
+    const zone = (data.zones || []).find(z => z.zone_id === targetId) || null;
+    if (dec) return { ...dec, zone, reject_reason_ru: dec.reject_reason_ru || dec.reject_reason || null };
+    if (zone) return { zone_id: zone.zone_id, zone, direction: zone.structure?.direction, freshness: zone.structure?.freshness, reject_reason_ru: 'Нет расчёта решения для этой зоны' };
+    return base;
+  }
+
   function drawZoneList(data) {
     const lastPrice = data.price ?? NaN;
     const zones = (data.zones || []).filter(zone => zone.legacy || zoneVisible(zone, lastPrice));
     $('zone-count').textContent = `${zones.length} зон`;
     const targetSide = state.direction === 'LONG' ? 'support' : 'resistance';
+    const activeId = state.selectedZoneId || data.scenario?.zone_id || data.scenario?.zone?.zone_id || null;
     const rows = zones.map(zone => {
-      const row = document.createElement('div'); row.className = 'zone-row';
+      const row = document.createElement('div');
+      const isSelected = Boolean(activeId && zone.zone_id === activeId);
+      row.className = `zone-row${isSelected ? ' selected' : ''}`;
+      row.setAttribute('data-zone-id', zone.zone_id);
+      row.style.cursor = 'pointer';
+      if (isSelected) row.style.borderLeft = `3px solid ${C.blue}`;
       const sideBadge = zone.side === 'pivot' ? 'amber-text' : zone.side === targetSide ? (state.direction === 'LONG' ? 'green' : 'red') : 'muted';
       const inZone = Number.isFinite(lastPrice) && lastPrice >= zone.low && lastPrice <= zone.high;
       const distPct = Number.isFinite(lastPrice) && lastPrice > 0
@@ -547,7 +595,21 @@
       row.innerHTML = `<div><span class="tag ${sideBadge}">${esc(formatZoneLabel(zone))}</span> <span class="price-range">${fmtTickPrice(zone.low, data.tick_size)} – ${fmtTickPrice(zone.high, data.tick_size)}</span><span class="tag">${esc(distPct)}</span><span class="tag">${esc((zone.sources || []).join(', '))}</span><span class="tag">${esc([freshnessLabel(zone.structure?.freshness), zone.legacy ? 'Архив' : '', ...(zone.tags || [])].filter(Boolean).join(' · '))}</span></div><span class="zone-score">${fmt(zone.score, 2)}</span><span class="muted">×${esc(zone.touches)}</span>`;
       return row.outerHTML;
     });
-    updateHtml($('zones-list'), rows.join(''));
+    const listEl = $('zones-list');
+    updateHtml(listEl, rows.join(''));
+    if (!listEl.dataset.boundZoneClick) {
+      listEl.dataset.boundZoneClick = '1';
+      listEl.addEventListener('click', (ev) => {
+        const row = ev.target.closest('[data-zone-id]');
+        if (!row || !state.coin) return;
+        state.selectedZoneId = row.getAttribute('data-zone-id');
+        const active = selectedZoneScenario(state.coin);
+        drawZoneList(state.coin);
+        drawZoneLines(state.coin);
+        drawScenarioStrip(active, state.coin.scenario_direction, state.coin.timeframe, state.coin.tick_size);
+        drawScenario(active, state.coin.checklist, state.coin.scenario_direction, state.coin.flow_anchor_issues, state.coin.indicator_context, state.coin.tick_size);
+      });
+    }
   }
 
   function drawZoneLines(data) {
@@ -555,7 +617,9 @@
     if (!ch) return;
     ch.zoneLines.forEach(line => { ch.main.removePriceLine(line); });
     ch.zoneLines = [];
-    const linked = data.scenario?.zone;
+    const activeScenario = selectedZoneScenario(data);
+    const linked = activeScenario?.zone;
+    const linkedId = activeScenario?.zone_id || linked?.zone_id || state.selectedZoneId || null;
     const zones = (data.zones || []).filter(zone => (state.allZones && zone.legacy) || zoneVisible(zone, data.price));
     if (linked?.structure && !zones.some(zone => zone.zone_id === linked.zone_id)) {
       zones.push({...linked, legacy: !linked.is_active});
@@ -563,7 +627,7 @@
     const focused = new Map();
     for (const zone of zones) {
       const key = `${zone.structure?.timeframe}:${zone.side}`;
-      if (!focused.has(key) || zone.zone_id === linked?.zone_id) focused.set(key, zone);
+      if (!focused.has(key) || zone.zone_id === linkedId) focused.set(key, zone);
     }
     const primary = new Set(focused.values());
     const prices = [];
@@ -574,8 +638,8 @@
         price, color, title, lineWidth: 1, lineStyle: style, axisLabelVisible: label,
       }));
     };
-    ch.zonePrimitive.setZones(zones.filter(zone => state.allZones || primary.has(zone) || zone.zone_id === linked?.zone_id), ch.barTimes);
-    const plan = data.scenario?.plan;
+    ch.zonePrimitive.setZones(zones.filter(zone => state.allZones || primary.has(zone) || zone.zone_id === linkedId), ch.barTimes, linkedId);
+    const plan = activeScenario?.plan;
     if (plan) {
       const geometry = planGeometry(plan);
       const levels = [
@@ -603,7 +667,7 @@
     const strip = $('scenario-strip');
     const plan = scenario?.plan;
     if (!plan) {
-      if (coinPending && !data.as_of_ms) {
+      if (coinPending && !scenario) {
         updateHtml(strip, '<span class="badge">Загрузка</span><span>Загрузка сценария…</span>');
         return;
       }

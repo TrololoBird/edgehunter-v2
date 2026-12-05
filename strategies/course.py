@@ -20,7 +20,7 @@ MIN_STOP_ATR = 0.75
 MAX_STOP_ATR = 3.0
 MAX_STOP_ATR_BY_TF = {"15m": 3.0, "1h": 4.5, "4h": 4.5}
 MIN_STOP_PCT = {"15m": 0.005, "1h": 0.008, "4h": 0.012}
-MAX_STOP_PCT = {"15m": 0.035, "1h": 0.05, "4h": 0.05}
+MAX_STOP_PCT = {"15m": 0.035, "1h": 0.065, "4h": 0.065}
 CONTEXT_TFS = {"15m": ("1h", "4h"), "1h": ("4h", "1d"), "4h": ("1d",)}
 STRATEGIES = {
     "POC": "TREND_BREAKOUT",
@@ -54,7 +54,46 @@ def higher_context(zone, levels, trends, market_price=None):
     return context
 
 
-def _targets(zone, levels, entry, sign):
+def _fallback_target(zone, bars, entry, sign, atr):
+    meta = zone.structure
+    bound = meta.base_low if sign < 0 else meta.base_high
+    clean, clamped = [], []
+    if bound is not None and math.isfinite(bound) and sign * (bound - entry) > 0:
+        clean.append((bound, meta.timeframe, "base"))
+    if len(bars) >= 5:
+        for i in range(2, len(bars) - 2):
+            b = bars[i]
+            if sign < 0:
+                neighbors = [bars[j].low for j in (i - 2, i - 1, i + 1, i + 2)]
+                if b.low > min(neighbors) or b.low >= max(neighbors):
+                    continue
+                beyond_base = meta.base_low is None or b.low <= meta.base_low
+                wick = min(b.open, b.close) - b.low
+                body_lvl = min(b.open, b.close)
+                raw_lvl = b.low
+            else:
+                neighbors = [bars[j].high for j in (i - 2, i - 1, i + 1, i + 2)]
+                if b.high < max(neighbors) or b.high <= min(neighbors):
+                    continue
+                beyond_base = meta.base_high is None or b.high >= meta.base_high
+                wick = b.high - max(b.open, b.close)
+                body_lvl = max(b.open, b.close)
+                raw_lvl = b.high
+            if b.ts_ms < meta.breakout_at_ms and not beyond_base:
+                continue
+            is_spike = atr is not None and atr > 0 and wick > 1.5 * atr
+            lvl = body_lvl if is_spike else raw_lvl
+            if meta.base_low < lvl < meta.base_high:
+                continue
+            if sign * (lvl - entry) <= 0:
+                continue
+            target_list = clamped if is_spike else clean
+            target_list.append((lvl, meta.timeframe, "swing"))
+    pool = clean or clamped
+    return min(pool, key=lambda candidate: abs(candidate[0] - entry), default=None)
+
+
+def _targets(zone, levels, entry, sign, bars=(), atr=None):
     meta = zone.structure
     intermediate, main = [], []
     for other in levels:
@@ -67,14 +106,32 @@ def _targets(zone, levels, entry, sign):
         if sign * (price - entry) <= 0:
             continue
         if 0 <= gap <= 1:
-            main.append((price, t.timeframe, "zone"))
+            main.append((price, t.timeframe, "zone", t.freshness in (None, "FRESH", "DOUBLE_TRAP")))
         elif gap == -1:
             intermediate.append((price, t.timeframe, "zone"))
     if meta.kind == "RANGE":
         bound = meta.base_high if sign > 0 else meta.base_low
         if sign * (bound - entry) > 0:
-            main.append((bound, meta.timeframe, "range"))
-    return intermediate, min(main, key=lambda candidate: abs(candidate[0] - entry), default=None)
+            main.append((bound, meta.timeframe, "range", True))
+    fresh_main = [c[:3] for c in main if c[3]]
+    target = min(fresh_main or [c[:3] for c in main], key=lambda candidate: abs(candidate[0] - entry), default=None)
+    if target is None:
+        target = _fallback_target(zone, bars, entry, sign, atr)
+    return intermediate, target
+
+
+def _zone_tier(reason: str | None, *, risk_atr: float | None = None, risk_pct: float | None = None, tf: str = "15m") -> str | None:
+    if reason is None:
+        return "LIMIT_READY"
+    if reason == "COURSE_USED_LEVEL":
+        return "USED_RETEST"
+    if reason in {"COURSE_HTF_CONFLICT", "COURSE_WATCH_CONFIRMATION", "COURSE_ADVERSE_FLUSH", "COURSE_HTF_REJECTION"}:
+        return "WATCH_BY_FACT"
+    if (reason == "STOP_TOO_WIDE" and risk_atr is not None
+            and risk_atr <= MAX_STOP_ATR_BY_TF.get(tf, MAX_STOP_ATR)
+            and risk_pct is not None and risk_pct <= 7.0):
+        return "WATCH_BY_FACT"
+    return None
 
 
 def _has_htf_conflict(tf, htf, direction):
@@ -225,7 +282,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
     short_oi_flush = oi_chg_15m is not None and oi_chg_15m >= oi_threshold and futures is not None and futures > 0
     long_oi_flush = oi_chg_15m is not None and oi_chg_15m <= -oi_threshold and futures is not None and futures < 0
 
-    def evaluate(zone):
+    def _evaluate_inner(zone):
         meta = zone.structure
         tf = meta.timeframe
         bars, atr = grouped[tf], atrs[tf]
@@ -354,7 +411,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             return None, "COURSE_STOP_TOO_TIGHT"
         if risk > min(max_stop_atr * atr, MAX_STOP_PCT[tf] * entry):
             return None, "STOP_TOO_WIDE"
-        intermediate, target = _targets(zone, levels, entry, sign)
+        intermediate, target = _targets(zone, levels, entry, sign, bars, atr)
         if target is None:
             return None, "COURSE_NO_STRUCTURAL_TARGET"
         target_price, target_tf, target_kind = target
@@ -420,6 +477,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         counter_trend = any(item.get("direction") and item["direction"] != meta.direction for item in htf)
         metrics["geometry"] = {
             "freshness": freshness,
+            "entry": entry,
+            "sl": stop,
+            "tp1": tp1,
+            "tp2": tp2,
             "profile_method": meta.profile_method,
             "minute_coverage_pct": meta.minute_coverage_pct,
             "counter_trend": counter_trend,
@@ -455,6 +516,48 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if reason in {"TP1_ALREADY_REACHED", "COURSE_TOO_CLOSE_TO_TP1"}:
             metrics["decision_price"] = snapshot.price
         return (None, reason) if reason else (plan, None)
+
+    def evaluate(zone):
+        plan, reason = _evaluate_inner(zone)
+        meta = zone.structure
+        tf = meta.timeframe
+        bars, atr = grouped[tf], atrs[tf]
+        metrics = diagnostics.setdefault(zone.zone_id, {}) if diagnostics is not None else {}
+        tier = _zone_tier(reason, risk_atr=metrics.get("risk_atr"), risk_pct=metrics.get("risk_pct"), tf=tf)
+        metrics["zone_tier"] = tier
+        if "geometry" not in metrics and tick and tick > 0 and math.isfinite(tick) and atr and reason != "COURSE_INVALID_GEOMETRY":
+            sign = 1 if meta.direction == "LONG" else -1
+            entry_px = round_to_tick(meta.poc, tick, "nearest")
+            low_b, high_b = structure_bounds(meta)
+            boundary_px = low_b if sign > 0 else high_b
+            rounding_dir = "floor" if sign > 0 else "ceil"
+            buf = _stop_buffer(meta, atr, buffer_fraction, bars, entry_px)
+            stop_px = round_to_tick(boundary_px - sign * buf, tick, rounding_dir)
+            risk_px = sign * (entry_px - stop_px)
+            if min(entry_px, stop_px) > 0 and risk_px > 0:
+                metrics.setdefault("risk_pct", 100 * risk_px / entry_px)
+                metrics.setdefault("risk_atr", risk_px / atr)
+                _, tgt = _targets(zone, levels, entry_px, sign, bars, atr)
+                tp2_px = round_to_tick(tgt[0], tick, rounding_dir) if tgt is not None else None
+                rr_val = (net_reward_risk(entry_px, stop_px, tp2_px, sign, _estimated_cost(snapshot, "limit"))
+                          if tp2_px and tp2_px > 0 else None)
+                metrics["geometry"] = {
+                    "freshness": metrics.get("freshness"),
+                    "entry": entry_px,
+                    "sl": stop_px,
+                    "tp2": tp2_px,
+                    "risk_pct": metrics["risk_pct"],
+                    "risk_atr": metrics["risk_atr"],
+                    "rr": rr_val,
+                    "structure_atr": atr,
+                    "zone_tier": tier,
+                }
+                tier = _zone_tier(reason, risk_atr=metrics.get("risk_atr"), risk_pct=metrics.get("risk_pct"), tf=tf)
+                metrics["zone_tier"] = tier
+                metrics["geometry"]["zone_tier"] = tier
+        elif isinstance(metrics.get("geometry"), dict):
+            metrics["geometry"]["zone_tier"] = tier
+        return plan, reason
 
     for zone in levels:
         if (zone.is_active and zone.structure is not None and zone.structure.timeframe in TRADE_TFS
