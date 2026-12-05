@@ -7,6 +7,7 @@ from data.binance_ws import (
     BinanceGlobalStream,
     BinanceMacroKlinesStream,
     BinanceSpotTradesStream,
+    binance_ws_url,
 )
 from data.feed_values import BINANCE, now_ms
 from data.market_feed import MarketFeed
@@ -175,3 +176,22 @@ def test_coin_analysis_snapshot_orjson_serializes_dataclasses():
     assert decoded["symbol"] == "BTCUSDT"
     assert decoded["live_candle_1d"]["close"] == 101.0
     assert decoded["flows"][0]["spot_cvd"] == 1000.0
+
+
+def test_binance_ws_url_routes_public_vs_market_and_packs_densely():
+    # Depth streams MUST go to public /ws, never /market/ws
+    assert binance_ws_url("btcusdt@depth20@500ms") == "wss://fstream.binance.com/ws"
+    assert binance_ws_url("btcusdt@depth@100ms") == "wss://fstream.binance.com/ws"
+    assert binance_ws_url("btcusdt@rpiDepth@500ms") == "wss://fstream.binance.com/ws"
+    # Market streams go to /market/ws
+    assert binance_ws_url("btcusdt@aggTrade") == "wss://fstream.binance.com/market/ws"
+    assert binance_ws_url("btcusdt@kline_1m") == "wss://fstream.binance.com/market/ws"
+    assert binance_ws_url("!markPrice@arr@1s") == "wss://fstream.binance.com/market/ws"
+    # Spot goes to spot /ws
+    assert binance_ws_url("btcusdt@aggTrade", market="spot") == "wss://stream.binance.com:9443/ws"
+
+    # 70 CORE pairs pack into 1 socket per stream group (<= 180 streams)
+    syms = [f"SYM{i}USDT" for i in range(70)]
+    assert len(BinanceFuturesHotStream(syms, on_agg_trade=lambda *a: None).shards) == 1
+    assert len(BinanceFuturesDepthStream(syms, on_depth20=lambda *a: None).shards) == 1
+    assert len(BinanceMacroKlinesStream(syms, on_kline=lambda *a: None).shards) == 1

@@ -1784,7 +1784,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 on_connected=lambda k: self._picows_connected(BINANCE, k),
                 on_disconnected=self._picows_disconnected,
                 on_heartbeat=lambda k: self._picows_heartbeat(BINANCE, k),
-                chunk_size=70,
+                chunk_size=180,
             )
             for key, shard in zip(futures_hot.shard_keys, futures_hot.shards):
                 self._scheduled_stream_keys.add(key)
@@ -1797,7 +1797,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 on_connected=lambda k: self._picows_connected(BINANCE, k),
                 on_disconnected=self._picows_disconnected,
                 on_heartbeat=lambda k: self._picows_heartbeat(BINANCE, k),
-                chunk_size=35,
+                chunk_size=180,
             )
             for key in futures_depth.shard_keys:
                 self._scheduled_stream_keys.add(key)
@@ -1826,7 +1826,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 on_connected=lambda k: self._picows_connected("binance-spot", k),
                 on_disconnected=self._picows_disconnected,
                 on_heartbeat=lambda k: self._picows_heartbeat("binance-spot", k),
-                chunk_size=90,
+                chunk_size=180,
             )
             for key, shard in zip(spot_trades.shard_keys, spot_trades.shards):
                 self._scheduled_stream_keys.add(key)
