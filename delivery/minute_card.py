@@ -218,6 +218,8 @@ _PUMP_DUMP_TAG_LABELS = {
     "STRUCTURAL_PUMP": "поддержка OI/спота",
     "CLIMAX_SHORT_WATCH": "перегрев у кульминации",
     "SHORT_TRIGGER": "подтверждение слома",
+    "SHORT_BUILDUP_DUMP": "набор шортов",
+    "LIQUIDATION_CASCADE": "каскад ликвидаций",
 }
 
 _FUNDING_WINDOW_LABELS = {
@@ -251,8 +253,12 @@ def render_pump_dump_card(pd_sig, state=None) -> str:
 
     if unsupported:
         header = f"⚠️ <b>{symbol} · Перегретый памп (без поддержки OI/спота) · Наблюдение</b>"
-    elif sig_type == "ORGANIC_OR_RESTART_EXPANSION":
+    elif sig_type in {"ORGANIC_OR_RESTART_EXPANSION", "EARLY_EXPANSION"}:
         header = f"🚀 <b>{symbol} · Разгон импульса · Наблюдение</b>"
+    elif sig_type == "LATE_OVEREXTENDED_PUMP":
+        header = f"⚠️ <b>{symbol} · Перегретый памп · Наблюдение</b>"
+    elif sig_type == "MARKET_DUMP_BREAKDOWN":
+        header = f"🔻 <b>{symbol} · Пробойный слив рынка · Наблюдение</b>"
     elif sig_type == "STRUCTURAL_PUMP":
         header = f"📈 <b>{symbol} · Структурный рост · Наблюдение</b>"
     elif sig_type == "SHAKEOUT_CONTINUATION":
@@ -288,4 +294,27 @@ def render_pump_dump_card(pd_sig, state=None) -> str:
     ]
     if meta_parts:
         lines.append(" · ".join(meta_parts))
+    return TelegramBot.trim_caption("\n".join(lines), limit=750)
+
+
+def render_market_dump_batch(signals, *, btc_dp15: float | None = None) -> str:
+    """Render anti-spam summary card when >= 3 coins dump simultaneously."""
+    ordered = sorted(
+        signals,
+        key=lambda s: (abs(getattr(s, "pump_pct_from_base", 0.0) or 0.0), getattr(s, "rvol_15m", 0.0) or 0.0),
+        reverse=True,
+    )
+    btc_str = f" · BTC 15m: {_signed_pct(btc_dp15, decimals=2)}" if btc_dp15 is not None else ""
+    lines = [f"🌊 <b>Синхронный слив рынка · {len(ordered)} пар</b>{btc_str}"]
+    for sig in ordered[:5]:
+        sym = escape(str(getattr(sig, "symbol", "")))
+        move = _signed_pct(getattr(sig, "pump_pct_from_base", 0.0) or 0.0, decimals=1)
+        rvol = getattr(sig, "rvol_15m", 0.0) or 0.0
+        oi15 = _signed_pct(getattr(sig, "oi_chg_15m", None), decimals=1)
+        rules = tuple(getattr(sig, "rules_matched", ()) or ())
+        mech = "ликвидации" if "LIQUIDATION_CASCADE" in rules else ("набор шортов" if "SHORT_BUILDUP_DUMP" in rules else "слив")
+        lines.append(f"• <b>{sym}</b>: {move} · RVOL {rvol:.1f}× · ΔOI {oi15} ({mech})")
+    if len(ordered) > 5:
+        lines.append(f"И ещё {len(ordered) - 5} пар в том же окне.")
+    lines.append("Антиспам-сводка · наблюдение без авто-торговли")
     return TelegramBot.trim_caption("\n".join(lines), limit=750)

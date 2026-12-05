@@ -53,6 +53,11 @@ class PumpDumpConfig:
     cooldown_climax_ms: int = 1800_000
     cooldown_dump_ms: int = 2 * 3600_000
     standalone_dump_pct: float = 8.0
+    late_overextended_pct: float = 30.0
+    tg_send_late_overextended_pump: bool = False
+    market_dump_15m_pct: float = 3.5
+    market_dump_1h_pct: float = 6.0
+    market_dump_rvol_min: float = 2.5
     min_liquidation_turnover_fraction: float = 0.0001
     calculation_version: int = 6
     bleed_timeout_hours: float = 18.0
@@ -172,6 +177,7 @@ class PumpDumpSignal:
     oi_adv_available: bool = False
     observation_kind: str | None = None
     is_trade_entry: bool = False
+    send_to_telegram: bool = True
 
 
 @dataclass(slots=True)
@@ -498,9 +504,18 @@ def compute_pump_dump_features(
             oi_usd = float(oi_coin) * float(ref_px)
     elif oi_coin is None:
         oi_usd = None
+    adv_24h = snapshot.adv_24h
+    if adv_24h is None or not math.isfinite(adv_24h) or adv_24h <= 0:
+        cand_adv = (derivatives or {}).get("quote_volume_24h")
+        if cand_adv is not None and math.isfinite(cand_adv) and cand_adv > 0:
+            adv_24h = float(cand_adv)
+        elif len(bars_15m) >= 48:
+            sum_qv = sum(b.quote_volume for b in bars_15m[-96:] if b.quote_volume is not None and b.quote_volume > 0)
+            if sum_qv > 0:
+                adv_24h = float(sum_qv)
     oi_to_adv = (
-        oi_usd / snapshot.adv_24h
-        if oi_usd is not None and snapshot.adv_24h is not None and snapshot.adv_24h > 0
+        oi_usd / adv_24h
+        if oi_usd is not None and adv_24h is not None and adv_24h > 0
         else None
     )
     return PumpDumpFeatures(
@@ -542,7 +557,7 @@ def compute_pump_dump_features(
         piv_low=piv_low,
         piv_high=piv_high,
         quote_volume_5m=quote_volume_5m,
-        impulse_24h=tuple(bars_15m[-96:]), adv_24h=snapshot.adv_24h,
+        impulse_24h=tuple(bars_15m[-96:]), adv_24h=adv_24h,
         oi_chg_24h=oi_24h, change_24h_pct=change_24h, basis=basis,
         btc_move_1h_pct=(derivatives or {}).get("btc_move_1h_pct"),
         closed_4h_bars=bars_4h, closed_1h_bars=tuple(bars_1h),
@@ -750,8 +765,15 @@ class PumpDumpEngine:
                 st.peak_oi_coin = feat.oi_coin
                 st.poc_bars = [(item.low, item.high, item.volume) for item in impulse]
                 st.imp_poc = _impulse_poc(st.poc_bars)
-                return self._emit(st, feat, "ORGANIC_OR_RESTART_EXPANSION", "LONG", prev_state, 2,
-                                  (f"WINDOW_MOVE_{min_pump_pct:g}PCT", "ABOVE_IMPULSE_VWAP"))
+                actual_move_pct = (feat.price_last / low - 1.0) * 100.0
+                if actual_move_pct < cfg.late_overextended_pct and st.pump_character == "STRUCTURAL_PUMP":
+                    if len(st.recent_signal_ts) <= 1 and (feat.oi_chg_15m or 0.0) >= 2.5:
+                        if "EARLY_IGNITION" not in st.tags:
+                            st.tags.append("EARLY_IGNITION")
+                    return self._emit(st, feat, "EARLY_EXPANSION", "LONG", prev_state, 3,
+                                      (f"WINDOW_MOVE_{min_pump_pct:g}PCT", "ABOVE_IMPULSE_VWAP", "EARLY_CORRIDOR"))
+                return self._emit(st, feat, "LATE_OVEREXTENDED_PUMP", "LONG", prev_state, 2,
+                                  (f"WINDOW_MOVE_{min_pump_pct:g}PCT", "ABOVE_IMPULSE_VWAP", "LATE_OVEREXTENDED"))
 
         # 1. NEUTRAL -> COMPRESSION (blocked if current bar invalidated compression or moved directionally >= 2%)
         directional_bar = bar.open > 0 and abs(bar.close / bar.open - 1.0) >= 0.02
@@ -933,22 +955,34 @@ class PumpDumpEngine:
                 return self._emit(st, feat, "POST_PUMP_BLEED", "SHORT", prev_state, 3,
                                   (bleed_break, "OI_DROP_40PCT", "FADING_VOLUME"))
 
-        # Standalone selloff from an established range or a neutral market.
-        drop_pct = (bar.open - bar.close) / bar.open * 100 if bar.open > 0 else 0
+        # Standalone market dump breakdown (no prior pump required).
+        drop_15m = (bar.open - bar.close) / bar.open * 100.0 if bar.open > 0 else 0.0
+        hi_1h = max((b.high for b in feat.closed_1h_bars[-4:]), default=bar.high)
+        drop_1h = (hi_1h - bar.close) / hi_1h * 100.0 if hi_1h > 0 else 0.0
+        lower_third = (bar.high - bar.low) <= 0 or (bar.close - bar.low) <= (bar.high - bar.low) / 3.0
+        breakdown_lvl = st.range_low or feat.piv_low
+        broke_lvl = breakdown_lvl is None or bar.close < breakdown_lvl
+        spot_ok = feat.is_perp_only or feat.spot_norm_delta_15m is None or feat.spot_norm_delta_15m <= 0.15
+        short_buildup = (feat.oi_chg_15m or 0.0) >= 0.5
+        liq_cascade = liquidation_confirmed or oi_exhausted or (feat.oi_chg_15m is not None and feat.oi_chg_15m <= -1.0)
         if (prev_state in {"NEUTRAL", "COMPRESSION"} and st.phase in {"NEUTRAL", "COMPRESSION"}
-                and drop_pct >= cfg.standalone_dump_pct
-                and (feat.rvol_15m >= cfg.rvol_ignition or feat.vol_z_15m >= cfg.vol_z_ignition)
-                and (feat.perp_norm_delta_15m or 0) < -0.12
-                and (oi_exhausted or liquidation_confirmed)
-                and not (feat.funding_window_tag == "POST_15M" and (feat.funding_8h_norm or 0) <= -0.0025)):
+                and bar.close < bar.open and lower_third and broke_lvl
+                and (drop_15m >= cfg.market_dump_15m_pct or drop_1h >= cfg.market_dump_1h_pct)
+                and (feat.rvol_15m >= cfg.market_dump_rvol_min or feat.vol_z_15m >= cfg.vol_z_ignition)
+                and (feat.perp_norm_delta_15m or 0.0) < -0.10 and spot_ok
+                and (short_buildup or liq_cascade)
+                and not (feat.funding_window_tag == "POST_15M" and (feat.funding_8h_norm or 0.0) <= -0.0025)):
             self.reset_phase(st)
             st.phase = "DUMP"
-            st.base_price = bar.open
+            st.base_price = hi_1h if hi_1h > bar.close else bar.open
             st.peak_oi_coin = feat.oi_coin
-            if self._cooldown_ok(st, "DUMP_CONFIRMATION", feat.as_of_ms, cfg.cooldown_dump_ms):
-                rules = ("STANDALONE_SELLOFF", "VOLUME_SPIKE", "NEG_TAKER_DELTA",
-                         "OI_EXHAUSTION" if oi_exhausted else "OBSERVED_LIQ_TURNOVER")
-                sig = self._emit(st, feat, "DUMP_CONFIRMATION", "SHORT", prev_state, len(rules), rules)
+            if self._cooldown_ok(st, "MARKET_DUMP_BREAKDOWN", feat.as_of_ms, cfg.cooldown_dump_ms):
+                rules = ["MARKET_DUMP_BREAKDOWN", "VOLUME_SPIKE", "NEG_TAKER_DELTA"]
+                if short_buildup:
+                    rules.append("SHORT_BUILDUP_DUMP")
+                if liq_cascade:
+                    rules.append("LIQUIDATION_CASCADE")
+                sig = self._emit(st, feat, "MARKET_DUMP_BREAKDOWN", "SHORT", prev_state, len(rules), tuple(rules))
                 st.last_dump_signal_id = sig.signal_id
                 return sig
 
@@ -999,7 +1033,7 @@ class PumpDumpEngine:
     ) -> PumpDumpSignal:
         st.cooldowns[signal_type] = feat.as_of_ms
         st.recent_signal_ts.append(feat.as_of_ms)
-        extra_notice = ("REGIME_NOTICE",) if signal_type == "ORGANIC_OR_RESTART_EXPANSION" else ()
+        extra_notice = ("REGIME_NOTICE",) if signal_type in {"ORGANIC_OR_RESTART_EXPANSION", "LATE_OVEREXTENDED_PUMP"} else ()
         merged_rules = tuple(dict.fromkeys([*rules, *extra_notice, *st.tags]))
         pump_pct = st.move_pct or 0.0
         vwap_dist = ((feat.price_last - st.imp_vwap) / st.imp_vwap * 100.0) if st.imp_vwap else None
@@ -1056,6 +1090,7 @@ class PumpDumpEngine:
             oi_to_adv_24h=feat.oi_to_adv_24h,
             oi_adv_available=feat.oi_to_adv_24h is not None,
             observation_kind="CLIMAX_WARNING" if signal_type == "CLIMAX_WARNING" else None,
+            send_to_telegram=(self.config.tg_send_late_overextended_pump if signal_type == "LATE_OVEREXTENDED_PUMP" else True),
         )
 
 

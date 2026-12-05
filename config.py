@@ -35,6 +35,7 @@ class RuntimeConfig:
     telegram_system_chat_id: Optional[str] = None
     telegram_system_topic_id: Optional[int] = None
     telegram_trade_followup_enabled: bool = True
+    tg_send_late_overextended_pump: bool = False
     reversal_short_oi_gate: bool = True
     course_stop_buffer_fraction: float = 0.15
     course_adverse_flush_oi_pct: float = 1.5
@@ -179,6 +180,7 @@ def load_runtime_config(
         ),
         reversal_short_oi_gate=_boolean(env.get("EDGEHUNTER_COURSE_REVERSAL_SHORT_OI_GATE"), True),
         telegram_trade_followup_enabled=_boolean(env.get("EDGEHUNTER_TG_TRADE_FOLLOWUP_ENABLED"), True),
+        tg_send_late_overextended_pump=_boolean(env.get("EDGEHUNTER_TG_SEND_LATE_OVEREXTENDED_PUMP"), False),
         send_minute_alerts_to_main=_boolean(env.get("SEND_MINUTE_ALERTS_TO_MAIN"), False),
         tg_send_early_watch=_boolean(env.get("EDGEHUNTER_TG_SEND_EARLY_WATCH"), False),
         tg_send_sol_major_moves=_boolean(env.get("EDGEHUNTER_TG_SEND_SOL_MAJOR_MOVES"), False),

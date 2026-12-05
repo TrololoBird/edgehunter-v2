@@ -292,7 +292,8 @@ def test_radar_uses_effective_threshold_and_climax_is_an_observation():
         bar = Candle(900_000, 100, 140, 100, 140, 100, 11_000, 7_000)
         feat = _feat(last_closed_15m=bar, impulse_24h=(bar,), adv_24h=adv)
         sig = engine.evaluate_features(feat.symbol, feat.as_of_ms, feat)
-        assert sig is not None and sig.signal_type == "ORGANIC_OR_RESTART_EXPANSION"
+        assert sig is not None and sig.signal_type == "LATE_OVEREXTENDED_PUMP"
+        assert sig.send_to_telegram is False
         assert f"WINDOW_MOVE_{threshold}PCT" in sig.rules_matched
         assert "WINDOW_MOVE_30PCT" not in sig.rules_matched
         assert engine.get_state(feat.symbol).peak_oi_coin == feat.oi_coin
@@ -311,3 +312,74 @@ def test_radar_uses_effective_threshold_and_climax_is_an_observation():
     assert sig.direction == "SHORT"
     assert sig.observation_kind == "CLIMAX_WARNING"
     assert sig.is_trade_entry is False and sig.oi_adv_available is True
+
+
+def test_early_expansion_vs_late_overextended_and_market_dump_breakdown(tmp_path):
+    from core.types import MarketSnapshot
+    from delivery.minute_card import render_market_dump_batch, render_pump_dump_card
+    from delivery.tg_bot import caption_units
+    from engine.detectors.pump_dump import compute_pump_dump_features
+
+    # 1. Early structural pump (+20% with comp_count >= 12) -> EARLY_EXPANSION + send_to_telegram=True
+    engine = PumpDumpEngine()
+    bar_early = Candle(900_000, 100, 121, 100, 120, 100, 11_000, 7_000)
+    feat_early = _feat(
+        last_closed_15m=bar_early, impulse_24h=(bar_early,), adv_24h=250_000_000,
+        comp_count=12, price_last=120.0, oi_chg_15m=3.0,
+    )
+    sig_early = engine.evaluate_features(feat_early.symbol, feat_early.as_of_ms, feat_early)
+    assert sig_early is not None and sig_early.signal_type == "EARLY_EXPANSION"
+    assert sig_early.send_to_telegram is True
+    assert "EARLY_IGNITION" in sig_early.rules_matched
+    assert "Разгон импульса" in render_pump_dump_card(sig_early)
+
+    # 2. Standalone MARKET_DUMP_BREAKDOWN: SHORT_BUILDUP_DUMP vs LIQUIDATION_CASCADE
+    eng_short = PumpDumpEngine()
+    dump_bar = Candle(900_000, 100.0, 100.5, 95.0, 95.2, 500.0, 48_000.0, 10_000.0)
+    sig_short = eng_short.evaluate_features("DUMP1USDT", 1_800_000, _feat(
+        symbol="DUMP1USDT", price_last=95.2, last_closed_15m=dump_bar,
+        rvol_15m=3.2, perp_norm_delta_15m=-0.25, spot_norm_delta_15m=-0.10,
+        oi_chg_15m=1.2, piv_low=97.0,
+    ))
+    assert sig_short is not None and sig_short.signal_type == "MARKET_DUMP_BREAKDOWN"
+    assert sig_short.direction == "SHORT"
+    assert "SHORT_BUILDUP_DUMP" in sig_short.rules_matched
+    card_dump = render_pump_dump_card(sig_short)
+    assert "Пробойный слив рынка" in card_dump
+    assert "MARKET_DUMP_BREAKDOWN" not in card_dump
+    assert caption_units(card_dump) <= 750
+
+    eng_liq = PumpDumpEngine()
+    sig_liq = eng_liq.evaluate_features("DUMP2USDT", 1_800_000, _feat(
+        symbol="DUMP2USDT", price_last=95.2, last_closed_15m=dump_bar,
+        rvol_15m=3.2, perp_norm_delta_15m=-0.25, spot_norm_delta_15m=-0.10,
+        oi_chg_15m=-3.5, piv_low=97.0, liq_long_5m_usd=150_000.0,
+    ))
+    assert sig_liq is not None and sig_liq.signal_type == "MARKET_DUMP_BREAKDOWN"
+    assert "LIQUIDATION_CASCADE" in sig_liq.rules_matched
+
+    # 3. Anti-spam batch card for >= 3 simultaneous dumps
+    batch = render_market_dump_batch([sig_short, sig_liq, sig_short], btc_dp15=-3.4)
+    assert "Синхронный слив рынка · 3 пар" in batch
+    assert "BTC 15m" in batch
+    assert caption_units(batch) <= 750
+
+    # 4. oi_adv_available fallback from 24h 15m quote_volume when snapshot.adv_24h is None
+    bars_15m = tuple(
+        Candle(i * 900_000, 100.0, 101.0, 99.0, 100.0, 100.0, 100_000.0, 50_000.0)
+        for i in range(60)
+    )
+    snap = MarketSnapshot(
+        symbol="HOTUSDT", as_of_ms=60 * 900_000, price=100.0, price_ts_ms=60 * 900_000,
+        tick_size=0.01, adv_24h=None, candles_15m=bars_15m,
+    )
+    feat_hot = compute_pump_dump_features(
+        snap, spot_flow=(), liquidations=(), oi_samples=((60 * 900_000, 5_000.0),),
+    )
+    assert feat_hot.oi_to_adv_24h is not None
+    sig_hot = PumpDumpEngine().evaluate_features("HOTUSDT", 1_800_000, _feat(
+        symbol="HOTUSDT", last_closed_15m=dump_bar, price_last=95.2,
+        rvol_15m=3.2, perp_norm_delta_15m=-0.25, spot_norm_delta_15m=-0.10,
+        oi_chg_15m=1.2, piv_low=97.0, oi_to_adv_24h=feat_hot.oi_to_adv_24h,
+    ))
+    assert sig_hot is not None and sig_hot.oi_adv_available is True
