@@ -889,6 +889,7 @@
           pump: percent(x.pump_pct_from_base, 1),
           rvol: fmt(x.rvol_15m, 2),
           oi15: x.oi_chg_15m !== null && x.oi_chg_15m !== undefined ? `${fmt(x.oi_chg_15m, 2)}%` : '—',
+          oi_adv: x.oi_adv_available ? 'Да' : 'Нет',
           f8h: x.funding_8h_norm !== null && x.funding_8h_norm !== undefined ? `${fmt(x.funding_8h_norm * 100, 3)}%` : '—',
           score: x.soft_score,
           telegram: x.tg_ack_ms ? dateTime(x.tg_ack_ms) : x.tg_delivery_status,
@@ -900,7 +901,38 @@
       }));
       const byType = table([['Тип события','signal_type'],['Горизонт','horizon'],['События','samples'],
         ['MFE','mfe'],['MAE','mae'],['К закрытию','ret']], cohorts);
-      $('pump-dump-content').innerHTML = '<h2>Движение по типам событий</h2>' + byType + table([['Время','ts'],['Символ','symbol'],['Сигнал','type'],['Цена','price'],['План','plan'],['Движение от базы','pump'],['RVOL','rvol'],['ΔOI 15m¹','oi15'],['Funding 8h','f8h'],['Правила','score'],['Telegram','telegram'],['MFE / MAE / закрытие','outcome']], rows, new Set(['symbol','outcome'])) + '<p class="muted">¹ Binance для сигналов новой методики.</p>';
+      $('pump-dump-content').innerHTML = '<h2>Движение по типам событий</h2>' + byType + table([['Время','ts'],['Символ','symbol'],['Сигнал','type'],['Цена','price'],['План','plan'],['Движение от базы','pump'],['RVOL','rvol'],['ΔOI 15m¹','oi15'],['OI/ADV','oi_adv'],['Funding 8h','f8h'],['Правила','score'],['Telegram','telegram'],['MFE / MAE / закрытие','outcome']], rows, new Set(['symbol','outcome'])) + '<p class="muted">¹ Binance для сигналов новой методики.</p>';
+      const [epRes, vrRes] = await Promise.all([
+        api('screener/grid-dca/episodes?limit=20').catch(() => null),
+        api('macro-rebound').catch(() => null),
+      ]);
+      if ($('bots-episodes')) {
+        const epRows = (epRes?.items || []).map(e => ({
+          symbol: symBtn(e.symbol),
+          regime: `${e.classification} (${e.direction || 'NEUTRAL'})`,
+          started: dateTime(e.started_at_ms),
+          ended: e.ended_at_ms ? dateTime(e.ended_at_ms) : 'Активен',
+          dur: e.duration_hours != null ? `${fmt(e.duration_hours, 1)} ч` : '—',
+          reason: e.end_reason || '—',
+        }));
+        $('bots-episodes').innerHTML = epRows.length
+          ? table([['Символ','symbol'],['Режим','regime'],['Начало','started'],['Конец','ended'],['Длит.','dur'],['Причина','reason']], epRows, new Set(['symbol']))
+          : '<div class="empty">Эпизодов Grid/DCA пока нет</div>';
+      }
+      if ($('bots-v-rebound')) {
+        const vrRows = (vrRes?.events || vrRes?.items || []).map(v => ({
+          ts: dateTime(v.ts_ms),
+          symbol: symBtn(v.symbol),
+          subtype: v.subtype || '—',
+          bounce: v.bounce_pct != null ? percent(v.bounce_pct, 2) : '—',
+          reclaim: v.reclaim_ratio != null ? `${fmt(v.reclaim_ratio * 100, 1)}%` : '—',
+          spot: v.delta_cvd_spot != null ? fmt(v.delta_cvd_spot, 0) : '—',
+          perp: v.delta_cvd_perp != null ? fmt(v.delta_cvd_perp, 0) : '—',
+        }));
+        $('bots-v-rebound').innerHTML = vrRows.length
+          ? table([['Время','ts'],['Символ','symbol'],['Тип','subtype'],['Отскок','bounce'],['Reclaim','reclaim'],['ΔCVD Spot','spot'],['ΔCVD Perp','perp']], vrRows, new Set(['symbol']))
+          : '<div class="empty">Событий V-rebound пока нет</div>';
+      }
     } catch (error) {
       $('pump-dump-phases').replaceChildren();
       $('pump-dump-meta').textContent = 'Данные недоступны';
@@ -1023,6 +1055,20 @@
       Object.entries(m.tracks || {}).map(([track, x]) => ({
         track: track.toUpperCase(), closed: x.closed_count, tp1: rate(x.tp1_rate), tp2: rate(x.tp2_rate), sl: rate(x.sl_rate), be: rate(x.be_rate),
       }))) + Object.entries(m.missed_by_reason || {}).map(([code, n]) => `<span class="reject-chip">${esc(code)} · ${n}</span>`).join('');
+    const tc = data.track_c_be_1r || {};
+    if ($('cohort-tracks')) {
+      $('cohort-tracks').innerHTML = table(
+        [['Трек','track'],['Сделки','n'],['Средний R','mean_r'],['BE','be'],['TP2','tp2'],['SL','sl']],
+        [{
+          track: 'Track C (BE после +1R)',
+          n: tc.n ?? 0,
+          mean_r: tc.mean_r != null ? fmt(tc.mean_r, 2) : '—',
+          be: tc.be_exits ?? 0,
+          tp2: tc.tp2_exits ?? 0,
+          sl: tc.sl_exits ?? 0,
+        }],
+      );
+    }
     const v = data.bingx_vst || {};
     $('vst-stats').innerHTML = metricsGrid([
       ['Демо-планы', v.plans_total], ['Исполненные входы', v.entered_count],
@@ -1085,7 +1131,12 @@
     $('health-dot').style.background = data.ok && data.data_quality_ok ? C.green : data.status === 'degraded' ? C.amber : C.red;
     $('health-dot').title = data.ok ? 'Система · OK' : 'Система · требуется проверка';
     const entries = [['API',data.status], ['Engine PID',data.engine_pid], ['Delivery PID',data.delivery_pid],
-      ['Пропущенные события',data.queue_drops_total], ['Возраст Parquet, с',fmt(data.watchdog?.parquet_flush_age_ms / 1000,1)], ['VST snapshots',data.watchdog?.vst_snapshots],['Данные',data.data_quality_ok == null?'нет фида':data.data_quality_ok?'OK':'проверить'],['RSS MiB',data.rss_bytes == null ? '—' : fmt(data.rss_bytes/1048576,1)],['Аптайм, ч',fmt(data.uptime_sec/3600,2)],['Свежие тикеры',`${data.fresh_tickers ?? data.ready_core_count ?? 0} / ${data.symbols_loaded ?? 0}`],['Последняя сделка Binance, с',data.binance_trade_age_ms == null ? '—' : fmt(data.binance_trade_age_ms/1000,1)],['WS lag, ms',fmt(data.ws_lag_ms ?? data.ws_latency_ms ?? data.latest_ws_delay_ms,0)],['WS decode errors',fmt(data.ws_decode_errors ?? data.decode_errors,0)],['SQLite WAL',data.sqlite_wal?.mode],['WAL bytes',fmt(data.sqlite_wal?.wal_bytes,0)],['Parquet files',fmt(data.parquet?.files,0)],['WS reconnects',fmt(data.ws_reconnects,0)]];
+      ['Engine RSS / PSS MiB', `${data.engine_rss_bytes == null ? '—' : fmt(data.engine_rss_bytes/1048576,1)} / ${data.engine_pss_bytes == null ? '—' : fmt(data.engine_pss_bytes/1048576,1)}`],
+      ['Engine CPU / MainThread', `${data.engine_cpu_pct == null ? '—' : fmt(data.engine_cpu_pct,1)}% / ${data.engine_main_thread_cpu_pct == null ? '—' : fmt(data.engine_main_thread_cpu_pct,1)}%`],
+      ['Engine Threads', fmt(data.engine_threads, 0)],
+      ['Loop lag p95 / max, ms', `${fmt(data.loop_lag_p95_ms, 0)} / ${fmt(data.loop_lag_max_ms, 0)}`],
+      ['Delivery RSS MiB', data.delivery_rss_bytes == null ? '—' : fmt(data.delivery_rss_bytes/1048576,1)],
+      ['Пропущенные события',data.queue_drops_total], ['Возраст Parquet, с',fmt(data.watchdog?.parquet_flush_age_ms / 1000,1)], ['VST snapshots',data.watchdog?.vst_snapshots],['Данные',data.data_quality_ok == null?'нет фида':data.data_quality_ok?'OK':'проверить'],['Аптайм, ч',fmt(data.uptime_sec/3600,2)],['Свежие тикеры',`${data.fresh_tickers ?? data.ready_core_count ?? 0} / ${data.symbols_loaded ?? 0}`],['Последняя сделка Binance, с',data.binance_trade_age_ms == null ? '—' : fmt(data.binance_trade_age_ms/1000,1)],['WS lag, ms',fmt(data.ws_lag_ms ?? data.ws_latency_ms ?? data.latest_ws_delay_ms,0)],['WS decode errors',fmt(data.ws_decode_errors ?? data.decode_errors,0)],['SQLite WAL',data.sqlite_wal?.mode],['WAL bytes',fmt(data.sqlite_wal?.wal_bytes,0)],['Parquet files',fmt(data.parquet?.files,0)],['WS reconnects',fmt(data.ws_reconnects,0)]];
     const watchdog = data.watchdog || {};
     entries.push(['Пропуски 1m BTC / ETH / SOL', ['BTCUSDT','ETHUSDT','SOLUSDT']
       .map(symbol => fmt(watchdog.anchor_missing_1m?.[symbol], 0)).join(' / ')],

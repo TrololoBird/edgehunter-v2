@@ -73,17 +73,19 @@
 
       <div class="panel">
         <div class="panel-head"><div><h1>Grid / DCA Screener</h1><span id="screener-meta" class="muted">Актуальный срез</span></div>
-          <label class="toolbar">Режим <select id="screener-mode"><option value="all">All</option><option value="grid">Grid Ready</option><option value="dca">DCA Ready</option></select></label>
+          <label class="toolbar">Режим <select id="screener-mode"><option value="all">All</option><option value="both">Both Ready</option><option value="grid">Grid Ready</option><option value="dca">DCA Ready</option></select></label>
         </div>
         <div id="screener-content" class="table-wrap"><div class="empty">Загрузка…</div></div>
       </div>
+    <div class="panel"><div class="panel-head"><h1>Эпизоды Grid / DCA</h1><span class="muted">История смены режимов</span></div><div id="bots-episodes" class="table-wrap"></div></div>
+    <div class="panel"><div class="panel-head"><h1>V-rebound (BTC / ETH)</h1><span class="muted">Отскоки после резких проливов</span></div><div id="bots-v-rebound" class="table-wrap"></div></div>
     <div class="panel"><div class="panel-head"><h1>Детектор пампов / дампов</h1><span id="pump-dump-meta" class="muted">Микроструктура перпетуалов</span></div><div id="pump-dump-phases" class="stats-grid" style="margin-bottom:14px"></div><div id="pump-dump-content" class="table-wrap"></div></div>
     </section>
     <section id="view-diagnostics" class="view"><div class="panel">
       <h1>Статистика сделок</h1>
       <form id="stats-filters" class="stats-filters">
         <label>Период <select name="period"><option value="start">Текущий запуск</option><option value="24">24ч</option><option value="168">7д</option><option value="all">Все</option></select></label>
-        <label>Логика <select name="logic_version"><option value="">Текущая</option><option value="14">v14</option><option value="13">v13</option><option value="12">v12</option><option value="11">v11</option><option value="10">v10</option><option value="9">v9</option><option value="all">Все версии</option></select></label>
+        <label>Логика <select name="logic_version"><option value="">Текущая</option><option value="16">v16</option><option value="15">v15</option><option value="14">v14</option><option value="13">v13</option><option value="12">v12</option><option value="11">v11</option><option value="10">v10</option><option value="9">v9</option><option value="all">Все версии</option></select></label>
         <label>Стратегия <select name="strategy_id"><option value="">Все</option><option value="SFP_REVERSAL">Разворот после ложного пробоя</option><option value="TREND_BREAKOUT">Структурный пробой</option><option value="ABSORPTION_BOUNCE">Структурный отбой от границы диапазона</option><option>PATTERN_EXPANSION</option></select></label>
         <label>ТФ <select name="tf"><option value="">Все</option><option>15m</option><option>1h</option><option>4h</option></select></label>
         <label>Профиль <select name="profile_method"><option value="">Все</option><option value="typical_price_1m_quote_volume">Минутный профиль</option><option value="body70_wicks30">Профиль по свечам</option><option value="range_boundary">Граница диапазона</option><option value="pivot_wick">Экстремум свинга</option></select></label>

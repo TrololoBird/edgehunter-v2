@@ -28,8 +28,21 @@ def _market_rows(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms:
     root_v2 = root / "candles" / timeframe if candles else root / "flow"
 
     def read_files(files):
+        paths = sorted(files)
+        if not paths:
+            return []
+        if len(paths) > 1 and all(p.name == "day.parquet" or p.name.startswith("stage-") for p in paths):
+            try:
+                frame = pl.read_parquet(paths).filter(
+                    (pl.col("symbol") == symbol) & pl.col("ts_ms").is_between(start_ms, end_ms)
+                )
+                if frame.is_empty():
+                    return []
+                return [normalized(frame, schema, ingested_ns=0)]
+            except Exception:
+                pass
         frames = []
-        for path in sorted(files):
+        for path in paths:
             frame = pl.read_parquet(path).filter(
                 (pl.col("symbol") == symbol) & pl.col("ts_ms").is_between(start_ms, end_ms)
             )
@@ -55,17 +68,26 @@ def _market_rows(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms:
     except FileNotFoundError:
         # A legacy compactor publishes the merged file before removing inputs.
         frames = read_files(legacy_files())
+    today_utc = time.strftime("%Y-%m-%d", time.gmtime())
+    closed_days: list[Path] = []
     for folder in sorted(root_v2.glob("*")):
         if not first_day <= folder.name <= last_day:
             continue
-        with partition_lock(folder / "day.parquet", shared=True):
+        day_file = folder / "day.parquet"
+        if folder.name < today_utc and day_file.exists() and not any(folder.glob("stage-*.parquet")):
+            closed_days.append(day_file)
+            continue
+        with partition_lock(day_file, shared=True):
             try:
                 frames.extend(read_files(folder.glob("*.parquet")))
             except FileNotFoundError:
-                # An old day without a lock may have been compacted for the
-                # first time between the lock lookup and the directory scan.
-                with partition_lock(folder / "day.parquet", shared=True):
+                with partition_lock(day_file, shared=True):
                     frames.extend(read_files(folder.glob("*.parquet")))
+    if closed_days:
+        try:
+            frames.extend(read_files(closed_days))
+        except FileNotFoundError:
+            frames.extend(read_files([p for p in closed_days if p.exists()]))
     return merge_rows(frames, candles=candles) if frames else None
 
 

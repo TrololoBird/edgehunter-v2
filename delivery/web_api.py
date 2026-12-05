@@ -451,6 +451,10 @@ def create_app(
         if timeframe not in TIMEFRAME_MS:
             raise HTTPException(422, detail="Неизвестный таймфрейм")
         if projections_only:
+            ttl_s = 30.0 if timeframe in {"1h", "4h", "1d", "1w"} else 10.0
+            cached = coin_cache.get((symbol, timeframe, "ro", None))
+            if cached is not None and time.monotonic() - cached[0] < ttl_s:
+                return {**cached[1], "scenario_direction": direction}
             payload = await coin_view(pool, history, symbol, timeframe)
             if payload is None:
                 cached = on_demand_cache.get((symbol, timeframe))
@@ -520,6 +524,9 @@ def create_app(
                 scenario=scenario, scenario_direction=scenario.get("direction", direction) if scenario else direction,
                 vst_events=vst_events, model_events=model_events, stale=payload["as_of_ms"] < recent_snapshot_cutoff(_now_ms()),
             )
+            if len(coin_cache) >= 128:
+                coin_cache.clear()
+            coin_cache[(symbol, timeframe, "ro", None)] = (time.monotonic(), payload)
             return payload
         feed_obj = app.state.feed
         provider = app.state.snapshot_provider
@@ -761,7 +768,7 @@ def create_app(
         counts = await pool.fetch_all(f"SELECT state, COUNT(DISTINCT signal_id) AS n FROM signals s WHERE {where} GROUP BY state", params)
         stage_counts = {row["state"]: row["n"] for row in counts}
         diagnostics = (app.state.reject_diagnostics.snapshot(as_of_ms=_now_ms())
-                       if app.state.reject_diagnostics is not None else None)
+                       if app.state.reject_diagnostics is not None else await read_snapshot(pool, "system", "rejects"))
         return _safe({"items": rows, "stages": grouped, "stage_counts": stage_counts,
                       "diagnostics": diagnostics, "reject_summary": diagnostics,
                       **await lifecycle_summary(pool, where, params)})
@@ -1174,7 +1181,7 @@ def create_app(
                 "mfe_r_mean": _mean(row.get("mfe_r") for row in rows),
                 "mae_r_mean": _mean(row.get("mae_r") for row in rows)}
         diagnostics = (app.state.reject_diagnostics.snapshot(as_of_ms=_now_ms())
-                       if app.state.reject_diagnostics is not None else None)
+                       if app.state.reject_diagnostics is not None else await read_snapshot(pool, "system", "rejects"))
         by_version = {}
         for row in outcomes:
             key = row["logic_version"], row["strategy_id"], row["direction"]

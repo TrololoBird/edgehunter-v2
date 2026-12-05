@@ -21,7 +21,7 @@ CLASSIFICATION_RANK = {
 @router.get("/grid-dca")
 async def grid_dca(
     request: Request,
-    mode: Literal["all", "grid", "dca"] = Query("all"),
+    mode: Literal["all", "grid", "dca", "both"] = Query("all"),
 ) -> dict[str, Any]:
     rows = await request.app.state.read_pool.fetch_all(
         """SELECT symbol,as_of_ms,classification,direction,warning_flags_json,reject_reasons_json,
@@ -32,7 +32,9 @@ async def grid_dca(
     max_age = request.app.state.screener_snapshot_max_age_ms
     items = [_screener_item(row, age_ms=max(0, now_ms - row["as_of_ms"]), max_age_ms=max_age)
              for row in rows]
-    if mode == "grid":
+    if mode == "both":
+        items = [item for item in items if item["data_status"] == "OK" and item["classification"] == "BOTH_READY"]
+    elif mode == "grid":
         items = [item for item in items if item["data_status"] == "OK" and item["classification"] in {"BOTH_READY", "GRID_READY"}]
     elif mode == "dca":
         items = [item for item in items if item["data_status"] == "OK" and item["classification"] in {"BOTH_READY", "DCA_READY"}]

@@ -112,7 +112,8 @@ class EdgeHunterApp:
         self.coin_states = CoinStates()
         self._level_engine = LevelEngine(geometry_cache_size=128)
         self.recorder = ParquetRecorder(
-            self.parquet_path, batch_size=35_000, queue_size=60_000, flush_interval=90.0, compact_on_close=True,
+            self.parquet_path, batch_size=35_000, queue_size=60_000, flush_interval=90.0,
+            compact_interval_s=600.0, compact_on_close=True,
         )
         self.external_feeds = ExternalFeeds(macro=MacroFeed(self.settings.macro_endpoints or None))
         self.external_snapshot: Any = None
@@ -1855,6 +1856,8 @@ class EdgeHunterApp:
                     lambda: orjson.dumps(scalp, option=orjson.OPT_NON_STR_KEYS).decode(),
                 )
                 await self.repo.publish_runtime_snapshot("system", "scalp", stamp, scalp_json)
+                rejects_json = json.dumps(self.reject_diagnostics.snapshot(as_of_ms=stamp), allow_nan=False)
+                await self.repo.publish_runtime_snapshot("system", "rejects", stamp, rejects_json)
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=30)
                 except TimeoutError:
