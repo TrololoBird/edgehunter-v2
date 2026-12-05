@@ -382,6 +382,46 @@ class _FlowRing:
                          float(row["oi_usd"]) if row["oi_valid"] else None)
 
 
+class _ChartFlowHistory:
+    WIDTH_MS = TIMEFRAME_MS["5m"]
+    WINDOW_MS = 24 * TIMEFRAME_MS["1h"]
+
+    def __init__(self) -> None:
+        self.buckets: dict[int, dict[str, tuple[int, float]]] = {}
+
+    def append(self, ts_ms: int, spot_cvd: float | None, futures_cvd: float | None,
+               oi_usd: float | None) -> None:
+        bucket = ts_ms // self.WIDTH_MS * self.WIDTH_MS
+        samples = self.buckets.get(bucket)
+        if samples is None:
+            samples = self.buckets[bucket] = {}
+            if len(self.buckets) > self.WINDOW_MS // self.WIDTH_MS + 1:
+                del self.buckets[min(self.buckets)]
+        for field, value in zip(FLOW_VALID, (spot_cvd, futures_cvd, oi_usd)):
+            previous = samples.get(field)
+            if value is not None and math.isfinite(value) and (previous is None or ts_ms >= previous[0]):
+                samples[field] = (ts_ms, value)
+
+    def reset_cvd(self) -> None:
+        for samples in self.buckets.values():
+            samples.pop("spot_cvd", None)
+            samples.pop("futures_cvd", None)
+
+    def snapshot(self, as_of_ms: int) -> tuple[FlowPoint, ...]:
+        cutoff = as_of_ms - self.WINDOW_MS
+        points = []
+        for bucket, samples in sorted(self.buckets.items()):
+            if bucket + self.WIDTH_MS <= cutoff or bucket > as_of_ms:
+                continue
+            visible = {field: sample for field, sample in samples.items() if cutoff <= sample[0] <= as_of_ms}
+            if visible:
+                points.append(FlowPoint(
+                    max(stamp for stamp, _ in visible.values()),
+                    *(visible[field][1] if field in visible else None for field in FLOW_VALID),
+                ))
+        return tuple(points)
+
+
 class SnapshotStore:
     """Owns all mutable rings on the asyncio thread and creates closed-bar snapshots."""
 
@@ -408,6 +448,7 @@ class SnapshotStore:
             raise ValueError("Вместимость потоковых колец должна быть положительной")
         self._candles: dict[str, dict[str, CandleRingBuffer]] = {}
         self._flows: dict[str, _FlowRing] = {}
+        self._chart_flows: dict[str, _ChartFlowHistory] = {}
         self._flow_cvd_live: dict[str, tuple[bool, bool]] = {}
         self._oi_flows: dict[str, _FlowRing] = {}
         self._books: dict[str, list[Optional[BookPoint]]] = {}
@@ -433,6 +474,7 @@ class SnapshotStore:
             timeframe: CandleRingBuffer(self._capacities[timeframe]) for timeframe in TIMEFRAME_MS
         }
         self._flows[symbol] = _FlowRing(self._flow_capacity)
+        self._chart_flows[symbol] = _ChartFlowHistory()
         self._oi_flows[symbol] = _FlowRing(min(self._flow_capacity, 500))
         self._books[symbol] = [None] * self._book_capacity
         self._book_heads[symbol] = 0
@@ -523,9 +565,15 @@ class SnapshotStore:
         spot_cvd: Optional[float],
         futures_cvd: Optional[float],
         oi_usd: Optional[float],
+        from_archive: bool = False,
     ) -> None:
         self.ensure_symbol(symbol)
         self._flows[symbol].append(ts_ms, spot_cvd, futures_cvd, oi_usd)
+        # Archived cumulative CVD may use a different origin than the current seed.
+        if from_archive:
+            spot_cvd = futures_cvd = None
+        if spot_cvd is not None or futures_cvd is not None or oi_usd is not None:
+            self._chart_flows[symbol].append(ts_ms, spot_cvd, futures_cvd, oi_usd)
 
     def reset_cvd(self, symbol: str) -> None:
         ring = self._flows.get(symbol)
@@ -533,6 +581,7 @@ class SnapshotStore:
             for field, valid in (("spot_cvd", "spot_valid"), ("futures_cvd", "futures_valid")):
                 ring.rows[valid].fill(False)
                 ring.latest_values.pop(field, None)
+            self._chart_flows[symbol].reset_cvd()
         self._flow_cvd_live[symbol] = (False, False)
 
     def set_flow_cvd_freshness(self, symbol: str, *, spot_live: bool, futures_live: bool) -> None:
@@ -665,6 +714,10 @@ class SnapshotStore:
         return self._last_market.get(symbol)
     def flow_points(self, symbol: str, *, as_of_ms: int, max_items: Optional[int] = None) -> tuple[FlowPoint, ...]:
         return self._flows[symbol].snapshot(as_of_ms=as_of_ms, max_items=max_items) if symbol in self._flows else ()
+
+    def chart_flow_points(self, symbol: str, *, as_of_ms: int) -> tuple[FlowPoint, ...]:
+        history = self._chart_flows.get(symbol)
+        return history.snapshot(as_of_ms) if history is not None else ()
 
     def append_oi(self, symbol: str, ts_ms: int, oi_usd: float) -> None:
         self.ensure_symbol(symbol)

@@ -530,7 +530,8 @@ class EdgeHunterApp:
                 flows = await asyncio.to_thread(read_flow, root, symbol, cutoff_ms - 65 * MINUTE, cutoff_ms)
                 for point in flows:
                     self.feed.store.append_flow(symbol, point.ts_ms, spot_cvd=point.spot_cvd,
-                                                futures_cvd=point.futures_cvd, oi_usd=point.oi_usd)
+                                                futures_cvd=point.futures_cvd, oi_usd=point.oi_usd,
+                                                from_archive=True)
             except Exception as exc:
                 logger.warning("Parquet hydrate skipped %s/flow: %s", symbol, exc)
             for timeframe, width in TIMEFRAME_MS.items():

@@ -21,7 +21,8 @@ from storage.sqlite_repo import SQLiteRepo
 from strategies.course import STRATEGIES as COURSE_STRATEGIES
 from strategies.course import course_decisions
 from strategies.course_context import (
-    _btc_changes, cme_weekend, course_admission_context, daily_keltner, indicator_context, session_tag_utc,
+    _btc_changes, cme_weekend, course_admission_context, daily_keltner, indicator_context,
+    market_indicator_context, session_tag_utc,
 )
 from strategies.diagnostics import record_course_rejection
 from strategies.market_context import flow_confirmation
@@ -120,8 +121,14 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
                           "orderbook": spread is not None, "oi": context.oi_change_pct is not None},
             "universe": {"symbol_contour": state.universe},
         }
+        if snapshot.symbol in feed.symbols:
+            market["indicator_context"] = {
+                **market_indicator_context(snapshot, "15m", None),
+                "timeframe": "15m", "anchor": "price",
+            }
+        chart_flows = feed.store.chart_flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
         await publish_snapshot(CoinAnalysisSnapshot.from_analysis(
-            snapshot, state, selection, decisions, flows, rvol=context.rvol, post_impulse=impulse, market=market,
+            snapshot, state, selection, decisions, chart_flows, rvol=context.rvol, post_impulse=impulse, market=market,
         ))
 
     if state.data_gaps:

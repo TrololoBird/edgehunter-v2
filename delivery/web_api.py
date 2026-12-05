@@ -137,6 +137,12 @@ class ReadOnlySQLitePool:
         return next(iter(rows[0].values()), None) if rows else None
 
 
+def _scenario_rejection_priority(decision: dict[str, Any]) -> int:
+    if decision["reject_reason"].endswith("_DISABLED"):
+        return 2
+    return 0 if decision.get("zone_tier") == "WATCH_BY_FACT" else 1
+
+
 def create_app(
     *,
     db_path: str | Path = "data/edgehunter_v2_clean.db",
@@ -452,9 +458,10 @@ def create_app(
             raise HTTPException(422, detail="Неизвестный таймфрейм")
         if projections_only:
             ttl_s = 30.0 if timeframe in {"1h", "4h", "1d", "1w"} else 10.0
-            cached = coin_cache.get((symbol, timeframe, "ro", None))
+            projection_key = (symbol, timeframe, direction, signal_id)
+            cached = coin_cache.get(projection_key)
             if cached is not None and time.monotonic() - cached[0] < ttl_s:
-                return {**cached[1], "scenario_direction": direction}
+                return cached[1]
             payload = await coin_view(pool, history, symbol, timeframe)
             if payload is None:
                 cached = on_demand_cache.get((symbol, timeframe))
@@ -495,8 +502,9 @@ def create_app(
                 """, (symbol, direction, SIGNAL_LOGIC_VERSION))
             scenario = _scalp_setup(rows[0]) if rows else None
             if scenario is None:
-                decision = next((item for item in payload["structure_decisions"]
-                                 if item["direction"] == direction and item["reject_reason"]), None)
+                rejected = (item for item in payload["structure_decisions"]
+                            if item["direction"] == direction and item["reject_reason"])
+                decision = min(rejected, key=_scenario_rejection_priority, default=None)
                 if decision:
                     linked_zone = next((z for z in payload.get("zones", ()) if z.get("zone_id") == decision.get("zone_id")), None)
                     scenario = {**decision, "zone": linked_zone, "reject_reason_ru": REJECT_REASONS_RU.get(decision["reject_reason"], decision["reject_reason"])}
@@ -530,7 +538,7 @@ def create_app(
             )
             if len(coin_cache) >= 128:
                 coin_cache.clear()
-            coin_cache[(symbol, timeframe, "ro", None)] = (time.monotonic(), payload)
+            coin_cache[projection_key] = (time.monotonic(), payload)
             return payload
         feed_obj = app.state.feed
         provider = app.state.snapshot_provider

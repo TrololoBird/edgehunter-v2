@@ -144,7 +144,7 @@ def indicator_context(snapshot: MarketSnapshot, plan: SignalPlan, structure: Str
     return _indicator_context(snapshot, structure.timeframe, plan.direction, plan.entry, plan.tp1, plan.tp2, structure)
 
 
-def market_indicator_context(snapshot: MarketSnapshot, timeframe: str, direction: str) -> dict:
+def market_indicator_context(snapshot: MarketSnapshot, timeframe: str, direction: str | None) -> dict:
     return _indicator_context(snapshot, timeframe, direction, snapshot.price)
 
 
@@ -153,7 +153,7 @@ def _indicator_context(snapshot, tf, direction, entry, tp1=None, tp2=None, struc
     prices = [bar.close for bar in bars]
     rsi = _rsi14(prices)
     macd, histogram = _macd(prices)
-    side = -1 if direction == "LONG" else 1
+    side = 0 if direction is None else -1 if direction == "LONG" else 1
     width = TIMEFRAME_MS[tf]
     pivots = [p for p in confirmed_pivots(bars) if p.side == side and
               (structure is None or (p.bar.ts_ms < structure.started_at_ms

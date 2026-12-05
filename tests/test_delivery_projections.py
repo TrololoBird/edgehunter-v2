@@ -140,3 +140,91 @@ def test_delivery_preserves_failure_links_and_legacy_chart_zones(tmp_path, repo,
                 assert derivatives["aggregate"] == {"oi_usd": 10_000}
 
     asyncio.run(exercise())
+
+
+def test_coin_scenarios_are_cached_per_direction_and_prefer_watch(tmp_path, repo):
+    decisions = [
+        {"zone_id": "disabled", "direction": "SHORT", "reject_reason": "COURSE_PP_EARLY_4H_DISABLED"},
+        {"zone_id": "ordinary", "direction": "SHORT", "reject_reason": "COURSE_USED_LEVEL"},
+        {"zone_id": "watch", "direction": "SHORT", "reject_reason": "COURSE_ENTRY_TOO_FAR",
+         "zone_tier": "WATCH_BY_FACT"},
+        {"zone_id": "long", "direction": "LONG", "reject_reason": "COURSE_USED_LEVEL"},
+    ]
+
+    async def exercise():
+        await repo.publish_runtime_snapshot(
+            "coin", "BTCUSDT", 120_000,
+            json.dumps({"symbol": "BTCUSDT", "as_of_ms": 120_000, "zones": [],
+                        "structure_decisions": decisions}),
+        )
+        app = create_app(db_path=repo.db_path, parquet_dir=tmp_path / "archive",
+                         initialize_db=False, projections_only=True)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                for tf, direction, zone_id in (("15m", "SHORT", "watch"), ("15m", "LONG", "long"),
+                                               ("15m", "SHORT", "watch"), ("4h", "LONG", "long"),
+                                               ("4h", "SHORT", "watch")):
+                    response = await client.get("/api/coin", params={"tf": tf, "direction": direction})
+                    assert response.status_code == 200
+                    payload = response.json()
+                    assert payload["scenario_direction"] == direction
+                    assert payload["scenario"]["direction"] == direction
+                    assert payload["scenario"]["zone_id"] == zone_id
+
+                for rejected, expected in ((decisions[:2], "ordinary"), (decisions[:1], "disabled")):
+                    await repo.publish_runtime_snapshot(
+                        "coin", "BTCUSDT", 180_000,
+                        json.dumps({"symbol": "BTCUSDT", "as_of_ms": 180_000, "zones": [],
+                                    "structure_decisions": rejected}),
+                    )
+                    tf = "1h" if expected == "ordinary" else "1d"
+                    response = await client.get("/api/coin", params={"tf": tf, "direction": "SHORT"})
+                    assert response.json()["scenario"]["zone_id"] == expected
+
+    asyncio.run(exercise())
+
+
+def test_coin_projection_keeps_hours_of_flow_and_indicators_without_plan(tmp_path, repo):
+    from core.types import Candle
+    from snapshot.store import TIMEFRAME_MS
+
+    width = TIMEFRAME_MS["15m"]
+    bucket = TIMEFRAME_MS["5m"]
+    as_of_ms = width * 32
+    bars = tuple(Candle(i * width, 100 + i, 102 + i, 99 + i, 101 + i, 5)
+                 for i in range(32))
+
+    async def exercise():
+        async def publish(snapshot):
+            await repo.publish_runtime_snapshot("coin", snapshot.symbol, snapshot.as_of_ms, snapshot.payload_json)
+
+        feed = MarketFeed()
+        feed.symbols = ("BTCUSDT",)
+        for index in range(as_of_ms // bucket):
+            stamp = index * bucket
+            feed.store.append_flow("BTCUSDT", stamp + 1, spot_cvd=index, futures_cvd=index * -2, oi_usd=None)
+            feed.store.append_flow("BTCUSDT", stamp + 2, spot_cvd=None, futures_cvd=None, oi_usd=1000 + index)
+        for offset in range(4000):
+            feed.store.append_flow("BTCUSDT", as_of_ms - 10_000 + offset,
+                                   spot_cvd=100, futures_cvd=-200, oi_usd=None)
+        snapshot = MarketSnapshot("BTCUSDT", as_of_ms, price=132, candles_15m=bars)
+        await analyze_market(snapshot, feed, None, repo, publish_snapshot=publish)
+        app = create_app(db_path=repo.db_path, parquet_dir=tmp_path / "archive",
+                         initialize_db=False, projections_only=True)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                data = (await client.get("/api/coin?tf=4h")).json()
+                assert data["scenario"] is None
+                assert data["indicator_context"]["rsi14"] == 100
+                assert data["indicator_context"]["timeframe"] == "15m"
+                flows = data["flows"]
+                assert len(flows) == 96
+                assert flows[0] == {"ts_ms": 2, "spot_cvd": 0, "futures_cvd": 0, "oi_usd": 1000}
+                assert flows[-1]["spot_cvd"] == 100
+                assert flows[-1]["futures_cvd"] == -200
+                assert flows[-1]["oi_usd"] == 1095
+                for field in ("oi_usd", "spot_cvd", "futures_cvd"):
+                    assert len({row["ts_ms"] // TIMEFRAME_MS["4h"] for row in flows
+                                if row[field] is not None}) == 2
+
+    asyncio.run(exercise())

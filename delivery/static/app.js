@@ -13,7 +13,7 @@
     const result = fmt(value, digits);
     return result === '—' ? result : `${result === '-0' ? '0' : result}%`;
   };
-  const dateTime = (stamp) => stamp == null ? '—' : new Date(stamp).toLocaleString('ru-RU');
+  const dateTime = (stamp, options) => stamp == null ? '—' : new Date(stamp).toLocaleString('ru-RU', options);
   const fetchJson = async (url) => {
     const r = await fetch(url);
     if (!r.ok) {
@@ -69,6 +69,7 @@
     if (a >= 1e3) return `$${(n / 1e3).toFixed(0)}K`;
     return `$${n.toFixed(0)}`;
   };
+  const fmtDeltaUsd = value => `${value > 0 ? '+' : ''}${fmtUsd(value)}`;
   const widths = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400, '1w': 604800 };
   const dedupSeries = (rows, field, width = 1) => {
     const byTime = new Map();
@@ -165,7 +166,10 @@
 
   function selectSymbol(rawSymbol, options = {}) {
     const symbol = normalizeSymbolInput(rawSymbol) || state.symbol;
-    if (options.openAnalytics || symbol !== state.symbol) state.signalId = options.signalId || null;
+    if (options.openAnalytics || symbol !== state.symbol) {
+      state.signalId = options.signalId || null;
+      state.selectedZoneId = null;
+    }
     state.symbol = symbol;
     if (['LONG', 'SHORT'].includes(options.direction)) state.direction = options.direction;
     if ([...$('timeframe').options].some(option => option.value === options.tf)) state.tf = options.tf;
@@ -200,6 +204,7 @@
   }
 
   function restoreUrl() {
+    state.selectedZoneId = null;
     const params = new URLSearchParams(location.search);
     const aliases = {analytics: 'terminal', health: 'system', stats: 'diagnostics', 'scalp-map': 'scanner'};
     const requested = params.get('tab');
@@ -451,20 +456,17 @@
       `<span class="tele-pill">OI <b>${fmtUsd(deriv.oi_usd)}</b> (${(deriv.oi_venues || []).length} бирж)</span>`,
       `<span class="tele-pill">Funding 8h <b>${f8}</b></span>`,
       `<span class="tele-pill">Spread <b>${spreadBps}</b></span>`,
-      `<span class="tele-pill">ΔCVD 15m <b>${fmtUsd(data.spot_cvd_15m)} / ${fmtUsd(data.futures_cvd_15m)}</b></span>`,
+      `<span class="tele-pill">ΔCVD 15m <b>${fmtDeltaUsd(data.spot_cvd_15m)} / ${fmtDeltaUsd(data.futures_cvd_15m)}</b></span>`,
       breadth?.covered ? `<span class="tele-pill" title="Охват ${breadth.covered}/${breadth.core_alts}">CORE S/R <b>${percent(breadth.support_pct, 1)} / ${percent(breadth.resistance_pct, 1)}</b></span>` : '',
       market?.phase ? `<span class="tele-pill">Фаза <b>${esc(market.phase)}</b></span>` : '',
       market?.data_complete === false
         ? `<span class="tele-pill amber-text" title="${esc(feedScope + ' Локальные пропуски: ' + (market.data_gaps || []).join(', '))}">Неполные потоки · эта пара</span>` : '',
       data.has_spot_market === false ? `<span class="tele-pill amber-text">PERP-ONLY</span>` : '',
     ].filter(Boolean).join(''));
-    const defaultZoneId = data.scenario?.zone_id || data.scenario?.zone?.zone_id || null;
-    const hasSelected = Boolean(state.selectedZoneId && (
-      (data.zones || []).some(z => z.zone_id === state.selectedZoneId)
-      || (data.structure_decisions || []).some(d => d.zone_id === state.selectedZoneId)
-      || defaultZoneId === state.selectedZoneId
-    ));
-    if (!hasSelected) state.selectedZoneId = defaultZoneId;
+    if (state.selectedZoneId && !(data.zones || []).some(z => z.zone_id === state.selectedZoneId)
+        && !(data.structure_decisions || []).some(d => d.zone_id === state.selectedZoneId)) {
+      state.selectedZoneId = null;
+    }
     const activeScenario = selectedZoneScenario(data);
     drawTimeframeContext(data);
     drawZoneList(data);
@@ -481,7 +483,7 @@
     drawRiskContext(data);
     const impulse = data.post_impulse;
     $('post-impulse').textContent = impulse
-      ? `Импульс ${impulse.direction === 'UP' ? 'вверх' : 'вниз'} ${percent(impulse.impulse_return * 100)} (${dateTime(impulse.impulse_ts_ms)}) · N_eff ${fmt(impulse.analog_count, 0)}${impulse.low_sample_warning ? ' (малая выборка)' : ''}`
+      ? `Импульс ${impulse.direction === 'UP' ? 'вверх' : 'вниз'} ${percent(impulse.impulse_return * 100)} (${dateTime(impulse.impulse_ts_ms, { timeZone: 'UTC' })} UTC) · N_eff ${fmt(impulse.analog_count, 0)}${impulse.low_sample_warning ? ' (малая выборка)' : ''}`
       : 'Недостаточно данных для аналогов';
   }
 
@@ -554,7 +556,7 @@
         return `<span>${tf} <b class="${trend === 1 ? 'green' : trend === -1 ? 'red' : 'muted'}">${trend === 1 ? '↑' : trend === -1 ? '↓' : '—'}</b></span>`;
       }),
       `<span>1d сейчас <b class="${daily?.close >= daily?.open ? 'green' : 'red'}">${daily ? percent(100 * (daily.close / daily.open - 1)) : '—'}</b></span>`,
-      `<span>ΔCVD 15m · спот / перп <b>${fmtUsd(data.spot_cvd_15m)} / ${fmtUsd(data.futures_cvd_15m)}</b></span>`,
+      `<span>ΔCVD 15m · спот / перп <b>${fmtDeltaUsd(data.spot_cvd_15m)} / ${fmtDeltaUsd(data.futures_cvd_15m)}</b></span>`,
     ].join('');
   }
 
@@ -689,10 +691,9 @@
         return;
       }
       const nonCore = coinData && coinData.in_core === false && !(coinData.structure_decisions || []).length;
-      const fallbackMsg = nonCore ? 'Монета вне CORE-списка (расчёт Course не ведётся)' : 'Нет подтверждённого сценария';
       const badgeCls = scenario?.zone_tier === 'WATCH_BY_FACT' || scenario?.freshness === 'WEAKENED' ? 'amber' : '';
       const badgeTxt = scenario?.zone_tier === 'WATCH_BY_FACT' ? 'WATCH' : scenario?.freshness === 'WEAKENED' ? 'WATCH' : nonCore ? 'Non-CORE' : 'Нет плана';
-      updateHtml(strip, `<span class="badge ${badgeCls}">${badgeTxt}</span><span>${esc(scenario?.reject_reason_ru || fallbackMsg)}</span>`);
+      updateHtml(strip, `<span class="badge ${badgeCls}">${badgeTxt}</span>`);
       return;
     }
     const side = scenario.direction || direction;
@@ -728,8 +729,9 @@
       }
       const reject = scenario?.reject_reason_ru || 'Нет подтверждённого сценария';
       const missing = (scenario?.missing_fields || []).length ? ` · нет: ${(scenario.missing_fields || []).join(', ')}` : '';
-      const issues = (anchorIssues || []).length ? ` · поток: ${(anchorIssues || []).join(', ')}` : '';
-      updateHtml($('scenario-body'), esc(`${reject}${missing}${issues} · чеклист: ${Object.entries(checks || {}).map(([k,v]) => `${k} ${v ? '✓' : '—'}`).join(' / ')}`));
+      const issues = anchorIssues?.length
+        ? ` · <span class="muted" tabindex="0" title="${esc(anchorIssues.join(' · '))}">Диагностика потока</span>` : '';
+      updateHtml($('scenario-body'), `${esc(reject + missing)}${issues} · чеклист: ${esc(Object.entries(checks || {}).map(([k,v]) => `${k} ${v ? '✓' : '—'}`).join(' / '))}`);
       showCourseIndicators(indicators);
       return;
     }
@@ -1444,6 +1446,7 @@
   });
   document.querySelectorAll('[data-direction]').forEach(button => button.addEventListener('click', () => {
     state.signalId = null;
+    state.selectedZoneId = null;
     state.direction = button.dataset.direction;
     syncChartControls();
     syncUrl({ push: true });
