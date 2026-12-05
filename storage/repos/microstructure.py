@@ -93,7 +93,8 @@ class MicrostructureRepository:
                                          ORDER BY delivered_ms,id""", (since_ms,))
                 else:
                     rows = db.execute("""SELECT * FROM minute_alert_candidates WHERE received_ms>=?
-                                         AND delivered_ms IS NULL AND reject_reason IS NULL AND delivery_channel='telegram'
+                                         AND delivered_ms IS NULL AND reject_reason IS NULL AND outbox_id IS NULL
+                                         AND delivery_channel='telegram'
                                          ORDER BY received_ms,id""", (since_ms,))
                 return [json.loads(row["payload"]) | {
                     key: row[key] for key in ("id", "received_ms", "delivered_ms")
@@ -104,7 +105,7 @@ class MicrostructureRepository:
         def write():
             with self._connection() as db:
                 db.execute("""UPDATE minute_alert_candidates SET reject_reason=?, delivered_ms=?, payload=?
-                              WHERE id=? AND delivered_ms IS NULL AND reject_reason IS NULL""",
+                              WHERE id=? AND delivered_ms IS NULL AND reject_reason IS NULL AND outbox_id IS NULL""",
                            (reason, delivered_ms, json.dumps(row), row["id"]))
                 if delivered_ms is not None:
                     db.execute("""UPDATE microstructure_events SET delivered_ms=?
@@ -236,8 +237,28 @@ class MicrostructureRepository:
                 """, [(delivered, reason, symbol, zone_id) for (symbol, zone_id), delivered, reason in outcomes])
         await self._run_write(write)
 
-    async def save_pump_dump_state(self, signal: Any, state: dict[str, Any], config_hash: str) -> None:
-        await self._run_write(self._save_pump_dump_sync, signal, state, config_hash)
+    async def save_pump_dump_state(self, signal: Any, state: dict[str, Any], config_hash: str,
+                                   *, delivery_status: str = "NOT_QUEUED") -> None:
+        await self._run_write(self._save_pump_dump_sync, signal, state, config_hash, delivery_status)
+
+    async def pending_market_dump_batch(self) -> list[dict[str, Any]]:
+        rows = await asyncio.to_thread(
+            self._read_rows,
+            """SELECT p.*, e.detected_ms FROM microstructure_events e
+               JOIN pump_dump_signals p ON p.signal_id=e.signal_id
+               WHERE e.family='phase' AND e.tg_delivery_status='BATCH_PENDING'
+               ORDER BY e.detected_ms,e.signal_id""",
+        )
+        return [dict(row) for row in rows]
+
+    async def expire_market_dump_batch(self, cutoff_ms: int) -> None:
+        def write():
+            with self._connection() as db:
+                db.execute("""
+                    UPDATE microstructure_events SET tg_delivery_status='EXPIRED'
+                    WHERE family='phase' AND tg_delivery_status='BATCH_PENDING' AND detected_ms<=?
+                """, (cutoff_ms,))
+        await self._run_write(write)
 
     async def pump_dump_phases(self) -> dict[str, str]:
         rows = await asyncio.to_thread(
@@ -276,7 +297,8 @@ class MicrostructureRepository:
             ).fetchall()
             return [json.loads(row[0]) for row in states], [dict(row) for row in cooldowns]
 
-    def _save_pump_dump_sync(self, signal: Any, state: Optional[dict[str, Any]], config_hash: Optional[str]) -> None:
+    def _save_pump_dump_sync(self, signal: Any, state: Optional[dict[str, Any]], config_hash: Optional[str],
+                             delivery_status: str = "NOT_QUEUED") -> None:
         with self._connection() as connection:
             if state is not None:
                 connection.execute(
@@ -319,10 +341,10 @@ class MicrostructureRepository:
             connection.execute("""
                 UPDATE microstructure_events
                 SET bar_close_ms=?,lag_move_pct=?,oi_adv_available=?,observation_kind=?,is_trade_entry=?,
-                    tg_delivery_status=COALESCE(tg_delivery_status,'NOT_QUEUED')
+                    tg_delivery_status=COALESCE(tg_delivery_status,?)
                 WHERE family='phase' AND signal_id=?
             """, (signal.bar_close_ms, signal.lag_move_pct, signal.oi_adv_available,
-                  signal.observation_kind, signal.is_trade_entry, signal.signal_id))
+                  signal.observation_kind, signal.is_trade_entry, delivery_status, signal.signal_id))
 
     async def pending_pump_dump_signals(self, *, since_ms: int) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._pending_pump_dump_signals_sync, since_ms)

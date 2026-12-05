@@ -346,7 +346,7 @@ def test_early_expansion_vs_late_overextended_and_market_dump_breakdown(tmp_path
     assert sig_short.direction == "SHORT"
     assert "SHORT_BUILDUP_DUMP" in sig_short.rules_matched
     card_dump = render_pump_dump_card(sig_short)
-    assert "Пробойный слив рынка" in card_dump
+    assert "Самостоятельный слив 15m" in card_dump
     assert "MARKET_DUMP_BREAKDOWN" not in card_dump
     assert caption_units(card_dump) <= 750
 

@@ -327,23 +327,43 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
         payload: dict,
         *,
         phase_signal_id: str | None = None,
+        phase_signal_ids: tuple[str, ...] = (),
         rebound_signal_id: str | None = None,
+        minute_alert_id: int | None = None,
     ) -> int:
-        if phase_signal_id is not None and rebound_signal_id is not None:
-            raise ValueError("Only one of phase_signal_id or rebound_signal_id may be specified")
+        if sum((phase_signal_id is not None, bool(phase_signal_ids),
+                rebound_signal_id is not None, minute_alert_id is not None)) > 1:
+            raise ValueError("Specify one type of outbox association")
+        phase_ids = (phase_signal_id,) if phase_signal_id is not None else tuple(dict.fromkeys(phase_signal_ids))
 
         def write():
             stamp = time.time_ns() // 1_000_000
             with self._connection() as db:
                 db.execute("BEGIN IMMEDIATE")
-                if phase_signal_id is not None:
-                    phase = db.execute("""
-                        SELECT outbox_id FROM microstructure_events WHERE family='phase' AND signal_id=?
-                    """, (phase_signal_id,)).fetchone()
-                    if phase is None:
-                        raise ValueError(f"Unknown Pump/Dump event: {phase_signal_id}")
-                    if phase["outbox_id"] is not None:
-                        return phase["outbox_id"]
+                if phase_ids:
+                    phases = db.execute("""
+                        SELECT outbox_id FROM microstructure_events
+                        WHERE family='phase' AND signal_id IN (SELECT value FROM json_each(?))
+                    """, (json.dumps(phase_ids),)).fetchall()
+                    if len(phases) != len(phase_ids):
+                        raise ValueError("Unknown Pump/Dump event in outbox association")
+                    existing = {row["outbox_id"] for row in phases}
+                    if None not in existing and len(existing) == 1:
+                        return existing.pop()
+                    if existing != {None}:
+                        raise ValueError("Pump/Dump events already belong to different outbox messages")
+                if minute_alert_id is not None:
+                    minute = db.execute("""
+                        SELECT outbox_id,delivered_ms,reject_reason,delivery_channel
+                        FROM minute_alert_candidates WHERE id=?
+                    """, (minute_alert_id,)).fetchone()
+                    if minute is None:
+                        raise ValueError(f"Unknown minute alert: {minute_alert_id}")
+                    if minute["outbox_id"] is not None:
+                        return minute["outbox_id"]
+                    if (minute["delivered_ms"] is not None or minute["reject_reason"] is not None
+                            or minute["delivery_channel"] != "telegram"):
+                        raise ValueError(f"Minute alert is not pending: {minute_alert_id}")
                 if rebound_signal_id is not None:
                     rebound = db.execute("""
                         SELECT outbox_id FROM macro_rebound_events WHERE signal_id=?
@@ -354,11 +374,21 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                         return rebound["outbox_id"]
                 outbox_id = db.execute("INSERT INTO delivery_outbox(created_at_ms,payload_json) VALUES(?,?)",
                                        (stamp, json.dumps(payload, allow_nan=False))).lastrowid
-                if phase_signal_id is not None:
+                if phase_ids:
                     db.execute("""
                         UPDATE microstructure_events SET outbox_id=?,tg_delivery_status='PENDING'
-                        WHERE family='phase' AND signal_id=?
-                    """, (outbox_id, phase_signal_id))
+                        WHERE family='phase' AND signal_id IN (SELECT value FROM json_each(?))
+                    """, (outbox_id, json.dumps(phase_ids)))
+                if minute_alert_id is not None:
+                    db.execute("UPDATE minute_alert_candidates SET outbox_id=? WHERE id=?",
+                               (outbox_id, minute_alert_id))
+                    db.execute("""
+                        UPDATE microstructure_events SET outbox_id=?,tg_delivery_status='PENDING'
+                        WHERE family='minute' AND (symbol,direction,ts_ms,kind) = (
+                            SELECT symbol,direction,ts_ms,json_extract(payload,'$.kind')
+                            FROM minute_alert_candidates WHERE id=?
+                        )
+                    """, (outbox_id, minute_alert_id))
                 if rebound_signal_id is not None:
                     db.execute("""
                         UPDATE macro_rebound_events SET outbox_id=?,tg_delivery_status='PENDING'
@@ -377,16 +407,23 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                     RETURNING id,created_at_ms,payload_json,sending_started_at_ms
                 """, (time.time_ns() // 1_000_000,)).fetchone()
                 if row:
-                    self._update_phase_delivery(db, row["id"], "SENDING")
+                    self._update_linked_delivery(db, row["id"], "SENDING")
                 return dict(row) if row else None
         return await self._run_write(write)
 
     @staticmethod
-    def _update_phase_delivery(db, row_id, state, ack_ms=None):
+    def _update_linked_delivery(db, row_id, state, ack_ms=None):
         db.execute("""
             UPDATE microstructure_events SET tg_delivery_status=?,tg_ack_ms=?
-            WHERE family='phase' AND outbox_id=?
+            WHERE family IN ('phase','minute') AND outbox_id=?
         """, (state, ack_ms, row_id))
+        if state == "SENT":
+            db.execute("UPDATE minute_alert_candidates SET delivered_ms=? WHERE outbox_id=?",
+                       (ack_ms, row_id))
+            db.execute("""
+                UPDATE microstructure_events SET delivered_ms=?
+                WHERE family='minute' AND outbox_id=?
+            """, (ack_ms, row_id))
         db.execute("""
             UPDATE macro_rebound_events SET tg_delivery_status=?,tg_ack_ms=?
             WHERE outbox_id=?
@@ -402,7 +439,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                     RETURNING id
                 """, (cutoff_ms, cutoff_ms)).fetchall()
                 for row in rows:
-                    self._update_phase_delivery(db, row["id"], "AMBIGUOUS")
+                    self._update_linked_delivery(db, row["id"], "AMBIGUOUS")
                 return len(rows)
         return await self._run_write(write)
 
@@ -411,7 +448,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             with self._connection() as db:
                 changed = db.execute("UPDATE delivery_outbox SET state=? WHERE id=? AND state='SENDING'", (state, row_id))
                 if changed.rowcount:
-                    self._update_phase_delivery(db, row_id, state, ack_ms)
+                    self._update_linked_delivery(db, row_id, state, ack_ms)
         await self._run_write(write)
 
     async def sync_macro_events(self, events: list[dict], now_ms: int) -> None:
@@ -473,9 +510,9 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 11:
+            if version > 12:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
-            if version == 11:
+            if version == 12:
                 return
             if version:
                 if version == 1:
@@ -497,7 +534,8 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                     self._migrate_indexes_v10(connection)
                 if version < 11:
                     self._migrate_track_c_v11(connection)
-                connection.execute("PRAGMA user_version=11")
+                self._migrate_radar_delivery_v12(connection)
+                connection.execute("PRAGMA user_version=12")
                 return
             _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
             event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
@@ -586,7 +624,22 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             self._migrate_macro_rebound(connection)
             self._migrate_indexes_v10(connection)
             self._migrate_track_c_v11(connection)
-            connection.execute("PRAGMA user_version=11")
+            self._migrate_radar_delivery_v12(connection)
+            connection.execute("PRAGMA user_version=12")
+
+    @staticmethod
+    def _migrate_radar_delivery_v12(connection: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(minute_alert_candidates)")}
+        if "outbox_id" not in columns:
+            connection.execute("ALTER TABLE minute_alert_candidates ADD COLUMN outbox_id INTEGER")
+        connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_minute_outbox "
+                           "ON minute_alert_candidates(outbox_id) WHERE outbox_id IS NOT NULL")
+        connection.execute("DROP INDEX IF EXISTS idx_phase_outbox")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_radar_outbox "
+                           "ON microstructure_events(outbox_id) WHERE outbox_id IS NOT NULL")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_pending_dump_batch "
+                           "ON microstructure_events(detected_ms) "
+                           "WHERE family='phase' AND tg_delivery_status='BATCH_PENDING'")
 
     @staticmethod
     def _migrate_track_c_v11(connection: sqlite3.Connection) -> None:

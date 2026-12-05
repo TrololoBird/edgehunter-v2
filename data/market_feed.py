@@ -33,6 +33,7 @@ from data.live_touch_tracker import ActiveTradeTouchTracker
 from data.feed_values import BINANCE, CORE_ROTATION_SECONDS, MINUTE_MS, MIN_RADAR_TURNOVER, now_ms, number
 from data.universe_manager import UniverseManager
 from data.gap_recovery import GapRecovery
+from engine.detectors.radar_shadow import WIDTH as RADAR_SHADOW_WIDTH, shadow_impulse_5m
 from engine.microstructure import (
     MinuteAlertConfig,
     MinuteBaseline,
@@ -577,10 +578,8 @@ class MarketFeed(UniverseManager, GapRecovery):
     async def refresh_hot_alert_oi(self):
         while not self._stop.is_set():
             started = time.monotonic()
-            for symbol, expires in tuple(self.hot_symbols.items()):
-                if expires < started:
-                    del self.hot_symbols[symbol]
-            active = [s for s, expires in self.hot_symbols.items() if expires >= started]
+            self.prune_hot()
+            active = tuple(self.hot_symbols)
             for result in await asyncio.gather(*(
                 self._live_alert_oi(s, interactive=False) for s in active
             ), return_exceptions=True):
@@ -940,6 +939,15 @@ class MarketFeed(UniverseManager, GapRecovery):
                 self._minute_baselines[symbol] = baseline
             else:
                 self._minute_baselines.pop(symbol, None)
+            if self.minute_alert_config.shadow_5m_enabled and stamp % RADAR_SHADOW_WIDTH == 0:
+                ticker_ms, quote_24h = self._minute_quote_24h.get(symbol, (0, None))
+                if 0 <= received - ticker_ms <= 120_000 and (quote_24h or 0) >= self.minute_alert_config.min_quote_vol_24h_usdt:
+                    shadow = shadow_impulse_5m(tuple(history), min_turnover=self.minute_alert_config.min_quote_vol_1m_spike_usdt)
+                    if shadow:
+                        self.minute_counts[f"radar_shadow_5m:{shadow.direction}"] += 1
+                        logger.info("RADAR_SHADOW_5M symbol=%s ts_ms=%d direction=%s price=%g level=%g rvol=%.2f delta=%.4f",
+                                    symbol, shadow.ts_ms, shadow.direction, shadow.price, shadow.level,
+                                    shadow.rvol, shadow.delta)
             self.minute_counts["closed"] += 1
 
     async def _warm_minute_history(self, symbols):

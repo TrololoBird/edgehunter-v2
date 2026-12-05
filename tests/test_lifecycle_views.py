@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 from fastapi.testclient import TestClient
 
@@ -60,3 +61,92 @@ def test_lifecycle_counts_unique_plans_and_accepts_profile_filter(tmp_path):
         }
         assert result["lifecycle_cohorts"][0]["profile_method"] == "body70_wicks30"
         assert client.get("/api/funnel", params={"entry_mode": "next_open"}).json()["lifecycle_counts"]["admitted"] == 0
+
+
+def test_minute_outbox_retry_and_ack_are_linked(tmp_path):
+    async def exercise():
+        repo = SQLiteRepo(tmp_path / "minute-link.db")
+        await repo.initialize()
+        try:
+            with repo._connection() as db:
+                candidate = db.execute("""
+                    INSERT INTO minute_alert_candidates(symbol,direction,ts_ms,received_ms,payload)
+                    VALUES ('UAIUSDT','SHORT',1,2,'{"kind":"BREAKOUT"}')
+                """).lastrowid
+                db.execute("""
+                    INSERT INTO microstructure_events(family,symbol,ts_ms,direction,kind,episode_ms,evaluated_ms)
+                    VALUES ('minute','UAIUSDT',1,'SHORT','BREAKOUT',1,2)
+                """)
+            intent = await repo.enqueue_delivery({"text": "minute"}, minute_alert_id=candidate)
+            assert await repo.enqueue_delivery({"text": "retry"}, minute_alert_id=candidate) == intent
+            assert not await repo.minute_alert_rows(0)
+            assert (await repo.claim_delivery())["id"] == intent
+            await repo.finish_delivery(intent, "SENT", ack_ms=42)
+            with repo._connection() as db:
+                row = db.execute("""
+                    SELECT outbox_id,tg_delivery_status,tg_ack_ms,delivered_ms
+                    FROM microstructure_events WHERE family='minute'
+                """).fetchone()
+                assert tuple(row) == (intent, "SENT", 42, 42)
+        finally:
+            await repo.close()
+
+    asyncio.run(exercise())
+
+
+def test_phase_summary_links_all_events_to_one_ack(tmp_path):
+    async def exercise():
+        repo = SQLiteRepo(tmp_path / "phase-summary.db")
+        await repo.initialize()
+        try:
+            with repo._connection() as db:
+                db.executemany("""
+                    INSERT INTO microstructure_events(family,symbol,ts_ms,signal_id,signal_type,phase)
+                    VALUES ('phase',?,1,?,'MARKET_DUMP_BREAKDOWN','DUMP')
+                """, [("UAIUSDT", "a"), ("STRKUSDT", "b"), ("CKBUSDT", "c")])
+            intent = await repo.enqueue_delivery({"text": "summary"}, phase_signal_ids=("a", "b", "c"))
+            assert await repo.enqueue_delivery({"text": "retry"}, phase_signal_ids=("c", "a", "b")) == intent
+            assert (await repo.claim_delivery())["id"] == intent
+            await repo.finish_delivery(intent, "SENT", ack_ms=42)
+            assert await repo.claim_delivery() is None
+            with repo._connection() as db:
+                rows = db.execute(
+                    "SELECT outbox_id,tg_delivery_status,tg_ack_ms FROM pump_dump_signals",
+                ).fetchall()
+                assert [tuple(row) for row in rows] == [(intent, "SENT", 42)] * 3
+        finally:
+            await repo.close()
+
+    asyncio.run(exercise())
+
+
+def test_solo_market_dump_queues_without_another_phase_close(tmp_path):
+    from app import EdgeHunterApp
+    from data.market_feed import MarketFeed
+    from delivery.outbox import TelegramOutbox
+
+    async def exercise():
+        app = EdgeHunterApp(db_path=tmp_path / "batch.db", parquet_path=tmp_path / "parquet")
+        app.feed = MarketFeed()
+        app.bot = TelegramOutbox(token="local:fixture", chat_id="fixture", repository=app.repo)
+        await app.repo.initialize()
+        try:
+            with app.repo._connection() as db:
+                db.execute("""
+                    INSERT INTO microstructure_events(
+                        family,symbol,ts_ms,signal_id,signal_type,phase,price_last,detected_ms,tg_delivery_status
+                    ) VALUES ('phase','UAIUSDT',100000,'uai','MARKET_DUMP_BREAKDOWN','DUMP',.0379,100000,'BATCH_PENDING')
+                """)
+            await app._flush_market_dump_queue(119_999)
+            assert await app.repo.claim_delivery() is None
+            await app._flush_market_dump_queue(120_000)
+            row = await app.repo.claim_delivery()
+            assert row is not None
+            assert "Самостоятельный слив 15m" in json.loads(row["payload_json"])["text"]
+            await app._flush_market_dump_queue(121_000)
+            assert await app.repo.claim_delivery() is None
+            await app.repo.finish_delivery(row["id"], "SENT", ack_ms=120_500)
+        finally:
+            await app.repo.close()
+
+    asyncio.run(exercise())

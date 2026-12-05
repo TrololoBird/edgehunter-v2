@@ -83,6 +83,8 @@ class UniverseManager:
         for name in tuple(self.hot_symbols):
             if name not in catalog or name in core:
                 self.hot_symbols.pop(name)
+                logger.info("HOT_TRANSITION symbol=%s action=demote reason=%s", name,
+                            "core_promotion" if name in core else "outside_radar")
         logger.info("Universe COURSE_CORE=%d PUMP_DUMP_RADAR=%d HOT_TRACKED=%d CORE_RADAR_RESERVE=%d",
                     len(core), len(catalog), len(self.hot_symbols), radar_reserve)
 
@@ -131,6 +133,7 @@ class UniverseManager:
         for symbol, expiry in tuple(self.hot_symbols.items()):
             if expiry <= stamp:
                 del self.hot_symbols[symbol]
+                logger.info("HOT_TRANSITION symbol=%s action=demote reason=expired", symbol)
 
     def demote_hot(self, symbol: str) -> bool:
         if symbol in self.symbols or symbol not in self.hot_symbols:
@@ -150,6 +153,7 @@ class UniverseManager:
         if len(self.hot_symbols) >= HOT_CAPACITY:
             oldest = min(self.hot_symbols, key=self.hot_symbols.get)
             del self.hot_symbols[oldest]
+            logger.info("HOT_TRANSITION symbol=%s action=demote reason=capacity", oldest)
         self.hot_symbols[symbol] = time.monotonic() + ttl_sec
         return True
 

@@ -953,7 +953,11 @@ def create_app(
         """, (now_ms,))
         coverage = {**(cov_rows[0] if cov_rows else {}), **(out_cov[0] if out_cov else {})}
         minute_events = await app.state.read_pool.fetch_all(
-            "SELECT * FROM minute_impulses ORDER BY ts_ms DESC LIMIT 100")
+            """SELECT e.symbol,e.direction,e.ts_ms,e.kind,e.episode_ms,e.price,e.turnover,e.rvol,
+                      e.imbalance,e.oi15,e.received_ms,e.evaluated_ms,e.delivered_ms,
+                      e.outbox_id,e.tg_delivery_status,e.tg_ack_ms,o.created_at_ms AS queued_ms
+               FROM microstructure_events e LEFT JOIN delivery_outbox o ON o.id=e.outbox_id
+               WHERE e.family='minute' ORDER BY e.ts_ms DESC LIMIT 100""")
         breakout_updates = await app.state.read_pool.fetch_all(
             """SELECT symbol,zone_id,status,event_ms AS ts_ms,delivered_ms,delivery_reason,
                       json_extract(event_json, '$.kind') AS kind,event_json AS evidence_json
@@ -965,13 +969,17 @@ def create_app(
         minute_status = ((await read_snapshot(pool, "system", "health") or {}).get("minute_status", {})
                          if projections_only else getattr(app.state.feed, "minute_status", lambda: {})())
         delivery = await app.state.read_pool.fetch_all(
-            """SELECT COALESCE(SUM(delivery_channel='telegram' AND delivered_ms IS NULL
-                                   AND reject_reason IS NULL), 0) AS pending,
-                      COALESCE(SUM(delivery_channel='telegram' AND reject_reason='expired'), 0) AS expired,
-                      COALESCE(SUM(delivered_ms - received_ms >= 180000), 0) AS delivered_late,
-                      COALESCE(SUM(delivery_channel='internal_trigger' AND reject_reason IS NULL), 0) AS internal,
-                      MAX(delivered_ms - received_ms) AS max_since_received_ms
-               FROM minute_alert_candidates WHERE received_ms >= ? - 3600000""",
+            """SELECT COALESCE(SUM(c.delivery_channel='telegram' AND c.reject_reason IS NULL
+                                   AND c.delivered_ms IS NULL
+                                   AND (o.id IS NULL OR o.state IN ('PENDING','SENDING'))), 0) AS pending,
+                      COALESCE(SUM(c.delivery_channel='telegram'
+                                   AND (c.reject_reason='expired' OR o.state='EXPIRED')), 0) AS expired,
+                      COALESCE(SUM(o.state='AMBIGUOUS'),0) AS ambiguous,
+                      COALESCE(SUM(o.state='SENT' AND c.delivered_ms-c.received_ms>=180000),0) AS delivered_late,
+                      COALESCE(SUM(c.delivery_channel='internal_trigger' AND c.reject_reason IS NULL),0) AS internal,
+                      MAX(CASE WHEN o.state='SENT' THEN c.delivered_ms-c.received_ms END) AS max_since_received_ms
+               FROM minute_alert_candidates c LEFT JOIN delivery_outbox o ON o.id=c.outbox_id
+               WHERE c.received_ms >= ? - 3600000""",
             (now_ms,),
         )
         return _safe({"minute_events": minute_events, "breakout_updates": breakout_updates,

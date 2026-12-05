@@ -3,12 +3,16 @@
 from __future__ import annotations
 import hashlib
 import json
+import logging
 import math
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional, Sequence
 import numpy as np
 from core.types import Candle, MarketSnapshot
 from snapshot.store import TIMEFRAME_MS, LiquidationPoint
+
+
+logger = logging.getLogger(__name__)
 
 
 OUTCOME_HORIZONS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "24h": 86_400_000}
@@ -1035,13 +1039,31 @@ class PumpDumpEngine:
         spot_ok = feat.is_perp_only or feat.spot_norm_delta_15m is None or feat.spot_norm_delta_15m <= 0.15
         short_buildup = (feat.oi_chg_15m or 0.0) >= 0.5
         liq_cascade = liquidation_confirmed or oi_exhausted or (feat.oi_chg_15m is not None and feat.oi_chg_15m <= -1.0)
-        if (prev_state in {"NEUTRAL", "COMPRESSION"} and st.phase in {"NEUTRAL", "COMPRESSION"}
-                and bar.close < bar.open and lower_third and broke_lvl
-                and (drop_15m >= cfg.market_dump_15m_pct or drop_1h >= cfg.market_dump_1h_pct)
-                and (feat.rvol_15m >= cfg.market_dump_rvol_min or feat.vol_z_15m >= cfg.vol_z_ignition)
-                and (feat.perp_norm_delta_15m or 0.0) < -0.10 and spot_ok
-                and (short_buildup or liq_cascade)
-                and not (feat.funding_window_tag == "POST_15M" and (feat.funding_8h_norm or 0.0) <= -0.0025)):
+        standalone_phase = prev_state in {"NEUTRAL", "COMPRESSION"} and st.phase in {"NEUTRAL", "COMPRESSION"}
+        reached_drop = bar.close < bar.open and (
+            drop_15m >= cfg.market_dump_15m_pct or drop_1h >= cfg.market_dump_1h_pct
+        )
+        if standalone_phase and reached_drop:
+            failed = [
+                reason for reason, passed in (
+                    ("close_above_lower_third", lower_third),
+                    ("level_held", broke_lvl),
+                    ("low_volume", feat.rvol_15m >= cfg.market_dump_rvol_min or feat.vol_z_15m >= cfg.vol_z_ignition),
+                    ("perp_delta_unavailable" if feat.perp_norm_delta_15m is None else "perp_delta_below_requirement",
+                     (feat.perp_norm_delta_15m or 0.0) < -0.10),
+                    ("spot_buying", spot_ok),
+                    ("no_oi_or_liquidation_confirmation", short_buildup or liq_cascade),
+                    ("funding_window", not (feat.funding_window_tag == "POST_15M"
+                                            and (feat.funding_8h_norm or 0.0) <= -0.0025)),
+                ) if not passed
+            ]
+            if failed:
+                logger.info("RADAR_DUMP_REJECT symbol=%s close_ms=%d reasons=%s drop_15m=%.2f perp_delta=%s",
+                            symbol, bar.ts_ms + TIMEFRAME_MS["15m"], ",".join(failed),
+                            drop_15m, feat.perp_norm_delta_15m)
+        else:
+            failed = []
+        if standalone_phase and reached_drop and not failed:
             self.reset_phase(st)
             st.phase = "DUMP"
             st.base_price = hi_1h if hi_1h > bar.close else bar.open

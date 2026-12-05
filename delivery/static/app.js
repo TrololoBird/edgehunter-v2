@@ -936,15 +936,20 @@
       const minute = data.minute_status || {};
       const stages = {WATCH: 'Всплеск оборота', BREAKOUT: 'Минутный пробой', FOLLOW_THROUGH: 'Удержание пробоя', CONTINUATION: 'Повторный пробой', CREEPING_DUMP: 'Плавное снижение', CREEPING_PUMP: 'Плавный рост'};
       const fast = (data.minute_events || []).map(x => ({
-        time: new Date(x.ts_ms).toLocaleString('ru-RU'), symbol: symBtn(x.symbol),
-        stage: (stages[x.kind] || x.kind) + ' · ' + x.direction, price: fmtPrice(x.price),
+        time: dateTime(x.ts_ms), symbol: symBtn(x.symbol),
+        stage: (x.kind === 'BREAKOUT' ? (x.direction === 'SHORT' ? 'Резкий слив · пробой 1m' : 'Резкий импульс · пробой 1m') : (stages[x.kind] || x.kind)) + ' · ' + x.direction, price: fmtPrice(x.price),
         vol: fmt(x.turnover, 0), rvol: fmt(x.rvol, 1), delta: percent(100*x.imbalance, 1),
         calculation: fmt((x.evaluated_ms-x.ts_ms)/1000, 2),
-        delivery: x.delivered_ms ? fmt((x.delivered_ms-x.ts_ms)/1000, 2) : '—'
+        delivery: x.tg_ack_ms ? `Отправлено · ${fmt((x.tg_ack_ms - x.ts_ms) / 1000, 2)} с`
+          : x.tg_delivery_status === 'AMBIGUOUS' ? 'Отправка не подтверждена'
+          : x.tg_delivery_status === 'EXPIRED' ? 'Окно истекло'
+          : x.queued_ms ? `В очереди · ${fmt((x.queued_ms - x.ts_ms) / 1000, 2)} с`
+          : x.delivered_ms ? 'Архив · подтверждение неизвестно' : '—'
       }));
       const delivery = data.minute_delivery_1h;
       const deliverySummary = delivery ? '<p class="muted">Telegram за час · в очереди ' +
         fmt(delivery.pending, 0) + ' · окно истекло ' + fmt(delivery.expired, 0) +
+        ' · отправка не подтверждена ' + fmt(delivery.ambiguous, 0) +
         ' · доставлено через ≥180 с ' + fmt(delivery.delivered_late, 0) +
         ' · внутренних триггеров ' + fmt(delivery.internal, 0) + '</p>' : '';
       const breakoutStages = {RECLAIMED: 'Ложный пробой (SFP)', DISPLACED: 'Истинный пробой'};
@@ -981,10 +986,28 @@
           const status = now < endMs ? 'окно наблюдения открыто' : 'результат ещё не рассчитан';
           return `${label}: ${status}`;
         }).map(line => `<div>${esc(line)}</div>`).join('');
+        const rules = x.rules_matched || [];
+        const hasMss = rules.includes('MSS_BEAR') || rules.includes('SHORT_TRIGGER');
+        const classLabel = x.signal_type === 'EARLY_IGNITION' || x.signal_type === 'EARLY_EXPANSION'
+          ? 'Ранний импульс'
+          : x.signal_type === 'PUMP_EXHAUSTION' || x.signal_type === 'CLIMAX_WARNING'
+            ? 'Истощение (наблюдение)'
+            : x.signal_type === 'DUMP_CONFIRMATION'
+              ? (hasMss ? 'Подтверждённый слом пампа' : 'Самостоятельный слив 15m')
+              : x.signal_type === 'MARKET_DUMP_BREAKDOWN'
+                ? 'Самостоятельный слив 15m'
+                : x.signal_type === 'SQUEEZE_WARNING'
+                  ? 'Риск шорт-сквиза'
+                  : x.signal_type;
+        const tgStatus = x.tg_ack_ms
+          ? `Отправлено (${dateTime(x.tg_ack_ms)})`
+          : x.outbox_id
+            ? `Очередь #${x.outbox_id} (${x.tg_delivery_status || 'PENDING'})`
+            : (x.tg_delivery_status || '—');
         return {
           ts: new Date(x.ts_ms).toLocaleString('ru-RU'),
           symbol: symBtn(x.symbol),
-          type: `${x.signal_type} (${x.direction})${x.legacy ? ' · прежняя методика' : ''}${(x.rules_matched || []).length ? `<small class="reject-line">${esc(x.rules_matched.join(', '))}</small>` : ''}`,
+          type: `${esc(classLabel)} (${esc(x.direction)})${x.legacy ? ' · прежняя методика' : ''}`,
           price: fmtPrice(x.price_last),
           plan: (x.observation_only || x.signal_type === 'PRE_PUMP_COMPRESSION') ? 'Наблюдение' : x.sl_price ? `${fmtPrice(x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP1 ${fmtPrice(x.tp1_price)} / TP2 ${fmtPrice(x.tp2_price)} (${fmt(priceRR(x.entry_price, x.sl_price, x.tp2_price), 2)}R)` : '—',
           pump: percent(x.pump_pct_from_base, 1),
@@ -993,7 +1016,7 @@
           oi_adv: x.oi_adv_available === true ? 'Да' : x.oi_adv_available === false ? 'Нет' : '—',
           f8h: x.funding_8h_norm !== null && x.funding_8h_norm !== undefined ? `${fmt(x.funding_8h_norm * 100, 3)}%` : '—',
           score: x.soft_score,
-          telegram: x.tg_ack_ms ? dateTime(x.tg_ack_ms) : x.tg_delivery_status,
+          telegram: tgStatus,
           outcome: outcomeStr,
         };
       });

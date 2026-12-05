@@ -17,6 +17,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import orjson
@@ -165,8 +166,8 @@ class EdgeHunterApp:
         self.pump_dump_engine = PumpDumpEngine(
             PumpDumpConfig(tg_send_late_overextended_pump=self.settings.tg_send_late_overextended_pump),
         )
-        self._market_dump_queue: list[tuple[int, Any]] = []
         self._market_dump_last_batch_ms: int = 0
+        self._market_dump_pending = asyncio.Event()
         self.macro_rebound_engine = MacroReboundEngine()
         self._last_macro_rebound_archive_check: Optional[int] = None
         self._last_macro_rebound_outcome_ms: int = 0
@@ -301,6 +302,7 @@ class EdgeHunterApp:
             self._start_supervised(self.feed.run, "v2-binance-streams", fatal=True),
             self._start_supervised(self._prime_history, "v2-history-prime", restart_on_return=False),
             self._start_supervised(self._phase_closes, "v2-phase-closes"),
+            self._start_supervised(self._deliver_market_dump_batches, "v2-market-dump-batches", restart_on_return=False),
             self._start_supervised(self._macro_rebound_loop, "v2-macro-rebound"),
             self._start_supervised(self._minute_impulses, "v2-minute-impulses"),
             self._start_supervised(self._watch_breakouts, "v2-breakout-watch"),
@@ -826,7 +828,7 @@ class EdgeHunterApp:
                     if closed:
                         self.coin_states.note_minute_impulse(symbol, event, evaluated)
                     if event.kind in {"WATCH", "BREAKOUT", "CREEPING_PUMP", "CREEPING_DUMP"}:
-                        self.promote_to_core_hot(symbol)
+                        self.promote_to_core_hot(symbol, reason=f"minute:{event.kind}")
                     if symbol in self.feed.symbols:
                         self._schedule_strategy(symbol)
                     if channel == "internal_trigger":
@@ -913,6 +915,8 @@ class EdgeHunterApp:
         self, symbol: str, price: float | None, *, breakout_item: dict | None = None,
     ) -> dict[str, Any]:
         phase = self.pump_dump_engine.get_state(symbol)
+        effective_phase = phase.phase
+        effective_pump_pct = phase.move_pct
         if phase.phase == "COMPRESSION":
             stale = False
             if breakout_item is not None and breakout_item.get("kind") == "DISPLACED":
@@ -925,12 +929,14 @@ class EdgeHunterApp:
                 elif phase.base_price is not None and phase.base_price > 0 and abs(price / phase.base_price - 1.0) >= 0.025:
                     stale = True
             if stale:
-                self.pump_dump_engine.reset_phase(phase)
-        return {"phase": phase.phase, "pump_pct": phase.move_pct}
+                effective_phase = "NEUTRAL"
+                effective_pump_pct = None
+        return {"phase": effective_phase, "pump_pct": effective_pump_pct}
 
     async def _deliver_market_event(self, symbol: str, body: str, *,
                                     topic: str | None = MINUTE_ALERT_TOPIC, allow_hot: bool = False,
                                     phase_signal_id: str | None = None,
+                                    minute_alert_id: int | None = None,
                                     breakout_item: dict | None = None,
                                     show_oi: bool = True) -> bool:
         assert self.feed is not None and self.bot is not None
@@ -953,8 +959,8 @@ class EdgeHunterApp:
             body, market.market_context(), anomalies=anomalies,
             show_oi=show_oi, market_price=snapshot.price,
         )
-        if phase_signal_id is not None and isinstance(self.bot, TelegramOutbox):
-            await self.bot.send(text, topic=topic, phase_signal_id=phase_signal_id)
+        if isinstance(self.bot, TelegramOutbox):
+            await self.bot.send(text, topic=topic, phase_signal_id=phase_signal_id, minute_alert_id=minute_alert_id)
         else:
             await self.bot.send(text, topic=topic)
         return True
@@ -1148,9 +1154,12 @@ class EdgeHunterApp:
                         row["signal_id"], label, now_ms, row["entry_price"], *outcome,
                     )
 
-    def promote_to_core_hot(self, symbol):
+    def promote_to_core_hot(self, symbol, *, reason: str = "radar") -> bool:
         if self.feed.promote_hot(symbol):
             put_drop_oldest(self._hot_warm_queue, symbol)
+            logger.info("HOT_TRANSITION symbol=%s action=promote reason=%s", symbol, reason)
+            return True
+        return False
 
     async def _pump_radar(self) -> None:
         while not self._stop.is_set():
@@ -1168,31 +1177,29 @@ class EdgeHunterApp:
             try:
                 await self.feed.warm_hot_history(symbol)
             except Exception as exc:
-                self.feed.hot_symbols.pop(symbol, None)
+                if self.feed.demote_hot(symbol):
+                    logger.info("HOT_TRANSITION symbol=%s action=demote reason=warmup_error", symbol)
                 self._record_error("internal_trigger_snapshot", exc, symbol=symbol)
                 continue
             for _ in range(6):
                 stamp = time.time_ns() // 1_000_000
-                if not self.feed.incomplete_signal_data(symbol, stamp, allow_hot=True):
+                gaps = self.feed.incomplete_signal_data(symbol, stamp, allow_hot=True)
+                if not gaps:
                     put_drop_oldest(self.feed.phase_closes, symbol)
                     self._impulse_pending.set()
                     break
                 await asyncio.sleep(1)
+            else:
+                logger.info("HOT_WARMUP_WAIT symbol=%s reasons=%s", symbol, ",".join(gaps))
 
     async def _deliver_impulses(self):
         await self._history_ready.wait()
-        acknowledged = {}
         while not self._stop.is_set():
             self._impulse_pending.clear()
             try:
                 for row in await self.repo.minute_alert_rows(0):
                     now = time.time_ns() // 1_000_000
                     symbol = row["symbol"]
-                    if row["id"] in acknowledged:
-                        row["delivered_ms"] = acknowledged[row["id"]]
-                        await self.repo.finish_minute_alert(row, delivered_ms=row["delivered_ms"])
-                        acknowledged.pop(row["id"], None)
-                        continue
                     if not row.get("wave_fsm"):
                         reason = "legacy_pending"
                     elif now - row["ts_ms"] >= self.minute_alert_config.delivery_ttl_ms:
@@ -1212,11 +1219,12 @@ class EdgeHunterApp:
                         points = sampled_oi(samples, stamp // 300_000 * 300_000, 300_000, 2)
                         oi5 = (points[-1][1] / points[0][1] - 1) * 100 if len(points) == 2 else None
                         row.update(oi5=oi5, oi15=oi15, oi1h=oi1h, send_started_ms=now)
-                        if await self._deliver_market_event(symbol, render_minute_card(row), allow_hot=True):
-                            row["delivered_ms"] = time.time_ns() // 1_000_000
-                            acknowledged[row["id"]] = row["delivered_ms"]
-                            await self.repo.finish_minute_alert(row, delivered_ms=row["delivered_ms"])
-                            acknowledged.pop(row["id"], None)
+                        if await self._deliver_market_event(
+                            symbol, render_minute_card(row), allow_hot=True, minute_alert_id=row["id"],
+                            topic=self.bot.zone_alert_topic(),
+                        ):
+                            if not isinstance(self.bot, TelegramOutbox):
+                                await self.repo.finish_minute_alert(row, delivered_ms=time.time_ns() // 1_000_000)
                             continue
                         reason = "data_incomplete"
                     await self.repo.finish_minute_alert(row, reason=reason)
@@ -1443,7 +1451,11 @@ class EdgeHunterApp:
                 self._phase_oi_queued.discard(symbol)
             try:
                 now_ms = time.time_ns() // 1_000_000
-                if self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True):
+                gaps = self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True)
+                if gaps:
+                    logger.info("PHASE_SKIP symbol=%s close_ms=%s reasons=%s", symbol, closed_at, ",".join(gaps))
+                    for gap in gaps:
+                        self.feed.minute_counts[f"phase_skip:{gap}"] += 1
                     continue
                 state = self.pump_dump_engine.get_state(symbol)
                 width = TIMEFRAME_MS["15m"]
@@ -1453,6 +1465,8 @@ class EdgeHunterApp:
                 bars = snapshot.candles_15m or ()
                 if closed_at is not None:
                     if not bars or bars[-1].ts_ms + width != closed_at:
+                        logger.info("PHASE_SKIP symbol=%s close_ms=%s reasons=candle_mismatch", symbol, closed_at)
+                        self.feed.minute_counts["phase_skip:candle_mismatch"] += 1
                         continue
                     snapshot = replace(snapshot, price=bars[-1].close, price_ts_ms=closed_at)
                 anchor = bars[-1].ts_ms + width if bars else None
@@ -1511,36 +1525,37 @@ class EdgeHunterApp:
                                 self._queued_candle[(symbol, "1m")] = max(
                                     self._queued_candle.get((symbol, "1m"), -1), tail_1m[-1].ts_ms,
                                 )
+                    batch_pending = (
+                        pd_sig is not None and pd_sig.signal_type == "MARKET_DUMP_BREAKDOWN"
+                        and pd_sig.send_to_telegram and isinstance(self.bot, TelegramOutbox)
+                        and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
+                    )
                     if pd_sig is not None or (state.phase, state.last_bar_ts_ms) != (
                         previous["phase"], previous["last_bar_ts_ms"],
                     ) or is_oi_retry:
                         await self.repo.save_pump_dump_state(
                             pd_sig, asdict(state), self.pump_dump_engine.config.config_hash,
+                            delivery_status="BATCH_PENDING" if batch_pending else "NOT_QUEUED",
                         )
+                        if batch_pending:
+                            self._market_dump_pending.set()
                 except Exception:
                     self.pump_dump_engine.states[symbol] = SymbolPumpDumpState(**rollback) if rollback else original
                     raise
-                if state.phase in {"COMPRESSION", "EXPANSION", "SHAKEOUT"}:
-                    self.promote_to_core_hot(symbol)
-                elif state.phase == "NEUTRAL" and previous != "NEUTRAL":
-                    self.feed.demote_hot(symbol)
+                self._update_hot_phase(symbol, previous["phase"], state.phase)
                 if (pd_sig is None and anchor is not None and state.last_bar_ts_ms == anchor - width
                         and now_ms < anchor + width and not all(coverage)):
                     self._phase_waiting_oi[symbol] = (anchor, previous, coverage)
                 else:
                     self._phase_waiting_oi.pop(symbol, None)
                 if (pd_sig is not None and pd_sig.send_to_telegram and self.bot is not None
+                        and not batch_pending
                         and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
                         and not self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True)):
-                    if pd_sig.signal_type == "MARKET_DUMP_BREAKDOWN":
-                        self._market_dump_queue.append((now_ms, pd_sig))
-                    else:
-                        topic = self.bot.zone_alert_topic()
-                        msg = render_pump_dump_card(pd_sig, state)
-                        await self._deliver_market_event(
-                            symbol, msg, topic=topic, allow_hot=True,
-                            phase_signal_id=pd_sig.signal_id, show_oi=False,
-                        )
+                    await self._deliver_market_event(
+                        symbol, render_pump_dump_card(pd_sig, state), topic=self.bot.zone_alert_topic(),
+                        allow_hot=True, phase_signal_id=pd_sig.signal_id, show_oi=False,
+                    )
                 if self.bot is not None and (
                     state.phase in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP", "POST_PUMP_BLEED"}
                     or "RE_IGNITION_WATCH" in state.tags
@@ -1567,40 +1582,56 @@ class EdgeHunterApp:
             except Exception as exc:
                 self._record_error("pump_dump_eval", exc, symbol=symbol)
             await asyncio.sleep(0)
-        await self._flush_market_dump_queue(now_ms)
 
-    async def _flush_market_dump_queue(self, now_ms: int) -> None:
-        if not self._market_dump_queue or self.bot is None:
+    def _update_hot_phase(self, symbol: str, previous_phase: str, phase: str) -> None:
+        if phase in {"COMPRESSION", "EXPANSION", "SHAKEOUT"}:
+            self.promote_to_core_hot(symbol, reason=f"phase:{phase}")
+        elif phase == "NEUTRAL" and previous_phase != "NEUTRAL" and self.feed.demote_hot(symbol):
+            logger.info("HOT_TRANSITION symbol=%s action=demote reason=neutral prev_phase=%s", symbol, previous_phase)
+
+    async def _deliver_market_dump_batches(self) -> None:
+        await self._history_ready.wait()
+        if not isinstance(self.bot, TelegramOutbox):
             return
-        self._market_dump_queue = [(ts, s) for ts, s in self._market_dump_queue if now_ms - ts <= 75_000]
-        if not self._market_dump_queue:
-            return
-        distinct = {s.symbol: s for _, s in self._market_dump_queue}
-        oldest_ts = self._market_dump_queue[0][0]
+        while not self._stop.is_set():
+            self._market_dump_pending.clear()
+            if await self._flush_market_dump_queue(time.time_ns() // 1_000_000):
+                await asyncio.sleep(1)
+            else:
+                await self._market_dump_pending.wait()
+
+    async def _flush_market_dump_queue(self, now_ms: int) -> bool:
+        if not isinstance(self.bot, TelegramOutbox):
+            return False
+        pending = await self.repo.pending_market_dump_batch()
+        if not pending:
+            return False
+        cutoff_ms = now_ms - 75_000
+        if pending[0]["detected_ms"] <= cutoff_ms:
+            await self.repo.expire_market_dump_batch(cutoff_ms)
+        pending = [row for row in pending if row["detected_ms"] > cutoff_ms]
         topic = self.bot.zone_alert_topic()
-        if len(distinct) >= 3:
-            if now_ms - self._market_dump_last_batch_ms >= 300_000:
-                btc_dp15 = None
-                if self.feed is not None:
-                    snap = self.feed.store.build_snapshot("BTCUSDT", as_of_ms=now_ms)
-                    bars = getattr(snap, "candles_15m", ()) or ()
-                    if bars and bars[-1].open > 0:
-                        btc_dp15 = (bars[-1].close / bars[-1].open - 1.0) * 100.0
-                ordered = list(distinct.values())
-                await self.bot.send(
-                    render_market_dump_batch(ordered, btc_dp15=btc_dp15),
-                    topic=topic,
-                    phase_signal_id=ordered[0].signal_id,
-                )
-                self._market_dump_last_batch_ms = now_ms
-            self._market_dump_queue.clear()
-        elif now_ms - oldest_ts >= 20_000:
-            for sig in distinct.values():
-                await self._deliver_market_event(
-                    sig.symbol, render_pump_dump_card(sig), topic=topic, allow_hot=True,
-                    phase_signal_id=sig.signal_id, show_oi=False,
-                )
-            self._market_dump_queue.clear()
+        if len({row["symbol"] for row in pending}) >= 3 and now_ms - self._market_dump_last_batch_ms >= 300_000:
+            btc = self.feed.store.latest_candle("BTCUSDT", "15m", as_of_ms=now_ms) if self.feed else None
+            btc_dp15 = (btc.close / btc.open - 1) * 100 if btc and btc.open > 0 else None
+            unique = {row["symbol"]: SimpleNamespace(**row) for row in pending}
+            await self.bot.send(
+                render_market_dump_batch(list(unique.values()), btc_dp15=btc_dp15), topic=topic,
+                phase_signal_ids=tuple(row["signal_id"] for row in pending),
+            )
+            self._market_dump_last_batch_ms = now_ms
+            return True
+        for row in pending:
+            if now_ms - row["detected_ms"] >= 20_000:
+                pd_sig = SimpleNamespace(**row, rules_matched=json.loads(row["rules_json"] or "[]"))
+                body = render_pump_dump_card(pd_sig)
+                if not await self._deliver_market_event(
+                    pd_sig.symbol, body, topic=topic, allow_hot=True,
+                    phase_signal_id=pd_sig.signal_id, show_oi=False,
+                ):
+                    # Keep the confirmed observation if fresh market context is unavailable.
+                    await self.bot.send(body, topic=topic, phase_signal_id=pd_sig.signal_id)
+        return bool(pending)
 
     def _schedule_strategy(self, symbol: str) -> None:
         self._priority_symbols[symbol] = None
@@ -2120,6 +2151,7 @@ async def _run(mode: str) -> None:
             min_dp5=float(os.getenv("EDGEHUNTER_MINUTE_MIN_DP5", "1.2")),
             send_raw_volume_spike_to_telegram=os.getenv("SEND_RAW_VOLUME_SPIKE_TO_TELEGRAM", "").lower()
             in {"1", "true", "yes"},
+            shadow_5m_enabled=os.getenv("EDGEHUNTER_RADAR_SHADOW_5M", "").lower() in {"1", "true", "yes"},
         ),
     )
     loop = asyncio.get_running_loop()

@@ -45,6 +45,7 @@ class MinuteAlertConfig:
     min_creeping_dp15: float = 1.2
     delivery_ttl_ms: int = 120_000
     send_raw_volume_spike_to_telegram: bool = SEND_RAW_VOLUME_SPIKE_TO_TELEGRAM
+    shadow_5m_enabled: bool = False
 
 
 def minute_delivery_channel(kind, config: MinuteAlertConfig):

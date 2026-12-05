@@ -15,7 +15,7 @@ class TelegramOutbox(TelegramBot):
     """Expose topic configuration and persist sends on the engine side."""
 
     async def send(self, text, *, topic, reply_to=None, parse_mode="HTML",
-                   phase_signal_id=None, rebound_signal_id=None,
+                   phase_signal_id=None, rebound_signal_id=None, phase_signal_ids=(), minute_alert_id=None,
                    chat_id=None, topic_id=None):
         payload = {"text": text, "topic": topic, "reply_to": reply_to, "parse_mode": parse_mode}
         if chat_id is not None:
@@ -24,6 +24,7 @@ class TelegramOutbox(TelegramBot):
             payload["topic_id"] = topic_id
         outbox_id = await self.repository.enqueue_delivery(
             payload, phase_signal_id=phase_signal_id, rebound_signal_id=rebound_signal_id,
+            phase_signal_ids=phase_signal_ids, minute_alert_id=minute_alert_id,
         )
         return {"queued": True, "outbox_id": outbox_id}
 

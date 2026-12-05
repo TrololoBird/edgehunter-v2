@@ -145,7 +145,7 @@ def test_pump_exhaustion_triggers_on_oi_drop_and_negative_cvd():
     assert sig.direction == "SHORT"
     assert sig.send_to_telegram is True
     card = render_pump_dump_card(sig)
-    assert "Топливо сквиза выдыхается" in card
+    assert "Бот продолжает наблюдение" in card
 
 
 def test_perp_only_evaa_early_ignition_and_exhaustion():
@@ -169,3 +169,75 @@ def test_perp_only_evaa_early_ignition_and_exhaustion():
     assert sig_exh is not None
     assert sig_exh.signal_type == "PUMP_EXHAUSTION"
     assert sig_exh.direction == "SHORT"
+
+
+def test_mixed_exhaustion_and_confirmed_break_have_distinct_cards():
+    from types import SimpleNamespace
+
+    from delivery.minute_card import render_pump_dump_card
+
+    shared = dict(symbol="CKBUSDT", price_last=.0011706, mss_level=.0008465, soft_score=3)
+    watch = render_pump_dump_card(SimpleNamespace(
+        **shared, signal_type="PUMP_EXHAUSTION", rules_matched=("OI_DROP", "SQUEEZE_FUEL_ACTIVE"),
+    ))
+    assert "Признаки истощения смешанные" in watch
+    assert "Бот продолжает наблюдение" in watch
+    assert "Уровень наблюдения: 0.0008465" in watch
+    assert "искать слом" not in watch
+    for rules, caption in ((("MSS_BEAR",), "Подтверждённый слом пампа"),
+                           (("STANDALONE_SELLOFF",), "Самостоятельный слив 15m")):
+        card = render_pump_dump_card(SimpleNamespace(
+            **shared, signal_type="DUMP_CONFIRMATION", rules_matched=rules,
+        ))
+        assert caption in card
+
+
+def test_neutral_phase_keeps_hot_until_actual_transition(tmp_path):
+    import time
+
+    from app import EdgeHunterApp
+    from data.market_feed import MarketFeed
+
+    app = EdgeHunterApp(db_path=tmp_path / "test.db", parquet_path=tmp_path / "parquet")
+    app.feed = MarketFeed()
+    app.feed.hot_symbols["UAIUSDT"] = time.monotonic() + 60
+    app._update_hot_phase("UAIUSDT", "NEUTRAL", "NEUTRAL")
+    assert "UAIUSDT" in app.feed.hot_symbols
+    app._update_hot_phase("UAIUSDT", "EXPANSION", "NEUTRAL")
+    assert "UAIUSDT" not in app.feed.hot_symbols
+
+
+def test_shadow_checks_both_directions_only_at_closed_contiguous_5m_boundary():
+    from core.types import Candle
+    from engine.detectors.radar_shadow import HISTORY, shadow_impulse_5m
+
+    minute = 60_000
+    base = tuple(Candle(i * minute, 100, 101, 99, 100, 10, 10_000, 5_000)
+                 for i in range(HISTORY - 5))
+    for direction, close, buy in (("SHORT", 97, 10_000), ("LONG", 103, 50_000)):
+        tail = tuple(Candle(i * minute, 100, max(101, close), min(99, close), close, 30, 60_000, buy)
+                     for i in range(HISTORY - 5, HISTORY))
+        bars = base + tail
+        signal = shadow_impulse_5m(bars, min_turnover=250_000)
+        assert signal is not None
+        assert signal.direction == direction
+        assert signal.ts_ms == HISTORY * minute
+        assert shadow_impulse_5m(bars[:-1], min_turnover=250_000) is None
+        assert shadow_impulse_5m(bars[:50] + bars[51:], min_turnover=250_000) is None
+
+
+def test_market_dump_logs_uai_like_delta_rejection(caplog):
+    from dataclasses import replace
+
+    ts = 1_796_482_800_000
+    feature = _feat(
+        "UAIUSDT", ts, price=.03611, base_low=.03214, rvol=5.18,
+        oi_15m=4.79, perp_delta=-.0381, spot_delta=None,
+    )
+    feature = replace(feature, last_closed_15m=Candle(
+        ts - 900_000, .04408, .04682, .03214, .03611, 10_000,
+    ), piv_low=.04118)
+    with caplog.at_level("INFO", logger="engine.detectors.pump_dump"):
+        assert PumpDumpEngine().evaluate_features("UAIUSDT", ts, feature) is None
+    assert "RADAR_DUMP_REJECT symbol=UAIUSDT" in caplog.text
+    assert "reasons=perp_delta_below_requirement" in caplog.text

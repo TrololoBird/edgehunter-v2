@@ -106,14 +106,17 @@ def render_minute_card(row):
     if level is not None and row["kind"] == "BREAKOUT":
         side = "Поддержка" if row["direction"] == "SHORT" else "Сопротивление"
         level_line = f"{side} 1m {level:.12g}\n"
+    kind_title = LABELS.get(row["kind"], row["kind"])
+    if row["kind"] == "BREAKOUT":
+        kind_title = "Резкий слив · пробой 1m" if row["direction"] == "SHORT" else "Резкий импульс · пробой 1m"
     return (
-        f"<b>{escape(row['symbol'])} · {LABELS[row['kind']]} · {escape(row['direction'])}</b>\n"
+        f"<b>{escape(row['symbol'])} · {kind_title} · {escape(row['direction'])}</b>\n"
         f"Цена: {row['price']:.12g} ({changes})\n"
         f"{level_line}"
         f"Оборот ({window}): {row['turnover']:,.0f} USDT ({row['rvol']:.1f}×)"
         f" · Дельта ({window}): {row['imbalance']:+.1%} · Сделок (1м): {trades}\n"
         f"ΔOI: {oi}\n"
-        "Наблюдение за движением · до запроса Telegram "
+        "Наблюдение за движением · до постановки в очередь "
         f"{max(0, row.get('send_started_ms', 0) - row.get('received_ms', 0)) / 1000:.1f} с"
     )
 
@@ -259,6 +262,7 @@ def render_pump_dump_card(pd_sig, state=None) -> str:
         return TelegramBot.trim_caption("\n".join(lines), limit=750)
 
     action_line = None
+    squeeze_active = "SQUEEZE_FUEL_ACTIVE" in all_tags
     if sig_type == "EARLY_IGNITION":
         header = f"🚀 <b>{symbol} · Старт разгона · LONG-радар</b>"
         action_line = "Старт разгона: подтверждён объёмом, ростом OI и положительным CVD"
@@ -267,21 +271,32 @@ def render_pump_dump_card(pd_sig, state=None) -> str:
         action_line = "Активный шорт-сквиз: не шортить до расчёта фандинга и разворота OI/CVD"
     elif sig_type == "PUMP_EXHAUSTION":
         header = f"🔻 <b>{symbol} · Истощение пампа · SHORT-радар</b>"
-        action_line = "Топливо сквиза выдыхается — искать слом 5m/15m в SHORT"
+        action_line = (
+            "Признаки истощения смешанные, риск сквиза сохраняется."
+            if squeeze_active else "Есть признаки истощения."
+        ) + " Бот продолжает наблюдение и проверяет слом на закрытии 15m."
+    elif sig_type == "DUMP_CONFIRMATION":
+        if "MSS_BEAR" in all_tags or "SHORT_TRIGGER" in all_tags:
+            header = f"🔻 <b>{symbol} · Подтверждённый слом пампа · SHORT</b>"
+            action_line = "Подтверждённый слом структуры 15m (MSS + негативный поток)"
+        else:
+            header = f"🔻 <b>{symbol} · Самостоятельный слив 15m · Наблюдение</b>"
+            action_line = "Самостоятельный 15m-слив без предшествующего пампа"
+    elif sig_type == "MARKET_DUMP_BREAKDOWN":
+        header = f"🔻 <b>{symbol} · Самостоятельный слив 15m · Наблюдение</b>"
+        action_line = "Самостоятельный пробой вниз на закрытии 15m"
+    elif sig_type in {"CLIMAX_WARNING", "CLIMAX_SHORT_WATCH"}:
+        header = f"🔥 <b>{symbol} · Кульминация роста · Наблюдение в шорт</b>"
     elif unsupported:
         header = f"⚠️ <b>{symbol} · Перегретый памп (без поддержки OI/спота) · Наблюдение</b>"
     elif sig_type in {"ORGANIC_OR_RESTART_EXPANSION", "EARLY_EXPANSION"}:
         header = f"🚀 <b>{symbol} · Разгон импульса · Наблюдение</b>"
     elif sig_type == "LATE_OVEREXTENDED_PUMP":
         header = f"⚠️ <b>{symbol} · Перегретый памп · Наблюдение</b>"
-    elif sig_type == "MARKET_DUMP_BREAKDOWN":
-        header = f"🔻 <b>{symbol} · Пробойный слив рынка · Наблюдение</b>"
     elif sig_type == "STRUCTURAL_PUMP":
         header = f"📈 <b>{symbol} · Структурный рост · Наблюдение</b>"
     elif sig_type == "SHAKEOUT_CONTINUATION":
         header = f"⚡ <b>{symbol} · Вытряхивание и продолжение · Наблюдение</b>"
-    elif sig_type == "CLIMAX_SHORT_WATCH":
-        header = f"🔥 <b>{symbol} · Кульминация роста · Наблюдение в шорт</b>"
     elif sig_type == "SHORT_TRIGGER":
         header = f"🔻 <b>{symbol} · Слом пампа · Наблюдение в шорт</b>"
     else:
@@ -307,8 +322,16 @@ def render_pump_dump_card(pd_sig, state=None) -> str:
     lines = [
         header,
         f"Цена: {price_last:.6g} · Движение от базы: {_signed_pct(pump_pct, decimals=1)} · RVOL: {rvol:.2f}×",
-        f"ΔOI 15m (Binance): {oi15} · Фандинг 8h: {f8}",
+        f"Признаки детектора · ΔOI 15m (Binance): {oi15} · Фандинг 8h: {f8}",
     ]
+    mss_lvl = getattr(pd_sig, "mss_level", None)
+    if sig_type in {"PUMP_EXHAUSTION", "CLIMAX_WARNING", "CLIMAX_SHORT_WATCH", "DUMP_CONFIRMATION"}:
+        if mss_lvl is not None and isfinite(mss_lvl) and mss_lvl > 0 and price_last > 0:
+            dist_mss = (mss_lvl - price_last) / price_last * 100.0
+            label = "Уровень слома" if sig_type == "DUMP_CONFIRMATION" else "Уровень наблюдения"
+            lines.append(f"{label}: {mss_lvl:.6g} ({_signed_pct(dist_mss, decimals=1)})")
+        if (f8_raw is not None and f8_raw <= -0.003) or squeeze_active:
+            lines.append("Риск сквиза: высокий (отрицательный фандинг / топливо сквиза)")
     if action_line:
         lines.append(action_line)
     if meta_parts:
