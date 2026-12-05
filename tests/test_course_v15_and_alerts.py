@@ -314,3 +314,27 @@ def test_course_v16_core_freshness_active_symbol_decoupling_and_track_c_be_1r(tm
     }, tick_size=0.1, market_price=3020)
     assert "Контртренд" in ct_card
     assert caption_units(ct_card) <= 750
+
+    # 4. PP_EARLY disabled on 4h and MAX_STOP_ATR_BY_TF allows up to 4.5 ATR on 1h/4h (within 5% cap)
+    from core.types import MarketSnapshot
+    from strategies.course import MAX_STOP_ATR_BY_TF, course_decisions
+
+    assert MAX_STOP_ATR_BY_TF == {"15m": 3.0, "1h": 4.5, "4h": 4.5}
+    h4_ms = 4 * 3_600_000
+    bars_4h = tuple(
+        Candle(i * h4_ms, 100.0, 101.0, 99.0, 100.0, 10.0, 1000.0, 500.0)
+        for i in range(30)
+    )
+    snap_4h = MarketSnapshot(
+        symbol="BTCUSDT", as_of_ms=30 * h4_ms, price=102.0, price_ts_ms=30 * h4_ms,
+        tick_size=0.1, atr_4h=1.0, candles_4h=bars_4h,
+    )
+    pp_early_4h = StructureLevel(
+        timeframe="4h", kind="PP_EARLY", direction="LONG",
+        poc=100.0, value_low=99.5, value_high=100.5, base_low=98.0, base_high=101.0,
+        contacts=3, volume_share=0.5, wick_low=98.0, wick_high=101.0,
+        started_at_ms=0, breakout_at_ms=25 * h4_ms, profile_method="pivot_wick",
+    )
+    z_4h = Zone("z4_early", "BTCUSDT", 99.5, 100.5, "support", 1.0, (), (), 0, None, None, True, structure=pp_early_4h)
+    res_4h = course_decisions(snap_4h, [z_4h], {"4h": 1})
+    assert res_4h[0][1] is None and res_4h[0][2] == "COURSE_PP_EARLY_4H_DISABLED"

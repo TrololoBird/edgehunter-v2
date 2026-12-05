@@ -555,7 +555,12 @@ class MarketFeed(UniverseManager, GapRecovery):
                 )
                 history = tuple((int(row["timestamp"]), float(row["sumOpenInterest"])) for row in rows)
                 self._alert_history[symbol] = history
-                return alert_oi_deltas(history, now_ms(), qty)
+                try:
+                    return alert_oi_deltas(history, now_ms(), qty)
+                except ValueError:
+                    # Newly listed / illiquid symbols lack 1h of 5m OI buckets; back off 15m.
+                    self._watch_oi_last_attempt[symbol] = now_ms() + 895_000
+                    return None
 
     async def refresh_hot_alert_oi(self):
         while not self._stop.is_set():

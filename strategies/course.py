@@ -18,6 +18,7 @@ TP2_MAX_FRACTION = {"15m": .15, "1h": .25, "4h": .30}
 TARGET_NET_R = 3.0
 MIN_STOP_ATR = 0.75
 MAX_STOP_ATR = 3.0
+MAX_STOP_ATR_BY_TF = {"15m": 3.0, "1h": 4.5, "4h": 4.5}
 MIN_STOP_PCT = {"15m": 0.005, "1h": 0.008, "4h": 0.012}
 MAX_STOP_PCT = {"15m": 0.035, "1h": 0.05, "4h": 0.05}
 CONTEXT_TFS = {"15m": ("1h", "4h"), "1h": ("4h", "1d"), "4h": ("1d",)}
@@ -239,6 +240,8 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 or not 0 <= snapshot.as_of_ms - snapshot.price_ts_ms <= 60_000):
             return None, "COURSE_STALE_PRICE"
         sign = 1 if meta.direction == "LONG" else -1
+        if meta.kind == "PP_EARLY" and tf == "4h":
+            return None, "COURSE_PP_EARLY_4H_DISABLED"
         if ("SHORT" if sign > 0 else "LONG") in fresh_htf_directions:
             return None, "COURSE_HTF_REJECTION"
         close = bars[-1].ts_ms + TIMEFRAME_MS[tf]
@@ -346,9 +349,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if min(entry, stop) <= 0 or risk <= 0:
             return None, "COURSE_INVALID_GEOMETRY"
         metrics.update(risk_pct=100 * risk / entry, risk_atr=risk / atr)
+        max_stop_atr = MAX_STOP_ATR_BY_TF.get(tf, MAX_STOP_ATR)
         if risk < max(MIN_STOP_ATR * atr, MIN_STOP_PCT[tf] * entry):
             return None, "COURSE_STOP_TOO_TIGHT"
-        if risk > min(MAX_STOP_ATR * atr, MAX_STOP_PCT[tf] * entry):
+        if risk > min(max_stop_atr * atr, MAX_STOP_PCT[tf] * entry):
             return None, "STOP_TOO_WIDE"
         intermediate, target = _targets(zone, levels, entry, sign)
         if target is None:
@@ -394,7 +398,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             bob_risk = sign * (bob_entry - bob_stop)
             if (min(bob_entry, bob_stop) <= 0 or bob_risk <= 0
                     or bob_risk < max(MIN_STOP_ATR * atr, MIN_STOP_PCT[tf] * bob_entry)
-                    or bob_risk > min(MAX_STOP_ATR * atr, MAX_STOP_PCT[tf] * bob_entry)):
+                    or bob_risk > min(max_stop_atr * atr, MAX_STOP_PCT[tf] * bob_entry)):
                 return None, "COURSE_PP_EARLY_UNDER_STRONG_BASE"
             bob_reward = sign * (tp2 - bob_entry)
             bob_rr = net_reward_risk(bob_entry, bob_stop, tp2, sign, cost)
