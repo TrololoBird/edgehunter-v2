@@ -372,8 +372,38 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                         raise ValueError(f"Unknown V-rebound event: {rebound_signal_id}")
                     if rebound["outbox_id"] is not None:
                         return rebound["outbox_id"]
-                outbox_id = db.execute("INSERT INTO delivery_outbox(created_at_ms,payload_json) VALUES(?,?)",
-                                       (stamp, json.dumps(payload, allow_nan=False))).lastrowid
+                parent = None
+                if len(phase_ids) == 1 and payload.get("reply_to") is None:
+                    parent = db.execute("""
+                        SELECT m.outbox_id,m.episode_ms
+                        FROM microstructure_events p
+                        JOIN minute_impulse_waves w ON w.symbol=p.symbol
+                        JOIN microstructure_events m ON m.symbol=p.symbol AND m.family='minute'
+                            AND m.direction=p.direction AND m.kind='BREAKOUT'
+                            AND m.ts_ms=CAST(json_extract(w.state_json,'$.origin_ms') AS INTEGER)
+                        JOIN delivery_outbox o ON o.id=m.outbox_id
+                        JOIN minute_alert_candidates c ON c.outbox_id=o.id
+                        WHERE CASE p.direction
+                            WHEN 'SHORT' THEN p.price_last < json_extract(c.payload,'$.level')
+                            WHEN 'LONG' THEN p.price_last > json_extract(c.payload,'$.level')
+                            ELSE 0 END
+                          AND p.family='phase' AND p.signal_id=?
+                          AND p.signal_type IN ('DUMP_CONFIRMATION','MARKET_DUMP_BREAKDOWN',
+                                                'EARLY_IGNITION','EARLY_EXPANSION')
+                          AND m.ts_ms BETWEEN COALESCE(p.bar_close_ms,p.ts_ms)-1800000
+                                          AND COALESCE(p.bar_close_ms,p.ts_ms)
+                          AND o.state IN ('PENDING','SENDING','SENT')
+                          AND json_extract(o.payload_json,'$.topic') IS ?
+                          AND json_extract(o.payload_json,'$.chat_id') IS ?
+                          AND json_extract(o.payload_json,'$.topic_id') IS ?
+                    """, (phase_ids[0], payload.get("topic"), payload.get("chat_id"),
+                          payload.get("topic_id"))).fetchone()
+                outbox_id = db.execute("""
+                    INSERT INTO delivery_outbox(created_at_ms,payload_json,reply_outbox_id) VALUES(?,?,?)
+                """, (stamp, json.dumps(payload, allow_nan=False), parent["outbox_id"] if parent else None)).lastrowid
+                if parent is not None:
+                    db.execute("UPDATE microstructure_events SET episode_ms=? WHERE signal_id=?",
+                               (parent["episode_ms"], phase_ids[0]))
                 if phase_ids:
                     db.execute("""
                         UPDATE microstructure_events SET outbox_id=?,tg_delivery_status='PENDING'
@@ -404,7 +434,9 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                 row = db.execute("""
                     UPDATE delivery_outbox SET state='SENDING',sending_started_at_ms=?
                     WHERE id=(SELECT id FROM delivery_outbox WHERE state='PENDING' ORDER BY id LIMIT 1)
-                    RETURNING id,created_at_ms,payload_json,sending_started_at_ms
+                    RETURNING id,created_at_ms,payload_json,sending_started_at_ms,
+                        (SELECT parent.telegram_message_id FROM delivery_outbox parent
+                         WHERE parent.id=delivery_outbox.reply_outbox_id AND parent.state='SENT') AS reply_message_id
                 """, (time.time_ns() // 1_000_000,)).fetchone()
                 if row:
                     self._update_linked_delivery(db, row["id"], "SENDING")
@@ -443,10 +475,14 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                 return len(rows)
         return await self._run_write(write)
 
-    async def finish_delivery(self, row_id: int, state: str, *, ack_ms: int | None = None) -> None:
+    async def finish_delivery(self, row_id: int, state: str, *, ack_ms: int | None = None,
+                              message_id: int | None = None) -> None:
         def write():
             with self._connection() as db:
-                changed = db.execute("UPDATE delivery_outbox SET state=? WHERE id=? AND state='SENDING'", (state, row_id))
+                changed = db.execute(
+                    "UPDATE delivery_outbox SET state=?,telegram_message_id=? WHERE id=? AND state='SENDING'",
+                    (state, message_id, row_id),
+                )
                 if changed.rowcount:
                     self._update_linked_delivery(db, row_id, state, ack_ms)
         await self._run_write(write)
@@ -510,9 +546,9 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 12:
+            if version > 13:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
-            if version == 12:
+            if version == 13:
                 return
             if version:
                 if version == 1:
@@ -534,8 +570,10 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                     self._migrate_indexes_v10(connection)
                 if version < 11:
                     self._migrate_track_c_v11(connection)
-                self._migrate_radar_delivery_v12(connection)
-                connection.execute("PRAGMA user_version=12")
+                if version < 12:
+                    self._migrate_radar_delivery_v12(connection)
+                self._migrate_radar_replies_v13(connection)
+                connection.execute("PRAGMA user_version=13")
                 return
             _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
             event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
@@ -625,7 +663,20 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             self._migrate_indexes_v10(connection)
             self._migrate_track_c_v11(connection)
             self._migrate_radar_delivery_v12(connection)
-            connection.execute("PRAGMA user_version=12")
+            self._migrate_radar_replies_v13(connection)
+            connection.execute("PRAGMA user_version=13")
+
+    @staticmethod
+    def _migrate_radar_replies_v13(connection: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(delivery_outbox)")}
+        for name, sql_type in (("reply_outbox_id", "INTEGER"), ("telegram_message_id", "INTEGER"),
+                               ("reply_kind", "TEXT")):
+            if name not in columns:
+                connection.execute(f"ALTER TABLE delivery_outbox ADD COLUMN {name} {sql_type}")
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_episode_transition
+            ON delivery_outbox(reply_outbox_id,reply_kind) WHERE reply_kind IS NOT NULL
+        """)
 
     @staticmethod
     def _migrate_radar_delivery_v12(connection: sqlite3.Connection) -> None:

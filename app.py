@@ -815,7 +815,13 @@ class EdgeHunterApp:
                 if rows or wave != previous:
                     stamp = bar.ts_ms + MINUTE if closed else evaluated
                     _, oi15, _, _ = quantity_oi_deltas(self.feed.pump_dump_oi(symbol), stamp)
-                    await self.repo.save_minute_batch(symbol, wave, wave != previous, rows, received, evaluated, oi15)
+                    ended_wave = previous if closed and previous and (
+                        wave is None or previous.origin_ms != wave.origin_ms
+                    ) else None
+                    await self.repo.save_minute_batch(
+                        symbol, wave, wave != previous, rows, received, evaluated, oi15,
+                        ended_wave=ended_wave, close_price=bar.close,
+                    )
                 if wave is None:
                     waves.pop(symbol, None)
                 else:

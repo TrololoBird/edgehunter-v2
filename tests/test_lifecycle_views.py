@@ -150,3 +150,50 @@ def test_solo_market_dump_queues_without_another_phase_close(tmp_path):
             await app.repo.close()
 
     asyncio.run(exercise())
+
+
+def test_phase_confirmation_replies_to_same_active_minute_episode(tmp_path):
+    async def exercise():
+        repo = SQLiteRepo(tmp_path / "radar-reply.db")
+        await repo.initialize()
+        try:
+            with repo._connection() as db:
+                candidate = db.execute("""
+                    INSERT INTO minute_alert_candidates(symbol,direction,ts_ms,received_ms,payload)
+                    VALUES ('UAIUSDT','SHORT',60000,60100,'{"kind":"BREAKOUT","level":0.04}')
+                """).lastrowid
+                db.execute("""
+                    INSERT INTO microstructure_events(family,symbol,ts_ms,direction,kind,episode_ms,evaluated_ms)
+                    VALUES ('minute','UAIUSDT',60000,'SHORT','BREAKOUT',60000,60100)
+                """)
+                db.execute("""INSERT INTO minute_impulse_waves VALUES
+                    ('UAIUSDT','{"origin_ms":60000,"direction":"SHORT"}')""")
+                db.execute("""
+                    INSERT INTO microstructure_events(family,symbol,ts_ms,signal_id,signal_type,phase,direction,bar_close_ms)
+                    VALUES ('phase','UAIUSDT',900000,'dump','DUMP_CONFIRMATION','DUMP','SHORT',900000)
+                """)
+                db.execute("UPDATE microstructure_events SET price_last=.037 WHERE signal_id='dump'")
+            root = await repo.enqueue_delivery({"text": "break", "topic": "Паттерны"}, minute_alert_id=candidate)
+            followup = await repo.enqueue_delivery({"text": "confirmed", "topic": "Паттерны"}, phase_signal_id="dump")
+            assert (await repo.claim_delivery())["id"] == root
+            await repo.finish_delivery(root, "SENT", ack_ms=60105, message_id=404)
+            reply = await repo.claim_delivery()
+            assert reply["id"] == followup and reply["reply_message_id"] == 404
+            from engine.detectors.minute_impulse import ImpulseWave
+
+            wave = ImpulseWave("SHORT", 60000, .036, .001, 900000)
+            for _ in range(2):
+                await repo.save_minute_batch(
+                    "UAIUSDT", None, True, [], 960000, 960001, None,
+                    ended_wave=wave, close_price=.041,
+                )
+            reclaimed = await repo.claim_delivery()
+            assert reclaimed["reply_message_id"] == 404
+            assert "отменён" in json.loads(reclaimed["payload_json"])["text"]
+            assert await repo.claim_delivery() is None
+            with repo._connection() as db:
+                assert db.execute("SELECT episode_ms FROM microstructure_events WHERE signal_id='dump'").fetchone()[0] == 60000
+        finally:
+            await repo.close()
+
+    asyncio.run(exercise())

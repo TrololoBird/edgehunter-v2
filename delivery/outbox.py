@@ -41,11 +41,20 @@ async def dispatch_outbox(bot, repo):
             await repo.finish_delivery(row["id"], "EXPIRED")
             continue
         try:
-            await asyncio.wait_for(bot.send(**json.loads(row["payload_json"])), CLAIM_TIMEOUT_S)
+            payload = json.loads(row["payload_json"])
+            reply_required = payload.pop("_reply_required", False)
+            if row["reply_message_id"] is not None:
+                payload["reply_to"] = row["reply_message_id"]
+            elif reply_required:
+                await repo.finish_delivery(row["id"], "EXPIRED")
+                continue
+            result = await asyncio.wait_for(bot.send(**payload), CLAIM_TIMEOUT_S)
         except (Exception, asyncio.CancelledError) as exc:
             await repo.finish_delivery(row["id"], "AMBIGUOUS")
             if isinstance(exc, asyncio.CancelledError):
                 raise
             logger.warning("Telegram outbox result ambiguous for row %s: %s", row["id"], type(exc).__name__)
         else:
-            await repo.finish_delivery(row["id"], "SENT", ack_ms=time.time_ns() // 1_000_000)
+            message_id = result.get("message_id") if isinstance(result, dict) else None
+            await repo.finish_delivery(row["id"], "SENT", ack_ms=time.time_ns() // 1_000_000,
+                                       message_id=message_id)
