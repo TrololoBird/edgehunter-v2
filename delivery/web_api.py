@@ -286,11 +286,20 @@ def create_app(
             ws_decode_errors = payload.get("ws_decode_errors")
             if ws_decode_errors is None:
                 ws_decode_errors = payload.get("decode_errors")
+            delivery_rss = app.state.health_resources["rss_bytes"] or _rss_bytes()
+            engine_rss = payload.get("engine_rss_bytes")
             return {
                 **payload, "status": "ok" if healthy else "degraded", "ok": healthy,
                 "lifecycle_state": payload.get("lifecycle_state") or ("READY" if healthy else "BOOTING"),
                 "warmup_elapsed_s": payload.get("warmup_elapsed_s"),
-                "data_quality_ok": healthy, "rss_bytes": app.state.health_resources["rss_bytes"],
+                "data_quality_ok": healthy,
+                "rss_bytes": engine_rss if engine_rss is not None else delivery_rss,
+                "engine_rss_bytes": engine_rss,
+                "engine_pss_bytes": payload.get("engine_pss_bytes"),
+                "engine_threads": payload.get("engine_threads"),
+                "engine_cpu_pct": payload.get("engine_cpu_pct"),
+                "engine_main_thread_cpu_pct": payload.get("engine_main_thread_cpu_pct"),
+                "delivery_rss_bytes": delivery_rss,
                 "delivery_pid": os.getpid(),
                 "uptime_sec": round(time.monotonic() - started, 3),
                 "fresh_tickers": fresh_tickers,

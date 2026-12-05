@@ -68,3 +68,42 @@ def test_delivery_non_core_fallback_uses_singleflight(tmp_path, repo, monkeypatc
             assert calls == 1
 
     asyncio.run(exercise())
+
+
+def test_health_exposes_engine_metrics_separately_from_delivery(tmp_path, repo):
+    import json
+    import time
+
+    now_ms = int(time.time() * 1000)
+
+    async def seed_and_query():
+        await repo.publish_runtime_snapshot(
+            "system",
+            "health",
+            now_ms,
+            json.dumps({
+                "ok": True,
+                "as_of_ms": now_ms,
+                "lifecycle_state": "READY",
+                "engine_rss_bytes": 555_000_000,
+                "engine_pss_bytes": 510_000_000,
+                "engine_threads": 14,
+                "engine_cpu_pct": 42.5,
+                "engine_main_thread_cpu_pct": 18.2,
+            }),
+        )
+        app = web_api.create_app(
+            db_path=repo.db_path, parquet_dir=tmp_path,
+            initialize_db=False, projections_only=True,
+        )
+        async with app.router.lifespan_context(app):
+            route = next(r for r in app.routes if getattr(r, "path", None) == "/api/health")
+            payload = await route.endpoint()
+            assert payload["engine_rss_bytes"] == 555_000_000
+            assert payload["rss_bytes"] == 555_000_000
+            assert payload["engine_threads"] == 14
+            assert payload["engine_cpu_pct"] == 42.5
+            assert payload["engine_main_thread_cpu_pct"] == 18.2
+            assert payload["delivery_rss_bytes"] > 0
+
+    asyncio.run(seed_and_query())

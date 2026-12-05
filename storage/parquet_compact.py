@@ -126,7 +126,7 @@ def compact(root: Path, *, before_ms: int) -> tuple[int, int, int, int]:
                 continue
             base = folder / "day.parquet"
             with partition_lock(base):
-                hours = sorted(folder.glob("[0-2][0-9].parquet"))
+                hours = sorted(folder.glob("[0-2][0-9].parquet")) + sorted(folder.glob("stage-*.parquet"))
                 if not hours:
                     continue
                 exists = base.exists()

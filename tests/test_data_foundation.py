@@ -78,10 +78,11 @@ def test_parquet_keeps_complete_rows_and_replaces_equal_quality(tmp_path, candle
             await recorder.close()
 
     asyncio.run(write())
-    assert len(list((tmp_path / "candles").rglob("*.parquet"))) == 1
+    assert len(list((tmp_path / "candles").rglob("stage-*.parquet"))) == 3
     assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 120_000) == (replace(candle, close=104),)
     assert read_flow(tmp_path, "BTCUSDT", 0, 120_000) == (FlowPoint(70_000, 2.0, None, 700.0),)
     compact(tmp_path, before_ms=86_400_000)
+    assert len(list((tmp_path / "candles").rglob("*.parquet"))) == 1
     assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 120_000) == (replace(candle, close=104),)
 
 
@@ -255,3 +256,31 @@ def test_reader_waits_for_compaction_in_the_same_partition(tmp_path, candle):
             with pytest.raises(TimeoutError):
                 result.result(timeout=.15)
         assert result.result(timeout=3) == (candle,)
+
+
+def test_parquet_append_only_staging_read_and_scheduled_compaction(tmp_path, candle):
+    c1 = candle
+    c2 = replace(candle, ts_ms=120_000, close=105.0)
+    c1_dup = replace(candle, close=103.5)
+
+    async def write_and_compact():
+        recorder = ParquetRecorder(tmp_path, compact_interval_s=0.0)
+        try:
+            await recorder.record_candles("BTCUSDT", "1m", [c1])
+            await recorder.record_candles("BTCUSDT", "1m", [c1_dup, c2])
+            folder = tmp_path / "candles" / "1m" / "1970-01-01"
+            assert not (folder / "day.parquet").exists()
+            assert len(list(folder.glob("stage-*.parquet"))) == 2
+            assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 180_000) == (c1_dup, c2)
+
+            partitions, removed, _, rows_after = await recorder.compact_partitions(include_open_days=True)
+            assert partitions == 1
+            assert removed == 1
+            assert rows_after == 2
+            assert (folder / "day.parquet").exists()
+            assert list(folder.glob("stage-*.parquet")) == []
+            assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 180_000) == (c1_dup, c2)
+        finally:
+            await recorder.close()
+
+    asyncio.run(write_and_compact())

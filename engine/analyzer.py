@@ -34,7 +34,8 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
                    coin_states=None, level_engine=None, publish_snapshot=None) -> dict[str, Any]:
     positions = getattr(external, "hyperliquid_positions", external)
     data_gaps = feed.incomplete_signal_data(snapshot.symbol, snapshot.as_of_ms)
-    selection = await asyncio.to_thread((level_engine or LevelEngine()).build, snapshot)
+    selection = (level_engine or LevelEngine()).build(snapshot)
+    await asyncio.sleep(0)
     snapshot = replace(snapshot, zones=selection.zones)
     if repo is not None:
         await repo.replace_active_zones(snapshot.symbol, selection.zones)
@@ -166,11 +167,12 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
     evaluation = []
     if snapshot.symbol in feed.symbols and snapshot.has_spot_market is True:
         admission_context = await course_admission_context(snapshot, feed.store, state, repo)
-        evaluation = await asyncio.to_thread(
-            course_decisions, snapshot, list(selection.structure_levels),
+        evaluation = course_decisions(
+            snapshot, list(selection.structure_levels),
             selection.structure_trends or {}, diagnostics=diagnostics, phase_context=phase_context,
             **admission_context,
         )
+        await asyncio.sleep(0)
     if retire_pending is not None:
         await retire_pending(snapshot, evaluation, selection.structure_levels)
     snapshot_decisions = []

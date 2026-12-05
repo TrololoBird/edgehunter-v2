@@ -14,7 +14,7 @@ import polars as pl
 
 from core.types import Candle
 from snapshot.store import FlowPoint, TIMEFRAME_MS
-from storage.parquet_compact import SEGMENT, legacy_ingested_ns, partition_lock, publish_parquet
+from storage.parquet_compact import SEGMENT, compact, legacy_ingested_ns, partition_lock, publish_parquet
 from storage.parquet_schema import CANDLE_FIELDS, CANDLES, FLOW, FLOW_FIELDS, merge_rows, normalized
 
 
@@ -30,9 +30,9 @@ def _market_rows(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms:
     def read_files(files):
         frames = []
         for path in sorted(files):
-            frame = pl.scan_parquet(path).filter(
+            frame = pl.read_parquet(path).filter(
                 (pl.col("symbol") == symbol) & pl.col("ts_ms").is_between(start_ms, end_ms)
-            ).collect()
+            )
             if frame.is_empty():
                 continue
             if not candles and "perp_cvd" not in frame.columns and "futures_cvd" in frame.columns:
@@ -103,12 +103,15 @@ class ParquetRecorder:
     """Batch records off-loop into UTC day partitions with hourly files."""
 
     def __init__(self, root: str | Path = "data/parquet", *, batch_size: int = 1000, queue_size: int = 20_000,
-                 flush_interval: float = 30.0) -> None:
+                 flush_interval: float = 30.0, compact_interval_s: float = 1800.0,
+                 compact_on_close: bool = False) -> None:
         if batch_size < 1 or queue_size < batch_size or flush_interval <= 0:
             raise ValueError("Некорректные лимиты Parquet очереди")
         self.root = Path(root)
         self.batch_size = batch_size
         self.flush_interval = flush_interval
+        self.compact_interval_s = max(0.0, float(compact_interval_s))
+        self.compact_on_close = compact_on_close
         self.queue: asyncio.Queue[ParquetRecord | asyncio.Future[None] | None] = asyncio.Queue(queue_size)
         self._worker: Optional[asyncio.Task[None]] = None
         self._write_lock = asyncio.Lock()
@@ -117,6 +120,9 @@ class ParquetRecorder:
         self.last_write_ms: int | None = None
         self.write_failures = 0
         self.retrying = False
+        self._stage_seq = 0
+        self._last_compact_monotonic = time.monotonic()
+        self._last_utc_day = time.strftime("%Y-%m-%d", time.gmtime())
 
     def status(self) -> dict:
         return {"worker_running": self._worker is not None and not self._worker.done(),
@@ -198,6 +204,11 @@ class ParquetRecorder:
                 await self.flush()
                 await self.queue.put(None)
                 await self._worker
+                if self.compact_on_close:
+                    try:
+                        await self.compact_partitions(include_open_days=True)
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning("Shutdown Parquet compaction failed: %s", exc)
         finally:
             if self._worker is not None and not self._worker.done():
                 self._worker.cancel()
@@ -244,6 +255,17 @@ class ParquetRecorder:
                 for _ in batch:
                     self.queue.task_done()
                 batch = []
+                if self.compact_interval_s > 0:
+                    utc_day = time.strftime("%Y-%m-%d", time.gmtime())
+                    now_mono = time.monotonic()
+                    if utc_day != self._last_utc_day or now_mono - self._last_compact_monotonic >= self.compact_interval_s:
+                        try:
+                            await self.compact_partitions(include_open_days=True)
+                        except Exception as exc:
+                            logging.getLogger(__name__).warning("Scheduled Parquet compaction failed: %s", exc)
+                        else:
+                            self._last_utc_day = utc_day
+                            self._last_compact_monotonic = now_mono
             if timed_out or isinstance(item, ParquetRecord):
                 continue
             self.queue.task_done()
@@ -261,6 +283,18 @@ class ParquetRecorder:
                 self.watermarks[key] = max(record.ts_ms, self.watermarks.get(key, -1))
             self.last_write_ms = time.time_ns() // 1_000_000
 
+    async def compact_partitions(self, *, before_ms: int | None = None, include_open_days: bool = True) -> tuple[int, int, int, int]:
+        """Merge staged segments into day.parquet under partition locks."""
+        if not self.root.is_dir():
+            return (0, 0, 0, 0)
+        cutoff = before_ms
+        if cutoff is None:
+            now_ms = time.time_ns() // 1_000_000
+            cutoff = now_ms + 86_400_000 if include_open_days else (now_ms // 86_400_000) * 86_400_000
+        async with self._write_lock:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(self._pool, lambda: compact(self.root, before_ms=cutoff))
+
     def _write_sync(self, batch: list[ParquetRecord]) -> None:
         groups: dict[Path, list[ParquetRecord]] = {}
         ingested_ns = time.time_ns()
@@ -271,10 +305,9 @@ class ParquetRecorder:
             date = time.strftime("%Y-%m-%d", stamp)
             folder = (self.root / "flow" if record.timeframe == "flow"
                       else self.root / "candles" / record.timeframe) / date
-            path = folder / f"{stamp.tm_hour:02d}.parquet"
-            groups.setdefault(path, []).append(record)
-        for path, recs in groups.items():
-            path.parent.mkdir(parents=True, exist_ok=True)
+            groups.setdefault(folder, []).append(record)
+        for folder, recs in groups.items():
+            folder.mkdir(parents=True, exist_ok=True)
             candles = recs[0].timeframe != "flow"
             schema = CANDLES if candles else FLOW
             if candles:
@@ -301,11 +334,11 @@ class ParquetRecorder:
                     "ingested_ns": [ingested_ns] * len(recs),
                 }
             incoming = pl.DataFrame(cols, schema=schema)
-            base = path.with_name("day.parquet")
+            base = folder / "day.parquet"
+            self._stage_seq += 1
+            stage_path = folder / f"stage-{ingested_ns}-{self._stage_seq:04d}.parquet"
             with partition_lock(base):
-                destination = base if base.exists() else path
-                prior = [pl.read_parquet(destination)] if destination.exists() else []
-                publish_parquet(merge_rows([*prior, incoming], candles=candles), destination)
+                publish_parquet(incoming, stage_path)
 
     @staticmethod
     def read(path: str | Path) -> pl.DataFrame:

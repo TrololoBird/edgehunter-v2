@@ -21,7 +21,7 @@ from typing import Any, Optional
 
 import orjson
 
-os.environ.setdefault("POLARS_MAX_THREADS", "2")
+os.environ.setdefault("POLARS_MAX_THREADS", "1")
 os.environ.setdefault("_RJEM_MALLOC_CONF", "dirty_decay_ms:500,muzzy_decay_ms:0")
 
 
@@ -108,7 +108,9 @@ class EdgeHunterApp:
         self.repo = SQLiteRepo(self.db_path)
         self.coin_states = CoinStates()
         self._level_engine = LevelEngine(geometry_cache_size=128)
-        self.recorder = ParquetRecorder(self.parquet_path, batch_size=35_000, queue_size=60_000, flush_interval=90.0)
+        self.recorder = ParquetRecorder(
+            self.parquet_path, batch_size=35_000, queue_size=60_000, flush_interval=90.0, compact_on_close=True,
+        )
         self.external_feeds = ExternalFeeds(macro=MacroFeed(self.settings.macro_endpoints or None))
         self.external_snapshot: Any = None
         self.reject_diagnostics = StrategyRejectDiagnostics()
@@ -1665,6 +1667,52 @@ class EdgeHunterApp:
         pool = ReadOnlySQLitePool(self.db_path, size=1)
         await pool.open()
         audit = {}
+        pid = os.getpid()
+        clk_tck = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+        prev_proc_ticks: tuple[float, int, int] | None = None
+
+        def read_proc_metrics() -> dict[str, Any]:
+            nonlocal prev_proc_ticks
+            rss_bytes = pss_bytes = threads = None
+            try:
+                for line in Path("/proc/self/status").read_text().splitlines():
+                    if line.startswith("VmRSS:"):
+                        rss_bytes = int(line.split()[1]) * 1024
+                    elif line.startswith("Threads:"):
+                        threads = int(line.split()[1])
+            except OSError:
+                pass
+            try:
+                for line in Path("/proc/self/smaps_rollup").read_text().splitlines():
+                    if line.startswith("Pss:"):
+                        pss_bytes = int(line.split()[1]) * 1024
+                        break
+            except OSError:
+                pass
+            cpu_pct = main_cpu_pct = None
+            try:
+                now_mono = time.monotonic()
+                proc_parts = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()
+                proc_ticks = int(proc_parts[11]) + int(proc_parts[12])
+                mt_parts = Path(f"/proc/{pid}/task/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                mt_ticks = int(mt_parts[11]) + int(mt_parts[12])
+                if prev_proc_ticks is not None:
+                    prev_t, prev_p, prev_m = prev_proc_ticks
+                    dt = now_mono - prev_t
+                    if dt > 0.1:
+                        cpu_pct = round(100.0 * (proc_ticks - prev_p) / clk_tck / dt, 2)
+                        main_cpu_pct = round(100.0 * (mt_ticks - prev_m) / clk_tck / dt, 2)
+                prev_proc_ticks = (now_mono, proc_ticks, mt_ticks)
+            except (OSError, IndexError, ValueError):
+                pass
+            return {
+                "engine_rss_bytes": rss_bytes,
+                "engine_pss_bytes": pss_bytes,
+                "engine_threads": threads,
+                "engine_cpu_pct": cpu_pct,
+                "engine_main_thread_cpu_pct": main_cpu_pct,
+            }
+
         try:
             while not self._stop.is_set():
                 stamp = time.time_ns() // 1_000_000
@@ -1697,6 +1745,7 @@ class EdgeHunterApp:
                         venue: breaker.openings for venue, breaker in self.feed.transport.rest_breakers.items()
                     },
                     "watchdog": {**audit, "readiness": readiness}, "engine_pid": os.getpid(),
+                    **read_proc_metrics(),
                     "lifecycle_state": readiness["lifecycle_state"],
                     "warmup_elapsed_s": readiness["warmup_elapsed_s"],
                     "venues": self.feed.venue_stats(), **asdict(self.feed.stats), "as_of_ms": stamp,
