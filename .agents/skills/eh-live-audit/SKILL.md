@@ -15,5 +15,6 @@ description: Inspect live EdgeHunter v2 services, SQLite projections, Parquet fr
    .venv/bin/python3 tools/live_smoke.py
    curl -s http://127.0.0.1:8765/api/health
    ```
-3. Check CPU/RSS of `edgehunter-engine`, `edgehunter-delivery`, and `screener.worker`, plus SQLite `EXPLAIN QUERY PLAN` via strict read-only URI (`file:data/edgehunter_v2_clean.db?mode=ro` + `PRAGMA query_only=ON`).
+   Verify `lifecycle_state == "READY"`, `engine_rss_bytes`, `engine_threads`, `engine_cpu_pct`, `engine_main_thread_cpu_pct`, and `loop_lag_p95_ms` / `loop_lag_max_ms`.
+3. Check per-thread CPU/RSS of `edgehunter-engine` (`/proc/<pid>/task/*/stat`), `edgehunter-delivery`, and `screener.worker`, plus SQLite `PRAGMA user_version`, `delivery_outbox` counts by status (`SENDING`/`AMBIGUOUS`), and `EXPLAIN QUERY PLAN` via strict read-only URI (`file:data/edgehunter_v2_clean.db?mode=ro` + `PRAGMA query_only=ON`).
 4. Never restart services or write to live SQLite unless the user explicitly authorizes a rollout.
