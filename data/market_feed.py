@@ -293,15 +293,37 @@ class MarketFeed(UniverseManager, GapRecovery):
                 "bingx_books": self.bingx_book_summary(as_of_ms),
                 "clock_offset_ms": self.clock_offset_ms}
 
-    def spot_feed_live(self, symbol: str, as_of_ms: int) -> bool:
-        return self._trade_stream_live("binance-spot", symbol, as_of_ms)
+    def _spot_shard_live(self, symbol: str, as_of_ms: int) -> bool:
+        shard = self._spot_trade_streams.get(symbol)
+        key = ("binance-spot", symbol)
+        if (shard is None or not self._stream_conn_counts[shard]
+                or key in self._agg_trade_waiting or key in self._cvd_reseed_after):
+            return False
+        shard_stamp = self._stream_updates.get(shard)
+        return shard_stamp is not None and 0 <= as_of_ms - shard_stamp <= FLOW_FRESH_MAX_AGE_MS
 
-    def spot_freshness(self, as_of_ms: int) -> tuple[int, list[str]]:
+    def spot_feed_live(self, symbol: str, as_of_ms: int) -> bool:
+        return self._spot_shard_live(symbol, as_of_ms)
+
+    def _spot_stale_parts(self, as_of_ms: int) -> tuple[set[str], list[str]]:
         stale = {symbol for symbol in self.symbols
                  if symbol in self.spot_market_symbols and not self.spot_feed_live(symbol, as_of_ms)}
-        anchors = [symbol for symbol in SPOT_HEALTH_ANCHORS
-                   if symbol in self.symbols and not self.spot_feed_live(symbol, as_of_ms)]
+        anchors = [
+            symbol for symbol in SPOT_HEALTH_ANCHORS
+            if symbol in self.symbols and not (
+                self.spot_feed_live(symbol, as_of_ms)
+                and (symbol not in self.spot_market_symbols or self._trade_stream_live("binance-spot", symbol, as_of_ms))
+            )
+        ]
+        return stale, anchors
+
+    def spot_freshness(self, as_of_ms: int) -> tuple[int, list[str]]:
+        stale, anchors = self._spot_stale_parts(as_of_ms)
         return len(stale.union(anchors)), anchors
+
+    def spot_stale_symbols(self, as_of_ms: int) -> list[str]:
+        stale, anchors = self._spot_stale_parts(as_of_ms)
+        return sorted(stale.union(anchors))
 
     def _trade_stream_live(self, venue: str, symbol: str, as_of_ms: int) -> bool:
         streams = self._spot_trade_streams if venue == "binance-spot" else self._futures_trade_streams
@@ -369,7 +391,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 or self.store.latest_cvd(symbol, "futures_cvd", as_of_ms=stamp) is None):
             missing.append("futures_flow")
         if symbol in self.spot_market_symbols and (
-                not self._trade_stream_live("binance-spot", symbol, stamp)
+                not self.spot_feed_live(symbol, stamp)
                 or self.store.latest_cvd(symbol, "spot_cvd", as_of_ms=stamp) is None):
             missing.append("spot_flow")
         anchor = stamp // 300_000 * 300_000
@@ -1902,7 +1924,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 stamp = now_ms()
                 spot_cvd = self._spot_cvd.get(symbol)
                 futures_live = self._trade_stream_live(BINANCE, symbol, stamp)
-                spot_live = self._trade_stream_live("binance-spot", symbol, stamp)
+                spot_live = self.spot_feed_live(symbol, stamp)
                 self.store.set_flow_cvd_freshness(symbol, spot_live=spot_live, futures_live=futures_live)
                 if not futures_live:
                     futures_cvd = None

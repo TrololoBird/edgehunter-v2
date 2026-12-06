@@ -321,11 +321,15 @@ def observe_impulse_wave(
         if not retraced and not reversed_impulse:
             extreme = max(state.extreme, bar.high) if sign > 0 else min(state.extreme, bar.low)
             return replace(state, extreme=extreme, last_ms=stamp), False
+        # Do not let a CREEPING_* wave open in the same direction immediately over an active/closing BREAKOUT wave.
+        if (event is not None and event.kind.startswith("CREEPING_")
+                and state.kind == "BREAKOUT" and event.direction == state.direction):
+            return None, False
         state = None
         if not reversed_impulse:
             return None, False
     if event is None or not atr:
         return state, False
     extreme = bar.high if event.direction == "LONG" else bar.low
-    dist = retrace_dist if event.kind.startswith("CREEPING_") else None
+    dist = retrace_dist if event.kind in TIER1_MINUTE_KINDS else None
     return ImpulseWave(event.direction, stamp, extreme, atr, stamp, event.kind, dist), True

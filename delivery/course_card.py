@@ -176,7 +176,7 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_o
             age_m = max(0, round((ref_ts - ts_ms) / 60_000)) if isinstance(ts_ms, (int, float)) else None
             age_txt = f" ({age_m}м назад)" if age_m is not None and age_m >= 1 else ""
             if kind == "price_z" and isinstance(z, (int, float)):
-                base_lbl = "После резкого пролива (30м)" if z < 0 else "Резкий импульс цены (30м)"
+                base_lbl = "После резкого пролива" if z < 0 else "Резкий импульс цены"
                 labels.append(f"{base_lbl}{age_txt}")
             elif kind == "oi_qty_5m_z" and isinstance(z, (int, float)):
                 base_lbl = f"Всплеск OI {z:+.1f}σ" if z > 0 else f"Сброс OI {z:+.1f}σ"
@@ -345,7 +345,7 @@ def render_trade_event_reply(event, *, sibling=None):
         text += f" · {escape(tracks.get(track, track))}"
     if event.get("price") is not None:
         text += f" · {_price(event['price'])}"
-    if reason := event.get("reason"):
+    if (reason := event.get("reason")) and not (event["kind"] == "ORDER_CANCELLED" and reason == "VST_ENTRY_CANCELLED"):
         translated = VST_REASONS.get(reason, REJECT_REASONS_RU.get(reason))
         if translated is None:
             api_prefix = "BingX VST API code "

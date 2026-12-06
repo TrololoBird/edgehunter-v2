@@ -87,11 +87,14 @@ def thin_book_metrics(bars, trade_minutes, books, *, as_of_ms=None):
     if len(amihud) >= 5 and expected is not None:
         tail = amihud[-5:]
         quote_venues = tail[-1][1]
-        if all(stamp == expected - (4 - i) * MINUTE_MS and venues == quote_venues
-               for i, (stamp, venues, _) in enumerate(tail)):
+        tail_end = tail[-1][0]
+        if expected - MINUTE_MS <= tail_end <= expected and all(
+            stamp == tail_end - (4 - i) * MINUTE_MS and venues == quote_venues
+            for i, (stamp, venues, _) in enumerate(tail)
+        ):
             baseline = [value for _, venues, value in amihud[:-5] if venues == quote_venues]
             amihud_count = len(baseline)
-            if len(baseline) >= 60 and sum(value > 0 for value in baseline) >= 60:
+            if len(baseline) >= 20 and sum(value > 0 for value in baseline) >= 12:
                 typical = median(baseline)
                 if typical > 0:
                     illiq = median(value for _, _, value in tail) / typical
@@ -99,14 +102,12 @@ def thin_book_metrics(bars, trade_minutes, books, *, as_of_ms=None):
     kyle = p90 = None
     delta_venues = frozenset()
     kyle_count = 0
-    if lambdas and lambdas[-1][0] == expected:
+    if lambdas and expected is not None and expected - MINUTE_MS <= lambdas[-1][0] <= expected:
         _, delta_venues, kyle = lambdas[-1]
         history = [value for _, venues, value in lambdas[:-1] if venues == delta_venues]
         kyle_count = len(history)
-        if len(history) >= 60:
+        if len(history) >= 20:
             p90 = percentile(history, .9)
-        else:
-            kyle = None
     breach = kyle is not None and p90 is not None and kyle > max(p90, 0.0)
     views = {venue: ((None, None, frame["status"]) if "status" in frame
                      else book_imbalance(frame.get("bids", ()), frame.get("asks", ())))

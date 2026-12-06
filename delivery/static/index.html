@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>EdgeHunter v2.0</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261206-2">
+  <link rel="stylesheet" href="/static/style.css?v=20261206-3">
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script defer src="/static/app.js?v=20261206-2"></script>
+  <script defer src="/static/app.js?v=20261206-3"></script>
 </head>
 <body>
   <header class="topbar">
@@ -33,10 +33,10 @@
           <div class="terminal-chart">
             <div id="price-chart" class="price-chart" aria-label="Свечи, OI и CVD"></div>
             <div id="flow-legend" class="sub-label sub-label-row">
-              <span id="oi-legend">OI</span><span id="oi-snapshot" class="snapshot-time"></span>
+              <span id="oi-legend">OI</span>
               <span id="oi-empty" hidden>Недостаточно истории для ТФ</span>
               <span id="cvd-spot-legend">Spot CVD</span><span>Perp CVD</span>
-              <span id="cvd-snapshot" class="snapshot-time"></span><span id="cvd-window"></span>
+              <span id="cvd-window"></span><span id="cvd-snapshot" class="snapshot-time"></span>
             </div>
           </div>
           <aside id="scenario-detail" class="decision-rail" tabindex="-1">

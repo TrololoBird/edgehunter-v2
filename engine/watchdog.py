@@ -199,16 +199,18 @@ class WatchdogAlertMonitor:
                 f"Состояние: READY (recovery_ms={rec_ms}) · ready_core={ready}/{core}",
             )]
 
-        if ok is False or spot_stale > 0:
+        spot_anchors = health.get("spot_stale_anchors") or ()
+        spot_outage = ok is False or (spot_stale > 0 and (bool(spot_anchors) or spot_stale > 10))
+        if spot_outage:
             if spot_stale > 0:
-                anchors = ", ".join(health.get("spot_stale_anchors") or ())
-                anchor_txt = f" ({anchors})" if anchors else ""
+                tickers = ", ".join(health.get("spot_stale_symbols") or spot_anchors or ())
+                ticker_txt = f" ({tickers})" if tickers else ""
                 title = "Инцидент: просрочка спота" if ok is False else "Просрочка спота"
                 cascade = f" → готовность CORE {ready}/{core}" if ready is not None and core is not None else ""
                 alerts.append((
                     "incident",
                     f"⚠️ <b>Watchdog · {title}</b>\n"
-                    f"Первопричина: spot_stale={spot_stale}/{core or spot_stale}{anchor_txt}{cascade}",
+                    f"Первопричина: spot_stale={spot_stale}/{core or spot_stale}{ticker_txt}{cascade}",
                 ))
             else:
                 causes = self._format_causes(health)

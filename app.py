@@ -33,7 +33,7 @@ from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFee
 from data.ccxt_transport import IncompleteTradePagination
 from data.live_touch_tracker import may_touch_plan, needs_intraminute_order, validated_path
 from data.market_feed import MarketFeed, put_drop_oldest
-from delivery.course_card import render_course_card, render_trade_event_reply, with_market_context
+from delivery.course_card import render_course_card, render_trade_event_reply, terminal_link, with_market_context
 from delivery.outbox import TelegramOutbox, dispatch_outbox
 from delivery.minute_card import (
     render_macro_rebound_card,
@@ -830,7 +830,7 @@ class EdgeHunterApp:
         winner = max(eligible, key=lambda event: (ALERT_PRIORITY[event.kind], event.turnover, event.direction),
                      default=None)
         retrace_dist = None
-        if closed and winner is not None and winner.kind.startswith("CREEPING_"):
+        if closed and winner is not None and winner.kind in TIER1_MINUTE_KINDS:
             bars_15m = self.feed.store.candles(symbol, "15m", as_of_ms=bar.ts_ms + MINUTE, max_items=20,
                                                require_taker_buy_quote=False)
             atr_15m = atr14(bars_15m)
@@ -1051,6 +1051,9 @@ class EdgeHunterApp:
                     price = f"{move.price:,.1f}".replace(",", "\u00a0")
                     before = f"{move.start_price:,.1f}".replace(",", "\u00a0")
                     body = f"⚡ <b>{symbol} {move.change_pct:+.1f}% за {move.minutes}м</b> · {price} (было {before})"
+                    link = terminal_link(symbol, tf=f"{move.minutes}m" if f"{move.minutes}m" in TIMEFRAME_MS else "15m", direction=move.direction)
+                    if link:
+                        body = f"{body}\n{link}"
                     if not await self._deliver_market_event(symbol, body, topic=self.bot.zone_alert_topic()):
                         continue
                     key = symbol, move.direction
@@ -1903,6 +1906,7 @@ class EdgeHunterApp:
                     "fresh_tickers": self.feed.fresh_ticker_count(stamp),
                     "spot_stale_count": spot_stale_count,
                     "spot_stale_anchors": spot_stale_anchors,
+                    "spot_stale_symbols": self.feed.spot_stale_symbols(stamp)[:5],
                     "ws_lag_ms": self.feed.stats.latest_ws_delay_ms,
                     "ws_decode_errors": self.feed.stats.decode_errors,
                     "parquet_writer": writer,

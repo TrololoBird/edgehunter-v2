@@ -315,8 +315,6 @@ class MultiExchangeTransport:
                 "liquidationsLimit": 256,
             }
             if venue == "binanceusdm":
-                opts["streamLimits"] = {"linear": 180}
-                opts["watchMarkPrices"] = {"use1sFreq": True}
                 budget = VenueBudget(1800, window_sec=60.0, reserve_p0=300)
                 extra = {
                     "fapiData": VenueBudget(650, window_sec=300.0, reserve_p0=150),

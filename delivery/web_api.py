@@ -434,6 +434,22 @@ def create_app(
     coin_cache: dict[tuple[str, str, str, str | None], tuple[float, dict[str, Any]]] = {}
     on_demand_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
+    def _live_contour_status(health_snap: Mapping[str, Any], symbol: str) -> tuple[bool, str, str]:
+        uni = health_snap.get("universe") or {}
+        core_set = set(health_snap.get("core_symbols") or ()) | set(uni.get("course_core") or ())
+        pinned_set = set(uni.get("pinned") or ())
+        radar_set = set(uni.get("radar") or ())
+        tracked_set = core_set | pinned_set | radar_set | set(uni.get("hot_tracked") or ())
+        in_core_now = symbol in core_set if core_set else True
+        tracking_status = "TRACKED" if (not core_set or symbol in tracked_set) else "EVICTED"
+        contour = (
+            "COURSE_CORE" if symbol in core_set
+            else "PINNED" if symbol in pinned_set
+            else "RADAR" if symbol in radar_set
+            else "OUTSIDE_CORE"
+        )
+        return in_core_now, tracking_status, contour
+
     async def _singleflight_fallback(symbol: str, timeframe: str, direction: str) -> dict[str, Any] | None:
         key = (symbol, timeframe)
         inflight: dict[tuple[str, str], asyncio.Task[dict[str, Any] | None]] = app.state.on_demand_inflight
@@ -451,7 +467,24 @@ def create_app(
             inflight[key] = task
         try:
             res = await asyncio.shield(task)
-            return {**res, "scenario_direction": direction} if res is not None else None
+            if res is None:
+                return None
+            health_snap = await read_snapshot(pool, "system", "health") or {}
+            in_core_now, tracking_status, contour = _live_contour_status(health_snap, symbol)
+            now_fb = _now_ms()
+            bars_fb = res.get("candles") or []
+            candles_as_of = min(now_fb, bars_fb[-1]["ts_ms"] + TIMEFRAME_MS[timeframe]) if bars_fb else res.get("as_of_ms")
+            return {
+                **res,
+                "scenario_direction": direction,
+                "in_core": in_core_now,
+                "tracking_status": tracking_status,
+                "freshness_status": "FRESH",
+                "stale": False,
+                "age_ms": max(0, now_fb - int(res.get("as_of_ms") or now_fb)),
+                "candles_as_of_ms": candles_as_of,
+                "universe": {"symbol_contour": contour},
+            }
         finally:
             if inflight.get(key) is task and task.done():
                 inflight.pop(key, None)
@@ -546,19 +579,7 @@ def create_app(
             age_ms = max(0, now_cur - payload["as_of_ms"])
             freshness_status = "FRESH" if payload["as_of_ms"] >= recent_snapshot_cutoff(now_cur) else "STALE"
             health_snap = await read_snapshot(pool, "system", "health") or {}
-            uni = health_snap.get("universe") or {}
-            core_set = set(health_snap.get("core_symbols") or ()) | set(uni.get("course_core") or ())
-            pinned_set = set(uni.get("pinned") or ())
-            radar_set = set(uni.get("radar") or ())
-            tracked_set = core_set | pinned_set | radar_set | set(uni.get("hot_tracked") or ())
-            in_core_now = symbol in core_set if core_set else True
-            tracking_status = "TRACKED" if (not core_set or symbol in tracked_set) else "EVICTED"
-            current_contour = (
-                "COURSE_CORE" if symbol in core_set
-                else "PINNED" if symbol in pinned_set
-                else "RADAR" if symbol in radar_set
-                else "OUTSIDE_CORE"
-            )
+            in_core_now, tracking_status, current_contour = _live_contour_status(health_snap, symbol)
             if not in_core_now:
                 width = TIMEFRAME_MS[timeframe]
                 bars = payload.get("candles") or []
@@ -803,7 +824,9 @@ def create_app(
             "spread_bps": spread_bps,
             "checklist": {"price": snapshot.price is not None, "atr": atr_ok,
                           "orderbook": orderbook_status,
-                          "oi": (derivatives or {}).get("oi_usd") is not None},
+                          "oi": ((derivatives or {}).get("oi_usd") is not None
+                   or bool(samples)
+                   or any(r.oi_usd is not None or r.oi_agg_usd is not None for r in flows[-10:]))},
             "orderbook_wide_spread": primary_book_checklist(snapshot.bids, snapshot.asks)[1],
             "derivatives": derivatives, "flow_anchor_issues": flow.anchor_issues,
             "secondary_market": getattr(feed_obj, "secondary_market", lambda _: {})(symbol),

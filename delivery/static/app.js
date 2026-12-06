@@ -69,6 +69,24 @@
     if (a >= 1e3) return `$${(n / 1e3).toFixed(0)}K`;
     return `$${n.toFixed(0)}`;
   };
+  const fmtMagnetUsd = (value) => {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return '—';
+    const n = Number(value), a = Math.abs(n);
+    if (a >= 1e9) return `$${(n / 1e9).toFixed(1).replace(/\.0$/, '')}B`;
+    if (a >= 1e6) return `$${(n / 1e6).toFixed(1).replace(/\.0$/, '')}M`;
+    if (a >= 1e3) return `$${(n / 1e3).toFixed(0)}K`;
+    return `$${n.toFixed(0)}`;
+  };
+  const shortZoneId = (id) => {
+    if (!id) return null;
+    const parts = String(id).split(':');
+    if (parts.length >= 6) {
+      const ts = Number(parts[4]);
+      const stamp = Number.isFinite(ts) && ts > 1e11 ? timeWithMinutes.format(ts) : parts[4].slice(-4);
+      return `${parts[3]}#${stamp}`;
+    }
+    return id.length > 14 ? `${id.slice(0, 6)}…${id.slice(-5)}` : id;
+  };
   const fmtDeltaUsd = value => `${value > 0 ? '+' : ''}${fmtUsd(value)}`;
   const widths = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400, '1w': 604800 };
   const dedupSeries = (rows, field, width = 1) => {
@@ -260,7 +278,7 @@
     }, 0);
     const zonePrimitive = new CourseZonePrimitive(price, main);
     main.attachPrimitive(zonePrimitive);
-    state.charts = { price, main, zoneLines: [], zonePrimitive, magnetLabels: [] };
+    state.charts = { price, main, zoneLines: [], zonePrimitive, magnetLabels: [], priorityPrices: [] };
     const refreshLabels = () => scheduleMagnetLabels(state.charts);
     price.timeScale().subscribeVisibleLogicalRangeChange(refreshLabels);
     price.timeScale().subscribeSizeChange(refreshLabels);
@@ -290,8 +308,8 @@
       ch.spot = add('Spot', C.green, pane);
       ch.futures = add('Perp', C.blue, pane);
     }
-    for (const series of [ch.oiLine, ch.spot]) {
-      series?.priceScale().applyOptions({ scaleMargins: { top: 0.25, bottom: 0.15 }, minimumWidth: 84 });
+    for (const series of [ch.oiLine, ch.spot, ch.futures]) {
+      series?.priceScale().applyOptions({ scaleMargins: { top: 0.30, bottom: 0.18 }, minimumWidth: 88 });
     }
     ch.price.panes().forEach((pane, index) => pane.setStretchFactor(index === 0 ? 4 : 1.2));
   }
@@ -368,9 +386,17 @@
           if (label.y < 0 || label.y > mediaSize.height) continue;
           const w = context.measureText(label.text).width + 10;
           if (label.x + w > mediaSize.width - 90 && label.priority && ['5m', '15m'].some(tf => label.text.endsWith(tf))) continue;
-          const x = Math.min(label.x, mediaSize.width - w - 8);
-          const y = Math.min(Math.max(label.y - 16, 0), mediaSize.height - 15);
-          if (painted.some(p => Math.abs(p.y - y) < 16 && p.x < x + w && x < p.x + p.w)) continue;
+          const maxX = Math.max(8, mediaSize.width - w - 56);
+          let x = Math.min(label.x, maxX);
+          let y = Math.min(Math.max(label.y - 16, 2), mediaSize.height - 17);
+          const collides = (cx, cy) => painted.some(p => Math.abs(p.y - cy) < 17 && p.x < cx + w + 4 && cx < p.x + p.w + 4);
+          if (collides(x, y)) {
+            const altX = Math.max(8, x - w - 8);
+            const altY = Math.min(Math.max(label.y + 4, 2), mediaSize.height - 17);
+            if (!collides(altX, y)) x = altX;
+            else if (!collides(x, altY)) y = altY;
+            else continue;
+          }
           context.fillStyle = C.card;
           context.fillRect(x, y, w, 15);
           context.fillStyle = label.color;
@@ -441,12 +467,23 @@
     const visibleFutures = futuresPoints.filter(point => point.time >= start);
     const first = Math.min(visibleSpot[0]?.time ?? Infinity, visibleFutures[0]?.time ?? Infinity);
     const last = Math.max(visibleSpot.at(-1)?.time ?? -Infinity, visibleFutures.at(-1)?.time ?? -Infinity);
-    const useful = points => points.length >= 2 && points.some(point => point.value !== points[0].value);
-    const cvdUseful = last > first && (useful(visibleSpot) || useful(visibleFutures));
+    const hasSpread = points => {
+      if (points.length < 2) return false;
+      let min = Infinity, max = -Infinity;
+      for (const point of points) {
+        if (point.value < min) min = point.value;
+        if (point.value > max) max = point.value;
+      }
+      return max > min;
+    };
+    const cvdMinutes = last > first ? Math.round((last - first) / 60) : 0;
+    const spotHasSpread = hasSpread(visibleSpot);
+    const futuresHasSpread = hasSpread(visibleFutures);
+    const cvdUseful = cvdMinutes >= 1 && (spotHasSpread || futuresHasSpread);
     $('cvd-window').textContent = cvdUseful
-      ? `окно ${timeWithMinutes.format(first * 1000)}–${timeWithMinutes.format(last * 1000)} UTC (${Math.round((last - first) / 60)} мин) · обновл. ${timeWithSeconds.format(last * 1000)} UTC`
+      ? `окно ${timeWithMinutes.format(first * 1000)}–${timeWithMinutes.format(last * 1000)} UTC (${cvdMinutes} мин) · обновл. ${timeWithSeconds.format(last * 1000)} UTC`
       : 'Недостаточно истории для ТФ';
-    for (const id of ['scenario-snapshot', 'oi-snapshot', 'cvd-snapshot', 'liq-snapshot']) {
+    for (const id of ['scenario-snapshot', 'cvd-snapshot', 'liq-snapshot']) {
       $(id).textContent = data.as_of_ms ? `срез ${timeWithSeconds.format(data.as_of_ms)} UTC` : '';
     }
     if (ch) {
@@ -457,7 +494,7 @@
       const minMove = tick > 0 && Number.isFinite(tick) ? tick : 0.01;
       const [mantissa, exponent = '0'] = String(minMove).split('e');
       const precision = Math.max(0, (mantissa.split('.')[1]?.length || 0) - Number(exponent));
-      ch.main.applyOptions({ priceFormat: { type: 'price', minMove, precision } });
+      ch.main.applyOptions({ priceFormat: { type: 'price', minMove, precision }, lastValueVisible: true, priceLineVisible: true });
       ch.price.priceScale('right').applyOptions({ autoScale: true });
       const bars = (data.candles || []).map(b => ({ time: Math.floor(b.ts_ms / 1000), open: b.open, high: b.high, low: b.low, close: b.close }));
       ch.main.setData(bars);
@@ -484,20 +521,21 @@
       ch.markers ??= LightweightCharts.createSeriesMarkers(ch.main, []);
       ch.markers.setMarkers(markers.sort((a, b) => a.time - b.time));
       const hasOiHist = Array.isArray(data.oi_history) && data.oi_history.length > 0;
-      const oiFromFlowsAgg = !hasOiHist && !flows.some(f => f.oi_usd != null) && flows.some(f => f.oi_agg_usd != null);
-      const oiField = oiFromFlowsAgg ? 'oi_agg_usd' : 'oi_usd';
-      const oi = dedupSeries(hasOiHist ? data.oi_history : flows, oiField, width);
+      const aggOi = dedupSeries(flows, 'oi_agg_usd', width);
+      const binOi = dedupSeries(hasOiHist ? data.oi_history : flows, 'oi_usd', width);
+      const venuesN = (data.derivatives?.oi_venues || []).length;
+      const useAggOi = hasSpread(aggOi) && (venuesN > 1 || !hasSpread(binOi));
+      const oi = useAggOi ? aggOi : binOi;
       const oiLeg = $('oi-legend');
       if (oiLeg) {
-        const venuesN = (data.derivatives?.oi_venues || []).length;
-        oiLeg.textContent = oiFromFlowsAgg ? `OI (${venuesN || 'agg'} бирж)` : 'OI Binance';
+        oiLeg.textContent = useAggOi ? `OI (${venuesN || 'agg'} бирж)` : 'OI Binance';
       }
-      const oiUseful = useful(oi);
+      const oiUseful = hasSpread(oi);
       syncFlowPanes(oiUseful, cvdUseful);
-      $('oi-empty').hidden = oiUseful;
-      ch.oiLine?.setData(oi);
-      for (const [series, points] of [[ch.spot, visibleSpot], [ch.futures, visibleFutures]]) {
-        series?.setData(cvdUseful && useful(points) ? points.map(point => ({ ...point, value: point.value - points[0].value })) : []);
+      $('oi-empty').hidden = oiUseful || !cvdUseful;
+      ch.oiLine?.setData(oiUseful ? oi : []);
+      for (const [series, points, ok] of [[ch.spot, visibleSpot, spotHasSpread], [ch.futures, visibleFutures, futuresHasSpread]]) {
+        series?.setData(cvdUseful && ok ? points.map(point => ({ ...point, value: point.value - points[0].value })) : []);
       }
       drawZoneLines(data);
       if (range) scale.setVisibleLogicalRange(range);
@@ -752,6 +790,7 @@
     ch.zoneLines.forEach(line => { ch.main.removePriceLine(line); });
     ch.zoneLines = [];
     ch.magnetLabels = [];
+    ch.priorityPrices = [];
     ch.currentPrice = data.candles?.at(-1)?.close ?? data.price;
     const activeScenario = selectedZoneScenario(data);
     const linked = activeScenario?.zone;
@@ -779,12 +818,13 @@
     ch.zonePrimitive.setZones(zones.filter(zone => state.allZones || primary.has(zone) || zone.zone_id === linkedId), ch.barTimes, linkedId);
     if ($('show-magnets').checked) {
       const higherTf = ['4h', '1d', '1w'].includes(data.timeframe);
+      const refPrice = Number.isFinite(Number(data.price)) ? Number(data.price) : ch.currentPrice;
       const volume = bin => higherTf ? bin.hyperliquid_usd : bin.notional_usd;
       const candidates = (data.liquidation?.bins || []).filter(bin =>
         Number.isFinite(bin.price) && ['long', 'short'].includes(bin.side) && volume(bin) > 0);
       const byVolume = (a, b) => volume(b) - volume(a);
-      const top = candidates.filter(bin => bin.price > data.price).sort(byVolume).slice(0, 3);
-      const bottom = candidates.filter(bin => bin.price <= data.price).sort(byVolume).slice(0, 3);
+      const top = candidates.filter(bin => refPrice == null || bin.price > refPrice).sort(byVolume).slice(0, 3);
+      const bottom = candidates.filter(bin => refPrice != null && bin.price <= refPrice).sort(byVolume).slice(0, 3);
       const selected = [...top, ...bottom].sort(byVolume);
       for (const bin of selected) {
         const short = bin.side === 'short';
@@ -794,12 +834,12 @@
         const { Dashed, Solid } = LightweightCharts.LineStyle;
         if (hasEstimate) {
           const line = addLine(bin.price, short ? '#67e8f9' : '#fbbf24',
-            hasFact ? '' : `${fmtUsd(bin.cex_est_usd)} ${side}`, Dashed, false, true);
+            hasFact ? '' : `${fmtMagnetUsd(bin.cex_est_usd)} ${side}`, Dashed, false, true);
           if (!hasFact) ch.magnetLabels.push({ price: bin.price, line, visible: false });
         }
         if (hasFact) {
           const line = addLine(bin.price, short ? '#34d399' : '#fb7185',
-            `${fmtUsd(bin.hyperliquid_usd)} ${side}`, Solid, false, true);
+            `${fmtMagnetUsd(bin.hyperliquid_usd)} ${side}`, Solid, false, true);
           ch.magnetLabels.push({ price: bin.price, line, visible: false });
         }
       }
@@ -816,7 +856,10 @@
         [geometry.base_on_base?.sl, C.red, 'Защитный SL', 2],
         [plan.setup_kind === 'RANGE' ? geometry.protective_boundary : undefined, C.muted, '2T Cancel', 2],
       ];
-      levels.forEach(([price, color, title, style]) => addLine(price, color, title, style, true, true));
+      levels.forEach(([price, color, title, style]) => {
+        if (Number.isFinite(price)) ch.priorityPrices.push(price);
+        addLine(price, color, title, style, true, true);
+      });
     }
     ch.main.applyOptions({ autoscaleInfoProvider: (original) => {
       const info = original();
@@ -834,9 +877,13 @@
     ch.magnetFrame = requestAnimationFrame(() => {
       ch.magnetFrame = null;
       const height = ch.price.panes()[0].getHeight();
-      const spacing = Math.max(18, height * .015);
+      const spacing = Math.max(20, height * .015);
       const priceY = Number.isFinite(ch.currentPrice) ? ch.main.priceToCoordinate(ch.currentPrice) : null;
       const occupied = priceY == null ? [] : [priceY];
+      for (const px of ch.priorityPrices || []) {
+        const py = ch.main.priceToCoordinate(px);
+        if (py != null && py >= 0 && py <= height) occupied.push(py);
+      }
       for (const label of ch.magnetLabels) {
         const y = ch.main.priceToCoordinate(label.price);
         const visible = y != null && y >= 0 && y <= height
@@ -880,7 +927,7 @@
   function drawScenario(scenario, checks, direction, anchorIssues, indicators, tickSize, coinData = null) {
     const isBlocked = coinData && (coinData.freshness_status === 'STALE' || coinData.stale === true || coinData.tracking_status === 'EVICTED');
     const selectedZone = scenario?.zone;
-    const zoneShort = selectedZone?.zone_id ? selectedZone.zone_id.slice(0, 10) : scenario?.zone_id ? scenario.zone_id.slice(0, 10) : null;
+    const zoneShort = shortZoneId(selectedZone?.zone_id || scenario?.zone_id);
     const zoneTf = selectedZone?.structure?.timeframe || scenario?.plan?.structure_tf || null;
     const zoneType = selectedZone ? formatZoneLabel(selectedZone) : setupLabel(scenario?.plan?.setup_kind, scenario?.plan?.strategy_id);
     const zoneRange = selectedZone ? `${fmtTickPrice(selectedZone.low, tickSize)}–${fmtTickPrice(selectedZone.high, tickSize)}` : null;
@@ -917,7 +964,8 @@
       const preview = scenario?.geometry?.preview ? ' · геометрия предварительная' : '';
       const issues = anchorIssues?.length
         ? ` · <span class="muted" tabindex="0" title="${esc(anchorIssues.join(' · '))}">Диагностика потока</span>` : '';
-      const checklist = Object.entries(checks || {}).map(([k,v]) => `${k} ${v === true ? '✓' : (v === false || v == null) ? '—' : `⚠ ${v}`}`).join(' / ');
+      const checkEntries = Object.entries(checks || {}).filter(([, v]) => v !== undefined);
+      const checklist = checkEntries.map(([k,v]) => `${k} ${v === true ? '✓' : (v === false || v == null) ? '—' : `⚠ ${v}`}`).join(' / ').trim();
       updateHtml($('scenario-body'), `${esc(reject + missing + preview)}${issues}${checklist ? ` · чеклист: ${esc(checklist)}` : ''}`);
       showCourseIndicators(indicators);
       return;

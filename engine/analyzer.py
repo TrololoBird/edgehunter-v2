@@ -112,6 +112,11 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
         impulse = snapshot_post_impulse(snapshot)
         thin_book = thin_book_metrics(snapshot.candles_1m or (), trade_minutes, books, as_of_ms=snapshot.as_of_ms)
         orderbook_ok, wide_spread = primary_book_checklist(snapshot.bids, snapshot.asks)
+        has_oi = (
+            (derivatives or {}).get("oi_usd") is not None
+            or bool(oi_samples)
+            or any(f.oi_usd is not None or f.oi_agg_usd is not None for f in flows[-10:])
+        )
         market = {
             **thin_book, "orderbook_wide_spread": wide_spread,
             "risk_tags": ["THIN_BOOK_RISK"] if thin_book["thin_book_risk"] else [],
@@ -126,7 +131,7 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
                               "4h": snapshot.atr_4h is not None,
                           },
                           "orderbook": "wide_spread" if wide_spread else orderbook_ok,
-                          "oi": (derivatives or {}).get("oi_usd") is not None},
+                          "oi": has_oi},
             "universe": {"symbol_contour": state.universe},
         }
         if snapshot.symbol in feed.symbols:
