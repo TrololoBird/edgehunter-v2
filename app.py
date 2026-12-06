@@ -1835,13 +1835,14 @@ class EdgeHunterApp:
             },
             "universe": {"symbol_contour": state.universe},
         }
-        if pd_st is not None:
-            market["coin_state"] = {
-                **state.market_context(),
+        market["coin_state"] = {
+            **state.market_context(),
+            **({
                 "macro_invalidation": pd_st.macro_invalidation or pd_st.last_protected_hl,
                 "local_invalidation": pd_st.local_invalidation,
                 "local_invalidation_ts_ms": pd_st.local_invalidation_ts_ms,
-            }
+            } if pd_st is not None else {}),
+        }
         snap_row = CoinAnalysisSnapshot.from_analysis(
             snapshot, state, SimpleNamespace(structure_trends={}, structure_levels=()), [], hot_flows,
             market=market,

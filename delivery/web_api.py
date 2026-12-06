@@ -585,7 +585,7 @@ def create_app(
             if not in_core_now:
                 width = TIMEFRAME_MS[timeframe]
                 bars = payload.get("candles") or []
-                if not bars or now_cur - bars[-1]["ts_ms"] >= 2 * width:
+                if not bars or len(bars) < 30 or now_cur - bars[-1]["ts_ms"] >= 2 * width:
                     fresh_bars = await _fetch_binance_klines(symbol, timeframe, limit=300)
                     if fresh_bars:
                         by_ts = {b["ts_ms"]: b for b in bars}
