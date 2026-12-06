@@ -529,6 +529,63 @@ class MultiExchangeTransport:
     async def positions(self, address: str) -> list[dict[str, Any]]:
         return await self.rest("hyperliquid", "fetch_positions", None, {"user": address}, weight=2)
 
+    async def hyperliquid_predicted_fundings(self) -> dict[str, dict[str, float]]:
+        rows = await self.rest("hyperliquid", "publicPostInfo", {"type": "predictedFundings"}, weight=2)
+        out: dict[str, dict[str, float]] = {}
+        for entry in rows or ():
+            if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                continue
+            coin = str(entry[0] or "").upper()
+            venues_raw = entry[1]
+            if not coin or not isinstance(venues_raw, (list, tuple)):
+                continue
+            by_venue: dict[str, float] = {}
+            for pair in venues_raw:
+                if not isinstance(pair, (list, tuple)) or len(pair) < 2 or not isinstance(pair[1], dict):
+                    continue
+                venue_name = str(pair[0] or "")
+                if venue_name not in {"BinPerp", "BybitPerp", "HlPerp"}:
+                    continue
+                try:
+                    rate = float(pair[1]["fundingRate"])
+                    hours = float(pair[1].get("fundingIntervalHours") or 8.0)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if math.isfinite(rate) and math.isfinite(hours) and hours > 0:
+                    by_venue[venue_name] = rate * 8.0 / hours
+            if by_venue:
+                out[coin] = by_venue
+        return out
+
+    async def hyperliquid_hlp_children(self, vault_address: str) -> tuple[str, ...]:
+        details = await self.rest(
+            "hyperliquid", "publicPostInfo",
+            {"type": "vaultDetails", "vaultAddress": vault_address},
+            weight=2,
+        )
+        rel = (details or {}).get("relationship") or {}
+        children = ((rel.get("data") or {}).get("childAddresses")) or ()
+        return tuple(str(addr) for addr in children if addr)
+
+    async def hyperliquid_clearinghouse_positions(self, address: str) -> dict[str, float]:
+        state = await self.rest(
+            "hyperliquid", "publicPostInfo",
+            {"type": "clearinghouseState", "user": address},
+            weight=2,
+        )
+        out: dict[str, float] = {}
+        for row in (state or {}).get("assetPositions") or ():
+            pos = (row or {}).get("position") or {}
+            coin = str(pos.get("coin") or "").upper()
+            try:
+                size = float(pos.get("szi") or 0.0)
+                val = abs(float(pos.get("positionValue") or 0.0))
+            except (TypeError, ValueError):
+                continue
+            if coin and size != 0.0 and math.isfinite(val) and val > 0.0:
+                out[coin] = out.get(coin, 0.0) + (val if size > 0.0 else -val)
+        return out
+
     async def open_interest_history(self, instrument: InstrumentId, timeframe: str,
                                     limit: int, *, interactive: bool = False) -> list[dict[str, Any]]:
         exchange = self.clients[instrument.venue]

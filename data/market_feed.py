@@ -29,6 +29,7 @@ from data.ccxt_transport import (
     log_rest_failure,
     aggregate_derivatives,
 )
+from core.instruments import split_contract_base
 from data.live_touch_tracker import ActiveTradeTouchTracker
 from data.feed_values import (
     BINANCE, CORE_ROTATION_SECONDS, MINUTE_MS, MIN_RADAR_TURNOVER, now_ms, number, set_clock_offset_ms,
@@ -53,6 +54,8 @@ EVENT_QUEUE_MAXSIZE = 5_000
 CLOCK_REFRESH_SECONDS = 300
 MAX_CLOCK_RTT_MS = 1_000
 PUBLIC_CONTEXT_REFRESH_S = 900.0
+HLP_VAULT_ADDRESS = "0xdfc24b077bc1425ad1dea75bcb6f8158e10df303"
+HL_PUBLIC_POLL_SECONDS = 180.0
 
 
 def _symbol_chunks(symbols: list[str], size: int = 25) -> list[list[str]]:
@@ -142,6 +145,9 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._funding_history: dict[str, tuple[tuple[int, float], ...]] = {}
         self._basis_history: dict[str, dict[int, float]] = {}
         self._public_context_at: dict[str, float] = {}
+        self._hl_predicted_fundings: dict[str, dict[str, float]] = {}
+        self._hlp_positions: dict[str, float] = {}
+        self._hlp_targets: tuple[str, ...] | None = None
         self._public_sem = asyncio.Semaphore(5)
         self._secondary_sem = asyncio.Semaphore(5)
         self._binance_fapi_sem = asyncio.Semaphore(5)
@@ -706,6 +712,84 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     def basis_history(self, symbol: str) -> tuple[tuple[int, float], ...]:
         return tuple(sorted(self._basis_history.get(symbol, {}).items()))
+
+    def predicted_fundings(self, symbol: str) -> dict[str, float]:
+        return dict(self._hl_predicted_fundings.get(self._hl_coin_key(symbol), ()))
+
+    def hlp_position_usd(self, symbol: str) -> float | None:
+        return self._hlp_positions.get(self._hl_coin_key(symbol))
+
+    def _hl_coin_key(self, symbol: str) -> str:
+        instrument = (self.transport.instruments.get(BINANCE, {}).get(symbol)
+                      if self.transport is not None else None)
+        if instrument is not None:
+            return instrument.asset.base.upper()
+        base = symbol.upper().removesuffix("USDT")
+        return split_contract_base(base)[0]
+
+    @staticmethod
+    def _normalize_hl_coin(coin: str) -> str:
+        upper = coin.upper()
+        if upper.startswith("K") and len(upper) > 1:
+            base, mult = split_contract_base(f"1000{upper[1:]}")
+            if mult == 1000:
+                return base
+        return upper
+
+    async def _refresh_hyperliquid_public_info(self) -> None:
+        import os
+
+        vault = os.getenv("EDGEHUNTER_HL_HLP_VAULT", HLP_VAULT_ADDRESS).strip() or HLP_VAULT_ADDRESS
+        while not self._stop.is_set():
+            try:
+                pf_raw = await self.transport.hyperliquid_predicted_fundings()
+                if pf_raw:
+                    self._hl_predicted_fundings = {
+                        self._normalize_hl_coin(coin): vals for coin, vals in pf_raw.items()
+                    }
+            except Exception as exc:
+                self._rest_errors += 1
+                log_rest_failure(logger, "hyperliquid", "predictedFundings", exc)
+            try:
+                targets = self._hlp_targets or (vault,)
+                results = await asyncio.gather(
+                    *(self.transport.hyperliquid_clearinghouse_positions(addr) for addr in targets),
+                    return_exceptions=True,
+                )
+                merged: dict[str, float] = {}
+                for res in results:
+                    if isinstance(res, dict):
+                        for coin, usd in res.items():
+                            norm = self._normalize_hl_coin(coin)
+                            merged[norm] = merged.get(norm, 0.0) + usd
+                if not merged and self._hlp_targets is None:
+                    # HLP parent vault delegates inventory to child strategy vaults; discover active ones once.
+                    children = await self.transport.hyperliquid_hlp_children(vault)
+                    if children:
+                        child_res = await asyncio.gather(
+                            *(self.transport.hyperliquid_clearinghouse_positions(addr) for addr in children),
+                            return_exceptions=True,
+                        )
+                        active_children = []
+                        for addr, res in zip(children, child_res):
+                            if isinstance(res, dict) and res:
+                                active_children.append(addr)
+                                for coin, usd in res.items():
+                                    norm = self._normalize_hl_coin(coin)
+                                    merged[norm] = merged.get(norm, 0.0) + usd
+                        self._hlp_targets = tuple(active_children) if active_children else children
+                elif self._hlp_targets is None and merged:
+                    self._hlp_targets = (vault,)
+                if merged or self._hlp_targets is not None:
+                    self._hlp_positions = {k: v for k, v in merged.items() if abs(v) > 0.0}
+            except Exception as exc:
+                self._rest_errors += 1
+                log_rest_failure(logger, "hyperliquid", "HLP clearinghouseState", exc)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=HL_PUBLIC_POLL_SECONDS)
+                return
+            except asyncio.TimeoutError:
+                pass
 
     def _ingest_oi_rows(self, symbol: str, rows: list[dict], *, store_flow: bool = True) -> None:
         for row in rows:
@@ -2344,6 +2428,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             jobs.append(self._start_task(self._gap_recovery_loop()))
             jobs.append(self._start_task(self._hot_refresh_loop()))
             jobs.append(self._start_task(self._refresh_public_context()))
+            jobs.append(self._start_task(self._refresh_hyperliquid_public_info()))
             extra = [s for s in self.minute_symbols if s not in self.symbols]
             jobs.append(self._start_task(self._warm_minute_history(extra)))
             jobs.append(self._start_task(self._supervise_flow()))

@@ -222,6 +222,8 @@ def _context_tags(snapshot, feed, zones, walls):
         if (volume is not None and isfinite(volume) and volume > 0 and len(baseline) >= 5 and bar.high > bar.low
                 and any(zone.is_active and bar.low <= zone.high and bar.high >= zone.low for zone in zones)):
             absorption = volume / median(baseline) * (1 - min(1.0, abs(bar.close - bar.open) / (bar.high - bar.low)))
+    pf = getattr(feed, "predicted_fundings", lambda _: {})(symbol) or {}
+    hlp_pos = getattr(feed, "hlp_position_usd", lambda _: None)(symbol)
     return {
         "basis": basis,
         "basis_warning": (
@@ -229,6 +231,10 @@ def _context_tags(snapshot, feed, zones, walls):
         ) if basis is not None else None,
         **funding_stats,
         **basis_stats,
+        "predicted_funding_binance": pf.get("BinPerp"),
+        "predicted_funding_bybit": pf.get("BybitPerp"),
+        "predicted_funding_hl": pf.get("HlPerp"),
+        "hlp_position_usd": hlp_pos,
         "spot_perp_lead": cvd_lead, "funding_window": funding_window, "funding_8h": funding,
         "absorption_ratio": absorption, "wall_age_s": max((wall.get("age_s") or 0 for wall in walls), default=None),
     }

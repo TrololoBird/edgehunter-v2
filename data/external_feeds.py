@@ -24,6 +24,7 @@ except ImportError:  # Python < 3.11
 
 import aiohttp
 
+from data.feed_values import now_ms as _exchange_now_ms
 from engine.liq_map import HyperliquidPosition
 
 
@@ -140,7 +141,7 @@ class HyperliquidFeed:
                 try:
                     positions = await self.transport.positions(wallet)
                     received_mono = time.monotonic()
-                    received_ms = time.time_ns() // 1_000_000
+                    received_ms = _exchange_now_ms()
                     payload = {"assetPositions": [
                         {"position": p["info"].get("position", p["info"])} for p in positions
                     ]}
@@ -298,7 +299,7 @@ class ExternalFeeds:
     async def fetch(self) -> ExternalSnapshot:
         hl, macro = await asyncio.gather(self.hyperliquid.fetch_positions(), self.macro.fetch())
         self._macro_cache.update((key, value) for key, value in macro.items() if value is not None)
-        now_ms = time.time_ns() // 1_000_000
+        now_ms = _exchange_now_ms()
         freshness = {}
         for key in macro:
             stamp = self.macro.fetched_at_ms.get(key)

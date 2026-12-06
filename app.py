@@ -2079,13 +2079,7 @@ class EdgeHunterApp:
                     "minute_status": self.feed.minute_status(),
                     "binance_trade_age_ms": (max(0, stamp - self.feed.last_binance_trade_ms)
                                              if self.feed.last_binance_trade_ms else None),
-                    "integrations": {
-                        "telegram": {"enabled": bool(self.settings.telegram_token and self.settings.telegram_chat_id),
-                                     "trade_followup_enabled": self.settings.telegram_trade_followup_enabled},
-                        "bingx_vst": {key: self._vst_status.get(key) for key in (
-                            "enabled", "authenticated", "last_reconcile_ms", "open_positions_count", "open_orders_count",
-                        )},
-                    },
+                    "integrations": self._health_integrations(),
                 }
                 await self.repo.publish_runtime_snapshot("system", "health", stamp, json.dumps(health, allow_nan=False))
                 if self.bot is not None:
@@ -2239,6 +2233,21 @@ class EdgeHunterApp:
                 else:
                     await asyncio.sleep(3)
 
+    def _health_integrations(self) -> dict[str, Any]:
+        self._refresh_integration_status()
+        hl = dict(self.integrations.get("hyperliquid") or {})
+        return {
+            "telegram": {
+                "enabled": bool(self.settings.telegram_token and self.settings.telegram_chat_id),
+                "trade_followup_enabled": self.settings.telegram_trade_followup_enabled,
+            },
+            "bingx_vst": {key: self._vst_status.get(key) for key in (
+                "enabled", "authenticated", "last_reconcile_ms", "open_positions_count", "open_orders_count",
+            )},
+            "macro": dict(self.integrations.get("macro") or {}),
+            "hyperliquid": hl,
+        }
+
     def _refresh_integration_status(self) -> None:
         macro = getattr(self.external_snapshot, "macro", {}) or {}
         available_macro = [key for key, value in macro.items() if value is not None]
@@ -2277,11 +2286,20 @@ class EdgeHunterApp:
                 "last_error_by_source": dict(self.external_feeds.macro.last_error_by_source),
             },
             "hyperliquid": {
+                "public_info_available": bool(
+                    hl.wallets and (
+                        hl.last_batch_successful_wallets > 0
+                        or hl.last_batch_positions > 0
+                        or bool(hl._position_cache)
+                    )
+                ),
                 "configured_wallets": len(hl.wallets),
+                "cached_wallets": len(hl._position_cache),
                 "batch_size": hl.wallet_batch_size,
                 "last_batch_successful_wallets": hl.last_batch_successful_wallets,
                 "last_batch_failed_wallets": hl.last_batch_failed_wallets,
                 "positions_in_snapshot": hl.last_batch_positions,
+                "last_refresh_ms": getattr(self.external_snapshot, "as_of_ms", None),
                 "catalog_loaded": getattr(self.external_snapshot, "hyperliquid_catalog_loaded", None),
                 "errors_by_reason": dict(hl.errors_by_reason),
             },
