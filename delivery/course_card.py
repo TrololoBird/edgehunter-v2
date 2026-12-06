@@ -186,6 +186,30 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_o
     spot_cvd = ctx.get("spot_cvd_15m")
     perp_cvd = ctx.get("futures_cvd_15m")
     has_cvd = (spot_cvd is not None and isfinite(spot_cvd)) or (perp_cvd is not None and isfinite(perp_cvd))
+    tags = ctx.get("context_tags") or {}
+    regime_parts = []
+    f24 = tags.get("funding_cum_24h")
+    streak = tags.get("funding_extreme_streak")
+    crowded = tags.get("funding_crowded_tag")
+    if f24 is not None and isfinite(f24):
+        f_txt = f"Funding 24h {_percent(100 * f24, signed=True)}"
+        if crowded:
+            f_txt += f" · серия {streak} ({crowded})"
+        regime_parts.append(f_txt)
+    elif crowded:
+        regime_parts.append(f"{crowded} (серия {streak})")
+    b_med = tags.get("basis_median_24h")
+    b_dev = tags.get("basis_deviation_24h")
+    b_tag = tags.get("basis_regime_tag")
+    if b_med is not None and isfinite(b_med):
+        b_txt = f"Basis 24h мед. {_percent(100 * b_med, signed=True)}"
+        if b_dev is not None and isfinite(b_dev):
+            b_txt += f" (Δ {_percent(100 * b_dev, signed=True)})"
+        if b_tag:
+            b_txt += f" · {b_tag}"
+        regime_parts.append(b_txt)
+    elif b_tag:
+        regime_parts.append(b_tag)
     lines = [f"{body}\n<b>Рыночный фон</b>"]
     if parts:
         lines.append(" · ".join(parts))
@@ -195,6 +219,8 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_o
         if interp:
             cvd_line += f" ({interp})"
         lines.append(cvd_line)
+    if regime_parts:
+        lines.append(escape(" · ".join(regime_parts)))
     if event_line:
         lines.append(event_line.lstrip("\n"))
     return "\n".join(lines)
@@ -257,12 +283,15 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
         alternative.append(f"BASE_ON_BASE SL {level(backup['sl'])}")
     basis = tags.get("basis")
     funding = tags.get("funding_8h", context.get("funding_8h"))
+    f24 = tags.get("funding_cum_24h")
     context_line = (
         f"Course HTF {htf or '—'} · OI15 {_percent(context.get('oi_chg_15m'), signed=True)}"
         f" · CVD S/P {_money(context.get('spot_cvd_15m'), signed=True)}/{_money(context.get('futures_cvd_15m'), signed=True)}"
         f" · Basis {_percent(100 * basis if basis is not None else None)}"
         f" · F8 {_percent(100 * funding if funding is not None else None)}"
     )
+    if f24 is not None and isfinite(f24):
+        context_line += f" · F24 {_percent(100 * f24, signed=True)}"
     if (tags.get("daily_keltner") or {}).get("touched") and direction == "LONG":
         context_line += " · 1D Keltner ↓"
     lead = tags.get("spot_perp_lead")
@@ -307,9 +336,10 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
         ("Wall", geometry.get("opposing_wall_warning")),
         ("Funding " + str(tags["funding_window"]) if tags.get("funding_window") in {"PRE_30M", "POST_15M"}
          else "Funding", tags.get("funding_window")),
+        (str(tags.get("funding_crowded_tag")), tags.get("funding_crowded_tag")),
         ("CME", geometry.get("weekend_cme_warning") or tags.get("weekend_cme_closed")),
         ("Macro", tags.get("macro_window")),
-        ("Basis", tags.get("basis_warning")),
+        (str(tags.get("basis_regime_tag") or "Basis"), tags.get("basis_regime_tag") or tags.get("basis_warning")),
     ) if active]
     lines = [
         f"<b>{escape(symbol)} · {escape(tf)} · {escape(direction)} · {name}</b>",

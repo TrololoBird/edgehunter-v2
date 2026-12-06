@@ -636,6 +636,20 @@
         return 'Сонаправлены';
       })(), tags.spot_perp_lead === 'SPOT_PERP_DIVERGENT' ? 'amber-text' : ''],
       ['Basis', tags.basis == null ? '—' : percent(100 * tags.basis, 3), tags.basis_warning ? 'amber-text' : ''],
+      ['Funding 24h', (() => {
+        if (tags.funding_cum_24h == null) return '—';
+        let txt = percent(100 * tags.funding_cum_24h, 3);
+        if (tags.funding_extreme_streak) txt += ` · серия ${tags.funding_extreme_streak}`;
+        if (tags.funding_crowded_tag) txt += ` · ${tags.funding_crowded_tag}`;
+        return txt;
+      })(), tags.funding_crowded_tag ? 'amber-text' : ''],
+      ['Basis 24h', (() => {
+        if (tags.basis_median_24h == null) return '—';
+        let txt = `мед. ${percent(100 * tags.basis_median_24h, 3)}`;
+        if (tags.basis_deviation_24h != null) txt += ` / Δ ${percent(100 * tags.basis_deviation_24h, 3)}`;
+        if (tags.basis_regime_tag) txt += ` · ${tags.basis_regime_tag}`;
+        return txt;
+      })(), tags.basis_regime_tag ? 'amber-text' : ''],
       ['Absorption', fmt(tags.absorption_ratio, 2), ''],
       ['Amihud · 5m / база', fmt(data.illiq_ratio, 2), ''],
       ['Kyle λ · 15m', data.kyle_lambda == null ? '—' : Number(data.kyle_lambda).toExponential(2), ''],

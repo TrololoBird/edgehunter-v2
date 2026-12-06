@@ -2347,8 +2347,12 @@ class EdgeHunterApp:
 
         async def liq(symbol: str) -> dict[str, Any]:
             snap = await self.feed.on_demand_rest(symbol)
-            leverage = self.feed.maximum_leverage(snap.symbol)
-            cex = cex_input_from_binance_quantity(snap, self.feed.pump_dump_oi(snap.symbol), max_leverage=leverage)
+            leverage, mmr = self.feed.leverage_tier(snap.symbol)
+            ls_ratios = self.feed.long_short_ratios(snap.symbol)
+            cex = cex_input_from_binance_quantity(
+                snap, self.feed.pump_dump_oi(snap.symbol),
+                max_leverage=leverage, maintenance_margin_pct=mmr, long_short_ratios=ls_ratios,
+            )
             result = LiquidationMapEngine().build(as_of_ms=snap.as_of_ms, reference_price=snap.price,
                 hyperliquid_positions=getattr(self.external_snapshot, "hyperliquid_positions", None),
                 hl_wallet_coverage=getattr(self.external_snapshot, "hl_wallet_coverage", None),

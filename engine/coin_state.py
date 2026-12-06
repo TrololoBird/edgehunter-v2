@@ -10,6 +10,7 @@ from engine.liq_map import (
     LiquidationMapEngine,
     cex_input_from_binance_quantity,
 )
+from engine.market_diagnostics import basis_history_metrics, funding_history_metrics
 from engine.microstructure import quantity_oi_deltas
 from strategies.market_context import classify_cvd_oi_tags
 
@@ -137,8 +138,16 @@ class CoinStates:
 
 
 def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=None, zones=(), coin_states=None, data_gaps=None, hl_wallet_coverage=None):
-    leverage = getattr(feed, "maximum_leverage", lambda _: None)(snapshot.symbol)
-    cex = cex_input_from_binance_quantity(snapshot, samples, max_leverage=leverage)
+    tier_fn = getattr(feed, "leverage_tier", None)
+    if callable(tier_fn):
+        leverage, mmr = tier_fn(snapshot.symbol)
+    else:
+        leverage = getattr(feed, "maximum_leverage", lambda _: None)(snapshot.symbol)
+        mmr = 0.005
+    ls_ratios = getattr(feed, "long_short_ratios", lambda _: None)(snapshot.symbol)
+    cex = cex_input_from_binance_quantity(
+        snapshot, samples, max_leverage=leverage, maintenance_margin_pct=mmr, long_short_ratios=ls_ratios,
+    )
     liq = LiquidationMapEngine().build(
         as_of_ms=snapshot.as_of_ms, reference_price=snapshot.price, hyperliquid_positions=positions,
         cex=cex, hl_wallet_coverage=hl_wallet_coverage, tick_size=snapshot.tick_size, atr_1h=snapshot.atr_1h, symbol=snapshot.symbol,
@@ -180,8 +189,14 @@ def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=N
 
 def _context_tags(snapshot, feed, zones, walls):
     symbol, stamp = snapshot.symbol, snapshot.as_of_ms
+    basis_hist = getattr(feed, "basis_history", lambda _: ())(symbol)
     mark = getattr(feed, "breakout_mark_index", lambda *_: None)(symbol, stamp)
     basis = (mark["mark"] - mark["index"]) / mark["index"] if mark and mark["index"] > 0 else None
+    if basis is None and basis_hist and 0 <= stamp - basis_hist[-1][0] <= 1_200_000:
+        basis = basis_hist[-1][1]
+    funding_hist = getattr(feed, "funding_history", lambda _: ())(symbol)
+    funding_stats = funding_history_metrics(funding_hist, as_of_ms=stamp)
+    basis_stats = basis_history_metrics(basis_hist, current_basis=basis, as_of_ms=stamp)
     store = getattr(feed, "store", None)
     derivatives = store.derivatives(symbol, as_of_ms=stamp) if store is not None else None
     binance = ((derivatives or {}).get("venues") or {}).get("binanceusdm", {})
@@ -207,9 +222,16 @@ def _context_tags(snapshot, feed, zones, walls):
         if (volume is not None and isfinite(volume) and volume > 0 and len(baseline) >= 5 and bar.high > bar.low
                 and any(zone.is_active and bar.low <= zone.high and bar.high >= zone.low for zone in zones)):
             absorption = volume / median(baseline) * (1 - min(1.0, abs(bar.close - bar.open) / (bar.high - bar.low)))
-    return {"basis": basis, "basis_warning": abs(basis) >= 0.0015 if basis is not None else None,
-            "spot_perp_lead": cvd_lead, "funding_window": funding_window, "funding_8h": funding,
-            "absorption_ratio": absorption, "wall_age_s": max((wall.get("age_s") or 0 for wall in walls), default=None)}
+    return {
+        "basis": basis,
+        "basis_warning": (
+            abs(basis) >= 0.0015 or basis_stats["basis_regime_tag"] is not None
+        ) if basis is not None else None,
+        **funding_stats,
+        **basis_stats,
+        "spot_perp_lead": cvd_lead, "funding_window": funding_window, "funding_8h": funding,
+        "absorption_ratio": absorption, "wall_age_s": max((wall.get("age_s") or 0 for wall in walls), default=None),
+    }
 
 
 def _walls(snapshot, book, first_seen):

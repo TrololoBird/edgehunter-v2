@@ -50,6 +50,11 @@ SPOT_HEALTH_ANCHORS = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
 EVENT_QUEUE_MAXSIZE = 5_000
 CLOCK_REFRESH_SECONDS = 300
 MAX_CLOCK_RTT_MS = 1_000
+PUBLIC_CONTEXT_REFRESH_S = 900.0
+
+
+def _symbol_chunks(symbols: list[str], size: int = 25) -> list[list[str]]:
+    return [symbols[i:i + size] for i in range(0, len(symbols), size)]
 
 
 def put_drop_oldest(queue: asyncio.Queue, item: object) -> int:
@@ -130,6 +135,12 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._unseeded_spot_minutes: dict[str, dict[int, tuple[float, float]]] = {}
         self._spot_flow: dict[str, deque[tuple[int, float, float]]] = {}
         self._binance_oi_qty: dict[str, dict[int, float]] = {}
+        self._ls_ratio_history: dict[str, dict[int, float]] = {}
+        self._leverage_tiers: dict[str, tuple[float | None, float]] = {}
+        self._funding_history: dict[str, tuple[tuple[int, float], ...]] = {}
+        self._basis_history: dict[str, dict[int, float]] = {}
+        self._public_context_at: dict[str, float] = {}
+        self._public_sem = asyncio.Semaphore(5)
         self._messages = 0
         self._stream_errors = 0
         self._rest_errors = 0
@@ -683,12 +694,19 @@ class MarketFeed(UniverseManager, GapRecovery):
         if self.on_binance_oi_update is not None:
             self.on_binance_oi_update(symbol, stamp)
 
-    async def _load_oi(self, symbol: str, *, interactive: bool = False) -> None:
-        instrument = self.transport.instruments[BINANCE][symbol]
-        history = await self.transport.open_interest_history(instrument, "5m", 300, interactive=interactive)
-        for row in history:
+    def long_short_ratios(self, symbol: str) -> dict[int, float]:
+        return dict(self._ls_ratio_history.get(symbol, ()))
+
+    def funding_history(self, symbol: str) -> tuple[tuple[int, float], ...]:
+        return self._funding_history.get(symbol, ())
+
+    def basis_history(self, symbol: str) -> tuple[tuple[int, float], ...]:
+        return tuple(sorted(self._basis_history.get(symbol, {}).items()))
+
+    def _ingest_oi_rows(self, symbol: str, rows: list[dict], *, store_flow: bool = True) -> None:
+        for row in rows:
             value, stamp = number(row.get("openInterestValue")), row.get("timestamp")
-            if value is not None and stamp is not None:
+            if store_flow and value is not None and stamp is not None:
                 self.store.append_flow(symbol, stamp, spot_cvd=None, futures_cvd=None, oi_binance_usd=value)
                 self.store.append_oi(symbol, stamp, value)
             if stamp is not None:
@@ -698,13 +716,129 @@ class MarketFeed(UniverseManager, GapRecovery):
                     amount = number(row.get("openInterestAmount"))
                 self._append_binance_oi_qty(symbol, stamp, amount)
 
+    async def _load_oi(self, symbol: str, *, interactive: bool = False) -> None:
+        instrument = self.transport.instruments[BINANCE][symbol]
+        hist_15m = await self.transport.open_interest_history(instrument, "15m", 96, interactive=interactive)
+        self._ingest_oi_rows(symbol, hist_15m, store_flow=True)
+        # Keep the trailing 5m buckets so minute/phase detectors stay accurate between 15m closes.
+        hist_5m = await self.transport.open_interest_history(instrument, "5m", 4, interactive=interactive)
+        self._ingest_oi_rows(symbol, hist_5m, store_flow=True)
+        if not interactive:
+            price_by_ts = {}
+            for row in hist_15m:
+                stamp = row.get("timestamp")
+                val = number(row.get("openInterestValue"))
+                amt = number((row.get("info") or {}).get("sumOpenInterest")) or number(row.get("openInterestAmount"))
+                if stamp is not None and val is not None and amt is not None and amt > 0:
+                    price_by_ts[int(stamp)] = val / amt
+            ref_bar = self.store.latest_candle(symbol, "15m", as_of_ms=now_ms(), require_taker_buy_quote=False)
+            ref_price = ref_bar.close if ref_bar and ref_bar.close > 0 else (
+                price_by_ts[max(price_by_ts)] if price_by_ts else None
+            )
+            for alt in self.transport.by_asset.get(instrument.asset, ()):
+                if alt.venue not in ("bybit", "okx"):
+                    continue
+                try:
+                    alt_rows = await self.transport.open_interest_history(alt, "15m", 96, interactive=False)
+                except Exception as exc:
+                    log_rest_failure(logger, alt.venue, f"OI hist {alt.symbol}", exc)
+                    continue
+                for row in alt_rows:
+                    stamp = row.get("timestamp")
+                    val = number(row.get("openInterestValue"))
+                    px = price_by_ts.get(int(stamp)) if stamp is not None else None
+                    if px is None:
+                        px = ref_price
+                    if val is None and px is not None:
+                        amt = number(row.get("openInterestAmount"))
+                        if amt is not None:
+                            val = amt * px * (alt.multiplier / instrument.multiplier)
+                    if stamp is not None and val is not None and val > 0:
+                        self.transport.record_derivative(alt, DerivativePoint(int(stamp), val))
+
+    async def _load_ls_ratio(self, symbol: str, *, limit: int = 96, interactive: bool = False) -> None:
+        rows = await self.transport.top_long_short_position_history(
+            symbol, "15m", limit, interactive=interactive,
+        )
+        if not rows:
+            return
+        series = self._ls_ratio_history.setdefault(symbol, {})
+        latest_ratio = None
+        latest_ts = -1
+        for row in rows:
+            ts_ms = int(row["ts_ms"])
+            series[ts_ms] = float(row["long_share"])
+            if ts_ms >= latest_ts:
+                latest_ts = ts_ms
+                latest_ratio = row.get("long_short_ratio")
+        cutoff = max(series) - 26 * 3_600_000
+        for old in tuple(series):
+            if old < cutoff:
+                del series[old]
+        if latest_ratio is not None:
+            old_mkt = self.store.latest_market(symbol) or (0, None, None, None, None)
+            self.store.set_market_values(
+                symbol, ts_ms=now_ms(), price=None, update_last=False,
+                funding_rate=old_mkt[2], ls_global=old_mkt[3], top_ratio=float(latest_ratio),
+            )
+
+    async def _load_leverage_tiers(self, symbol: str, *, interactive: bool = False) -> None:
+        if symbol in self._leverage_tiers:
+            return
+        instrument = self.transport.instruments.get(BINANCE, {}).get(symbol)
+        if instrument is None:
+            return
+        self._leverage_tiers[symbol] = await self.transport.public_leverage_tiers(
+            instrument.asset, native_symbol=symbol, interactive=interactive,
+        )
+
+    async def _load_funding_history(self, symbol: str, *, limit: int = 24, interactive: bool = False) -> None:
+        instrument = self.transport.instruments.get(BINANCE, {}).get(symbol)
+        if instrument is None:
+            return
+        rows = await self.transport.funding_rate_history(instrument, limit=limit, interactive=interactive)
+        if rows:
+            self._funding_history[symbol] = tuple(rows[-48:])
+
+    async def _load_basis_history(self, symbol: str, *, limit: int = 96, interactive: bool = False) -> None:
+        rows = await self.transport.premium_index_ohlcv(symbol, "15m", limit=limit, interactive=interactive)
+        if not rows:
+            return
+        series = self._basis_history.setdefault(symbol, {})
+        for ts_ms, val in rows:
+            series[ts_ms] = val
+        cutoff = max(series) - 26 * 3_600_000
+        for old in tuple(series):
+            if old < cutoff:
+                del series[old]
+
+    async def _hydrate_public_context(
+        self, symbol: str, *, full: bool = True, refresh_funding: bool = False, interactive: bool = False,
+    ) -> None:
+        async with self._public_sem:
+            tasks: list[tuple[str, Any]] = [
+                ("ls_ratio", self._load_ls_ratio(symbol, limit=96 if full else 4, interactive=interactive)),
+                ("basis", self._load_basis_history(symbol, limit=96 if full else 4, interactive=interactive)),
+            ]
+            if symbol not in self._leverage_tiers:
+                tasks.append(("leverage_tiers", self._load_leverage_tiers(symbol, interactive=interactive)))
+            if full or refresh_funding or symbol not in self._funding_history:
+                tasks.append(("funding_hist", self._load_funding_history(symbol, limit=24, interactive=interactive)))
+            results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
+            for (op, _), res in zip(tasks, results):
+                if isinstance(res, Exception):
+                    self._rest_errors += 1
+                    log_rest_failure(logger, BINANCE, f"{op} {symbol}", res)
+            self._public_context_at[symbol] = time.monotonic()
+
     async def prime_history(self, *, limit: int = 499, symbols: tuple[str, ...] | None = None) -> None:
         symbols = self.symbols if symbols is None else symbols
         semaphore = asyncio.Semaphore(8)
         stamp = now_ms()
 
         async def load(symbol, tf):
-            async with semaphore:
+            sem = self._public_sem if tf == "oi" else semaphore
+            async with sem:
                 try:
                     if tf == "oi":
                         await self._load_oi(symbol)
@@ -738,6 +872,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                     log_rest_failure(logger, BINANCE, f"prime {symbol} {tf}", exc)
 
         await asyncio.gather(*(load(s, tf) for tf in (*TIMEFRAME_MS, "oi") for s in symbols))
+        await asyncio.gather(*(self._hydrate_public_context(s, full=True) for s in symbols), return_exceptions=True)
         spot_sem = asyncio.Semaphore(6)
 
         async def seed_spot(symbol: str) -> None:
@@ -848,9 +983,10 @@ class MarketFeed(UniverseManager, GapRecovery):
             self.transport.rest(BINANCE, "fetch_ticker", instrument.symbol,
                                 interactive=True, weight=2),
             self._load_oi(symbol, interactive=True),
+            self._hydrate_public_context(symbol, full=True, interactive=True),
             return_exceptions=True,
         )
-        book_res, ticker_res, oi_res = extras
+        book_res, ticker_res, oi_res, _ctx_res = extras
         if isinstance(book_res, dict) and book_res.get("bids") and book_res.get("asks"):
             bids = tuple(map(tuple, book_res["bids"][:20]))
             asks = tuple(map(tuple, book_res["asks"][:20]))
@@ -1306,9 +1442,29 @@ class MarketFeed(UniverseManager, GapRecovery):
                             tuple(map(tuple, book_res["bids"][:20])),
                             tuple(map(tuple, book_res["asks"][:20])),
                         )
+                    if now_m - self._public_context_at.get(symbol, 0.0) > PUBLIC_CONTEXT_REFRESH_S:
+                        if len(self._binance_oi_qty.get(symbol, ())) < 10:
+                            await self._load_oi(symbol)
+                        await self._hydrate_public_context(symbol, full=True)
                 except Exception as exc:
                     logger.debug("Hot refresh %s skipped: %s", symbol, exc)
                 await asyncio.sleep(0.15)
+
+    async def _refresh_public_context(self) -> None:
+        cycle = 0
+        while not self._stop.is_set():
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=PUBLIC_CONTEXT_REFRESH_S)
+                return
+            except asyncio.TimeoutError:
+                pass
+            cycle += 1
+            refresh_funding = (cycle % 3 == 0)
+            targets = tuple(dict.fromkeys((*self.symbols, *self.hot_symbols.keys())))
+            await asyncio.gather(
+                *(self._hydrate_public_context(s, full=False, refresh_funding=refresh_funding) for s in targets),
+                return_exceptions=True,
+            )
 
 
     def _seed_futures_cvd_from_closed_1m(self, symbol: str, *, as_of_ms: int) -> int:
@@ -2041,12 +2197,32 @@ class MarketFeed(UniverseManager, GapRecovery):
                 jobs.append(self._start_task(self._poll_derivatives(venue, instruments, names)))
                 if venue != BINANCE:
                     if client.has.get("watchLiquidationsForSymbols"):
-                        start(venue, "liquidations", client.watch_liquidations_for_symbols, (symbols,),
-                              lambda rows, v=venue, n=names: self._liquidations(v, rows, n))
+                        chunks = _symbol_chunks(symbols, 25)
+                        logger.info("WS batched watch_liquidations_for_symbols venue=%s chunks=%d symbols=%d",
+                                    venue, len(chunks), len(symbols))
+                        for chunk in chunks:
+                            start(venue, "liquidations", client.watch_liquidations_for_symbols, (chunk,),
+                                  lambda rows, v=venue, n=names: self._liquidations(v, rows, n))
                     elif client.has.get("watchLiquidations"):
                         for symbol in symbols:
                             start(venue, "liquidations", client.watch_liquidations, (symbol,),
                                   lambda rows, v=venue, n=names: self._liquidations(v, rows, n))
+                    if client.has.get("watchTickers"):
+                        chunks = _symbol_chunks(symbols, 25)
+                        logger.info("WS batched watch_tickers venue=%s chunks=%d symbols=%d",
+                                    venue, len(chunks), len(symbols))
+                        def put_tickers(rows, v=venue, n=names):
+                            if isinstance(rows, dict):
+                                if "symbol" in rows:
+                                    sym = rows.get("symbol")
+                                    if sym in n:
+                                        self._secondary_market[v, n[sym], "ticker"] = rows
+                                else:
+                                    for sym, item in rows.items():
+                                        if sym in n:
+                                            self._secondary_market[v, n[sym], "ticker"] = item
+                        for chunk in chunks:
+                            start(venue, "ticker", client.watch_tickers, (chunk,), put_tickers)
                     # Canary subscriptions bound the cost of four secondary feeds; prioritize anchors.
                     anchor_order = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
                     ordered_syms = sorted(
@@ -2131,6 +2307,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             jobs.append(self._start_task(spot_trades.run()))
             jobs.append(self._start_task(self._gap_recovery_loop()))
             jobs.append(self._start_task(self._hot_refresh_loop()))
+            jobs.append(self._start_task(self._refresh_public_context()))
             extra = [s for s in self.minute_symbols if s not in self.symbols]
             jobs.append(self._start_task(self._warm_minute_history(extra)))
             jobs.append(self._start_task(self._supervise_flow()))
@@ -2160,25 +2337,30 @@ class MarketFeed(UniverseManager, GapRecovery):
                 self._secondary_market[venue, names[symbol], kind] = data
 
         if client.has.get("watchOrderBookForSymbols"):
-            start(venue, "books", client.watch_order_book_for_symbols, (symbols,),
-                  lambda book: self._book(venue, book, names))
+            logger.info("WS batched watch_order_book_for_symbols venue=%s symbols=%d", venue, len(symbols))
+            for chunk in _symbol_chunks(symbols, 25):
+                start(venue, "books", client.watch_order_book_for_symbols, (chunk,),
+                      lambda book: self._book(venue, book, names))
         if client.has.get("watchTradesForSymbols"):
             def put_trades(rows):
                 self._trades(venue, rows, names)
                 for row in rows:
                     put(row.get("symbol"), "trades", row)
-            start(venue, "trades", client.watch_trades_for_symbols, (symbols,), put_trades)
+            for chunk in _symbol_chunks(symbols, 25):
+                start(venue, "trades", client.watch_trades_for_symbols, (chunk,), put_trades)
         if client.has.get("watchOHLCVForSymbols"):
             def put_candles(rows):
                 for symbol, candles in rows.items():
                     put(symbol, "candles", candles)
-            start(venue, "candles", client.watch_ohlcv_for_symbols,
-                  ([[symbol, "1m"] for symbol in symbols],), put_candles)
+            for chunk in _symbol_chunks(symbols, 25):
+                start(venue, "candles", client.watch_ohlcv_for_symbols,
+                      ([[symbol, "1m"] for symbol in chunk],), put_candles)
         def put_single_trades(rows, symbol):
             self._trades(venue, rows, names)
             if rows:
                 put(symbol, "trades", rows[-1])
 
+        use_batched_tickers = bool(client.has.get("watchTickers"))
         for symbol in symbols:
             if not client.has.get("watchOrderBookForSymbols"):
                 start(venue, "books", client.watch_order_book, (symbol,),
@@ -2189,8 +2371,9 @@ class MarketFeed(UniverseManager, GapRecovery):
             if not client.has.get("watchOHLCVForSymbols"):
                 start(venue, "candles", client.watch_ohlcv, (symbol, "1m"),
                       lambda rows, sym=symbol: put(sym, "candles", rows))
-            start(venue, "ticker", client.watch_ticker, (symbol,),
-                  lambda row, sym=symbol: put(sym, "ticker", row))
+            if not use_batched_tickers:
+                start(venue, "ticker", client.watch_ticker, (symbol,),
+                      lambda row, sym=symbol: put(sym, "ticker", row))
 
 
 def funding_hours(rate):

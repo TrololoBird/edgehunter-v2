@@ -113,14 +113,20 @@ class UniverseManager:
             number(market["limits"]["cost"].get("min")), volume, now_ms(),
             spot_flag))
 
-    def maximum_leverage(self, symbol):
+    def leverage_tier(self, symbol: str) -> tuple[float | None, float]:
+        cached = getattr(self, "_leverage_tiers", {}).get(symbol)
+        if cached is not None:
+            return cached
         if self.transport is None:
-            return None
+            return None, 0.005
         instrument = self.transport.instruments.get(BINANCE, {}).get(symbol)
         if instrument is None:
-            return None
+            return None, 0.005
         market = self.transport.clients[BINANCE].market(instrument.symbol)
-        return number(((market.get("limits") or {}).get("leverage") or {}).get("max"))
+        return number(((market.get("limits") or {}).get("leverage") or {}).get("max")), 0.005
+
+    def maximum_leverage(self, symbol):
+        return self.leverage_tier(symbol)[0]
 
     def evict_idle_symbols(self):
         active = set(self.symbols) | self.hot_symbols.keys() | self.minute_symbols.keys()
@@ -138,7 +144,11 @@ class UniverseManager:
         self._reset_cvd_seed(symbol)
         self.store.evict_symbol(symbol)
         for cache in (self._minute_history, self._minute_baselines, self._minute_gaps, self._on_demand_at,
-                      self._mark_index, self._outside_universe_since):
+                      self._mark_index, self._outside_universe_since,
+                      getattr(self, "_ls_ratio_history", {}),
+                      getattr(self, "_funding_history", {}),
+                      getattr(self, "_basis_history", {}),
+                      getattr(self, "_public_context_at", {})):
             cache.pop(symbol, None)
         for key in [key for key in self._live_candles if key[0] == symbol]:
             self._live_candles.pop(key)

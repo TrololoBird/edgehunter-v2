@@ -3,7 +3,7 @@
 from bisect import bisect_right
 import math
 from dataclasses import dataclass, replace
-from typing import Optional, Sequence
+from typing import Mapping, Optional, Sequence
 
 from core.math_utils import round_to_tick
 from core.types import Candle
@@ -39,6 +39,7 @@ class CexEstimateInput:
     candles_15m: Optional[tuple[Candle, ...]] = None
     oi_samples: Optional[tuple[tuple[int, float], ...]] = None
     candles_1m: Optional[tuple[Candle, ...]] = None
+    long_short_ratios: Optional[Mapping[int, float]] = None
 
 
 def _causal_oi_at(
@@ -52,7 +53,11 @@ def _causal_oi_at(
     return val if math.isfinite(val) and val > 0 else None
 
 
-def cex_input_from_binance_quantity(snapshot, samples, *, max_leverage=None):
+def cex_input_from_binance_quantity(
+    snapshot, samples, *, max_leverage=None,
+    maintenance_margin_pct: float = 0.005,
+    long_short_ratios: Optional[Mapping[int, float]] = None,
+):
     bars_15m = tuple(
         bar for bar in (snapshot.candles_15m or ())
         if bar.ts_ms + 900_000 <= snapshot.as_of_ms
@@ -70,10 +75,14 @@ def cex_input_from_binance_quantity(snapshot, samples, *, max_leverage=None):
             (_, before), (_, after) = points
             last_delta_usd = (after - before) * bars_15m[-1].close
     candles_1m = tuple(snapshot.candles_1m or ())
+    mmr = float(maintenance_margin_pct) if (maintenance_margin_pct and 0.0 < maintenance_margin_pct < 0.5) else 0.005
     return CexEstimateInput(
         last_delta_usd, snapshot.price, snapshot.as_of_ms, end,
-        candles_1m, 60_000, max_leverage=max_leverage,
+        candles_1m, 60_000,
+        maintenance_margin_pct=mmr,
+        max_leverage=max_leverage,
         candles_15m=bars_15m, oi_samples=ordered_samples, candles_1m=candles_1m,
+        long_short_ratios=dict(long_short_ratios) if long_short_ratios else None,
     )
 
 
@@ -339,17 +348,24 @@ class LiquidationMapEngine:
                 if not math.isfinite(bar.close) or bar.close <= 0:
                     continue
                 delta_usd = delta_qty * bar.close
-                qv, tbq = bar.quote_volume, bar.taker_buy_quote
-                if (qv is not None and math.isfinite(qv) and qv > 0
-                        and tbq is not None and math.isfinite(tbq) and 0 <= tbq <= qv):
-                    ratio = tbq / qv
-                elif bar.close > bar.open:
-                    ratio = 0.55
-                elif bar.close < bar.open:
-                    ratio = 0.45
+                lsr_map = source.long_short_ratios or {}
+                ratio = lsr_map.get(bar.ts_ms)
+                if ratio is None:
+                    ratio = lsr_map.get(bar_close_ms)
+                if ratio is not None and math.isfinite(ratio) and 0.0 <= ratio <= 1.0:
+                    pass
                 else:
-                    ratio = 0.50
-                long_share = max(0.30, min(0.70, ratio))
+                    qv, tbq = bar.quote_volume, bar.taker_buy_quote
+                    if (qv is not None and math.isfinite(qv) and qv > 0
+                            and tbq is not None and math.isfinite(tbq) and 0 <= tbq <= qv):
+                        ratio = tbq / qv
+                    elif bar.close > bar.open:
+                        ratio = 0.55
+                    elif bar.close < bar.open:
+                        ratio = 0.45
+                    else:
+                        ratio = 0.50
+                long_share = max(0.25, min(0.75, ratio))
                 short_share = 1.0 - long_share
                 for leverage, weight in leverage_grid:
                     if weight == 0:

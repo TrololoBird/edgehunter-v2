@@ -19,6 +19,9 @@ from ccxt.base.errors import BadRequest, BadResponse, NetworkError, NotSupported
 
 from core.instruments import AssetId, InstrumentId
 
+BINANCE_VENUE = "binanceusdm"
+_DEFAULT_MMR = 0.005
+
 logger = logging.getLogger(__name__)
 VENUES = ("binanceusdm", "bybit", "bingx", "hyperliquid", "okx")
 _MARKET_OPTIONS = {
@@ -530,11 +533,148 @@ class MultiExchangeTransport:
                                     limit: int, *, interactive: bool = False) -> list[dict[str, Any]]:
         exchange = self.clients[instrument.venue]
         if exchange.has.get("fetchOpenInterestHistory"):
+            req_tf = timeframe
+            req_limit = limit
+            if instrument.venue == "okx" and req_tf == "15m":
+                req_tf = "5m"
+                req_limit = min(100, req_limit)
             return await self.rest(instrument.venue, "fetch_open_interest_history",
-                                   instrument.symbol, timeframe, None, limit,
+                                   instrument.symbol, req_tf, None, req_limit,
                                    interactive=interactive)
         samples = list(self.oi_samples.get(instrument, ()))
         return [{"timestamp": p.ts_ms, "openInterestValue": p.oi_usd} for p in samples[-limit:]]
+
+    async def top_long_short_position_history(
+        self, symbol: str, timeframe: str = "15m", limit: int = 96, *, interactive: bool = False,
+    ) -> list[dict[str, Any]]:
+        instrument = self.instruments.get(BINANCE_VENUE, {}).get(symbol)
+        if instrument is None:
+            return []
+        rows = await self.rest(
+            BINANCE_VENUE,
+            "fapiDataGetTopLongShortPositionRatio",
+            {"symbol": instrument.native_id, "period": timeframe, "limit": limit},
+            interactive=interactive,
+            weight=1,
+        )
+        out: list[dict[str, Any]] = []
+        for row in rows or ():
+            try:
+                ts_ms = int(row["timestamp"])
+                long_acc = float(row["longAccount"])
+                ratio = float(row["longShortRatio"]) if row.get("longShortRatio") is not None else None
+            except (KeyError, TypeError, ValueError):
+                continue
+            if ts_ms > 0 and math.isfinite(long_acc) and 0.0 <= long_acc <= 1.0:
+                out.append({"ts_ms": ts_ms, "long_share": long_acc, "long_short_ratio": ratio})
+        return out
+
+    async def public_leverage_tiers(
+        self, asset: AssetId, *, native_symbol: str | None = None, interactive: bool = False,
+    ) -> tuple[float | None, float]:
+        # Binance fetchLeverageTiers requires private API credentials; use Bybit/OKX public endpoints.
+        for venue in ("bybit", "okx"):
+            client = self.clients.get(venue)
+            if client is None or not client.has.get("fetchMarketLeverageTiers"):
+                continue
+            matches = [inst for inst in self.by_asset.get(asset, ()) if inst.venue == venue]
+            if not matches:
+                continue
+            inst = matches[0]
+            try:
+                params = {"tdMode": "cross"} if venue == "okx" else {}
+                tiers = await self.rest(
+                    venue, "fetch_market_leverage_tiers", inst.symbol, params,
+                    interactive=interactive, weight=1,
+                )
+            except Exception as exc:
+                log_rest_failure(logger, venue, f"leverage_tiers {inst.symbol}", exc)
+                continue
+            if not tiers:
+                continue
+            tier0 = min(
+                (t for t in tiers if isinstance(t, dict) and t.get("maxLeverage") is not None),
+                key=lambda t: (int(t.get("tier") or 9999), -float(t.get("maxLeverage") or 0)),
+                default=None,
+            )
+            if tier0 is None:
+                continue
+            try:
+                max_lev = float(tier0["maxLeverage"])
+            except (TypeError, ValueError):
+                max_lev = None
+            if max_lev is not None and (not math.isfinite(max_lev) or max_lev <= 1.0):
+                max_lev = None
+            try:
+                mmr_raw = tier0.get("maintenanceMarginRate")
+                mmr = float(mmr_raw) if mmr_raw is not None else _DEFAULT_MMR
+            except (TypeError, ValueError):
+                mmr = _DEFAULT_MMR
+            if not math.isfinite(mmr) or not 0.0 < mmr < 0.5:
+                mmr = _DEFAULT_MMR
+            if max_lev is not None:
+                return max_lev, mmr
+
+        # Fallback: Binance exchangeInfo limits.leverage.max (if present) and default MMR=0.005.
+        bn_client = self.clients.get(BINANCE_VENUE)
+        bn_inst = self.instruments.get(BINANCE_VENUE, {}).get(native_symbol or "")
+        if bn_client is not None and bn_inst is not None:
+            try:
+                market = bn_client.market(bn_inst.symbol)
+                raw_max = ((market.get("limits") or {}).get("leverage") or {}).get("max")
+                max_lev = float(raw_max) if raw_max is not None else None
+                if max_lev is not None and (not math.isfinite(max_lev) or max_lev <= 1.0):
+                    max_lev = None
+                return max_lev, _DEFAULT_MMR
+            except Exception:
+                pass
+        return None, _DEFAULT_MMR
+
+    async def funding_rate_history(
+        self, instrument: InstrumentId, limit: int = 24, *, interactive: bool = False,
+    ) -> list[tuple[int, float]]:
+        client = self.clients.get(instrument.venue)
+        if client is None or not client.has.get("fetchFundingRateHistory"):
+            return []
+        rows = await self.rest(
+            instrument.venue, "fetch_funding_rate_history",
+            instrument.symbol, None, limit, interactive=interactive, weight=1,
+        )
+        out: list[tuple[int, float]] = []
+        for row in rows or ():
+            try:
+                ts_ms = int(row["timestamp"])
+                rate = float(row["fundingRate"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if ts_ms > 0 and math.isfinite(rate):
+                out.append((ts_ms, rate))
+        out.sort(key=lambda item: item[0])
+        return out
+
+    async def premium_index_ohlcv(
+        self, symbol: str, timeframe: str = "15m", limit: int = 96, *, interactive: bool = False,
+    ) -> list[tuple[int, float]]:
+        client = self.clients.get(BINANCE_VENUE)
+        instrument = self.instruments.get(BINANCE_VENUE, {}).get(symbol)
+        if client is None or instrument is None or not client.has.get("fetchPremiumIndexOHLCV"):
+            return []
+        weight = 1 if limit < 100 else 2
+        rows = await self.rest(
+            BINANCE_VENUE, "fetch_premium_index_ohlcv",
+            instrument.symbol, timeframe, None, limit, interactive=interactive, weight=weight,
+        )
+        out: list[tuple[int, float]] = []
+        for row in rows or ():
+            try:
+                ts_ms = int(row[0])
+                close_val = float(row[4])
+            except (IndexError, TypeError, ValueError):
+                continue
+            if ts_ms > 0 and math.isfinite(close_val):
+                out.append((ts_ms, close_val))
+        out.sort(key=lambda item: item[0])
+        return out
 
     def record_derivative(self, instrument: InstrumentId, point: DerivativePoint) -> None:
         samples = self.oi_samples.setdefault(instrument, deque(maxlen=4096))

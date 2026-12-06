@@ -149,3 +149,72 @@ def trajectory_metrics(rows, entry_flags, *, n_eff):
         "touch_only_fill_sample_count": len(flags),
         "sample_label": "LOW_SAMPLE (N_eff < 50)" if n_eff < 50 else None,
     }
+
+
+def funding_history_metrics(samples, *, as_of_ms: int | None = None, extreme_threshold: float = 0.0005) -> dict:
+    """Compute cumulative 24h funding rate and consecutive extreme funding streaks."""
+    points = sorted(
+        (int(ts), float(rate))
+        for ts, rate in (samples or ())
+        if (as_of_ms is None or int(ts) <= as_of_ms) and rate is not None and isfinite(float(rate))
+    )
+    if not points:
+        return {"funding_cum_24h": None, "funding_extreme_streak": None, "funding_crowded_tag": None}
+    ref_ms = as_of_ms if as_of_ms is not None else points[-1][0]
+    window_24h = [rate for ts, rate in points if ts >= ref_ms - 86_400_000]
+    cum_24h = sum(window_24h) if window_24h else None
+    streak = 0
+    last_sign = 0
+    for _, rate in reversed(points):
+        if abs(rate) < extreme_threshold:
+            break
+        sign = 1 if rate > 0 else -1
+        if last_sign == 0:
+            last_sign = sign
+        elif sign != last_sign:
+            break
+        streak += 1
+    crowded = None
+    if streak >= 3:
+        crowded = "CROWDED_SHORTS" if last_sign < 0 else "CROWDED_LONGS"
+    return {
+        "funding_cum_24h": cum_24h,
+        "funding_extreme_streak": streak,
+        "funding_crowded_tag": crowded,
+    }
+
+
+def basis_history_metrics(
+    samples, *, current_basis: float | None = None, as_of_ms: int | None = None,
+) -> dict:
+    """Compute 24h basis median, deviation and extreme discount/premium context tags."""
+    points = sorted(
+        (int(ts), float(val))
+        for ts, val in (samples or ())
+        if (as_of_ms is None or int(ts) <= as_of_ms) and val is not None and isfinite(float(val))
+    )
+    ref_ms = as_of_ms if as_of_ms is not None else (points[-1][0] if points else None)
+    vals = [
+        val for ts, val in points
+        if ref_ms is None or ts >= ref_ms - 86_400_000
+    ]
+    med = median(vals) if vals else None
+    p10 = percentile(vals, 0.10) if len(vals) >= 8 else None
+    p90 = percentile(vals, 0.90) if len(vals) >= 8 else None
+    cur = current_basis if (current_basis is not None and isfinite(current_basis)) else (vals[-1] if vals else None)
+    dev = (cur - med) if (cur is not None and med is not None) else None
+    tag = None
+    if cur is not None and len(vals) >= 8:
+        low_thresh = min(vals) if p10 is None else p10
+        high_thresh = max(vals) if p90 is None else p90
+        if cur <= -0.0015 and cur <= low_thresh:
+            tag = "EXTREME_DISCOUNT"
+        elif cur >= 0.0015 and cur >= high_thresh:
+            tag = "EXTREME_PREMIUM"
+    return {
+        "basis_median_24h": med,
+        "basis_deviation_24h": dev,
+        "basis_p10_24h": p10,
+        "basis_p90_24h": p90,
+        "basis_regime_tag": tag,
+    }
