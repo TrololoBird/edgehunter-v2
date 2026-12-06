@@ -346,6 +346,7 @@ def create_app(
         universe = getattr(app.state.feed, "universe_status", lambda: {})()
         return _safe({
             "queue_drops_total": getattr(app.state.feed, "queue_drops_total", None),
+            "queue_drops": dict(getattr(app.state.feed, "queue_drops", {}) or {}),
             "reference_symbol": "BTCUSDT" if reference is not None else None,
             "spot_cvd_15m": reference.spot_cvd_15m if reference is not None else None,
             "futures_cvd_15m": reference.futures_cvd_15m if reference is not None else None,
@@ -701,6 +702,12 @@ def create_app(
         universe = {key: value for key, value in universe.items()
                     if key.endswith("_count") or key == "symbol_contour"}
         vst_events = (working[0]["sources"].get("bingx_vst", {}).get("events", []) if working else [])
+        atr_val = getattr(snapshot, f"atr_{timeframe}", snapshot.atr_15m) if timeframe in ("15m", "1h", "4h") else snapshot.atr_15m
+        atr_ok = atr_val is not None
+        if atr_ok and store is not None and timeframe in ("1m", "5m", "15m", "1h", "4h"):
+            atr_ok = store.has_continuous_candles(symbol, timeframe, as_of_ms=snapshot.as_of_ms, min_bars=14)
+        book_ok = snapshot.bids is not None and snapshot.asks is not None
+        orderbook_status: bool | str = "wide_spread" if (book_ok and spread_bps is not None and spread_bps > 8) else book_ok
         payload_out = _safe({
             "universe": universe, "spot_cvd_15m": snapshot.spot_cvd_15m,
             "futures_cvd_15m": snapshot.futures_cvd_15m, "live_candle_1d": snapshot.live_candle_1d,
@@ -725,8 +732,8 @@ def create_app(
                            "minute_impulses": [item for item in recent_events if item["family"] == "minute"],
                            "microstructure_events": recent_events},
             "spread_bps": spread_bps,
-            "checklist": {"price": snapshot.price is not None, "atr": snapshot.atr_15m is not None,
-                          "orderbook": snapshot.bids is not None and snapshot.asks is not None,
+            "checklist": {"price": snapshot.price is not None, "atr": atr_ok,
+                          "orderbook": orderbook_status,
                           "oi": flow.oi_change_pct is not None},
             "derivatives": derivatives, "flow_anchor_issues": flow.anchor_issues,
             "secondary_market": getattr(feed_obj, "secondary_market", lambda _: {})(symbol),
@@ -735,8 +742,9 @@ def create_app(
                  "price": event.price, "notional_usd": event.notional_usd}
                 for event in events if event.venue
             ]},
-            "flows": [{"ts_ms": row.ts_ms, "oi_usd": row.oi_usd, "spot_cvd": row.spot_cvd,
-                       "futures_cvd": row.futures_cvd} for row in flows[-500:]],
+            "flows": [{"ts_ms": row.ts_ms, "oi_usd": row.oi_usd, "oi_binance_usd": row.oi_usd,
+                       "oi_agg_usd": row.oi_agg_usd, "oi_venues_mask": row.oi_venues_mask,
+                       "spot_cvd": row.spot_cvd, "futures_cvd": row.futures_cvd} for row in flows[-500:]],
             "oi_history": [{"ts_ms": row.ts_ms, "oi_usd": row.oi_usd}
                            for row in oi_history],
             "oi_quantity_history": [{"ts_ms": stamp, "quantity": quantity} for stamp, quantity in samples],

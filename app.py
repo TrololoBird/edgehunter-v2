@@ -1847,6 +1847,7 @@ class EdgeHunterApp:
                     "venues": self.feed.venue_stats(), **asdict(self.feed.stats), "as_of_ms": stamp,
                     "ok": readiness["ok"],
                     "queue_drops_total": self.feed.queue_drops_total,
+                    "queue_drops": dict(self.feed.queue_drops),
                     "course_core_count": len(self.feed.symbols),
                     "core_symbols": self.feed.symbols,
                     "ready_core_count": len(self.feed.symbols) - len(gaps),

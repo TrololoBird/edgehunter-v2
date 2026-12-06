@@ -36,10 +36,30 @@ _CANDLE_DTYPE = np.dtype([
 _FLOW_DTYPE = np.dtype([
     ("ts_ms", "<i8"),
     ("spot_cvd", "<f8"), ("futures_cvd", "<f8"), ("oi_usd", "<f8"),
-    ("spot_valid", "?"), ("futures_valid", "?"), ("oi_valid", "?"),
+    ("oi_agg_usd", "<f8"), ("oi_venues_mask", "<u2"),
+    ("spot_valid", "?"), ("futures_valid", "?"), ("oi_valid", "?"), ("oi_agg_valid", "?"),
 ])
 FLOW_FRESH_MAX_AGE_MS = 180_000
-FLOW_VALID = {"spot_cvd": "spot_valid", "futures_cvd": "futures_valid", "oi_usd": "oi_valid"}
+FLOW_VALID = {
+    "spot_cvd": "spot_valid",
+    "futures_cvd": "futures_valid",
+    "oi_usd": "oi_valid",
+    "oi_agg_usd": "oi_agg_valid",
+}
+VENUE_MASK_BITS = {
+    "binanceusdm": 1,
+    "bybit": 2,
+    "bingx": 4,
+    "hyperliquid": 8,
+    "okx": 16,
+}
+
+
+def venues_mask(venues: Sequence[str]) -> int:
+    mask = 0
+    for venue in venues:
+        mask |= VENUE_MASK_BITS.get(venue, 0)
+    return mask
 _LIQ_DTYPE = np.dtype([
     ("ts_ms", "<i8"), ("price", "<f8"), ("notional_usd", "<f8"),
     ("side", "i1"), ("layer", "u1"), ("venue", "U24"),
@@ -63,6 +83,12 @@ class FlowPoint:
     spot_cvd: Optional[float]
     futures_cvd: Optional[float]
     oi_usd: Optional[float]
+    oi_agg_usd: Optional[float] = None
+    oi_venues_mask: int = 0
+
+    @property
+    def oi_binance_usd(self) -> Optional[float]:
+        return self.oi_usd
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,10 +281,12 @@ class _FlowRing:
 
     def append(
         self, ts_ms: int, spot_cvd: Optional[float], futures_cvd: Optional[float],
-        oi_usd: Optional[float],
+        oi_usd: Optional[float], oi_agg_usd: Optional[float] = None,
+        oi_venues_mask: int = 0,
     ) -> None:
-        vals = [spot_cvd, futures_cvd, oi_usd]
+        vals = [spot_cvd, futures_cvd, oi_usd, oi_agg_usd]
         valid = [value is not None and math.isfinite(value) for value in vals]
+        mask = int(oi_venues_mask) if valid[3] else 0
         fields = FLOW_VALID.items()
         for (field, _), value, is_valid in zip(fields, vals, valid):
             previous = self.latest_values.get(field)
@@ -276,12 +304,18 @@ class _FlowRing:
                     if not valid[offset] and previous[valid_field]:
                         vals[offset] = float(previous[value_field])
                         valid[offset] = True
+                if not valid[3] and previous["oi_agg_valid"]:
+                    mask = int(previous["oi_venues_mask"])
+                elif not mask and previous["oi_agg_valid"]:
+                    mask = int(previous["oi_venues_mask"])
             elif ts_ms < int(timestamps[-1]):
                 row = np.array([(
                     ts_ms,
                     float(vals[0]) if valid[0] else np.nan,
                     float(vals[1]) if valid[1] else np.nan,
                     float(vals[2]) if valid[2] else np.nan,
+                    float(vals[3]) if valid[3] else np.nan,
+                    mask,
                     *valid,
                 )], dtype=self.rows.dtype)
                 merged = np.concatenate((ordered[:position], row, ordered[position:]))
@@ -300,6 +334,8 @@ class _FlowRing:
             float(vals[0]) if valid[0] else np.nan,
             float(vals[1]) if valid[1] else np.nan,
             float(vals[2]) if valid[2] else np.nan,
+            float(vals[3]) if valid[3] else np.nan,
+            mask,
             *valid,
         )
 
@@ -335,7 +371,21 @@ class _FlowRing:
         start = self._at_or_before(field, as_of_ms - window_ms, FLOW_FRESH_MAX_AGE_MS)
         if start is None or end is None or end[0] <= start[0]:
             return None
+        if field == "oi_agg_usd":
+            # Never diff aggregated OI across mismatched venue sets.
+            start_mask = self._mask_at(start[0])
+            end_mask = self._mask_at(end[0])
+            if not start_mask or start_mask != end_mask:
+                return None
         return end[1] - start[1]
+
+    def _mask_at(self, ts_ms: int) -> int:
+        start = (self.head - self.count) % self.capacity
+        for offset in range(self.count - 1, -1, -1):
+            row = self.rows[(start + offset) % self.capacity]
+            if int(row["ts_ms"]) == ts_ms and row["oi_agg_valid"]:
+                return int(row["oi_venues_mask"])
+        return 0
 
     def snapshot(self, *, as_of_ms: int, max_items: Optional[int] = None) -> tuple[FlowPoint, ...]:
         if not self.count or max_items == 0:
@@ -352,6 +402,8 @@ class _FlowRing:
                     float(row["spot_cvd"]) if row["spot_valid"] else None,
                     float(row["futures_cvd"]) if row["futures_valid"] else None,
                     float(row["oi_usd"]) if row["oi_valid"] else None,
+                    float(row["oi_agg_usd"]) if row["oi_agg_valid"] else None,
+                    int(row["oi_venues_mask"]) if row["oi_agg_valid"] else 0,
                 ))
                 if len(out) >= max_items:
                     break
@@ -368,6 +420,8 @@ class _FlowRing:
                 float(row["spot_cvd"]) if row["spot_valid"] else None,
                 float(row["futures_cvd"]) if row["futures_valid"] else None,
                 float(row["oi_usd"]) if row["oi_valid"] else None,
+                float(row["oi_agg_usd"]) if row["oi_agg_valid"] else None,
+                int(row["oi_venues_mask"]) if row["oi_agg_valid"] else 0,
             ))
         return tuple(out)
 
@@ -379,7 +433,9 @@ class _FlowRing:
             return None
         return FlowPoint(int(row["ts_ms"]), float(row["spot_cvd"]) if row["spot_valid"] else None,
                          float(row["futures_cvd"]) if row["futures_valid"] else None,
-                         float(row["oi_usd"]) if row["oi_valid"] else None)
+                         float(row["oi_usd"]) if row["oi_valid"] else None,
+                         float(row["oi_agg_usd"]) if row["oi_agg_valid"] else None,
+                         int(row["oi_venues_mask"]) if row["oi_agg_valid"] else 0)
 
 
 class _ChartFlowHistory:
@@ -388,19 +444,25 @@ class _ChartFlowHistory:
 
     def __init__(self) -> None:
         self.buckets: dict[int, dict[str, tuple[int, float]]] = {}
+        self.bucket_masks: dict[int, int] = {}
 
     def append(self, ts_ms: int, spot_cvd: float | None, futures_cvd: float | None,
-               oi_usd: float | None) -> None:
+               oi_usd: float | None, oi_agg_usd: float | None = None,
+               oi_venues_mask: int = 0) -> None:
         bucket = ts_ms // self.WIDTH_MS * self.WIDTH_MS
         samples = self.buckets.get(bucket)
         if samples is None:
             samples = self.buckets[bucket] = {}
             if len(self.buckets) > self.WINDOW_MS // self.WIDTH_MS + 1:
-                del self.buckets[min(self.buckets)]
-        for field, value in zip(FLOW_VALID, (spot_cvd, futures_cvd, oi_usd)):
+                oldest = min(self.buckets)
+                del self.buckets[oldest]
+                self.bucket_masks.pop(oldest, None)
+        for field, value in zip(FLOW_VALID, (spot_cvd, futures_cvd, oi_usd, oi_agg_usd)):
             previous = samples.get(field)
             if value is not None and math.isfinite(value) and (previous is None or ts_ms >= previous[0]):
                 samples[field] = (ts_ms, value)
+                if field == "oi_agg_usd":
+                    self.bucket_masks[bucket] = int(oi_venues_mask)
 
     def reset_cvd(self) -> None:
         for samples in self.buckets.values():
@@ -418,6 +480,7 @@ class _ChartFlowHistory:
                 points.append(FlowPoint(
                     max(stamp for stamp, _ in visible.values()),
                     *(visible[field][1] if field in visible else None for field in FLOW_VALID),
+                    self.bucket_masks.get(bucket, 0) if "oi_agg_usd" in visible else 0,
                 ))
         return tuple(points)
 
@@ -564,16 +627,20 @@ class SnapshotStore:
         *,
         spot_cvd: Optional[float],
         futures_cvd: Optional[float],
-        oi_usd: Optional[float],
+        oi_usd: Optional[float] = None,
+        oi_binance_usd: Optional[float] = None,
+        oi_agg_usd: Optional[float] = None,
+        oi_venues_mask: int = 0,
         from_archive: bool = False,
     ) -> None:
         self.ensure_symbol(symbol)
-        self._flows[symbol].append(ts_ms, spot_cvd, futures_cvd, oi_usd)
+        binance_oi = oi_binance_usd if oi_binance_usd is not None else oi_usd
+        self._flows[symbol].append(ts_ms, spot_cvd, futures_cvd, binance_oi, oi_agg_usd, oi_venues_mask)
         # Archived cumulative CVD may use a different origin than the current seed.
         if from_archive:
             spot_cvd = futures_cvd = None
-        if spot_cvd is not None or futures_cvd is not None or oi_usd is not None:
-            self._chart_flows[symbol].append(ts_ms, spot_cvd, futures_cvd, oi_usd)
+        if spot_cvd is not None or futures_cvd is not None or binance_oi is not None or oi_agg_usd is not None:
+            self._chart_flows[symbol].append(ts_ms, spot_cvd, futures_cvd, binance_oi, oi_agg_usd, oi_venues_mask)
 
     def reset_cvd(self, symbol: str) -> None:
         ring = self._flows.get(symbol)
@@ -665,6 +732,53 @@ class SnapshotStore:
         return self._candles[symbol][timeframe].latest_closed(
             as_of_ms=as_of_ms, interval_ms=TIMEFRAME_MS[timeframe],
             require_taker_buy_quote=require_taker_buy_quote)
+
+    def has_continuous_candles(
+        self, symbol: str, timeframe: str, *, as_of_ms: int, min_bars: int,
+        require_taker_buy_quote: bool = False,
+    ) -> bool:
+        """Return True when the trailing closed bars have no tail or internal gaps."""
+        width = TIMEFRAME_MS.get(timeframe)
+        if not width or min_bars < 1:
+            return False
+        bars = self.candles(
+            symbol, timeframe, as_of_ms=as_of_ms, max_items=min_bars,
+            require_taker_buy_quote=require_taker_buy_quote,
+        )
+        if len(bars) < min_bars:
+            return False
+        if not 0 <= as_of_ms - bars[-1].ts_ms - width < width:
+            return False
+        return all(bars[i].ts_ms - bars[i - 1].ts_ms == width for i in range(1, len(bars)))
+
+    def find_candle_gaps(
+        self, symbol: str, timeframe: str, *, as_of_ms: int, lookback_bars: int,
+    ) -> list[tuple[int, int]]:
+        """Return missing [start_ms, end_ms) intervals within the closed lookback window."""
+        width = TIMEFRAME_MS.get(timeframe)
+        if not width or lookback_bars < 1:
+            return []
+        latest_expected_start = (as_of_ms // width - 1) * width
+        window_start = latest_expected_start - (lookback_bars - 1) * width
+        if window_start < 0:
+            window_start = 0
+        bars = self.candles(
+            symbol, timeframe, as_of_ms=as_of_ms, max_items=lookback_bars + 2,
+            require_taker_buy_quote=False,
+        )
+        present = {bar.ts_ms for bar in bars if window_start <= bar.ts_ms <= latest_expected_start}
+        gaps: list[tuple[int, int]] = []
+        gap_start: int | None = None
+        for ts in range(window_start, latest_expected_start + width, width):
+            if ts not in present:
+                if gap_start is None:
+                    gap_start = ts
+            elif gap_start is not None:
+                gaps.append((gap_start, ts))
+                gap_start = None
+        if gap_start is not None:
+            gaps.append((gap_start, latest_expected_start + width))
+        return gaps
 
     def latest_flow_point(self, symbol: str, *, as_of_ms: int) -> Optional[FlowPoint]:
         ring = self._flows.get(symbol)
@@ -839,7 +953,11 @@ class SnapshotStore:
 
         def cached_atr(tf: str) -> Optional[float]:
             series = bars[tf]
-            if not series:
+            if len(series) < 14:
+                return None
+            width = TIMEFRAME_MS[tf]
+            tail = series[-14:]
+            if any(tail[i].ts_ms - tail[i - 1].ts_ms != width for i in range(1, len(tail))):
                 return None
             rev = buffers[tf].revision
             last_ts = series[-1].ts_ms

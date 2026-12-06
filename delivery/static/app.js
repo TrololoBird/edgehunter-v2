@@ -735,7 +735,7 @@
       const preview = scenario?.geometry?.preview ? ' · геометрия предварительная' : '';
       const issues = anchorIssues?.length
         ? ` · <span class="muted" tabindex="0" title="${esc(anchorIssues.join(' · '))}">Диагностика потока</span>` : '';
-      updateHtml($('scenario-body'), `${esc(reject + missing + preview)}${issues} · чеклист: ${esc(Object.entries(checks || {}).map(([k,v]) => `${k} ${v ? '✓' : '—'}`).join(' / '))}`);
+      updateHtml($('scenario-body'), `${esc(reject + missing + preview)}${issues} · чеклист: ${esc(Object.entries(checks || {}).map(([k,v]) => `${k} ${v === true ? '✓' : (v === false || v == null) ? '—' : `⚠ ${v}`}`).join(' / '))}`);
       showCourseIndicators(indicators);
       return;
     }
