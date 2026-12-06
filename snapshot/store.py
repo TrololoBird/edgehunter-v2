@@ -464,10 +464,9 @@ class _ChartFlowHistory:
                 if field == "oi_agg_usd":
                     self.bucket_masks[bucket] = int(oi_venues_mask)
 
-    def reset_cvd(self) -> None:
+    def reset_cvd(self, field: str) -> None:
         for samples in self.buckets.values():
-            samples.pop("spot_cvd", None)
-            samples.pop("futures_cvd", None)
+            samples.pop(field, None)
 
     def snapshot(self, as_of_ms: int) -> tuple[FlowPoint, ...]:
         cutoff = as_of_ms - self.WINDOW_MS
@@ -635,21 +634,25 @@ class SnapshotStore:
     ) -> None:
         self.ensure_symbol(symbol)
         binance_oi = oi_binance_usd if oi_binance_usd is not None else oi_usd
-        self._flows[symbol].append(ts_ms, spot_cvd, futures_cvd, binance_oi, oi_agg_usd, oi_venues_mask)
-        # Archived cumulative CVD may use a different origin than the current seed.
+        # Archived totals have no epoch identifier and cannot anchor the live seed.
         if from_archive:
             spot_cvd = futures_cvd = None
+        self._flows[symbol].append(ts_ms, spot_cvd, futures_cvd, binance_oi, oi_agg_usd, oi_venues_mask)
         if spot_cvd is not None or futures_cvd is not None or binance_oi is not None or oi_agg_usd is not None:
             self._chart_flows[symbol].append(ts_ms, spot_cvd, futures_cvd, binance_oi, oi_agg_usd, oi_venues_mask)
 
-    def reset_cvd(self, symbol: str) -> None:
+    def reset_cvd(self, symbol: str, field: str | None = None) -> None:
+        # A reseed changes the cumulative origin. Clear that channel's anchors
+        # before inserting any samples from the new series.
         ring = self._flows.get(symbol)
-        if ring is not None:
-            for field, valid in (("spot_cvd", "spot_valid"), ("futures_cvd", "futures_valid")):
-                ring.rows[valid].fill(False)
-                ring.latest_values.pop(field, None)
-            self._chart_flows[symbol].reset_cvd()
-        self._flow_cvd_live[symbol] = (False, False)
+        for channel in (field,) if field is not None else ("spot_cvd", "futures_cvd"):
+            if ring is not None:
+                ring.rows[FLOW_VALID[channel]].fill(False)
+                ring.latest_values.pop(channel, None)
+                self._chart_flows[symbol].reset_cvd(channel)
+        spot, futures = self._flow_cvd_live.get(symbol, (False, False))
+        self._flow_cvd_live[symbol] = (spot if field == "futures_cvd" else False,
+                                       futures if field == "spot_cvd" else False)
 
     def set_flow_cvd_freshness(self, symbol: str, *, spot_live: bool, futures_live: bool) -> None:
         """Record WS liveness separately from the last trade timestamp."""
@@ -944,6 +947,7 @@ class SnapshotStore:
         liq = tuple((row.price, row.notional_usd, row.side) for row in self.liquidation_points(symbol, as_of_ms=as_of_ms))
         ring = self._flows.get(symbol)
         spot_live, futures_live = self._flow_cvd_live.get(symbol, (True, True))
+        spot_live = spot_live and (meta is None or meta.has_spot_market is not False)
 
         def flow(field, live=True):
             return ring.latest_value(field, as_of_ms) if ring is not None and live else None

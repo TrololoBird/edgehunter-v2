@@ -21,6 +21,7 @@ from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnec
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from core.math_utils import round_to_tick
 from core.instruments import binance_usdm_symbol, canonical_asset_key
 from core.types import MarketSnapshot
 from delivery.runtime_view import coin_view, distance_to_zone, read_snapshot, recent_snapshot_cutoff
@@ -554,6 +555,7 @@ def create_app(
                     payload["coin_state"]["macro_invalidation"] = pd_st.get("macro_invalidation") or pd_st.get("last_protected_hl")
                     payload["coin_state"]["local_invalidation"] = pd_st.get("local_invalidation")
                     payload["coin_state"]["local_invalidation_ts_ms"] = pd_st.get("local_invalidation_ts_ms")
+                    _round_invalidations(payload["coin_state"], payload.get("tick_size"))
             payload.update(
                 scenario=scenario, scenario_direction=scenario.get("direction", direction) if scenario else direction,
                 vst_events=vst_events, model_events=model_events,
@@ -628,7 +630,8 @@ def create_app(
         market = build_coin_state(snapshot, feed=feed_obj, samples=samples, positions=positions,
                                   phase=phase, trends=selection.structure_trends, zones=zones,
                                   coin_states=coin_states if not is_fallback and provider is None else None,
-                                  data_gaps=data_gaps)
+                                  data_gaps=data_gaps,
+                                  hl_wallet_coverage=getattr(external, "hl_wallet_coverage", None))
         recent_events = await pool.fetch_all(RECENT_MICROSTRUCTURE, (
             symbol, snapshot.as_of_ms - 3_600_000, snapshot.as_of_ms, snapshot.as_of_ms,
         ))
@@ -788,6 +791,7 @@ def create_app(
             "anomalies": [asdict(event) for event in anomaly_rows],
             "post_impulse": asdict(post_impulse) if post_impulse is not None else None,
         })
+        _round_invalidations(payload_out["coin_state"], snapshot.tick_size)
         if provider is None:
             if len(coin_cache) >= 128:
                 coin_cache.clear()
@@ -1045,6 +1049,25 @@ def create_app(
                WHERE c.received_ms >= ? - 3600000""",
             (now_ms,),
         )
+        if phases:
+            symbols_json = json.dumps([phase["symbol"] for phase in phases])
+            ticks = await pool.fetch_all("""
+                SELECT a.value AS symbol, COALESCE(
+                    json_extract(r.payload_json, '$.tick_size'), m.tick_size
+                ) AS tick_size
+                FROM json_each(?) a
+                LEFT JOIN runtime_snapshots r ON r.kind='coin' AND r.snapshot_key=a.value
+                LEFT JOIN assets_meta m ON m.symbol=a.value
+            """, (symbols_json,))
+            tick_by_symbol = {row["symbol"]: row["tick_size"] for row in ticks}
+            store = getattr(app.state.feed, "store", None)
+            for phase in phases:
+                symbol = phase["symbol"]
+                metadata = store.asset_metadata(symbol) if store is not None else None
+                phase["tick_size"] = (metadata.tick_size if metadata is not None and metadata.tick_size is not None
+                                      else tick_by_symbol.get(symbol))
+                _round_invalidations(phase, phase["tick_size"])
+                phase["mss_level"] = phase["macro_invalidation"]
         return _safe({"minute_events": minute_events, "breakout_updates": breakout_updates,
                       "minute_status": minute_status, "universe": universe, "episodes": episodes,
                       "minute_delivery_1h": delivery[0], "phases": phases, "event_stats": event_stats,
@@ -1420,6 +1443,15 @@ async def _fetch_binance_klines(
             "quote_volume": float(item[7]),
         })
     return candles
+
+
+def _round_invalidations(row: dict, tick_size: float | None) -> None:
+    if tick_size is None or not math.isfinite(tick_size) or tick_size <= 0:
+        return
+    for key in ("local_invalidation", "macro_invalidation"):
+        price = row.get(key)
+        if isinstance(price, (float, int)) and math.isfinite(price):
+            row[key] = round_to_tick(price, tick_size)
 
 
 def _pump_move_pct(state: Mapping[str, Any]) -> float | None:

@@ -265,8 +265,13 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
     if (tags.get("daily_keltner") or {}).get("touched") and direction == "LONG":
         context_line += " · 1D Keltner ↓"
     lead = tags.get("spot_perp_lead")
-    if lead in {"SPOT_LEAD", "PERP_ONLY"}:
-        context_line += f" · {lead}"
+    flow_labels = {
+        "NO_SPOT": "Нет спотового рынка",
+        "SPOT_PERP_ALIGNED": "Спот и перп сонаправлены",
+        "SPOT_PERP_DIVERGENT": "Спот и перп разнонаправлены",
+    }
+    if lead in flow_labels:
+        context_line += f" · {flow_labels[lead]}"
     cvd_pattern = tags.get("cvd_pattern")
     if cvd_pattern:
         context_line += f" · {cvd_pattern}"

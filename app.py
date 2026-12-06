@@ -990,6 +990,7 @@ class EdgeHunterApp:
         market = build_coin_state(
             snapshot, feed=self.feed, samples=self.feed.pump_dump_oi(symbol),
             positions=getattr(self.external_snapshot, "hyperliquid_positions", None),
+            hl_wallet_coverage=getattr(self.external_snapshot, "hl_wallet_coverage", None),
             phase=phase_ctx,
             trends=previous.structure_trends if previous else None,
             zones=previous.active_zones if previous else (), coin_states=self.coin_states,
@@ -1108,7 +1109,7 @@ class EdgeHunterApp:
                     if "last_price" in data_gaps and now_ms - latest.ts_ms <= 2 * MINUTE and latest.close > 0:
                         data_gaps = tuple(gap for gap in data_gaps if gap != "last_price")
                     trade_minutes, books = self.feed.diagnostic_market_inputs(symbol, bar_close_ms)
-                    diag = thin_book_metrics(bars, trade_minutes, books)
+                    diag = thin_book_metrics(bars, trade_minutes, books, as_of_ms=bar_close_ms)
                     checks = diag.get("book_checks") or {}
                     crossed = any(checks.get(venue) in {"crossed_book", "invalid_book"} for venue in ("binance", "bingx"))
                     spread = diag.get("spread_bps_binance")
@@ -2096,7 +2097,7 @@ class EdgeHunterApp:
                 "last_batch_successful_wallets": hl.last_batch_successful_wallets,
                 "last_batch_failed_wallets": hl.last_batch_failed_wallets,
                 "positions_in_snapshot": hl.last_batch_positions,
-                "public_info_available": getattr(self.external_snapshot, "hyperliquid_public_info", None),
+                "catalog_loaded": getattr(self.external_snapshot, "hyperliquid_catalog_loaded", None),
                 "errors_by_reason": dict(hl.errors_by_reason),
             },
         })
@@ -2168,6 +2169,7 @@ class EdgeHunterApp:
             cex = cex_input_from_binance_quantity(snap, self.feed.pump_dump_oi(snap.symbol))
             result = LiquidationMapEngine().build(as_of_ms=snap.as_of_ms, reference_price=snap.price,
                 hyperliquid_positions=getattr(self.external_snapshot, "hyperliquid_positions", None),
+                hl_wallet_coverage=getattr(self.external_snapshot, "hl_wallet_coverage", None),
                 cex=cex, tick_size=snap.tick_size, atr_1h=snap.atr_1h, symbol=snap.symbol)
             return {"symbol": symbol, "top_magnet": result.top_magnet.price if result.top_magnet else None,
                     "bottom_magnet": result.bottom_magnet.price if result.bottom_magnet else None,

@@ -50,48 +50,64 @@ def book_imbalance(bids, asks):
     return (buy - sell) / (buy + sell), spread, "ok"
 
 
-def thin_book_metrics(bars, trade_minutes, books):
+def thin_book_metrics(bars, trade_minutes, books, *, as_of_ms=None):
+    if as_of_ms is not None:
+        bars = tuple(bar for bar in bars if bar.ts_ms + MINUTE_MS <= as_of_ms)
+    expected = (as_of_ms // MINUTE_MS * MINUTE_MS - MINUTE_MS
+                if as_of_ms is not None else bars[-1].ts_ms if bars else None)
     amihud = []
     lambdas = []
-    quote_venues = set()
-    delta_venues = set()
     window = []
     for bar in bars[-1440:]:
-        quote, delta = 0.0, None
-        if bar.quote_volume is not None:
-            quote = bar.quote_volume
-            quote_venues.add("binanceusdm")
-            if bar.taker_buy_quote is not None:
-                delta = 2 * bar.taker_buy_quote - quote
-                delta_venues.add("binanceusdm")
-        has_quote = bar.quote_volume is not None
+        quote, delta = {}, {}
+        if bar.quote_volume is not None and isfinite(bar.quote_volume) and bar.quote_volume > 0:
+            quote["binanceusdm"] = bar.quote_volume
+            buy = bar.taker_buy_quote
+            if buy is not None and 0 <= buy <= bar.quote_volume:
+                delta["binanceusdm"] = 2 * buy - bar.quote_volume
         for venue, minutes in trade_minutes.items():
-            if (sample := minutes.get(bar.ts_ms)) is None:
-                continue
-            if venue != "binanceusdm" or bar.quote_volume is None:
-                quote += sample[0]
-                quote_venues.add(venue)
-                has_quote = True
-            if venue != "binanceusdm" or bar.taker_buy_quote is None or bar.quote_volume is None:
-                delta = (delta or 0) + sample[1]
-                delta_venues.add(venue)
-        if has_quote and bar.close > 0 and bar.open > 0:
-            amihud.append(abs(log(bar.close / bar.open)) / max(quote, 1.0))
-        window.append((bar.ts_ms, bar.close, delta))
+            sample = minutes.get(bar.ts_ms)
+            if sample is not None and isfinite(sample[0]) and sample[0] > 0:
+                quote.setdefault(venue, sample[0])
+                if isfinite(sample[1]):
+                    delta.setdefault(venue, sample[1])
+
+        if quote and isfinite(bar.close) and isfinite(bar.open) and min(bar.close, bar.open) > 0:
+            amihud.append((bar.ts_ms, frozenset(quote), abs(log(bar.close) - log(bar.open)) / sum(quote.values())))
+        window.append((bar.ts_ms, bar.close, frozenset(delta), sum(delta.values())))
         if len(window) > 16:
             window.pop(0)
-        if len(window) == 16 and bar.ts_ms - window[0][0] == 15 * MINUTE_MS:
-            deltas = [point[2] for point in window[1:]]
-            if all(value is not None for value in deltas):
-                net_flow = abs(sum(deltas))
-                if net_flow >= KYLE_MIN_NET_FLOW_USD:
-                    movement = abs(bar.close - window[0][1])
-                    lambdas.append((bar.ts_ms, movement / net_flow))
-    illiq = median(amihud[-5:]) / max(median(amihud), 1e-12) if len(amihud) >= 60 else None
+        if len(window) == 16 and all(b[0] - a[0] == MINUTE_MS for a, b in zip(window, window[1:])):
+            venues = window[-1][2]
+            if venues and all(point[2] == venues for point in window[1:]):
+                net_flow = abs(sum(point[3] for point in window[1:]))
+                start = window[0][1]
+                if net_flow >= KYLE_MIN_NET_FLOW_USD and isfinite(start) and start > 0 and isfinite(bar.close) and bar.close > 0:
+                    lambdas.append((bar.ts_ms, venues, abs(bar.close - start) / start / net_flow))
+
+    illiq = None
+    quote_venues = frozenset()
+    amihud_count = 0
+    if len(amihud) >= 5 and expected is not None:
+        tail = amihud[-5:]
+        quote_venues = tail[-1][1]
+        if all(stamp == expected - (4 - i) * MINUTE_MS and venues == quote_venues
+               for i, (stamp, venues, _) in enumerate(tail)):
+            baseline = [value for _, venues, value in amihud[:-5] if venues == quote_venues]
+            amihud_count = len(baseline)
+            if len(baseline) >= 60 and sum(value > 0 for value in baseline) >= 60:
+                typical = median(baseline)
+                if typical > 0:
+                    illiq = median(value for _, _, value in tail) / typical
+
     kyle = p90 = None
-    if lambdas and lambdas[-1][0] == bars[-1].ts_ms:
-        _, kyle = lambdas[-1]
-        p90 = percentile([value for _, value in lambdas[:-1]], .9)
+    delta_venues = frozenset()
+    kyle_count = 0
+    if lambdas and lambdas[-1][0] == expected:
+        _, delta_venues, kyle = lambdas[-1]
+        history = [value for _, venues, value in lambdas[:-1] if venues == delta_venues]
+        kyle_count = len(history)
+        p90 = percentile(history, .9)
     breach = kyle is not None and p90 is not None and kyle > max(p90, 0.0)
     views = {venue: ((None, None, frame["status"]) if "status" in frame
                      else book_imbalance(frame.get("bids", ()), frame.get("asks", ())))
@@ -113,8 +129,8 @@ def thin_book_metrics(bars, trade_minutes, books):
         "book_checks": {"binance": binance[2], "bingx": bingx[2]},
         "amihud_quote_venues": sorted(quote_venues, key=lambda venue: (venue != "binanceusdm", venue)),
         "kyle_delta_venues": sorted(delta_venues),
-        "amihud_sample_count": len(amihud),
-        "kyle_sample_count": len(lambdas),
+        "amihud_sample_count": amihud_count,
+        "kyle_sample_count": kyle_count,
     }
 
 

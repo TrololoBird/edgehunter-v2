@@ -58,8 +58,9 @@ MACRO_SOURCES = {
 class ExternalSnapshot:
     as_of_ms: int
     hyperliquid_positions: Optional[tuple[HyperliquidPosition, ...]]
-    hyperliquid_public_info: Optional[bool]
+    hyperliquid_catalog_loaded: Optional[bool]
     macro: Mapping[str, Optional[Any]]
+    hl_wallet_coverage: Optional[dict] = None
     external_feed_errors: int = 0
     macro_freshness: Mapping[str, dict[str, Any]] = field(default_factory=dict)
 
@@ -129,16 +130,17 @@ class HyperliquidFeed:
             return None
         if self.transport is None:
             return None
-        now_ms = time.time_ns() // 1_000_000
         semaphore = asyncio.Semaphore(10)
 
-        async def get(wallet: str) -> Optional[dict[str, Any]]:
+        async def get(wallet: str) -> Optional[tuple[float, int, dict[str, Any]]]:
             remaining = self.min_poll_interval_s - (time.monotonic() - self._last_poll.get(wallet, 0.0))
             if remaining > 0:
                 await asyncio.sleep(remaining)
             async with semaphore:
                 try:
                     positions = await self.transport.positions(wallet)
+                    received_mono = time.monotonic()
+                    received_ms = time.time_ns() // 1_000_000
                     payload = {"assetPositions": [
                         {"position": p["info"].get("position", p["info"])} for p in positions
                     ]}
@@ -146,8 +148,8 @@ class HyperliquidFeed:
                     if type(exc).__name__ != "RestCircuitOpen":
                         self._record_error(type(exc).__name__)
                     return None
-                self._last_poll[wallet] = time.monotonic()
-                return payload
+                self._last_poll[wallet] = received_mono
+                return received_mono, received_ms, payload
 
         payloads = await asyncio.gather(*(get(wallet) for wallet in batch))
         successful = [(wallet, payload) for wallet, payload in zip(batch, payloads, strict=True)
@@ -156,7 +158,7 @@ class HyperliquidFeed:
         self.last_batch_failed_wallets = len(batch) - len(successful)
         positions: list[HyperliquidPosition] = []
         fetched_at = time.monotonic()
-        for wallet, payload in successful:
+        for wallet, (received_mono, received_ms, payload) in successful:
             wallet_positions = []
             for row in payload.get("assetPositions", []):
                 position = row.get("position", {})
@@ -172,10 +174,10 @@ class HyperliquidFeed:
                 wallet_positions.append(HyperliquidPosition(
                     position_id=f"{wallet}:{position.get('coin', '')}", side=side,
                     liquidation_price=liq, notional_usd=notional,
-                    source_as_of_ms=now_ms, confirmed_at=now_ms,
+                    source_as_of_ms=received_ms, confirmed_at=received_ms,
                     coin=str(position.get("coin", "")).upper() or None,
                 ))
-            self._position_cache[wallet] = (fetched_at, tuple(wallet_positions))
+            self._position_cache[wallet] = (received_mono, tuple(wallet_positions))
         cache_ttl = 40 * 60 if not successful and self._position_cache else 20 * 60
         self._position_cache = {wallet: row for wallet, row in self._position_cache.items()
                                 if fetched_at - row[0] <= cache_ttl}
@@ -186,11 +188,20 @@ class HyperliquidFeed:
             return None
         return tuple(positions)
 
-    async def probe_public_info(self) -> Optional[bool]:
-        """Check public Hyperliquid API reachability without inventing wallet facts."""
-        if self.transport is None:
-            return None
-        return bool(self.transport.instruments.get("hyperliquid"))
+    def wallet_coverage(self) -> dict:
+        attempted = self.last_batch_successful_wallets + self.last_batch_failed_wallets
+        return {
+            "configured": len(self.wallets),
+            "cached": len(self._position_cache),
+            "attempted": attempted,
+            "refreshed": self.last_batch_successful_wallets,
+            "refresh_fraction": self.last_batch_successful_wallets / attempted if attempted else None,
+            "cache_fraction": len(self._position_cache) / len(self.wallets) if self.wallets else None,
+        }
+
+    def catalog_loaded(self) -> Optional[bool]:
+        return (bool(self.transport.instruments.get("hyperliquid"))
+                if self.transport is not None else None)
 
 
 class MacroFeed(_SessionOwner):
@@ -270,7 +281,6 @@ class ExternalFeeds:
         self.hyperliquid = hyperliquid or HyperliquidFeed()
         self.macro = macro or MacroFeed()
         self._macro_cache: dict[str, Any] = {}
-        self._public_info: Optional[bool] = None
 
     async def __aenter__(self) -> "ExternalFeeds":
         self.macro._session = aiohttp.ClientSession(
@@ -286,19 +296,16 @@ class ExternalFeeds:
         return self.hyperliquid.error_count + self.macro.error_count
 
     async def fetch(self) -> ExternalSnapshot:
-        hl, public_info, macro = await asyncio.gather(
-            self.hyperliquid.fetch_positions(), self.hyperliquid.probe_public_info(), self.macro.fetch()
-        )
+        hl, macro = await asyncio.gather(self.hyperliquid.fetch_positions(), self.macro.fetch())
         self._macro_cache.update((key, value) for key, value in macro.items() if value is not None)
-        if public_info is not None:
-            self._public_info = public_info
         now_ms = time.time_ns() // 1_000_000
         freshness = {}
         for key in macro:
             stamp = self.macro.fetched_at_ms.get(key)
             ttl_ms = (24 if key in {"ETF_flows", "macro_calendar"} else 6) * 3_600_000
             freshness[key] = {"fetched_at_ms": stamp, "stale": stamp is None or now_ms - stamp >= ttl_ms}
-        return ExternalSnapshot(now_ms, hl, self._public_info, {**macro, **self._macro_cache},
+        return ExternalSnapshot(now_ms, hl, self.hyperliquid.catalog_loaded(), {**macro, **self._macro_cache},
+                                hl_wallet_coverage=self.hyperliquid.wallet_coverage(),
                                 external_feed_errors=self.error_count, macro_freshness=freshness)
 
 

@@ -95,7 +95,9 @@ def flow_confirmation(
 
     if snapshot.has_spot_market is False:
         issues.append("spot_cvd.no_spot_market")
-    (spot_start, spot_end), spot_q = anchors("spot_cvd", tolerance_ms, diagnostic=snapshot.has_spot_market is not False)
+        (spot_start, spot_end), spot_q = (None, None), 0.0
+    else:
+        (spot_start, spot_end), spot_q = anchors("spot_cvd", tolerance_ms)
     (futures_start, futures_mid, futures_end), fut_q = anchors(
         "futures_cvd", tolerance_ms, edges=(("start", start), ("mid", mid), ("end", end)))
     if futures_start is None or futures_end is None:
@@ -167,8 +169,18 @@ def classify_cvd_oi_tags(
         and bar.ts_ms + minute <= as_of_ms
         and bar.quote_volume is not None and bar.quote_volume > 0
         and bar.taker_buy_quote is not None
-        and 0 <= bar.taker_buy_quote <= bar.quote_volume
+        and 0 <= bar.taker_buy_quote <= bar.quote_volume < math.inf
+        and math.isfinite(bar.open) and bar.open > 0
+        and math.isfinite(bar.close) and bar.close > 0
     ]
+    last_open = as_of_ms // minute * minute - minute
+    # Keep only the contiguous suffix ending at the expected closed minute.
+    suffix = []
+    for bar in reversed(bars):
+        if bar.ts_ms != last_open - len(suffix) * minute:
+            break
+        suffix.append(bar)
+    bars = list(reversed(suffix))
     cvd_pattern: str | None = None
     if len(bars) >= 15:
         recent_15 = bars[-15:]
@@ -178,8 +190,8 @@ def classify_cvd_oi_tags(
         sum_qvol = sum(qvols_15)
         net_15 = sum(deltas_15)
         open_15, close_15 = recent_15[0].open, recent_15[-1].close
-        dp_15 = ((close_15 / open_15) - 1.0) * 100.0 if open_15 > 0 else 0.0
-        norm_delta = net_15 / sum_qvol if sum_qvol > 0 else 0.0
+        dp_15 = ((close_15 / open_15) - 1.0) * 100.0
+        norm_delta = net_15 / sum_qvol
         at_support = any(z.is_active and z.side == "support" and z.low <= close_15 <= z.high * 1.005 for z in zones)
         at_resist = any(z.is_active and z.side == "resistance" and z.low * 0.995 <= close_15 <= z.high for z in zones)
         if med_qvol > 0:
@@ -191,7 +203,7 @@ def classify_cvd_oi_tags(
             prior = bars[:-5]
             tail = bars[-5:]
             prior_open, prior_close = prior[0].open, prior[-1].close
-            prior_dp = ((prior_close / prior_open) - 1.0) * 100.0 if prior_open > 0 else 0.0
+            prior_dp = ((prior_close / prior_open) - 1.0) * 100.0
             prior_cvd = sum(2.0 * bar.taker_buy_quote - bar.quote_volume for bar in prior)
             tail_cvd = sum(2.0 * bar.taker_buy_quote - bar.quote_volume for bar in tail)
             prior_avg_body = sum(abs(b.close - b.open) for b in prior) / len(prior)

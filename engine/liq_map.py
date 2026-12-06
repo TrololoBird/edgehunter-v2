@@ -8,6 +8,8 @@ from core.math_utils import round_to_tick
 from core.types import Candle
 from strategies.market_context import sampled_oi
 
+HL_MAX_POSITION_AGE_MS = 40 * 60_000
+
 
 @dataclass(frozen=True, slots=True)
 class HyperliquidPosition:
@@ -80,6 +82,10 @@ class LiquidationLayer:
     burned_baskets: int = 0
     excluded_out_of_range: int = 0
     note: Optional[str] = None
+    reason: Optional[str] = None
+    oldest_age_ms: Optional[int] = None
+    newest_age_ms: Optional[int] = None
+    wallet_coverage: Optional[dict] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +119,7 @@ class LiquidationMapEngine:
         tick_size: Optional[float] = None,
         atr_1h: Optional[float] = None,
         symbol: Optional[str] = None,
+        hl_wallet_coverage: Optional[dict] = None,
     ) -> LiquidationMap:
         if reference_price is not None and (not math.isfinite(reference_price) or reference_price <= 0):
             raise ValueError("reference_price должен быть конечным и положительным или None")
@@ -121,7 +128,9 @@ class LiquidationMapEngine:
         window_radius = (min(6.0 * atr_1h, 0.15 * reference_price)
                          if atr_1h is not None and reference_price is not None else None)
         fact = self._fact_layer(as_of_ms, reference_price, hyperliquid_positions, symbol)
-        estimate = self._cex_layer(cex, as_of_ms)
+        if fact is not None:
+            fact = replace(fact, wallet_coverage=hl_wallet_coverage)
+        estimate = self._cex_layer(cex, as_of_ms, reference_price)
         fact = self._clip_layer(fact, reference_price, window_radius)
         estimate = self._clip_layer(estimate, reference_price, window_radius)
         raw_bins = tuple((fact.bins if fact is not None else ())) + tuple(
@@ -174,13 +183,14 @@ class LiquidationMapEngine:
         bins = []
         excluded = 0
         burned = 0
+        ages = []
         for position in positions:
             if target_coin is not None and (position.coin or "").upper() != target_coin:
                 continue
             if (
                 position.confirmed_at is None
                 or position.confirmed_at > as_of_ms
-                or position.source_as_of_ms > as_of_ms
+                or not 0 <= as_of_ms - position.source_as_of_ms <= HL_MAX_POSITION_AGE_MS
                 or position.confirmed_at < position.source_as_of_ms
                 or position.liquidation_price is None
                 or position.notional_usd is None
@@ -192,6 +202,7 @@ class LiquidationMapEngine:
             ):
                 excluded += 1
                 continue
+            ages.append(as_of_ms - position.source_as_of_ms)
             liq_price = position.liquidation_price
             if reference_price is not None and (
                 (position.side == "long" and reference_price <= liq_price)
@@ -201,9 +212,10 @@ class LiquidationMapEngine:
                 continue
             bins.append(LiqBin(liq_price, position.side, position.notional_usd,
                                ("hyperliquid_fact",), 1))
-        return LiquidationLayer("Hyperliquid Fact", tuple(bins), True, excluded, burned)
+        return LiquidationLayer("Hyperliquid Fact", tuple(bins), True, excluded, burned,
+                                oldest_age_ms=max(ages, default=None), newest_age_ms=min(ages, default=None))
 
-    def _cex_layer(self, source: Optional[CexEstimateInput], as_of_ms: int) -> Optional[LiquidationLayer]:
+    def _cex_layer(self, source: Optional[CexEstimateInput], as_of_ms: int, reference_price: Optional[float] = None) -> Optional[LiquidationLayer]:
         if source is None:
             return None
         if (
@@ -223,7 +235,10 @@ class LiquidationMapEngine:
         leverage_grid = tuple((leverage, weight) for leverage, weight in source.leverage_grid
                               if source.max_leverage is None or leverage <= source.max_leverage)
         total_weight = sum(weight for _, weight in leverage_grid)
-        if total_weight <= 0 or any(leverage <= 1 or weight < 0 for leverage, weight in source.leverage_grid):
+        if total_weight <= 0:
+            return LiquidationLayer("CEX Est", (), False, note="Нет допустимого плеча для расчётной сетки",
+                                    reason="no_supported_leverage")
+        if any(leverage <= 1 or weight < 0 for leverage, weight in source.leverage_grid):
             raise ValueError("Некорректная сетка плеч")
         if source.oi_delta_usd <= 0:
             return LiquidationLayer(
@@ -239,7 +254,10 @@ class LiquidationMapEngine:
             long_price = source.reference_price * (1 - 1 / leverage) / max(1e-6, 1 - mmr)
             short_price = source.reference_price * (1 + 1 / leverage) / (1 + mmr)
             for side, liq_price in (("long", long_price), ("short", short_price)):
-                if self._basket_burned(source, side, liq_price):
+                crossed = reference_price is not None and (
+                    reference_price <= liq_price if side == "long" else reference_price >= liq_price
+                )
+                if crossed or self._basket_burned(source, side, liq_price):
                     burned += 1
                     continue
                 bins.append(LiqBin(liq_price, side, allocated, ("cex_est",), 1))
@@ -290,14 +308,15 @@ class LiquidationMapEngine:
         if not bins or reference_price is None:
             return None
         sides = ("long", "short")
-        totals = {side: sum(row.notional_usd for row in bins if row.side == side) for side in sides}
+        eligible = [row for row in bins if
+                    (row.price - reference_price) * (1 if row.side == "short" else -1) > 0]
+        totals = {side: sum(row.notional_usd for row in eligible if row.side == side) for side in sides}
         side = max(sides, key=lambda item: totals[item])
         total = totals[side]
         if total <= 0:
             return None
-        direction = 1 if side == "short" else -1
         ordered = sorted(
-            (row for row in bins if row.side == side and (row.price - reference_price) * direction > 0),
+            (row for row in eligible if row.side == side),
             key=lambda row: abs(row.price - reference_price),
         )
         accumulated = 0.0

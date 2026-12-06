@@ -59,7 +59,8 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
     strategy_results_by_strategy: dict[str, Counter[str]] = {}
     state = build_coin_state(snapshot, feed=feed, samples=oi_samples, positions=positions,
                              phase=phase_context, trends=selection.structure_trends, zones=selection.zones,
-                             coin_states=coin_states, data_gaps=data_gaps)
+                             coin_states=coin_states, data_gaps=data_gaps,
+                             hl_wallet_coverage=getattr(external, "hl_wallet_coverage", None))
     tags = state.context_tags
     events = (getattr(external, "macro", {}) or {}).get("macro_calendar") or ()
     macro_window = any(isinstance(row, dict) and isinstance(row.get("ts_ms"), (int, float))
@@ -109,7 +110,7 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
 
         context = flow_confirmation(snapshot, flows, oi_qty_samples=oi_samples)
         impulse = snapshot_post_impulse(snapshot)
-        thin_book = thin_book_metrics(snapshot.candles_1m or (), trade_minutes, books)
+        thin_book = thin_book_metrics(snapshot.candles_1m or (), trade_minutes, books, as_of_ms=snapshot.as_of_ms)
         orderbook_ok, wide_spread = primary_book_checklist(snapshot.bids, snapshot.asks)
         market = {
             **thin_book, "orderbook_wide_spread": wide_spread,
@@ -124,7 +125,7 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
                               "1h": snapshot.atr_1h is not None,
                               "4h": snapshot.atr_4h is not None,
                           },
-                          "orderbook": "wide_spread" if (spread is not None and spread > 8) else (spread is not None),
+                          "orderbook": "wide_spread" if wide_spread else orderbook_ok,
                           "oi": context.oi_change_pct is not None},
             "universe": {"symbol_contour": state.universe},
         }

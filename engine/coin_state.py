@@ -1,6 +1,7 @@
 """Shared read model for closed structure and live liquidity observations."""
 
 from dataclasses import asdict, dataclass, field, replace
+from math import isfinite
 from statistics import median
 
 from engine.course_structure import atr14, closed_series, confirmed_pivots
@@ -135,17 +136,19 @@ class CoinStates:
         return None
 
 
-def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=None, zones=(), coin_states=None, data_gaps=None):
+def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=None, zones=(), coin_states=None, data_gaps=None, hl_wallet_coverage=None):
     leverage = getattr(feed, "maximum_leverage", lambda _: None)(snapshot.symbol)
     cex = cex_input_from_binance_quantity(snapshot, samples, max_leverage=leverage)
     liq = LiquidationMapEngine().build(
         as_of_ms=snapshot.as_of_ms, reference_price=snapshot.price, hyperliquid_positions=positions,
-        cex=cex, tick_size=snapshot.tick_size, atr_1h=snapshot.atr_1h, symbol=snapshot.symbol,
+        cex=cex, hl_wallet_coverage=hl_wallet_coverage, tick_size=snapshot.tick_size, atr_1h=snapshot.atr_1h, symbol=snapshot.symbol,
     )
     empty = None
     if not liq.bins:
         if cex is None:
             empty = "Нет пары точек OI на закрытых границах 15m или минутной истории"
+        elif liq.cex_est is not None and not liq.cex_est.available:
+            empty = liq.cex_est.note
         elif cex.oi_delta_usd <= 0:
             empty = "Нет положительной ΔOI для оценки новых позиций"
         else:
@@ -192,14 +195,16 @@ def _context_tags(snapshot, feed, zones, walls):
         elif 0 <= stamp - previous <= 15 * 60_000:
             funding_window = "POST_15M"
     spot, perp = snapshot.spot_cvd_15m, snapshot.futures_cvd_15m
-    cvd_lead = ("SPOT_LEAD" if spot * perp > 0 else "PERP_ONLY") if spot is not None and perp not in (None, 0) else None
+    cvd_lead = "NO_SPOT" if snapshot.has_spot_market is False else None
+    if cvd_lead is None and spot not in (None, 0) and perp not in (None, 0):
+        cvd_lead = "SPOT_PERP_ALIGNED" if (spot > 0) == (perp > 0) else "SPOT_PERP_DIVERGENT"
     absorption = None
     bars = closed_series(snapshot, "1m", lookback=21)
     if len(bars) == 21:
         bar = bars[-1]
         volume = bar.quote_volume
-        baseline = [item.quote_volume for item in bars[:-1] if item.quote_volume is not None]
-        if (volume is not None and baseline and median(baseline) > 0 and bar.high > bar.low
+        baseline = [item.quote_volume for item in bars[:-1] if item.quote_volume is not None and 0 < item.quote_volume < float("inf")]
+        if (volume is not None and isfinite(volume) and volume > 0 and len(baseline) >= 5 and bar.high > bar.low
                 and any(zone.is_active and bar.low <= zone.high and bar.high >= zone.low for zone in zones)):
             absorption = volume / median(baseline) * (1 - min(1.0, abs(bar.close - bar.open) / (bar.high - bar.low)))
     return {"basis": basis, "basis_warning": abs(basis) >= 0.0015 if basis is not None else None,

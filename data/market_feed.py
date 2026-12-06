@@ -915,6 +915,8 @@ class MarketFeed(UniverseManager, GapRecovery):
                 continue
             if close_ts > as_of_ms or not 0 <= buy <= quote < math.inf:
                 continue
+            if not cutoff:
+                self.store.reset_cvd(symbol, "spot_cvd")
             cumulative += 2 * buy - quote
             self.store.append_flow(symbol, close_ts, spot_cvd=cumulative, futures_cvd=None, oi_usd=None)
             turnover += quote
@@ -1297,6 +1299,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         pending = self._unseeded_trade_minutes.pop(symbol, {})
         live_delta = sum(delta for minute, delta in pending.items() if minute >= cutoff)
         self._cvd_seed_cutoffs[symbol] = cutoff
+        self.store.reset_cvd(symbol, "futures_cvd")
         cumulative = 0.0
         written = 0
         for candle in bars:

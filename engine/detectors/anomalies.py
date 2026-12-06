@@ -16,12 +16,6 @@ class AnomalyFrame:
     price_history: Optional[tuple[float, ...]] = None
     oi_delta_pct: Optional[float] = None
     oi_history: Optional[tuple[float, ...]] = None
-    rush_usd: Optional[float] = None
-    rush_history_usd: Optional[tuple[float, ...]] = None
-    whale_usd: Optional[float] = None
-    whale_history_usd: Optional[tuple[float, ...]] = None
-    liq_cascade_usd: Optional[float] = None
-    liq_history_usd: Optional[tuple[float, ...]] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,7 +68,7 @@ def detect_market_anomalies(snapshot, zones, oi_samples):
 
 
 class AnomalyDetector:
-    """Detect only robust outliers; dollar flows are standardized to ADV when available."""
+    """Detect robust outliers in price and OI change."""
 
     def __init__(self, *, min_history: int = 20, zone_atr_multiple: float = 0.25) -> None:
         if min_history < 2 or zone_atr_multiple < 0:
@@ -110,22 +104,14 @@ class AnomalyDetector:
         zone_map_available = zones is not None or snapshot.zones is not None
         threshold = self.threshold(snapshot)
         metrics = (
-            ("price_z", frame.price_change, frame.price_history, None, False),
-            ("oi_z", frame.oi_delta_pct, frame.oi_history, None, False),
-            ("rush_z", frame.rush_usd, frame.rush_history_usd, frame.rush_usd, True),
-            ("whales", frame.whale_usd, frame.whale_history_usd, frame.whale_usd, True),
-            ("liq_cascade", frame.liq_cascade_usd, frame.liq_history_usd, frame.liq_cascade_usd, True),
+            ("price_z", frame.price_change, frame.price_history),
+            ("oi_z", frame.oi_delta_pct, frame.oi_history),
         )
         results = []
-        for kind, current, history, value_usd, normalize_dollars in metrics:
+        for kind, current, history in metrics:
             if current is None or history is None:
                 continue
-            current_value, history_values = current, history
-            adv = snapshot.adv_24h
-            if normalize_dollars and adv is not None and math.isfinite(adv) and adv > 0:
-                current_value = current / adv
-                history_values = tuple(value / adv for value in history)
-            z_score = modified_zscore(current_value, history_values, self.min_history)
+            z_score = modified_zscore(current, history, self.min_history)
             cutoff = min(threshold, price_threshold_ceiling) if kind == "price_z" and price_threshold_ceiling is not None else threshold
             if z_score is None or abs(z_score) < cutoff:
                 continue
@@ -136,7 +122,7 @@ class AnomalyDetector:
                 ts_ms=snapshot.as_of_ms,
                 kind=kind,
                 z_score=z_score,
-                value_usd=value_usd,
+                value_usd=None,
                 threshold=cutoff,
                 in_zone=in_zone,
                 nearest_zone_id=nearest.zone_id if nearest else None,

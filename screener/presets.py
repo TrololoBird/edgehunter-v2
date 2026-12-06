@@ -19,6 +19,7 @@ class GridPreset:
     recommended_max_leverage: int
     grid_min_deposit_usdt: Decimal
     side: str = "NEUTRAL"
+    leverage_source: str = "preset_cap_unverified"
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +34,7 @@ class DcaPreset:
     side: str = "LONG"
     tp_roi_pct: float = 0.0
     sl_price: Optional[Decimal] = None
+    leverage_source: str = "preset_cap_unverified"
 
 
 def round_price_to_tick(price: float | Decimal, tick_size: float | Decimal, *, mode: str) -> Decimal:
@@ -119,7 +121,8 @@ def evaluate_grid_preset(
     deposit = (Decimal(levels) * min_order / Decimal(leverage) * Decimal("1.25"))
     side = direction if direction in {"LONG", "SHORT"} else "NEUTRAL"
     return GridPreset(lower, upper, sl_lower, sl_upper, step_pct, levels,
-                      leverage, deposit.quantize(Decimal("0.01")), side), ()
+                      leverage, deposit.quantize(Decimal("0.01")), side,
+                      "bingx_and_preset_cap" if bingx_max_leverage is not None else "preset_cap_unverified"), ()
 
 
 def build_grid_preset(
@@ -206,7 +209,8 @@ def build_dca_preset(
             sl_price = (round_price_to_tick(raw_sl, tick_size, mode="floor")
                         if tick_size is not None and tick_size > 0 else Decimal(str(round(raw_sl, 6))))
     return DcaPreset(step_pct, tp_pct, multiplier, max_additions, base_order,
-                     leverage, deposit.quantize(Decimal("0.01")), side, tp_roi_pct, sl_price)
+                     leverage, deposit.quantize(Decimal("0.01")), side, tp_roi_pct, sl_price,
+                     "bingx_and_preset_cap" if bingx_max_leverage is not None else "preset_cap_unverified")
 
 
 def _valid_contract_spec(min_notional, contract_size, max_leverage):
