@@ -40,6 +40,7 @@ from engine.microstructure import (
     detect_creeping_impulse,
     liquidity_rejection,
 )
+from engine.market_diagnostics import book_imbalance, primary_book_checklist
 from snapshot.store import TIMEFRAME_MS, SnapshotStore
 
 logger = logging.getLogger(__name__)
@@ -145,7 +146,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self.phase_closes = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
         self.structure_closes: asyncio.Queue[str] = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
         self.minute_counts = Counter()
-        self.queue_drops_total = 0
+        self.queue_drops_by_queue = dict.fromkeys(("minute_events", "phase_closes", "structure_closes"), 0)
         self._minute_quote_24h = {}
         self._move_24h: dict[str, float] = {}
         self._radar_funding: dict[str, tuple[int, float, float | None, int | None]] = {}
@@ -163,6 +164,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._trade_cursors: dict[tuple[str, str], tuple[int, set]] = {}
         self._last_book: dict[tuple[str, str], float] = {}
         self._diagnostic_trade_minutes: dict[tuple[str, str], dict[int, tuple[float, float]]] = {}
+        self._bingx_book_symbols: frozenset[str] = frozenset()
         self._secondary_market: dict[tuple[str, str, str], object] = {}
         self._on_demand_at: dict[str, int] = {}
         self._on_demand_tasks: dict[str, asyncio.Task[MarketSnapshot]] = {}
@@ -314,7 +316,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             if candle is None or not 0 <= stamp - candle.ts_ms - width < width:
                 missing.append(tf)
         book = self.store.latest_book(symbol, as_of_ms=stamp, max_age_ms=30_000)
-        if (book is None or not book.bids or not book.asks
+        if (book is None or not primary_book_checklist(book.bids, book.asks)[0]
                 or time.monotonic() - self._last_book.get((BINANCE, symbol), 0) > 30):
             missing.append("orderbook")
         if (not self._trade_stream_live(BINANCE, symbol, stamp)
@@ -378,11 +380,12 @@ class MarketFeed(UniverseManager, GapRecovery):
     def pump_regime(self, symbol: str) -> dict:
         stamp = now_ms()
         funding = self._radar_funding.get(symbol)
-        if funding and stamp - funding[0] <= 16 * 60_000:
+        if funding and 0 <= stamp - funding[0] <= 16 * 60_000:
             _, hours, rate, _ = funding
         else:
             venue = (self.store.derivatives(symbol, as_of_ms=stamp) or {}).get("venues", {}).get(BINANCE, {})
-            fresh = stamp - (venue.get("funding_observed_at_ms") or 0) <= 300_000
+            observed = venue.get("funding_observed_at_ms")
+            fresh = observed is not None and 0 <= stamp - observed <= 300_000
             hours, rate = (venue.get("funding_hours"), venue.get("funding")) if fresh else (None, None)
         return {"move_24h_pct": self._move_24h.get(symbol), "funding_hours": hours,
                 "funding_8h": rate * 8 / hours if rate is not None and hours else None}
@@ -396,7 +399,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         scores = []
         for name, unified in self.minute_symbols.items():
             quote_ts, quote = self._minute_quote_24h.get(name, (0, 0))
-            if stamp - quote_ts > 120_000 or (quote or 0) < MIN_RADAR_TURNOVER:
+            if not 0 <= stamp - quote_ts <= 120_000 or quote is None or quote < MIN_RADAR_TURNOVER:
                 continue
             rate = rates.get(unified, {})
             hours = funding_hours(intervals.get(unified, {})) or funding_hours(rate) or 8.0
@@ -406,9 +409,14 @@ class MarketFeed(UniverseManager, GapRecovery):
             if name in self.hot_symbols and quote is not None:
                 self._metadata(name, quote, has_spot=name in self._all_spot_markets)
             move = abs(self._move_24h.get(name, 0))
-            normalized = abs(raw or 0) * 8 / hours
-            if move >= 18 or hours == 1 or normalized >= 0.0005:
-                scores.append((max(move / 18, 1.0 if hours == 1 else 0, normalized / 0.0005), name))
+            normalized = abs(raw) * 8 / hours if raw is not None else None
+            if move >= 18 or hours == 1 or (normalized is not None and normalized >= 0.0005):
+                components = [move / 18]
+                if hours == 1:
+                    components.append(1.0)
+                if normalized is not None:
+                    components.append(normalized / 0.0005)
+                scores.append((max(components), name))
         return [name for _, name in sorted(scores, reverse=True)]
 
     def phase_derivatives(self, symbol: str, stamp: int) -> dict:
@@ -923,7 +931,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 enqueue(event)
         if (closed and ready and fresh) or candidates:
             atr = wilder_atr(tuple(history)) if closed and candidates else None
-            self.queue_drops_total += put_drop_oldest(self.minute_events, (symbol, candle, closed, candidates, received, now_ms(), atr))
+            self._enqueue("minute_events", (symbol, candle, closed, candidates, received, now_ms(), atr))
         if closed:
             history = self._minute_history.setdefault(symbol, deque(maxlen=60))
             if history and history[-1].ts_ms >= opened:
@@ -1092,9 +1100,9 @@ class MarketFeed(UniverseManager, GapRecovery):
             self.store.merge_candles(symbol, "1m", bars)
 
     def _publish_structure_close(self, symbol: str, timeframe: str, close_ms: int) -> None:
-        self.queue_drops_total += put_drop_oldest(self.structure_closes, symbol)
+        self._enqueue("structure_closes", symbol)
         if timeframe == "15m":
-            self.queue_drops_total += put_drop_oldest(self.phase_closes, (symbol, close_ms))
+            self._enqueue("phase_closes", (symbol, close_ms))
 
     def _on_closed_candle(self, row: dict) -> None:
         symbol, timeframe = row["s"], row["i"]
@@ -1113,9 +1121,9 @@ class MarketFeed(UniverseManager, GapRecovery):
                     if r_live is not None and r_live.ts_ms <= ts:
                         self._live_candles.pop((symbol, tf), None)
                     if tf == "15m":
-                        self.queue_drops_total += put_drop_oldest(self.phase_closes, (symbol, close_ms))
+                        self._enqueue("phase_closes", (symbol, close_ms))
                 if rolled:
-                    self.queue_drops_total += put_drop_oldest(self.structure_closes, symbol)
+                    self._enqueue("structure_closes", symbol)
             elif inserted and timeframe != "1m":
                 self._publish_structure_close(symbol, timeframe, ts + TIMEFRAME_MS[timeframe])
 
@@ -1234,6 +1242,36 @@ class MarketFeed(UniverseManager, GapRecovery):
                 await asyncio.sleep(delay * random.uniform(.85, 1.15))
                 delay = min(30, delay * 2)
 
+    @property
+    def queue_drops_total(self) -> int:
+        return sum(self.queue_drops_by_queue.values())
+
+    def _enqueue(self, name: str, item: object) -> None:
+        self.queue_drops_by_queue[name] += put_drop_oldest(getattr(self, name), item)
+
+    def _bingx_book_frame(self, symbol: str, stamp: int) -> dict:
+        if symbol not in self._bingx_book_symbols:
+            return {"status": "not_subscribed"}
+        frame = self._secondary_market.get(("bingx", symbol, "book"))
+        if frame is None:
+            return {"status": "missing_book"}
+        if not 0 <= stamp - frame["ts_ms"] <= 15_000:
+            return {"status": "stale_book"}
+        if not frame["bids"] or not frame["asks"]:
+            return {"status": "empty_side"}
+        return frame
+
+    def bingx_book_health(self, stamp: int) -> dict:
+        statuses = Counter()
+        for symbol in self.symbols:
+            frame = self._bingx_book_frame(symbol, stamp)
+            status = frame.get("status")
+            if status is None:
+                _, _, status = book_imbalance(frame["bids"], frame["asks"])
+            statuses[status] += 1
+        return {"core": len(self.symbols), "subscribed": len(self._bingx_book_symbols.intersection(self.symbols)),
+                "healthy": statuses["ok"], "statuses": dict(statuses)}
+
     def diagnostic_market_inputs(self, symbol: str, stamp: int) -> tuple[dict, dict]:
         trades = {venue: minutes.copy() for (venue, name), minutes in self._diagnostic_trade_minutes.items()
                   if name == symbol}
@@ -1241,9 +1279,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         primary = self.store.latest_book(symbol, as_of_ms=stamp)
         if primary is not None:
             books["binance"] = {"bids": primary.bids, "asks": primary.asks}
-        secondary = self._secondary_market.get(("bingx", symbol, "book"))
-        if secondary is not None and 0 <= stamp - secondary["ts_ms"] <= 15_000:
-            books["bingx"] = secondary
+        books["bingx"] = self._bingx_book_frame(symbol, stamp)
         return trades, books
 
     def _accumulate_diagnostic_trade(self, key, stamp, value, signed):
@@ -1736,6 +1772,7 @@ class MarketFeed(UniverseManager, GapRecovery):
 
 
     async def _run_subscriptions(self, added):
+        self._bingx_book_symbols = frozenset()
         jobs = []
         if added:
             jobs.append(self._start_task(self.prime_history(symbols=added)))
@@ -1893,6 +1930,8 @@ class MarketFeed(UniverseManager, GapRecovery):
             if symbol in names:
                 self._secondary_market[venue, names[symbol], kind] = data
 
+        if venue == "bingx":
+            self._bingx_book_symbols = frozenset(names[symbol] for symbol in symbols)
         if client.has.get("watchOrderBookForSymbols"):
             start(venue, "books", client.watch_order_book_for_symbols, (symbols,),
                   lambda book: self._book(venue, book, names))
