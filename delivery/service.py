@@ -11,15 +11,17 @@ from html import escape
 import uvicorn
 
 from config import load_runtime_config
-from core.types import MarketSnapshot, StructureLevel, Zone
+from core.types import Candle, MarketSnapshot, StructureLevel, Zone
 from delivery.card_renderer import CardRenderer
 from delivery.course_card import render_course_card, render_trade_event_reply
+from engine.course_structure import closed_series
 from engine.liq_map import stop_liquidation_magnet
 from delivery.outbox import dispatch_outbox
-from delivery.runtime_view import read_snapshot, recent_snapshot_cutoff
+from delivery.runtime_view import _rollup_from_1m, read_snapshot, recent_snapshot_cutoff
 from delivery.tg_bot import TelegramBot
-from delivery.web_api import ReadOnlySQLitePool, _normalize_symbol, create_app
+from delivery.web_api import ReadOnlySQLitePool, _fetch_binance_klines, _normalize_symbol, create_app
 from snapshot.history_provider import CandleHistoryProvider
+from snapshot.store import TIMEFRAME_MS
 from storage.sqlite_repo import SQLiteRepo
 
 logger = logging.getLogger(__name__)
@@ -86,20 +88,53 @@ class TelegramDelivery:
         return [Zone(**{**zone, "structure": StructureLevel(**zone["structure"])})
                 for zone in coin["zones"] if zone.get("is_active") and zone.get("structure")]
 
+    @staticmethod
+    def _merge_closed_candles(base: list[Candle], rolled: list[dict], width: int, as_of_ms: int) -> list[Candle]:
+        by_ts = {bar.ts_ms: bar for bar in base if bar.ts_ms + width <= as_of_ms}
+        for row in rolled:
+            ts_ms = int(row["ts_ms"])
+            if ts_ms not in by_ts and ts_ms + width <= as_of_ms:
+                by_ts[ts_ms] = Candle(**row)
+        return [by_ts[ts] for ts in sorted(by_ts)][-100:]
+
+    async def _load_card_snapshot(self, symbol: str, tf: str, coin: dict) -> MarketSnapshot:
+        as_of_ms = int(coin["as_of_ms"])
+        width = TIMEFRAME_MS[tf]
+        bars = await asyncio.to_thread(self.history.candles, symbol, tf, as_of_ms=as_of_ms, max_items=100)
+        snapshot = MarketSnapshot(symbol, as_of_ms, price=coin["price"], tick_size=coin["tick_size"])
+        snapshot = replace(snapshot, **{f"candles_{tf}": bars})
+        if closed_series(snapshot, tf, lookback=90):
+            return snapshot
+        start_ms = (bars[-1].ts_ms + width) if bars else (as_of_ms - 100 * width)
+        rolled = await asyncio.to_thread(_rollup_from_1m, self.history, symbol, tf, start_ms, as_of_ms)
+        if rolled:
+            bars = self._merge_closed_candles(bars, rolled, width, as_of_ms)
+            snapshot = replace(snapshot, **{f"candles_{tf}": bars})
+            if closed_series(snapshot, tf, lookback=90):
+                return snapshot
+        # Parquet flushes lag newly closed 1h/4h bars by seconds right at bar close or restart.
+        await asyncio.sleep(1.5)
+        retried = await asyncio.to_thread(self.history.candles, symbol, tf, as_of_ms=as_of_ms, max_items=100)
+        snapshot = replace(snapshot, **{f"candles_{tf}": retried or bars})
+        if closed_series(snapshot, tf, lookback=90):
+            return snapshot
+        fetched = await _fetch_binance_klines(symbol, tf, limit=100)
+        if fetched:
+            bars = self._merge_closed_candles(retried or bars, fetched, width, as_of_ms)
+            snapshot = replace(snapshot, **{f"candles_{tf}": bars})
+        return snapshot
+
     async def _publish(self, row, coin, stamp):
         symbol, setup = row["symbol"], row["setup"]
         tf = setup["structure_tf"]
-        bars = await asyncio.to_thread(self.history.candles, symbol, tf,
-                                       as_of_ms=coin["as_of_ms"], max_items=100)
-        snapshot = MarketSnapshot(symbol, coin["as_of_ms"], price=coin["price"], tick_size=coin["tick_size"])
-        snapshot = replace(snapshot, **{f"candles_{tf}": bars})
+        snapshot = await self._load_card_snapshot(symbol, tf, coin)
         try:
             zones = self._zones(coin)
             photo = await self._render("course_plan", {
                 "snapshot": snapshot, "plan": row, "zone_bounds": setup.get("zone_bounds"), "structures": zones,
             })
         except Exception as exc:
-            logger.info("Card unavailable, sending caption: %s", type(exc).__name__)
+            logger.info("Card unavailable (%s): %s", type(exc).__name__, exc)
             photo = None
         latest = await self.repo.get_signal(row["signal_id"])
         if latest is None or latest["state"] not in {"PENDING", "IN_TRADE"} or latest["tg_root_msg_id"]:

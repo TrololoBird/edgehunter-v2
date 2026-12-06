@@ -439,13 +439,15 @@ def create_app(
         core_set = set(health_snap.get("core_symbols") or ()) | set(uni.get("course_core") or ())
         pinned_set = set(uni.get("pinned") or ())
         radar_set = set(uni.get("radar") or ())
-        tracked_set = core_set | pinned_set | radar_set | set(uni.get("hot_tracked") or ())
+        hot_set = set(uni.get("hot_tracked") or ())
+        tracked_set = core_set | pinned_set | radar_set | hot_set
         in_core_now = symbol in core_set if core_set else True
         tracking_status = "TRACKED" if (not core_set or symbol in tracked_set) else "EVICTED"
         contour = (
             "COURSE_CORE" if symbol in core_set
             else "PINNED" if symbol in pinned_set
             else "RADAR" if symbol in radar_set
+            else "HOT" if symbol in hot_set
             else "OUTSIDE_CORE"
         )
         return in_core_now, tracking_status, contour
@@ -594,7 +596,7 @@ def create_app(
             if bars_now:
                 candles_as_of = min(now_cur, bars_now[-1]["ts_ms"] + TIMEFRAME_MS[timeframe])
                 payload["candles_as_of_ms"] = candles_as_of
-                if not in_core_now or freshness_status == "STALE":
+                if payload.get("price") is None or freshness_status == "STALE":
                     payload["price"] = bars_now[-1]["close"]
                     payload["price_ts_ms"] = candles_as_of
             payload["universe"] = {**(payload.get("universe") or {}), "symbol_contour": current_contour}
@@ -1298,12 +1300,12 @@ def create_app(
         )
         outcomes = all_outcomes
         calendar_groups = {"WEEKDAY": [], "WEEKEND": []}
-        session_groups = {"ASIA": [], "LONDON_OPEN": [], "NY_OPEN": [], "OFF_HOURS": []}
+        session_groups = {"ASIA": [], "LONDON_OPEN": [], "NY_OPEN": [], "OFF_HOURS": [], "WEEKEND": []}
         for row in outcomes:
             stamp = row["entered_at_ms"] or row["formed_at_ms"]
             weekend, _ = cme_weekend(stamp)
             calendar_groups["WEEKEND" if weekend else "WEEKDAY"].append(row)
-            session_groups[session_tag_utc(stamp)].append(row)
+            session_groups.setdefault(session_tag_utc(stamp), []).append(row)
         calendar_cohorts = {key: episode_statistics(rows) for key, rows in calendar_groups.items()}
         session_cohorts = {key: episode_statistics(rows) for key, rows in session_groups.items()}
         episode_stats = episode_statistics(outcomes)

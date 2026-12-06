@@ -29,7 +29,7 @@ VST_REASONS = {
     "VST_SYMBOL_BUSY": "По инструменту уже есть демо-позиция или ордер",
     "VST_GEOMETRY_OR_SIZE": "Цена или объём не соответствуют требованиям контракта",
     "VST_GEOMETRY_REJECTED": "Уровни сделки не соответствуют требованиям контракта",
-    "VST_TOO_CLOSE_TO_TP1": "Цена BingX прошла больше 45% пути от входа до TP1",
+    "VST_TOO_CLOSE_TO_TP1": "Цена BingX прошла больше 65% пути от входа до TP1",
     "VST_SIZE_BELOW_MINIMUM": "Объём ниже биржевого минимума",
     "VST_ENTRY_WINDOW_EXPIRED": "Срок выставления ордера истёк",
     "VST_ENTRY_STATUS_UNKNOWN": "Биржа вернула неизвестный статус входного ордера",
@@ -236,10 +236,11 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
     ))
     risk = geometry.get("risk_pct")
     rr = row.get("rr_net")
-    rr_text = f"{rr:.4g}" if rr is not None and isfinite(rr) else "—"
+    rr_text = f"{rr:.2f}" if rr is not None and isfinite(rr) else "—"
     risk_line = f"Риск {_percent(risk)} · RR_net {rr_text}"
     trend = tags.get("course_htf") or {}
-    saved = {item["tf"]: item["direction"] for item in (geometry.get("htf_contexts") or ())
+    saved = {item["tf"]: {"LONG": "↑", "SHORT": "↓"}[item["direction"]]
+             for item in (geometry.get("htf_contexts") or ())
              if item.get("tf") and item.get("direction") in SIDES}
     htf = " / ".join(f"{frame} {saved.get(frame) or {1: '↑', -1: '↓'}.get(trend.get(frame), '—')}"
                      for frame in ("1h", "4h", "1d") if frame in trend or frame in saved)
@@ -250,7 +251,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
     alternative = []
     if refined.get("entry") is not None and refined.get("sl") is not None:
         rr_alt = refined.get("rr_net")
-        suffix = f" · RR {rr_alt:.4g}" if rr_alt is not None and isfinite(rr_alt) else ""
+        suffix = f" · RR {rr_alt:.2f}" if rr_alt is not None and isfinite(rr_alt) else ""
         alternative.append(f"MTF Entry {level(refined['entry'])} / SL {level(refined['sl'])}{suffix}")
     if backup.get("sl") is not None:
         alternative.append(f"BASE_ON_BASE SL {level(backup['sl'])}")
@@ -265,9 +266,20 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
     if (tags.get("daily_keltner") or {}).get("touched") and direction == "LONG":
         context_line += " · 1D Keltner ↓"
     lead = tags.get("spot_perp_lead")
+    spot_cvd = context.get("spot_cvd_15m")
+    perp_cvd = context.get("futures_cvd_15m")
+    aligned_label = "Спот и перп сонаправлены"
+    if (
+        spot_cvd is not None and perp_cvd is not None
+        and isfinite(spot_cvd) and isfinite(perp_cvd)
+    ):
+        if spot_cvd > 0 and perp_cvd > 0:
+            aligned_label += " (покупки)"
+        elif spot_cvd < 0 and perp_cvd < 0:
+            aligned_label += " (продажи)"
     flow_labels = {
         "NO_SPOT": "Нет спотового рынка",
-        "SPOT_PERP_ALIGNED": "Спот и перп сонаправлены",
+        "SPOT_PERP_ALIGNED": aligned_label,
         "SPOT_PERP_DIVERGENT": "Спот и перп разнонаправлены",
     }
     if lead in flow_labels:
@@ -281,8 +293,8 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
     if session_tag:
         context_line += f" · {session_tag}"
     absorption = tags.get("absorption_ratio")
-    if absorption is not None and isfinite(absorption):
-        context_line += f" · Abs {absorption:.3g}"
+    if absorption is not None and isfinite(absorption) and absorption >= 0.01:
+        context_line += f" · Abs {absorption:.2f}"
     breadth = tags.get("core_breadth") or {}
     if breadth.get("covered"):
         context_line += (

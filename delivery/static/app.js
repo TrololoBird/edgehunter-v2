@@ -623,11 +623,18 @@
     const rows = [
       ['До Entry', distance, 'blue'], ['Course HTF', htf, ''],
       ['BTC 15m', tags.btc_change_15m == null ? '—' : percent(tags.btc_change_15m), ''],
-      ['Spot / Perp', ({
-        NO_SPOT: 'Нет спотового рынка',
-        SPOT_PERP_ALIGNED: 'Сонаправлены',
-        SPOT_PERP_DIVERGENT: 'Разнонаправлены',
-      })[tags.spot_perp_lead] || '—', tags.spot_perp_lead === 'SPOT_PERP_DIVERGENT' ? 'amber-text' : ''],
+      ['Spot / Perp', (() => {
+        if (tags.spot_perp_lead !== 'SPOT_PERP_ALIGNED') {
+          return ({NO_SPOT: 'Нет спотового рынка', SPOT_PERP_DIVERGENT: 'Разнонаправлены'})[tags.spot_perp_lead] || '—';
+        }
+        const spotCvd = tags.spot_cvd_15m ?? data.spot_cvd_15m;
+        const perpCvd = tags.futures_cvd_15m ?? data.futures_cvd_15m;
+        if (spotCvd != null && perpCvd != null) {
+          if (spotCvd > 0 && perpCvd > 0) return 'Сонаправлены (покупки)';
+          if (spotCvd < 0 && perpCvd < 0) return 'Сонаправлены (продажи)';
+        }
+        return 'Сонаправлены';
+      })(), tags.spot_perp_lead === 'SPOT_PERP_DIVERGENT' ? 'amber-text' : ''],
       ['Basis', tags.basis == null ? '—' : percent(100 * tags.basis, 3), tags.basis_warning ? 'amber-text' : ''],
       ['Absorption', fmt(tags.absorption_ratio, 2), ''],
       ['Amihud · 5m / база', fmt(data.illiq_ratio, 2), ''],
@@ -1483,7 +1490,7 @@
       })),
     );
     if ($('session-cohorts')) {
-      const sessionLabels = {ASIA: 'Asia (00-07 UTC)', LONDON_OPEN: 'London (07-13 UTC)', NY_OPEN: 'NY (13-20 UTC)', OFF_HOURS: 'Off-hours (20-00 UTC)'};
+      const sessionLabels = {ASIA: 'Asia (00-07 UTC)', LONDON_OPEN: 'London (07-13 UTC)', NY_OPEN: 'NY (13-20 UTC)', OFF_HOURS: 'Off-hours (20-00 UTC)', WEEKEND: 'Weekend (сб-вс)'};
       $('session-cohorts').innerHTML = table(
         [['Сессия UTC','session'],['Исходы','n'],['N_eff','n_eff'],['Ожидание, R','bounds'],['AMBIGUOUS, %','ambiguous']],
         Object.entries(data.session_cohorts || {}).map(([session, row]) => ({

@@ -374,7 +374,7 @@ def _entry_rejection(mark, entry, stop, tp1, tp2, cost, *, sign, mode):
     if not (min(entry, stop, tp1, tp2) > 0 and risk > 0 and cost is not None and cost >= 0
             and sign * (tp1 - reference) > 0 and sign * (mark - stop) > 0 and sign * (tp1 - mark) > 0):
         return "VST_GEOMETRY_REJECTED"
-    if mode == "limit" and beyond_tp1_progress_limit(mark, entry, tp1, sign):
+    if mode == "limit" and beyond_tp1_progress_limit(mark, entry, tp1, sign, ratio=Decimal("0.65")):
         return "VST_TOO_CLOSE_TO_TP1"
     net_risk = risk / reference + cost
     net_reward = sign * (tp2 - reference) / reference - cost
@@ -834,8 +834,26 @@ class BingXVSTAdapter:
         await self.repo.save_vst_trade(signal_id, stamp, updates, events, order_ids, response_ms=entry_response_ms)
         if self.settings.bingx_vst_readonly_only:
             return None
-        if status in ORDER_ACTIVE and expired:
-            await self._cancel_owned(symbol, eid)
+        if status in ORDER_ACTIVE:
+            cancel_active = expired
+            if not cancel_active and not executed and not position_qty:
+                setup_mode = json.loads(row["setup_json"] or "{}").get("entry_mode", "limit")
+                if setup_mode == "limit":
+                    if mark is None:
+                        try:
+                            mark = await self.client.market_price(symbol)
+                        except (VSTUnavailable, VSTRejected):
+                            mark = None
+                    if mark is not None:
+                        sign_act = 1 if row["direction"] == "LONG" else -1
+                        entry_px = Decimal(str(execution["request"].get("price") or row["entry_price"]))
+                        tp1_px = Decimal(execution["targets"]["TP1"])
+                        if sign_act * (mark - tp1_px) >= 0 or beyond_tp1_progress_limit(
+                            mark, entry_px, tp1_px, sign_act, ratio=Decimal("0.65"),
+                        ):
+                            cancel_active = True
+            if cancel_active:
+                await self._cancel_owned(symbol, eid)
         if is_flat or no_fill:
             for oid in remaining:
                 await self._cancel_owned(symbol, oid)

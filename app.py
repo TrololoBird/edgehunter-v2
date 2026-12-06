@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -17,6 +18,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
+from statistics import median
 from types import SimpleNamespace
 from typing import Any, Optional
 
@@ -54,8 +56,8 @@ from engine.detectors.macro_rebound import (
     MacroReboundInput,
 )
 from engine.loop_lag import WINDOW_SECONDS, LoopLag
-from engine.liq_map import LiquidationMapEngine, cex_input_from_binance_quantity
-from engine.market_diagnostics import thin_book_metrics
+from engine.liq_map import LiquidationMapEngine, _causal_oi_at, cex_input_from_binance_quantity
+from engine.market_diagnostics import primary_book_checklist, thin_book_metrics
 from engine.microstructure import (
     ALERT_PRIORITY,
     BREAKOUT_WATCH_TFS,
@@ -86,7 +88,8 @@ from engine.microstructure import (
 from execution.bingx_vst_adapter import BingXVSTAdapter, BingXVSTClient, VSTRejected, VSTUnavailable
 from execution.signal_book import SignalBook, signal_replay_window
 from strategies.course import COURSE_ADMITTED_KINDS, SIGNAL_LOGIC_VERSION
-from snapshot.store import TIMEFRAME_MS
+from snapshot.store import TIMEFRAME_MS, FlowPoint
+from storage.repos.runtime import CoinAnalysisSnapshot
 from engine.levels import LevelEngine
 from engine.analyzer import analyze_market
 from snapshot.history_provider import CandleHistoryProvider
@@ -144,6 +147,8 @@ class EdgeHunterApp:
         self._process_start_ms = time.time_ns() // 1_000_000
         self._historical_paths: dict[tuple[str, int, float, float, float, float], tuple] = {}
         self._last_analyzed = 0.0
+        self._last_hot_published = 0.0
+        self._priority_hot: dict[str, None] = {}
         self._last_pump_archive_check = None
         self._phase_waiting_oi: dict[str, tuple[int, dict[str, Any], tuple[bool, bool]]] = {}
         self._phase_oi_queued: set[str] = set()
@@ -1601,6 +1606,11 @@ class EdgeHunterApp:
                     self.pump_dump_engine.states[symbol] = SymbolPumpDumpState(**rollback) if rollback else original
                     raise
                 self._update_hot_phase(symbol, previous["phase"], state.phase)
+                if pd_sig is not None and symbol not in self.feed.symbols and (
+                    symbol in self.feed.pinned_symbols or symbol in self.feed.hot_symbols
+                ):
+                    self._priority_hot[symbol] = None
+                    self._strategy_pending.set()
                 if (pd_sig is None and anchor is not None and state.last_bar_ts_ms == anchor - width
                         and now_ms < anchor + width and not all(coverage)):
                     self._phase_waiting_oi[symbol] = (anchor, previous, coverage)
@@ -1656,6 +1666,10 @@ class EdgeHunterApp:
                 task.cancel()
             if self.feed.unpin_symbol(symbol, reason=f"neutral_from_{previous_phase}") or self.feed.demote_hot(symbol):
                 logger.info("HOT_TRANSITION symbol=%s action=demote reason=neutral prev_phase=%s", symbol, previous_phase)
+        if phase != previous_phase and self.feed is not None and symbol not in self.feed.symbols:
+            if symbol in self.feed.pinned_symbols or symbol in self.feed.hot_symbols:
+                self._priority_hot[symbol] = None
+                self._strategy_pending.set()
 
     async def _deliver_market_dump_batches(self) -> None:
         await self._history_ready.wait()
@@ -1711,6 +1725,128 @@ class EdgeHunterApp:
         assert self.feed is not None
         while not self._stop.is_set():
             self._schedule_strategy(await self.feed.structure_closes.get())
+
+    async def _publish_hot_snapshot(self, symbol: str, now_ms: int) -> None:
+        assert self.feed is not None
+        snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
+        if snapshot.price is None or not math.isfinite(snapshot.price) or snapshot.price <= 0:
+            return
+        derivs = dict(self.feed.phase_derivatives(symbol, now_ms) or {})
+        binance_d = (derivs.get("venues") or {}).get("binanceusdm") or {}
+        if derivs.get("oi_usd") is None and binance_d.get("oi_usd") is not None:
+            derivs["oi_usd"] = binance_d["oi_usd"]
+            derivs.setdefault("oi_venues", ["binanceusdm"])
+        if derivs.get("funding_8h") is None and binance_d.get("funding") is not None and binance_d.get("funding_hours"):
+            derivs["funding_8h"] = float(binance_d["funding"]) * 8.0 / float(binance_d["funding_hours"])
+            derivs.setdefault("funding_venues", ["binanceusdm"])
+        derivs.setdefault("as_of_ms", now_ms)
+
+        bars_1m = snapshot.candles_1m or ()
+        oi_samples = self.feed.pump_dump_oi(symbol)
+        hot_flows = list(self.feed.store.chart_flow_points(symbol, as_of_ms=now_ms))
+        if snapshot.futures_cvd_15m is None and bars_1m:
+            recent = [
+                2.0 * b.taker_buy_quote - b.quote_volume
+                for b in bars_1m[-15:]
+                if b.ts_ms + MINUTE >= now_ms - 16 * MINUTE
+                and b.quote_volume is not None and b.taker_buy_quote is not None
+                and math.isfinite(b.quote_volume) and math.isfinite(b.taker_buy_quote)
+                and 0.0 <= b.taker_buy_quote <= b.quote_volume
+            ]
+            if recent:
+                snapshot = replace(snapshot, futures_cvd_15m=sum(recent))
+        if not hot_flows and bars_1m:
+            sample_ts = [int(ts) for ts, _ in oi_samples]
+            sample_vals = [float(qty) for _, qty in oi_samples]
+            cum_perp = 0.0
+            for b in bars_1m[-240:]:
+                if (b.quote_volume is not None and b.taker_buy_quote is not None
+                        and math.isfinite(b.quote_volume) and math.isfinite(b.taker_buy_quote)
+                        and 0.0 <= b.taker_buy_quote <= b.quote_volume):
+                    cum_perp += 2.0 * b.taker_buy_quote - b.quote_volume
+                close_ts = b.ts_ms + MINUTE
+                qty = _causal_oi_at(sample_ts, sample_vals, close_ts) if sample_ts else None
+                oi_usd = qty * b.close if qty is not None and b.close > 0 else None
+                hot_flows.append(FlowPoint(ts_ms=close_ts, spot_cvd=None, futures_cvd=cum_perp, oi_usd=oi_usd))
+
+        fresh_phase = self._fresh_phase_context(symbol, snapshot.price)
+        state = build_coin_state(
+            snapshot, feed=self.feed, samples=oi_samples,
+            positions=getattr(self.external_snapshot, "hyperliquid_positions", None),
+            hl_wallet_coverage=getattr(self.external_snapshot, "hl_wallet_coverage", None),
+            phase=fresh_phase, coin_states=self.coin_states,
+        )
+        tags = dict(state.context_tags)
+        if tags.get("funding_8h") is None and derivs.get("funding_8h") is not None:
+            tags["funding_8h"] = derivs["funding_8h"]
+        if tags.get("absorption_ratio") is None and len(bars_1m) >= 6:
+            tail = bars_1m[-21:]
+            last_bar = tail[-1]
+            vol = last_bar.quote_volume
+            base = [b.quote_volume for b in tail[:-1] if b.quote_volume is not None and math.isfinite(b.quote_volume) and b.quote_volume > 0]
+            if (vol is not None and math.isfinite(vol) and vol > 0 and len(base) >= 5
+                    and last_bar.high > last_bar.low and median(base) > 0):
+                tags["absorption_ratio"] = vol / median(base) * (
+                    1.0 - min(1.0, abs(last_bar.close - last_bar.open) / (last_bar.high - last_bar.low))
+                )
+        pd_st = self.pump_dump_engine.states.get(symbol)
+        if pd_st is not None and pd_st.tags:
+            tags["pump_dump_tags"] = tuple(pd_st.tags)
+        tags["core_breadth"] = self.coin_states.core_breadth(self.feed.symbols, now_ms)
+        state = self.coin_states.publish(replace(state, context_tags=tags))
+
+        bid = snapshot.bids[0][0] if snapshot.bids else 0.0
+        ask = snapshot.asks[0][0] if snapshot.asks else 0.0
+        spread = 20_000 * (ask - bid) / (ask + bid) if 0 < bid <= ask else None
+        live = {
+            tf: {
+                "ts_ms": bar.ts_ms, "open": bar.open, "high": bar.high, "low": bar.low,
+                "close": bar.close, "volume": bar.volume,
+                "quote_volume": bar.quote_volume, "taker_buy_quote": bar.taker_buy_quote,
+            }
+            for tf in TIMEFRAME_MS
+            if (bar := self.feed.live_candle(symbol, tf)) is not None
+            and bar.ts_ms <= now_ms < bar.ts_ms + TIMEFRAME_MS[tf]
+        }
+        trade_minutes, books = self.feed.diagnostic_market_inputs(symbol, now_ms)
+        thin_book = thin_book_metrics(bars_1m, trade_minutes, books, as_of_ms=now_ms)
+        orderbook_ok, wide_spread = primary_book_checklist(snapshot.bids, snapshot.asks)
+        market = {
+            **thin_book,
+            "orderbook_wide_spread": wide_spread,
+            "risk_tags": ["THIN_BOOK_RISK"] if thin_book["thin_book_risk"] else [],
+            "stop_liquidation_magnets": {},
+            "spread_bps": spread,
+            "derivatives": derivs or None,
+            "live_candles": live,
+            "price_ts_ms": snapshot.price_ts_ms,
+            "flow_anchor_issues": (),
+            "latest_anomaly": None,
+            "checklist": {
+                "price": snapshot.price is not None,
+                "atr": snapshot.atr_15m is not None,
+                "atr_by_tf": {
+                    "15m": snapshot.atr_15m is not None,
+                    "1h": snapshot.atr_1h is not None,
+                    "4h": snapshot.atr_4h is not None,
+                },
+                "orderbook": "wide_spread" if wide_spread else orderbook_ok,
+                "oi": derivs.get("oi_usd") is not None or bool(oi_samples),
+            },
+            "universe": {"symbol_contour": state.universe},
+        }
+        if pd_st is not None:
+            market["coin_state"] = {
+                **state.market_context(),
+                "macro_invalidation": pd_st.macro_invalidation or pd_st.last_protected_hl,
+                "local_invalidation": pd_st.local_invalidation,
+                "local_invalidation_ts_ms": pd_st.local_invalidation_ts_ms,
+            }
+        snap_row = CoinAnalysisSnapshot.from_analysis(
+            snapshot, state, SimpleNamespace(structure_trends={}, structure_levels=()), [], hot_flows,
+            market=market,
+        )
+        await self._publish_coin_snapshot(snap_row)
 
     async def _data_pipeline(self) -> None:
         assert self.feed is not None
@@ -1772,6 +1908,28 @@ class EdgeHunterApp:
                         await self._evaluate_pump_dump_outcomes(now_ms)
                     except Exception as exc:
                         self._record_error("pump_dump_outcomes", exc)
+            hot_scheduled = time.monotonic() - self._last_hot_published >= 40.0
+            if self.feed is not None and (hot_scheduled or self._priority_hot):
+                hot_now_m = time.monotonic()
+                core_set = set(self.feed.symbols)
+                hot_targets = (
+                    (set(self.feed.pinned_symbols) | {s for s, exp in self.feed.hot_symbols.items() if exp > hot_now_m})
+                    - core_set
+                )
+                if hot_scheduled:
+                    self._last_hot_published = hot_now_m
+                    for sym in sorted(hot_targets):
+                        self._priority_hot[sym] = None
+                while self._priority_hot:
+                    sym = next(iter(self._priority_hot))
+                    del self._priority_hot[sym]
+                    if sym not in hot_targets:
+                        continue
+                    try:
+                        await self._publish_hot_snapshot(sym, time.time_ns() // 1_000_000)
+                    except Exception as exc:
+                        self._record_error("hot_snapshot_publish", exc, symbol=sym)
+                    await asyncio.sleep(0.01)
             try:
                 await asyncio.wait_for(self._strategy_pending.wait(), timeout=2.0)
             except TimeoutError:
@@ -1912,7 +2070,7 @@ class EdgeHunterApp:
                     "parquet_writer": writer,
                     "runtime_errors": dict(self._runtime_errors),
                     "universe": {key: value for key, value in self.feed.universe_status().items()
-                                 if key.endswith("_count") or key in ("pinned", "radar")},
+                                 if key.endswith("_count") or key in ("pinned", "radar", "hot_tracked")},
                     "minute_status": self.feed.minute_status(),
                     "binance_trade_age_ms": (max(0, stamp - self.feed.last_binance_trade_ms)
                                              if self.feed.last_binance_trade_ms else None),

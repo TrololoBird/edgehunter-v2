@@ -268,9 +268,9 @@ def _nested_geometry(zone, levels, sign, atr, tick, fraction, entry, stop, tp2, 
     return result
 
 
-def beyond_tp1_progress_limit(price, entry, tp1, sign: int) -> bool:
+def beyond_tp1_progress_limit(price, entry, tp1, sign: int, *, ratio: str | Decimal = Decimal("0.35")) -> bool:
     price, entry, tp1 = (Decimal(str(value)) for value in (price, entry, tp1))
-    return sign * (price - entry) > Decimal("0.45") * sign * (tp1 - entry)
+    return sign * (price - entry) > Decimal(str(ratio)) * sign * (tp1 - entry)
 
 
 def price_admission(snapshot: MarketSnapshot, plan: SignalPlan) -> str | None:

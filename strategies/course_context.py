@@ -24,7 +24,10 @@ def cme_weekend(as_of_ms):
 
 def session_tag_utc(as_of_ms: int) -> str:
     """Classify a UTC timestamp into deterministic trading session buckets."""
-    hour = datetime.fromtimestamp(as_of_ms / 1000, timezone.utc).hour
+    dt = datetime.fromtimestamp(as_of_ms / 1000, timezone.utc)
+    if dt.weekday() >= 5:
+        return "WEEKEND"
+    hour = dt.hour
     if hour < 7:
         return "ASIA"
     if hour < 13:
