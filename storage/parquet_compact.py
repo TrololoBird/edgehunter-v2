@@ -6,6 +6,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+import logging
 import os
 from pathlib import Path
 import re
@@ -14,9 +15,10 @@ from collections.abc import Iterator
 
 import polars as pl
 
-from storage.parquet_schema import merge_rows
+from storage.parquet_schema import CANDLES, FLOW, merge_rows, normalized
 
-ROW_KEY = ["symbol", "timeframe", "ts_ms"]
+logger = logging.getLogger(__name__)
+
 SEGMENT = re.compile(r"(\d{4}-\d{2})-(\d+)-(\d+)(?:-[a-z0-9]+)?\.parquet")
 
 
@@ -77,47 +79,50 @@ def publish_parquet(frame: pl.DataFrame, destination: Path, *, verify: bool = Fa
         temp.unlink(missing_ok=True)
 
 
-def compact(root: Path, *, before_ms: int) -> tuple[int, int, int, int]:
+def compact(root: Path, *, before_ms: int, stopping=None) -> tuple[int, int, int, int]:
     if not root.is_dir():
         raise FileNotFoundError(root)
     bases = {path.with_name(f"{match[1]}.parquet") for path in root.rglob("*.parquet")
              if (match := SEGMENT.fullmatch(path.name)) and int(match[3]) < before_ms}
     partitions = removed = rows_before = rows_after = 0
+
+    def merge_partition(base, parts, *, candles):
+        nonlocal partitions, removed, rows_before, rows_after
+        if not parts:
+            return
+        exists = base.exists()
+        sources = ([base] if exists else []) + parts
+        schema = CANDLES if candles else FLOW
+        frames = []
+        for path in sources:
+            frame = pl.read_parquet(path)
+            frames.append(normalized(frame, schema, ingested_ns=(
+                legacy_ingested_ns(path) if "ingested_ns" not in frame.columns else 0
+            )))
+        unique = merge_rows(frames, candles=candles)
+        publish_parquet(unique, base, verify=True)
+        for path in parts:
+            path.unlink()
+        _sync_directory(base.parent)
+        partitions += 1
+        removed += len(parts) - int(not exists)
+        rows_before += sum(frame.height for frame in frames)
+        rows_after += unique.height
+
     for base in sorted(bases):
-        with partition_lock(base):
-            segments = [path for path, _, last in partition_segments(base) if last < before_ms]
-            if not segments:
-                continue
-            sources = ([base] if base.exists() else []) + segments
-            frames = [pl.read_parquet(path) for path in sources]
-            ranked = [
-                frame if "ingested_ns" in frame.columns else frame.with_columns(
-                    pl.lit(legacy_ingested_ns(path)).alias("ingested_ns"),
-                )
-                for frame, path in zip(frames, sources, strict=True)
-            ]
-            merged = pl.concat(ranked, how="diagonal_relaxed")
-            quality = pl.sum_horizontal(
-                pl.col(name).is_finite().fill_null(False).cast(pl.UInt8)
-                for name in ("quote_volume", "taker_buy_quote") if name in merged.columns
-            ) if "quote_volume" in merged.columns or "taker_buy_quote" in merged.columns else pl.lit(0)
-            unique = (
-                merged.with_columns(quality.alias("_quality"))
-                .sort(["_quality", "ingested_ns"], maintain_order=True)
-                .unique(subset=ROW_KEY, keep="last").sort(ROW_KEY).drop("_quality")
-            )
-            publish_parquet(unique, base, verify=True)
-            for path in segments:
-                path.unlink()
-            _sync_directory(base.parent)
-            partitions += 1
-            removed += len(segments) - int(base not in sources)
-            rows_before += merged.height
-            rows_after += unique.height
+        if stopping is not None and stopping.is_set():
+            return partitions, removed, rows_before, rows_after
+        try:
+            with partition_lock(base):
+                parts = [path for path, _, last in partition_segments(base) if last < before_ms]
+                merge_partition(base, parts, candles=base.parent.name != "flow")
+        except Exception:
+            logger.exception("Parquet compaction failed for %s", base)
     for dataset in (root / "candles", root / "flow"):
-        candle_dataset = dataset.name == "candles"
-        patterns = "*/*" if candle_dataset else "*"
-        for folder in sorted(dataset.glob(patterns)):
+        candles = dataset.name == "candles"
+        for folder in sorted(dataset.glob("*/*" if candles else "*")):
+            if stopping is not None and stopping.is_set():
+                return partitions, removed, rows_before, rows_after
             try:
                 day = datetime.strptime(folder.name, "%Y-%m-%d").replace(tzinfo=timezone.utc)
             except ValueError:
@@ -125,21 +130,12 @@ def compact(root: Path, *, before_ms: int) -> tuple[int, int, int, int]:
             if (day.timestamp() + 86_400) * 1000 > before_ms:
                 continue
             base = folder / "day.parquet"
-            with partition_lock(base):
-                hours = sorted(folder.glob("[0-2][0-9].parquet")) + sorted(folder.glob("stage-*.parquet"))
-                if not hours:
-                    continue
-                exists = base.exists()
-                frames = [pl.read_parquet(path) for path in ([base] if exists else []) + hours]
-                unique = merge_rows(frames, candles=candle_dataset)
-                publish_parquet(unique, base, verify=True)
-                for path in hours:
-                    path.unlink()
-                _sync_directory(folder)
-                partitions += 1
-                removed += len(hours) - int(not exists)
-                rows_before += sum(frame.height for frame in frames)
-                rows_after += unique.height
+            try:
+                with partition_lock(base):
+                    parts = sorted(folder.glob("[0-2][0-9].parquet")) + sorted(folder.glob("stage-*.parquet"))
+                    merge_partition(base, parts, candles=candles)
+            except Exception:
+                logger.exception("Parquet compaction failed for %s", folder)
     return partitions, removed, rows_before, rows_after
 
 

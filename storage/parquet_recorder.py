@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
 from dataclasses import dataclass
@@ -38,7 +39,8 @@ def _market_rows(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms:
                 )
                 if frame.is_empty():
                     return []
-                return [normalized(frame, schema, ingested_ns=0)]
+                if "ingested_ns" in frame.columns:
+                    return [normalized(frame, schema)]
             except Exception:
                 pass
         frames = []
@@ -48,8 +50,6 @@ def _market_rows(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms:
             )
             if frame.is_empty():
                 continue
-            if not candles and "perp_cvd" not in frame.columns and "futures_cvd" in frame.columns:
-                frame = frame.rename({"futures_cvd": "perp_cvd"})
             ingested_ns = legacy_ingested_ns(path) if "ingested_ns" not in frame.columns else 0
             frames.append(normalized(frame, schema, ingested_ns=ingested_ns))
         return frames
@@ -74,7 +74,7 @@ def _market_rows(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms:
         if not first_day <= folder.name <= last_day:
             continue
         day_file = folder / "day.parquet"
-        if folder.name < today_utc and day_file.exists() and not any(folder.glob("stage-*.parquet")):
+        if folder.name < today_utc and day_file.exists() and not any(p.name != "day.parquet" for p in folder.glob("*.parquet")):
             closed_days.append(day_file)
             continue
         with partition_lock(day_file, shared=True):
@@ -119,6 +119,8 @@ class ParquetRecord:
     spot_cvd: Optional[float] = None
     futures_cvd: Optional[float] = None
     oi_usd: Optional[float] = None
+    oi_agg_usd: Optional[float] = None
+    oi_venues_mask: Optional[int] = None
 
 
 class ParquetRecorder:
@@ -127,18 +129,21 @@ class ParquetRecorder:
     def __init__(self, root: str | Path = "data/parquet", *, batch_size: int = 1000, queue_size: int = 20_000,
                  flush_interval: float = 30.0, compact_interval_s: float = 1800.0,
                  compact_on_close: bool = False) -> None:
+        if compact_on_close:
+            raise ValueError("Parquet shutdown only drains pending records")
         if batch_size < 1 or queue_size < batch_size or flush_interval <= 0:
             raise ValueError("Некорректные лимиты Parquet очереди")
         self.root = Path(root)
         self.batch_size = batch_size
         self.flush_interval = flush_interval
         self.compact_interval_s = max(0.0, float(compact_interval_s))
-        self.compact_on_close = compact_on_close
         self.queue: asyncio.Queue[ParquetRecord | asyncio.Future[None] | None] = asyncio.Queue(queue_size)
         self._worker: Optional[asyncio.Task[None]] = None
         self._write_lock = asyncio.Lock()
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-parquet")
-        self.watermarks: dict[tuple[str, str], int] = {}
+        self.pending_records = 0
+        self._closing = asyncio.Event()
+        self._stop_compaction = threading.Event()
         self.last_write_ms: int | None = None
         self.write_failures = 0
         self.retrying = False
@@ -164,7 +169,8 @@ class ParquetRecorder:
         await self.record(ParquetRecord(symbol, "flow", point.ts_ms,
                                         spot_cvd=point.spot_cvd,
                                         futures_cvd=point.futures_cvd,
-                                        oi_usd=point.oi_usd))
+                                        oi_usd=point.oi_usd, oi_agg_usd=point.oi_agg_usd,
+                                        oi_venues_mask=point.oi_venues_mask or None))
 
     async def record_candles(self, symbol: str, timeframe: str, candles: Sequence[Candle]) -> None:
         records = [
@@ -177,7 +183,8 @@ class ParquetRecorder:
     async def record_flow_points(self, symbol: str, points: Sequence[FlowPoint]) -> None:
         await self.record_batch([
             ParquetRecord(symbol, "flow", point.ts_ms, spot_cvd=point.spot_cvd,
-                          futures_cvd=point.futures_cvd, oi_usd=point.oi_usd)
+                          futures_cvd=point.futures_cvd, oi_usd=point.oi_usd,
+                          oi_agg_usd=point.oi_agg_usd, oi_venues_mask=point.oi_venues_mask or None)
             for point in points
         ])
 
@@ -188,6 +195,8 @@ class ParquetRecorder:
     async def record(self, record: ParquetRecord) -> None:
         if self._worker is None:
             await self.start()
+        if self._closing.is_set():
+            raise RuntimeError("Parquet writer is closing")
         await self._enqueue(record)
 
     async def _enqueue(self, item: ParquetRecord | asyncio.Future[None] | None) -> None:
@@ -198,8 +207,13 @@ class ParquetRecorder:
             raise RuntimeError("Parquet writer stopped")
         try:
             self.queue.put_nowait(item)
+            self.pending_records += isinstance(item, ParquetRecord)
         except asyncio.QueueFull:
-            put = asyncio.create_task(self.queue.put(item))
+            async def enqueue_when_ready():
+                await self.queue.put(item)
+                self.pending_records += isinstance(item, ParquetRecord)
+
+            put = asyncio.create_task(enqueue_when_ready())
             try:
                 await asyncio.wait((worker, put), return_when=asyncio.FIRST_COMPLETED)
                 if worker.done():
@@ -221,19 +235,16 @@ class ParquetRecorder:
             await marker
 
     async def close(self) -> None:
+        self._closing.set()
+        self._stop_compaction.set()
         try:
             if self._worker is not None:
-                await self.flush()
-                await self.queue.put(None)
+                await self._enqueue(None)
                 await self._worker
-                if self.compact_on_close:
-                    try:
-                        await self.compact_partitions(include_open_days=True)
-                    except Exception as exc:
-                        logging.getLogger(__name__).warning("Shutdown Parquet compaction failed: %s", exc)
         finally:
             if self._worker is not None and not self._worker.done():
                 self._worker.cancel()
+                await asyncio.gather(self._worker, return_exceptions=True)
             self._worker = None
             self._pool.shutdown(wait=False, cancel_futures=True)
 
@@ -269,15 +280,20 @@ class ParquetRecorder:
                         self.write_failures += 1
                         self.retrying = True
                         logging.getLogger(__name__).error("Parquet write failed, retry in %ss: %s", delay, exc)
-                        await asyncio.sleep(delay)
-                        delay = min(60, delay * 2)
+                        if self._closing.is_set():
+                            raise
+                        try:
+                            await asyncio.wait_for(self._closing.wait(), timeout=delay)
+                        except TimeoutError:
+                            delay = min(60, delay * 2)
                     else:
                         self.retrying = False
                         break
+                self.pending_records -= len(batch)
                 for _ in batch:
                     self.queue.task_done()
                 batch = []
-                if self.compact_interval_s > 0:
+                if self.compact_interval_s > 0 and not self._closing.is_set():
                     utc_day = time.strftime("%Y-%m-%d", time.gmtime())
                     now_mono = time.monotonic()
                     if utc_day != self._last_utc_day or now_mono - self._last_compact_monotonic >= self.compact_interval_s:
@@ -300,9 +316,6 @@ class ParquetRecorder:
         async with self._write_lock:
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(self._pool, self._write_sync, batch)
-            for record in batch:
-                key = (record.symbol, record.timeframe)
-                self.watermarks[key] = max(record.ts_ms, self.watermarks.get(key, -1))
             self.last_write_ms = time.time_ns() // 1_000_000
 
     async def compact_partitions(self, *, before_ms: int | None = None, include_open_days: bool = True) -> tuple[int, int, int, int]:
@@ -315,7 +328,7 @@ class ParquetRecorder:
             cutoff = now_ms + 86_400_000 if include_open_days else (now_ms // 86_400_000) * 86_400_000
         async with self._write_lock:
             loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(self._pool, lambda: compact(self.root, before_ms=cutoff))
+            return await loop.run_in_executor(self._pool, lambda: compact(self.root, before_ms=cutoff, stopping=self._stop_compaction))
 
     def _write_sync(self, batch: list[ParquetRecord]) -> None:
         groups: dict[Path, list[ParquetRecord]] = {}
@@ -353,6 +366,8 @@ class ParquetRecorder:
                     "spot_cvd": [r.spot_cvd for r in recs],
                     "perp_cvd": [r.futures_cvd for r in recs],
                     "oi_usd": [r.oi_usd for r in recs],
+                    "oi_agg_usd": [r.oi_agg_usd for r in recs],
+                    "oi_venues_mask": [r.oi_venues_mask for r in recs],
                     "ingested_ns": [ingested_ns] * len(recs),
                 }
             incoming = pl.DataFrame(cols, schema=schema)

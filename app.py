@@ -30,6 +30,7 @@ from config import TOPICS, VST_BASE_URL, load_runtime_config
 from core.instruments import canonical_asset_key
 from screener.grid_dca import detect_grid_kill_switches, format_grid_kill_switch_alert
 from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
+from data.ccxt_transport import IncompleteTradePagination
 from data.live_touch_tracker import may_touch_plan, needs_intraminute_order, validated_path
 from data.market_feed import MarketFeed, put_drop_oldest
 from delivery.course_card import render_course_card, render_trade_event_reply, with_market_context
@@ -114,7 +115,7 @@ class EdgeHunterApp:
         self._level_engine = LevelEngine(geometry_cache_size=128)
         self.recorder = ParquetRecorder(
             self.parquet_path, batch_size=35_000, queue_size=60_000, flush_interval=90.0,
-            compact_interval_s=600.0, compact_on_close=True,
+            compact_interval_s=600.0, compact_on_close=False,
         )
         self.external_feeds = ExternalFeeds(macro=MacroFeed(self.settings.macro_endpoints or None))
         self.external_snapshot: Any = None
@@ -383,6 +384,12 @@ class EdgeHunterApp:
                 await self.bot.close()
             except Exception as exc:
                 self._record_error("bot_close", exc)
+        warmups = tuple(self._warmup_tasks.values())
+        for task in warmups:
+            task.cancel()
+        if warmups:
+            await asyncio.gather(*warmups, return_exceptions=True)
+        self._warmup_tasks.clear()
         pending = [task for task in self._tasks if not task.done()]
         if pending:
             _, pending_set = await asyncio.wait(pending, timeout=4.0)
@@ -413,9 +420,14 @@ class EdgeHunterApp:
         try:
             await asyncio.wait_for(self.recorder.close(), timeout=20.0)
         except TimeoutError:
-            self._record_error("parquet_close_timeout", TimeoutError("Parquet flush and close exceeded 20 seconds"))
+            self._record_error("parquet_close_timeout", TimeoutError(
+                f"Parquet drain exceeded 20s; pending_records={self.recorder.pending_records}"
+            ))
         except Exception as exc:
             self._record_error("parquet_close", exc)
+            logger.error("Parquet drain aborted; pending_records=%d", self.recorder.pending_records)
+        else:
+            logger.info("Parquet drain complete; pending_records=%d", self.recorder.pending_records)
         if self.renderer is not None:
             try:
                 await self.renderer.close()
@@ -538,6 +550,8 @@ class EdgeHunterApp:
                 for point in flows:
                     self.feed.store.append_flow(symbol, point.ts_ms, spot_cvd=point.spot_cvd,
                                                 futures_cvd=point.futures_cvd, oi_usd=point.oi_usd,
+                                                oi_agg_usd=point.oi_agg_usd,
+                                                oi_venues_mask=point.oi_venues_mask or 0,
                                                 from_archive=True)
             except Exception as exc:
                 logger.warning("Parquet hydrate skipped %s/flow: %s", symbol, exc)
@@ -671,6 +685,8 @@ class EdgeHunterApp:
                     try:
                         trades = await self.feed.transport.binance_minute_trades(symbol, bar.ts_ms)
                         path = validated_path(bar, trades)
+                    except IncompleteTradePagination:
+                        continue
                     except Exception as exc:
                         self._record_error("agg_trade_replay", exc, symbol=symbol)
                         continue
@@ -1673,7 +1689,9 @@ class EdgeHunterApp:
         for row in pending:
             if now_ms - row["detected_ms"] >= 20_000:
                 pd_sig = SimpleNamespace(**row, rules_matched=json.loads(row["rules_json"] or "[]"))
-                body = render_pump_dump_card(pd_sig)
+                meta = self.feed.store.asset_metadata(pd_sig.symbol) if self.feed else None
+                state = self.pump_dump_engine.states.get(pd_sig.symbol)
+                body = render_pump_dump_card(pd_sig, state, tick_size=meta.tick_size if meta else None)
                 if not await self._deliver_market_event(
                     pd_sig.symbol, body, topic=topic, allow_hot=True,
                     phase_signal_id=pd_sig.signal_id, show_oi=False,

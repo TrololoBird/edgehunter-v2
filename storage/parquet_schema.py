@@ -3,18 +3,23 @@
 import polars as pl
 
 CANDLE_FIELDS = ("open", "high", "low", "close", "volume", "quote_volume", "taker_buy_quote")
-FLOW_FIELDS = ("spot_cvd", "perp_cvd", "oi_usd")
+FLOW_FIELDS = ("spot_cvd", "perp_cvd", "oi_usd", "oi_agg_usd", "oi_venues_mask")
 CANDLES = {
     "symbol": pl.String, "timeframe": pl.String, "ts_ms": pl.Int64,
     **dict.fromkeys(CANDLE_FIELDS, pl.Float64), "ingested_ns": pl.Int64,
 }
 FLOW = {
     "symbol": pl.String, "ts_ms": pl.Int64,
-    **dict.fromkeys(FLOW_FIELDS, pl.Float64), "ingested_ns": pl.Int64,
+    **dict.fromkeys(FLOW_FIELDS[:-1], pl.Float64), "oi_venues_mask": pl.UInt16,
+    "ingested_ns": pl.Int64,
 }
 
 
 def normalized(frame, schema, *, ingested_ns=0):
+    if schema is FLOW and "perp_cvd" not in frame.columns and "futures_cvd" in frame.columns:
+        frame = frame.rename({"futures_cvd": "perp_cvd"})
+    if schema is FLOW and "oi_usd" not in frame.columns and "oi_binance_usd" in frame.columns:
+        frame = frame.rename({"oi_binance_usd": "oi_usd"})
     return frame.select(
         pl.col(name).cast(dtype) if name in frame.columns else
         (pl.lit(ingested_ns if name == "ingested_ns" else None).cast(dtype).alias(name))
@@ -23,16 +28,20 @@ def normalized(frame, schema, *, ingested_ns=0):
 
 
 def merge_rows(frames, *, candles):
-    key = ["symbol", "ts_ms"]
     frame = pl.concat(frames)
-    if candles:
-        key = ["symbol", "timeframe", "ts_ms"]
-        frame = frame.with_columns(
+    if not candles:
+        key = ["symbol", "ts_ms"]
+        return frame.sort("ingested_ns", maintain_order=True).group_by(key).agg(
+            *(pl.col(field).drop_nulls().last() for field in FLOW_FIELDS[:3]),
+            *(pl.col(field).filter(pl.col("oi_agg_usd").is_not_null()).last()
+              for field in FLOW_FIELDS[3:]),
+            pl.col("ingested_ns").last(),
+        ).sort(key)
+    key = ["symbol", "timeframe", "ts_ms"]
+    return (
+        frame.with_columns(
             pl.sum_horizontal(pl.col(name).is_finite().fill_null(False).cast(pl.UInt8)
                               for name in ("quote_volume", "taker_buy_quote")).alias("_quality")
-        )
-        ranking = ["_quality", "ingested_ns"]
-    else:
-        ranking = ["ingested_ns"]
-    result = frame.sort(ranking, maintain_order=True).unique(subset=key, keep="last").sort(key)
-    return result.drop("_quality") if candles else result
+        ).sort(["_quality", "ingested_ns"], maintain_order=True)
+        .unique(subset=key, keep="last").sort(key).drop("_quality")
+    )

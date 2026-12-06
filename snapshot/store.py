@@ -804,9 +804,10 @@ class SnapshotStore:
         point = self.latest_flow_point(symbol, as_of_ms=as_of_ms)
         if point is None:
             return None
-        derivatives = self.derivatives(symbol, as_of_ms=as_of_ms)
-        oi = derivatives.get("oi_usd") if derivatives else None
+        derivatives = self.derivatives(symbol, as_of_ms=point.ts_ms)
+        aggregated = derivatives.get("oi_usd") if derivatives else None
         ring = self._flows[symbol]
+        binance = ring._at_or_before("oi_usd", point.ts_ms, 300_000)
         spot, futures = point.spot_cvd, point.futures_cvd
         for offset in range(1, ring.count + 1):
             if spot is not None and futures is not None:
@@ -825,7 +826,11 @@ class SnapshotStore:
                 spot = None
             if not live[1]:
                 futures = None
-        return FlowPoint(point.ts_ms, spot, futures, point.oi_usd, oi if oi is not None else point.oi_agg_usd, point.oi_venues_mask)
+        return FlowPoint(
+            point.ts_ms, spot, futures, binance[1] if binance else None,
+            aggregated if aggregated is not None else point.oi_agg_usd,
+            derivatives.get("oi_venues_mask", 0) if aggregated is not None else point.oi_venues_mask,
+        )
 
     def latest_market(self, symbol: str) -> Optional[tuple[int, Optional[float], Optional[float], Optional[float], Optional[float]]]:
         return self._last_market.get(symbol)

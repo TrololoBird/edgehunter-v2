@@ -19,6 +19,7 @@ _SPOT_WS = "wss://stream.binance.com:9443/ws"
 _ROTATE_AFTER_S = 23 * 3600.0
 _OVERLAP_S = 10.0
 MAX_STREAMS_PER_SOCKET = 180
+_MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 
 
 def binance_ws_url(stream_name: str, *, market: str = "futures") -> str:
@@ -35,7 +36,7 @@ class _WSListener(picows.WSListener):
     def __init__(
         self,
         on_message: Callable[[object], None],
-        on_error: Callable[[], None],
+        on_error: Callable[[str], None],
         on_heartbeat: Callable[[], None] | None = None,
         *, timestamp_messages: bool = False,
     ) -> None:
@@ -44,6 +45,8 @@ class _WSListener(picows.WSListener):
         self._on_error = on_error
         self._on_heartbeat = on_heartbeat
         self._buf = bytearray()
+        self._received_ms = None
+        self._discard_fragments = False
         self._acknowledgements: dict[int, asyncio.Future] = {}
 
     async def subscribe(self, transport, params: Sequence[str], request_id: int) -> None:
@@ -65,34 +68,50 @@ class _WSListener(picows.WSListener):
             return
         if frame.msg_type not in (picows.WSMsgType.TEXT, picows.WSMsgType.BINARY, picows.WSMsgType.CONTINUATION):
             return
-        received_ms = time.time_ns() // 1_000_000 if self._timestamp_messages else None
+        continuation = frame.msg_type == picows.WSMsgType.CONTINUATION
+        if not continuation:
+            self._buf.clear()
+            self._discard_fragments = False
+            self._received_ms = time.time_ns() // 1_000_000 if self._timestamp_messages else None
+        if self._discard_fragments:
+            return
         payload = frame.get_payload_as_memoryview()
+        if len(self._buf) + len(payload) > _MAX_MESSAGE_BYTES:
+            self._buf.clear()
+            self._discard_fragments = not frame.fin
+            self._on_error("oversized_message")
+            return
         if not frame.fin:
             self._buf.extend(payload)
             return
-        if self._buf:
+        if continuation:
             self._buf.extend(payload)
-            raw: bytes | memoryview = bytes(self._buf)
-            self._buf.clear()
+            raw = self._buf
         else:
             raw = payload
         try:
             msg = orjson.loads(raw)
-            if isinstance(msg, dict) and isinstance(msg.get("id"), int):
-                ack = self._acknowledgements.get(msg["id"])
-                if ack is not None and not ack.done():
-                    if "result" in msg and msg["result"] is None:
-                        ack.set_result(None)
-                    else:
-                        ack.set_exception(RuntimeError(f"Binance subscription rejected: {msg.get('code', msg.get('error'))}"))
-                return
+        except orjson.JSONDecodeError:
+            self._on_error("decode")
+            return
+        finally:
+            self._buf.clear()
+        if isinstance(msg, dict) and isinstance(msg.get("id"), int):
+            ack = self._acknowledgements.get(msg["id"])
+            if ack is not None and not ack.done():
+                if "result" in msg and msg["result"] is None:
+                    ack.set_result(None)
+                else:
+                    ack.set_exception(RuntimeError(f"Binance subscription rejected: {msg.get('code', msg.get('error'))}"))
+            return
+        try:
             if self._on_heartbeat is not None:
                 self._on_heartbeat()
-            if received_ms is not None and isinstance(msg, dict):
-                msg["_edgehunter_received_ms"] = received_ms
+            if self._received_ms is not None and isinstance(msg, dict):
+                msg["_edgehunter_received_ms"] = self._received_ms
             self._on_message(msg)
         except Exception:
-            self._on_error()
+            self._on_error("callback")
 
 
 async def _retire_socket(transport, delay: float, on_close: Callable[[], None] | None = None) -> None:
@@ -242,11 +261,17 @@ class BinanceShardedWS:
         self.errors = 0
         self.connections = 0
         self.message_errors = 0
+        self.decode_errors = 0
+        self._errors_by_stage: dict[str, int] = {}
 
-    def _message_failed(self) -> None:
+    def _message_failed(self, stage: str) -> None:
         self.message_errors += 1
-        if self.message_errors & (self.message_errors - 1) == 0:
-            logger.exception("Binance %s WS processing failed (%d)", self._stream_prefix, self.message_errors)
+        self.decode_errors += stage == "decode"
+        count = self._errors_by_stage.get(stage, 0) + 1
+        self._errors_by_stage[stage] = count
+        if count & (count - 1) == 0:
+            logger.warning("Binance %s WS %s failed (%d)", self._stream_prefix, stage, count,
+                           exc_info=stage in {"decode", "callback"})
 
     def stop(self) -> None:
         self._stop.set()
@@ -256,9 +281,6 @@ class BinanceShardedWS:
 
     def _dispatch_message(self, shard_key: str, msg: object) -> None:
         raise NotImplementedError
-
-    def _dispatch(self, msg: object) -> None:
-        self._dispatch_message(self.shard_keys[0] if self.shard_keys else f"{self._stream_prefix}:0", msg)
 
     async def _run_shard(self, shard_key: str, shard: Sequence[str]) -> None:
         params = self._build_params(shard)

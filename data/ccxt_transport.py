@@ -38,6 +38,10 @@ class RestCircuitOpen(RuntimeError):
     pass
 
 
+class IncompleteTradePagination(RuntimeError):
+    pass
+
+
 class RestStageTimeout(TimeoutError):
     def __init__(self, stage: str, cause: BaseException):
         self.stage = stage
@@ -178,16 +182,13 @@ class _BudgetedClient:
     async def fetch(self, url, method="GET", headers=None, body=None):
         interactive, weight = _priority.get()
         budget = self._pool_for_url(url)
-        if _watch_oi_budget.get():
-            try:
-                async with asyncio.timeout(1):
-                    await budget.acquire(interactive=interactive, weight=weight)
-            except TimeoutError as exc:
-                raise RestStageTimeout("budget", exc) from exc
-            except RuntimeError as exc:
-                raise RuntimeError(f"stage=budget cause={type(exc).__name__}: {exc}") from exc
-        else:
-            await budget.acquire(interactive=interactive, weight=weight)
+        try:
+            async with asyncio.timeout(1 if _watch_oi_budget.get() else 15):
+                await budget.acquire(interactive=interactive, weight=weight)
+        except TimeoutError as exc:
+            raise RestStageTimeout("budget", exc) from exc
+        except RuntimeError as exc:
+            raise RuntimeError(f"stage=budget cause={type(exc).__name__}: {exc}") from exc
         _http_status.set(None)
         try:
             return await super().fetch(url, method, headers, body)
@@ -199,7 +200,11 @@ class _BudgetedClient:
     def on_rest_response(self, status_code, status_text, url, method,
                          response_headers, response_body, request_headers, request_body):
         _http_status.set(status_code)
-        self._pool_for_url(url).observe(status_code, response_headers, response_body, url=str(url))
+        pool = self._pool_for_url(url)
+        pool.observe(status_code, response_headers, response_body, url=str(url))
+        if status_code == 418:
+            for other in (self.budget, *self.extra_budgets.values()):
+                other.resume_at = max(other.resume_at, pool.resume_at)
         return super().on_rest_response(status_code, status_text, url, method,
                                         response_headers, response_body, request_headers, request_body)
 
@@ -273,27 +278,13 @@ class _BingXSwapOnly:
 class _BinanceClosedCandles:
     on_closed_candle = None
     on_live_candle = None
-    on_minute_update = None
-
-    def handle_message(self, client, message):
-        self._received_message_ms = time.time_ns() // 1_000_000
-        try:
-            super().handle_message(client, message)
-        finally:
-            self._received_message_ms = None
-
     def handle_ohlcv(self, client, message):
-        received_ms = getattr(self, "_received_message_ms", None)
-        if received_ms is None:
-            received_ms = time.time_ns() // 1_000_000
         super().handle_ohlcv(client, message)
         row = message.get("k") or {}
         if row.get("x") is True and self.on_closed_candle is not None:
             self.on_closed_candle(row)
         elif row.get("x") is False and self.on_live_candle is not None:
             self.on_live_candle(row)
-        if row.get("i") == "1m" and self.on_minute_update is not None:
-            self.on_minute_update(row, message.get("E"), received_ms=received_ms)
 
 
 class MultiExchangeTransport:
@@ -307,6 +298,7 @@ class MultiExchangeTransport:
         self.by_asset: dict[AssetId, list[InstrumentId]] = defaultdict(list)
         self.oi_samples: dict[InstrumentId, deque[DerivativePoint]] = {}
         self._spot = None
+        self._spot_lock = asyncio.Lock()
         self._sessions: list[aiohttp.ClientSession] = []
         self._market_retries: set[asyncio.Task] = set()
         self.catalog_updated = asyncio.Event()
@@ -351,7 +343,8 @@ class MultiExchangeTransport:
         for client in self.clients.values():
             self._attach_session(client)
         async def load(venue: str) -> None:
-            markets = await self.rest(venue, "load_markets")
+            async with asyncio.timeout(24 if venue == "binanceusdm" else 15):
+                markets = await self.rest(venue, "load_markets")
             instruments = {}
             for market in markets.values():
                 instrument = InstrumentId.from_market(venue, market)
@@ -415,18 +408,31 @@ class MultiExchangeTransport:
         self.by_asset = by_asset
 
     async def binance_spot(self):
-        if self._spot is None:
+        async with self._spot_lock:
+            if self._spot is not None:
+                return self._spot
             adapter = type("BudgetedBinanceSpot", (_BudgetedClient, pro.binance), {})
             session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=100, limit_per_host=24))
+            client = None
+            try:
+                client = adapter({
+                    "enableRateLimit": True, "timeout": 12000, "newUpdates": True,
+                    "session": session,
+                    "options": {"defaultType": "spot", "fetchMarkets": {"types": ["spot"]},
+                                "tradesLimit": 200, "OHLCVLimit": 10},
+                }, VenueBudget(4500, window_sec=60.0, reserve_p0=500))
+                async with asyncio.timeout(24):
+                    await client.load_markets()
+            except BaseException:
+                try:
+                    if client is not None:
+                        await client.close()
+                finally:
+                    await session.close()
+                raise
             self._sessions.append(session)
-            self._spot = adapter({
-                "enableRateLimit": True, "timeout": 12000, "newUpdates": True,
-                "session": session,
-                "options": {"defaultType": "spot", "fetchMarkets": {"types": ["spot"]},
-                            "tradesLimit": 200, "OHLCVLimit": 10},
-            }, VenueBudget(4500, window_sec=60.0, reserve_p0=500))
-            await self.rest("binance-spot", "load_markets")
-        return self._spot
+            self._spot = client
+            return client
 
     async def close(self) -> None:
         retries = tuple(self._market_retries)
@@ -436,7 +442,10 @@ class MultiExchangeTransport:
         clients = list(self.clients.values())
         if self._spot is not None:
             clients.append(self._spot)
-        await asyncio.gather(*(client.close() for client in clients), return_exceptions=True)
+        results = await asyncio.gather(*(client.close() for client in clients), return_exceptions=True)
+        for client, result in zip(clients, results, strict=True):
+            if isinstance(result, BaseException):
+                logger.warning("CCXT %s close failed: %s", client.id, result)
         for session in self._sessions:
             try:
                 if not session.closed:
@@ -455,14 +464,16 @@ class MultiExchangeTransport:
         stage_token = _watch_oi_budget.set(watch_oi)
         try:
             client = self._spot if venue == "binance-spot" else self.clients[venue]
-            result = await getattr(client, method)(*args, **kwargs)
+            async with asyncio.timeout(30):
+                result = await getattr(client, method)(*args, **kwargs)
         except asyncio.CancelledError:
             if probe:
                 breaker.probe = False
             raise
         except Exception as exc:
             if not breaker.until or probe:
-                breaker.finish(time.monotonic(), network_failure=isinstance(exc, NetworkError))
+                breaker.finish(time.monotonic(), network_failure=isinstance(exc, NetworkError)
+                               or (isinstance(exc, TimeoutError) and not isinstance(exc, RestStageTimeout)))
             if watch_oi and isinstance(exc, RequestTimeout):
                 raise RestStageTimeout("http", exc) from exc
             raise
@@ -503,10 +514,16 @@ class MultiExchangeTransport:
                 return trades
             newest = int(page[-1]["a"])
             if last_id is not None and newest <= last_id:
-                return []
+                reason = "non-increasing aggTrade ID"
+                break
             last_id = newest
             query = {**base, "fromId": newest + 1}
-        return []
+        else:
+            reason = "32-page limit"
+        detail = f"{symbol} minute={start_ms} last_agg_id={last_id}: {reason}"
+        logger.warning("Incomplete Binance aggTrade replay: %s", detail)
+        raise IncompleteTradePagination(detail)
+
 
     async def positions(self, address: str) -> list[dict[str, Any]]:
         return await self.rest("hyperliquid", "fetch_positions", None, {"user": address}, weight=2)
@@ -527,7 +544,10 @@ class MultiExchangeTransport:
             samples.append(point)
 
     def new_liquidations(self, venue: str, rows: list[dict]) -> list[Liquidation]:
-        by_symbol = {item.symbol: item for item in self.instruments[venue].values()}
+        instruments = self.instruments.get(venue)
+        if not instruments:
+            return []
+        by_symbol = {item.symbol: item for item in instruments.values()}
         now = time.monotonic()
         self._liquidations_seen = {key: stamp for key, stamp in self._liquidations_seen.items()
                                    if now - stamp < 300}

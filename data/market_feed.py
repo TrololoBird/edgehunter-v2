@@ -125,7 +125,6 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._spot_turnover: dict[str, float] = {}
         self._spot_trade_streams: dict[str, str] = {}
         self._stream_updates: dict[str, int] = {}
-        self._trade_stream_heartbeats: dict[str, deque[int]] = {}
         self.binance_oi_cycle_ms: int | None = None
         self._spot_seed_cutoffs: dict[str, int] = {}
         self._unseeded_spot_minutes: dict[str, dict[int, tuple[float, float]]] = {}
@@ -164,6 +163,9 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._stream_conn_counts: Counter = Counter()
         self._force_order_seen: set[tuple] = set()
         self._force_order_ring: deque[tuple] = deque(maxlen=1024)
+        self._agg_trade_ids: dict[tuple[str, str], int] = {}
+        self._agg_trade_waiting: set[tuple[str, str]] = set()
+        self._cvd_reseed_after: dict[tuple[str, str], int] = {}
         self._trade_cursors: dict[tuple[str, str], tuple[int, set]] = {}
         self._last_book: dict[tuple[str, str], float] = {}
         self._diagnostic_trade_minutes: dict[tuple[str, str], dict[int, tuple[float, float]]] = {}
@@ -191,6 +193,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._direct_streams = ()
         self._direct_reconnects = 0
         self._direct_errors = 0
+        self._direct_decode_errors = 0
         self._core_warming: set[str] = set()
         self.trade_touches = ActiveTradeTouchTracker()
         self._tracked_tasks: set[asyncio.Task] = set()
@@ -228,7 +231,8 @@ class MarketFeed(UniverseManager, GapRecovery):
     def stats(self) -> FeedStats:
         reconnects = self._direct_reconnects + sum(stream.errors for stream in self._direct_streams)
         stream_errors = self._direct_errors + sum(stream.errors + stream.message_errors for stream in self._direct_streams)
-        return FeedStats(len(self.symbols), len(self._stream_keys), self._messages, 0, self._invalid_candles, 0,
+        decode_errors = self._direct_decode_errors + sum(stream.decode_errors for stream in self._direct_streams)
+        return FeedStats(len(self.symbols), len(self._stream_keys), self._messages, decode_errors, self._invalid_candles, 0,
                          self._latest_ws_delay,
                          time.monotonic() - self._started if self._started is not None else None,
                          self._reconnects + reconnects, self._stream_errors + stream_errors, self._rest_errors,
@@ -300,26 +304,17 @@ class MarketFeed(UniverseManager, GapRecovery):
         return len(stale.union(anchors)), anchors
 
     def _trade_stream_live(self, venue: str, symbol: str, as_of_ms: int) -> bool:
-        """Keep quiet pairs fresh while their subscribed trade stream is alive."""
         streams = self._spot_trade_streams if venue == "binance-spot" else self._futures_trade_streams
-        key = streams.get(symbol)
-        if key is None or key not in self._stream_keys:
+        shard = streams.get(symbol)
+        key = (venue, symbol)
+        if (shard is None or not self._stream_conn_counts[shard]
+                or key in self._agg_trade_waiting or key in self._cvd_reseed_after):
             return False
-        latest = self._stream_updates.get(key)
-        if latest is not None and latest > as_of_ms:
-            # A newer update can arrive while analysis is processing the snapshot.
-            latest = next((stamp for stamp in reversed(self._trade_stream_heartbeats.get(key, ()))
-                           if stamp <= as_of_ms), None)
+        latest = self._trade_cursors.get(key, (None, None))[0]
         return latest is not None and 0 <= as_of_ms - latest <= FLOW_FRESH_MAX_AGE_MS
 
-    def _record_stream_update(self, venue: str, key: str, stamp: int) -> None:
+    def _record_stream_update(self, key: str, stamp: int) -> None:
         self._stream_updates[key] = stamp
-        if venue in {BINANCE, "binance-spot"}:
-            history = self._trade_stream_heartbeats.get(key)
-            if history is None:
-                history = self._trade_stream_heartbeats[key] = deque(maxlen=300)
-            if not history or history[-1] // 1_000 != stamp // 1_000:
-                history.append(stamp)
 
     def spot_activity(self, symbol: str, as_of_ms: int) -> str | None:
         if symbol not in self.spot_market_symbols:
@@ -905,31 +900,38 @@ class MarketFeed(UniverseManager, GapRecovery):
             return
         if symbol in self._spot_seed_cutoffs:
             return
-        cumulative = turnover = 0.0
-        cutoff = 0
+        values = {}
         for row in rows or ():
             try:
                 close_ts = int(row[6]) + 1
                 quote, buy = float(row[7]), float(row[10])
             except (IndexError, TypeError, ValueError):
                 continue
-            if close_ts > as_of_ms or not 0 <= buy <= quote < math.inf:
-                continue
-            if not cutoff:
-                self.store.reset_cvd(symbol, "spot_cvd")
-            cumulative += 2 * buy - quote
-            self.store.append_flow(symbol, close_ts, spot_cvd=cumulative, futures_cvd=None, oi_usd=None)
+            if close_ts <= as_of_ms and 0 <= buy <= quote < math.inf:
+                values[close_ts] = (2 * buy - quote, quote)
+        cutoff = max(values, default=0)
+        key = ("binance-spot", symbol)
+        if not cutoff or cutoff < self._cvd_reseed_after.get(key, 0):
+            return
+        suffix = []
+        stamp = cutoff
+        while stamp in values:
+            suffix.append((stamp, *values[stamp]))
+            stamp -= MINUTE_MS
+        cumulative = turnover = 0.0
+        self.store.reset_cvd(symbol, "spot_cvd")
+        for close_ts, delta, quote in reversed(suffix):
+            cumulative += delta
             turnover += quote
-            cutoff = max(cutoff, close_ts)
-        if cutoff:
-            self._spot_seed_cutoffs[symbol] = cutoff
-            pending = self._unseeded_spot_minutes.pop(symbol, {})
-            for minute, (delta, quote) in pending.items():
-                if minute >= cutoff:
-                    cumulative += delta
-                    turnover += quote
-            self._spot_cvd[symbol] = cumulative
-            self._spot_turnover[symbol] = turnover
+            self.store.append_flow(symbol, close_ts, spot_cvd=cumulative, futures_cvd=None, oi_usd=None)
+        self._spot_seed_cutoffs[symbol] = cutoff
+        for minute, (delta, quote) in self._unseeded_spot_minutes.pop(symbol, {}).items():
+            if minute >= cutoff:
+                cumulative += delta
+                turnover += quote
+        self._spot_cvd[symbol] = cumulative
+        self._spot_turnover[symbol] = turnover
+        self._cvd_reseed_after.pop(key, None)
 
     def server_now_ms(self) -> int | None:
         offset = self.clock_offset_ms
@@ -1294,8 +1296,13 @@ class MarketFeed(UniverseManager, GapRecovery):
         if not bars:
             return 0
         cutoff = bars[-1].ts_ms + TIMEFRAME_MS["1m"]
-        if symbol in self._cvd_seed_cutoffs:
+        key = (BINANCE, symbol)
+        if symbol in self._cvd_seed_cutoffs or cutoff < self._cvd_reseed_after.get(key, 0):
             return 0
+        start = len(bars) - 1
+        while start > 0 and bars[start].ts_ms - bars[start - 1].ts_ms == MINUTE_MS:
+            start -= 1
+        bars = bars[start:]
         pending = self._unseeded_trade_minutes.pop(symbol, {})
         live_delta = sum(delta for minute, delta in pending.items() if minute >= cutoff)
         self._cvd_seed_cutoffs[symbol] = cutoff
@@ -1316,6 +1323,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 written += 1
         if written:
             self._futures_cvd[symbol] = cumulative + live_delta
+            self._cvd_reseed_after.pop(key, None)
             if live_delta != 0.0:
                 self.store.append_flow(symbol, as_of_ms, spot_cvd=None,
                                        futures_cvd=self._futures_cvd[symbol], oi_usd=None)
@@ -1353,7 +1361,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 self._stream_keys.add(key)
                 stamp = now_ms()
                 if kind == "trades":
-                    self._record_stream_update(venue, key, stamp)
+                    self._record_stream_update(key, stamp)
                 else:
                     self._stream_updates[key] = stamp
                 self.received[venue, kind] += 1
@@ -1367,7 +1375,6 @@ class MarketFeed(UniverseManager, GapRecovery):
                 self._stream_errors += 1
                 self._reconnects += 1
                 self._stream_keys.discard(key)
-                self._trade_stream_heartbeats.pop(key, None)
                 logger.warning("CCXT %s %s failed (%s): %s", venue, kind, type(exc).__name__, str(exc)[:180])
                 await asyncio.sleep(delay * random.uniform(.85, 1.15))
                 delay = min(30, delay * 2)
@@ -1429,10 +1436,10 @@ class MarketFeed(UniverseManager, GapRecovery):
         quote, delta = buckets.get(minute, (0.0, 0.0))
         buckets[minute] = quote + value, delta + signed
 
-    def _picows_connected(self, venue: str, key: str) -> None:
+    def _picows_connected(self, key: str) -> None:
         self._stream_conn_counts[key] += 1
         self._stream_keys.add(key)
-        self._record_stream_update(venue, key, now_ms())
+        self._record_stream_update(key, now_ms())
 
     def _picows_disconnected(self, key: str) -> None:
         if self._stream_conn_counts[key] > 0:
@@ -1440,10 +1447,13 @@ class MarketFeed(UniverseManager, GapRecovery):
         if self._stream_conn_counts[key] <= 0:
             self._stream_conn_counts.pop(key, None)
             self._stream_keys.discard(key)
+            venue = "binance-spot" if key.startswith("binance-spot:") else BINANCE
+            streams = self._spot_trade_streams if venue == "binance-spot" else self._futures_trade_streams
+            self._agg_trade_waiting.update((venue, symbol) for symbol, shard in streams.items() if shard == key)
 
-    def _picows_heartbeat(self, venue: str, key: str) -> None:
+    def _picows_heartbeat(self, key: str) -> None:
         self._stream_keys.add(key)
-        self._record_stream_update(venue, key, now_ms())
+        self._record_stream_update(key, now_ms())
 
     def _on_picows_macro_kline(self, row: dict, _event_ms: int | None) -> None:
         self._messages += 1
@@ -1459,22 +1469,55 @@ class MarketFeed(UniverseManager, GapRecovery):
         else:
             self._on_live_candle(row)
 
+    def _accept_agg_trade(self, venue: str, symbol: str, stamp: int, agg_id: int) -> bool:
+        key = (venue, symbol)
+        previous = self._agg_trade_ids.get(key)
+        if previous is not None and agg_id <= previous:
+            return False
+        if previous is not None and agg_id != previous + 1:
+            self._cvd_reseed_after[key] = (stamp // MINUTE_MS + 1) * MINUTE_MS
+            self.minute_counts[f"agg_trade_gap:{venue}"] += 1
+            previous_stamp = self._trade_cursors.get(key, (stamp, None))[0]
+            buckets = self._diagnostic_trade_minutes.get(key, {})
+            for minute in tuple(buckets):
+                if minute >= previous_stamp // MINUTE_MS * MINUTE_MS:
+                    del buckets[minute]
+            if venue == BINANCE:
+                self._cvd_seed_cutoffs.pop(symbol, None)
+                self._futures_cvd.pop(symbol, None)
+                self._unseeded_trade_minutes.pop(symbol, None)
+                self.store.reset_cvd(symbol, "futures_cvd")
+            else:
+                self._spot_seed_cutoffs.pop(symbol, None)
+                self._spot_cvd.pop(symbol, None)
+                self._spot_turnover.pop(symbol, None)
+                self._spot_flow.pop(symbol, None)
+                self._unseeded_spot_minutes.pop(symbol, None)
+                self.store.reset_cvd(symbol, "spot_cvd")
+        self._agg_trade_ids[key] = agg_id
+        self._agg_trade_waiting.discard(key)
+        return True
+
     def _on_picows_futures_trade(
         self, shard_key: str, symbol: str, stamp: int, agg_id: int, price: float, qty: float, side: str,
     ) -> None:
+        if not self._accept_agg_trade(BINANCE, symbol, stamp, agg_id):
+            return
         self._messages += 1
         self.received[BINANCE, "trades"] += 1
         self._stream_keys.add(shard_key)
-        self._record_stream_update(BINANCE, shard_key, now_ms())
+        self._record_stream_update(shard_key, now_ms())
         self._ingest_trade(BINANCE, symbol, stamp, agg_id, price, qty, price * qty, side)
 
     def _on_picows_spot_trade(
         self, shard_key: str, symbol: str, stamp: int, agg_id: int, price: float, qty: float, side: str,
     ) -> None:
+        if not self._accept_agg_trade("binance-spot", symbol, stamp, agg_id):
+            return
         self._messages += 1
         self.received["binance-spot", "trades"] += 1
         self._stream_keys.add(shard_key)
-        self._record_stream_update("binance-spot", shard_key, now_ms())
+        self._record_stream_update(shard_key, now_ms())
         self._ingest_trade("binance-spot", symbol, stamp, agg_id, price, qty, price * qty, side)
 
     def _on_picows_depth20(
@@ -1549,7 +1592,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         seen.add(identity)
         self._trade_cursors[key] = (stamp, seen)
         signed = value if side == "buy" else -value
-        if value > 0:
+        if value > 0 and stamp >= self._cvd_reseed_after.get(key, 0):
             self._accumulate_diagnostic_trade(key, stamp, value, signed)
         if venue not in {BINANCE, "binance-spot"}:
             return
@@ -1828,6 +1871,22 @@ class MarketFeed(UniverseManager, GapRecovery):
                        for key, point in current.items()},
         })
 
+    async def _recover_trade_cvd(self) -> None:
+        while not self._stop.is_set():
+            stamp = now_ms()
+            spot_jobs = []
+            for (venue, symbol), cutoff in tuple(self._cvd_reseed_after.items()):
+                if symbol not in self.symbols:
+                    self._cvd_reseed_after.pop((venue, symbol), None)
+                elif stamp >= cutoff:
+                    if venue == BINANCE:
+                        self._seed_futures_cvd_from_closed_1m(symbol, as_of_ms=stamp)
+                    elif len(spot_jobs) < 4 and (code := self.spot_market_symbols.get(symbol)):
+                        spot_jobs.append(self._seed_spot_cvd_from_1m(symbol, code, as_of_ms=stamp))
+            if spot_jobs:
+                await asyncio.gather(*spot_jobs)
+            await asyncio.sleep(5)
+
     async def _supervise_flow(self) -> None:
         while not self._stop.is_set():
             try:
@@ -1897,7 +1956,6 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._stream_keys.clear()
             self._stream_conn_counts.clear()
             self._stream_updates.clear()
-            self._trade_stream_heartbeats.clear()
             self._last_book.clear()
             self._bingx_book_symbols.clear()
             for symbol in added:
@@ -1911,6 +1969,9 @@ class MarketFeed(UniverseManager, GapRecovery):
         for key in tuple(self._trade_cursors):
             if key[1] == symbol:
                 self._trade_cursors.pop(key, None)
+                self._agg_trade_ids.pop(key, None)
+                self._agg_trade_waiting.discard(key)
+                self._cvd_reseed_after.pop(key, None)
                 self._diagnostic_trade_minutes.pop(key, None)
         self.store.reset_cvd(symbol)
 
@@ -1936,7 +1997,6 @@ class MarketFeed(UniverseManager, GapRecovery):
         binance = self.transport.clients[BINANCE]
         binance.on_closed_candle = self._on_closed_candle
         binance.on_live_candle = self._on_live_candle
-        binance.on_minute_update = self._observe_minute
         refs = {self.transport.instruments[BINANCE][s].asset: s for s in reversed(self.symbols)}
         direct_keys: list[str] = []
         try:
@@ -1988,9 +2048,9 @@ class MarketFeed(UniverseManager, GapRecovery):
             futures_hot = BinanceFuturesHotStream(
                 self.symbols,
                 on_agg_trade=self._on_picows_futures_trade,
-                on_connected=lambda k: self._picows_connected(BINANCE, k),
+                on_connected=lambda k: self._picows_connected(k),
                 on_disconnected=self._picows_disconnected,
-                on_heartbeat=lambda k: self._picows_heartbeat(BINANCE, k),
+                on_heartbeat=lambda k: self._picows_heartbeat(k),
                 chunk_size=180,
             )
             for key, shard in zip(futures_hot.shard_keys, futures_hot.shards):
@@ -2001,9 +2061,9 @@ class MarketFeed(UniverseManager, GapRecovery):
             futures_depth = BinanceFuturesDepthStream(
                 self.symbols,
                 on_depth20=self._on_picows_depth20,
-                on_connected=lambda k: self._picows_connected(BINANCE, k),
+                on_connected=lambda k: self._picows_connected(k),
                 on_disconnected=self._picows_disconnected,
-                on_heartbeat=lambda k: self._picows_heartbeat(BINANCE, k),
+                on_heartbeat=lambda k: self._picows_heartbeat(k),
                 chunk_size=180,
             )
             for key in futures_depth.shard_keys:
@@ -2013,7 +2073,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             macro_klines = BinanceMacroKlinesStream(
                 self.symbols,
                 on_kline=self._on_picows_macro_kline,
-                on_connected=lambda k: self._picows_connected(BINANCE, k),
+                on_connected=lambda k: self._picows_connected(k),
                 on_disconnected=self._picows_disconnected,
                 chunk_size=90,
             )
@@ -2030,9 +2090,9 @@ class MarketFeed(UniverseManager, GapRecovery):
             spot_trades = BinanceSpotTradesStream(
                 spot_id_to_native,
                 on_agg_trade=self._on_picows_spot_trade,
-                on_connected=lambda k: self._picows_connected("binance-spot", k),
+                on_connected=lambda k: self._picows_connected(k),
                 on_disconnected=self._picows_disconnected,
-                on_heartbeat=lambda k: self._picows_heartbeat("binance-spot", k),
+                on_heartbeat=lambda k: self._picows_heartbeat(k),
                 chunk_size=180,
             )
             for key, shard in zip(spot_trades.shard_keys, spot_trades.shards):
@@ -2052,6 +2112,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             extra = [s for s in self.minute_symbols if s not in self.symbols]
             jobs.append(self._start_task(self._warm_minute_history(extra)))
             jobs.append(self._start_task(self._supervise_flow()))
+            jobs.append(self._start_task(self._recover_trade_cvd()))
             await self._stop.wait()
         finally:
             for key in direct_keys:
@@ -2060,8 +2121,8 @@ class MarketFeed(UniverseManager, GapRecovery):
                 stream.stop()
                 self._direct_reconnects += stream.errors
                 self._direct_errors += stream.errors + stream.message_errors
+                self._direct_decode_errors += stream.decode_errors
             self._direct_streams = ()
-            binance.on_minute_update = None
             binance.on_closed_candle = None
             binance.on_live_candle = None
             for job in jobs:
