@@ -211,12 +211,13 @@ def build_dca_preset(
 
 def _valid_contract_spec(min_notional, contract_size, max_leverage):
     return (all(value is not None and value.is_finite() and value > 0
-                for value in (min_notional, contract_size, max_leverage))
-            and max_leverage >= 1)
+                for value in (min_notional, contract_size))
+            and (max_leverage is None or (max_leverage.is_finite() and max_leverage >= 1)))
 
 
-def _leverage_ceiling(cap: int, bingx_max: Decimal) -> int:
-    return min(5, cap, int(bingx_max))
+def _leverage_ceiling(cap: int, bingx_max: Optional[Decimal]) -> int:
+    ceiling = min(5, cap)
+    return min(ceiling, int(bingx_max)) if bingx_max is not None else ceiling
 
 
 def _effective_min_order(

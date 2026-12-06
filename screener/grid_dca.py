@@ -466,13 +466,16 @@ def classify_metrics(
             "bingx_funding_as_of_ms",
         ) if getattr(metrics, name) is None
     ]
-    for name in ("bingx_tick_size", "bingx_min_notional_usdt", "bingx_max_leverage", "bingx_contract_size"):
+    for name in ("bingx_tick_size", "bingx_min_notional_usdt", "bingx_contract_size"):
         value = getattr(metrics, name)
         if value is None:
             if name not in missing:
                 missing.append(name)
-        elif not value.is_finite() or value <= 0 or (name == "bingx_max_leverage" and value < 1):
+        elif not value.is_finite() or value <= 0:
             missing.append(f"INVALID:{name}")
+    leverage = metrics.bingx_max_leverage
+    if leverage is not None and (not leverage.is_finite() or leverage < 1):
+        missing.append("INVALID:bingx_max_leverage")
     stale = list(metrics.stale_fields)
     if (metrics.bingx_funding_as_of_ms is not None
             and (metrics.bingx_funding_as_of_ms > metrics.as_of_ms
@@ -577,6 +580,8 @@ def classify_metrics(
         tier_a = 2.5 <= natr <= 5.5 and er <= 0.25 and adx <= 22.0
         grid_tier = "GRID_TIER_A" if tier_a else "GRID_TIER_B"
         size_mult = 1.0 if tier_a else 0.5
+    if leverage is None and (grid_preset is not None or dca_preset is not None):
+        warnings.append("BINGX_LEVERAGE_UNVERIFIED_PRESET_CAP")
     return ScreenerResult(metrics.asset_key, metrics.as_of_ms, classification, tuple(warnings),
                           reasons, grid_preset, dca_preset, direction, grid_tier, size_mult)
 
