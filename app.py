@@ -1448,6 +1448,14 @@ class EdgeHunterApp:
     async def _phase_closes(self):
         assert self.feed is not None
         await self._history_ready.wait()
+        now_seed = time.time_ns() // 1_000_000
+        for sym, st in tuple(self.pump_dump_engine.states.items()):
+            if st.phase == "EXPANSION" and st.local_invalidation is None:
+                bars_15m = self.feed.store.candles(sym, "15m", as_of_ms=now_seed, require_taker_buy_quote=False)
+                if self.pump_dump_engine.seed_local_invalidation(st, bars_15m, self.pump_dump_engine.config):
+                    await self.repo.save_pump_dump_state(
+                        None, asdict(st), self.pump_dump_engine.config.config_hash, delivery_status="NOT_QUEUED",
+                    )
         for symbol in self.feed.symbols:
             put_drop_oldest(self.feed.phase_closes, symbol)
         while not self._stop.is_set():
