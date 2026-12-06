@@ -387,6 +387,17 @@ def _confirmed_pivots(bars: Sequence[Candle], left: int, right: int) -> tuple[Op
     return piv_low, piv_high
 
 
+def _latest_confirmed_swing_low(bars: Sequence[Candle], left: int, right: int) -> tuple[Optional[float], Optional[int]]:
+    if len(bars) < left + right + 1:
+        return None, None
+    for idx in range(len(bars) - 1 - right, left - 1, -1):
+        window = bars[idx - left: idx + right + 1]
+        pivot = bars[idx]
+        if pivot.low == min(b.low for b in window):
+            return pivot.low, pivot.ts_ms + TIMEFRAME_MS["15m"]
+    return None, None
+
+
 def _bar_notional(bar: Candle) -> float:
     quote = bar.quote_volume
     if quote is not None and bar.low * bar.volume <= quote <= bar.high * bar.volume:
@@ -652,13 +663,21 @@ class PumpDumpEngine:
                 if (feat.piv_low is not None and feat.piv_low > (st.last_protected_hl or 0)
                         and feat.piv_low < bar.close):
                     st.last_protected_hl = feat.piv_low
-                if st.phase == "EXPANSION" and feat.piv_low is not None and feat.piv_low > 0:
-                    noise_buf = max(0.002 * feat.piv_low, 0.25 * max(0.0, bar.high - bar.low))
-                    cand_local = feat.piv_low - noise_buf
+                if st.phase == "EXPANSION":
+                    piv = feat.piv_low
+                    piv_ts = bar.ts_ms + TIMEFRAME_MS["15m"]
+                    if piv is None and st.local_invalidation is None and feat.impulse_24h:
+                        piv, piv_ts = _latest_confirmed_swing_low(feat.impulse_24h, cfg.swing_left, cfg.swing_right)
                     macro_floor = st.macro_invalidation or st.range_low or st.base_price or 0.0
-                    if (cand_local >= macro_floor and cand_local < bar.close
-                            and (st.local_invalidation is None or cand_local > st.local_invalidation)):
-                        st.local_invalidation = cand_local
+                    if piv is not None and piv > 0:
+                        noise_buf = max(0.002 * piv, 0.25 * max(0.0, bar.high - bar.low))
+                        cand_local = piv - noise_buf
+                        if (cand_local >= macro_floor and cand_local < bar.close
+                                and (st.local_invalidation is None or cand_local > st.local_invalidation)):
+                            st.local_invalidation = cand_local
+                            st.local_invalidation_ts_ms = piv_ts
+                    if st.local_invalidation is None and macro_floor > 0:
+                        st.local_invalidation = macro_floor
                         st.local_invalidation_ts_ms = bar.ts_ms + TIMEFRAME_MS["15m"]
                 if st.impulse_high is None or bar.high > st.impulse_high:
                     st.impulse_high = bar.high
@@ -1127,6 +1146,29 @@ class PumpDumpEngine:
                 self.reset_phase(st)
 
         return None
+
+    @staticmethod
+    def seed_local_invalidation(st: SymbolPumpDumpState, closed_bars: Sequence[Candle], cfg: PumpDumpConfig) -> bool:
+        """Deterministically initialize local_invalidation from closed swing lows without signal emission."""
+        if st.phase != "EXPANSION" or st.local_invalidation is not None or not closed_bars:
+            return False
+        if st.macro_invalidation is None:
+            st.macro_invalidation = st.range_low or st.last_protected_hl or st.base_price
+        macro_floor = st.macro_invalidation or st.range_low or st.base_price or 0.0
+        last_bar = closed_bars[-1]
+        piv, piv_ts = _latest_confirmed_swing_low(closed_bars[-96:], cfg.swing_left, cfg.swing_right)
+        if piv is not None and piv > 0:
+            noise_buf = max(0.002 * piv, 0.25 * max(0.0, last_bar.high - last_bar.low))
+            cand_local = piv - noise_buf
+            if cand_local >= macro_floor and cand_local < last_bar.close:
+                st.local_invalidation = cand_local
+                st.local_invalidation_ts_ms = piv_ts
+                return True
+        if macro_floor > 0:
+            st.local_invalidation = macro_floor
+            st.local_invalidation_ts_ms = last_bar.ts_ms + TIMEFRAME_MS["15m"]
+            return True
+        return False
 
     @staticmethod
     def reset_phase(st: SymbolPumpDumpState) -> None:

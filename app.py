@@ -1500,6 +1500,12 @@ class EdgeHunterApp:
                     state = SymbolPumpDumpState(**asdict(state))
                     self.pump_dump_engine.states[symbol] = state
                 elif anchor is not None and state.last_bar_ts_ms >= anchor - width:
+                    if state.phase == "EXPANSION" and state.local_invalidation is None:
+                        if self.pump_dump_engine.seed_local_invalidation(state, bars, self.pump_dump_engine.config):
+                            await self.repo.save_pump_dump_state(
+                                None, asdict(state), self.pump_dump_engine.config.config_hash,
+                                delivery_status="NOT_QUEUED",
+                            )
                     continue
                 rollback = previous if not is_oi_retry else None
                 liqs = self.feed.store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms)
