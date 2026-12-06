@@ -37,18 +37,24 @@ async def dispatch_outbox(bot, repo):
         if row is None:
             await asyncio.sleep(0.5)
             continue
-        if time.time_ns() // 1_000_000 - row["created_at_ms"] > 10 * 60_000:
-            await repo.finish_delivery(row["id"], "EXPIRED")
-            continue
         try:
             payload = json.loads(row["payload_json"])
+            ttl_ms = payload.pop("_transport_ttl_ms", None)
+            age_ms = time.time_ns() // 1_000_000 - row["created_at_ms"]
+            if ttl_ms is not None and age_ms >= ttl_ms:
+                await repo.finish_delivery(row["id"], "DISPATCH_SLA_BREACH")
+                continue
+            if age_ms > 10 * 60_000:
+                await repo.finish_delivery(row["id"], "EXPIRED")
+                continue
             reply_required = payload.pop("_reply_required", False)
             if row["reply_message_id"] is not None:
                 payload["reply_to"] = row["reply_message_id"]
             elif reply_required:
                 await repo.finish_delivery(row["id"], "EXPIRED")
                 continue
-            result = await asyncio.wait_for(bot.send(**payload), CLAIM_TIMEOUT_S)
+            timeout_s = CLAIM_TIMEOUT_S if ttl_ms is None else (ttl_ms - age_ms) / 1000
+            result = await asyncio.wait_for(bot.send(**payload), timeout_s)
         except (Exception, asyncio.CancelledError) as exc:
             await repo.finish_delivery(row["id"], "AMBIGUOUS")
             if isinstance(exc, asyncio.CancelledError):

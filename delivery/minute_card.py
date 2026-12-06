@@ -86,20 +86,12 @@ def oi_regime(dp5, doi5):
     return "Новые шорты" if doi5 > 0 else "Лонг-сквиз"
 
 
-def render_minute_card(row):
+def render_minute_card(row, *, tier1=False):
     changes = " · ".join(
         f"{window}м {row[field]:+.2f}%" if row[field] is not None else f"{window}м нет свечи"
         for window, field in ((1, "dp1"), (5, "dp5"), (15, "dp15"))
     )
     window = "15м" if row["kind"].startswith("CREEPING_") else "1м"
-    if row.get("oi_error"):
-        oi = escape(row["oi_error"])
-    else:
-        values = [f"{label} {value:+.2f}%" for name, label in (("oi5", "5м"), ("oi15", "15м"), ("oi1h", "1ч"))
-                  if (value := row.get(name)) is not None]
-        if row.get("oi5") is not None:
-            values.append(oi_regime(row["dp5"], row["oi5"]))
-        oi = " · ".join(values) or "нет свежих данных"
     trades = row["trades"] if row["trades"] is not None else "нет данных"
     level = row.get("level")
     level_line = ""
@@ -109,13 +101,25 @@ def render_minute_card(row):
     kind_title = LABELS.get(row["kind"], row["kind"])
     if row["kind"] == "BREAKOUT":
         kind_title = "Резкий слив · пробой 1m" if row["direction"] == "SHORT" else "Резкий импульс · пробой 1m"
-    return (
+    body = (
         f"<b>{escape(row['symbol'])} · {kind_title} · {escape(row['direction'])}</b>\n"
         f"Цена: {row['price']:.12g} ({changes})\n"
         f"{level_line}"
         f"Оборот ({window}): {row['turnover']:,.0f} USDT ({row['rvol']:.1f}×)"
-        f" · Дельта ({window}): {row['imbalance']:+.1%} · Сделок (1м): {trades}\n"
-        f"ΔOI: {oi}\n"
+        f" · Дельта ({window}): {row['imbalance']:+.1%} · Сделок (1м): {trades}"
+    )
+    if tier1:
+        return body + "\nНаблюдение за движением"
+    if row.get("oi_error"):
+        oi = escape(row["oi_error"])
+    else:
+        values = [f"{label} {value:+.2f}%" for name, label in (("oi5", "5м"), ("oi15", "15м"), ("oi1h", "1ч"))
+                  if (value := row.get(name)) is not None]
+        if row.get("oi5") is not None:
+            values.append(oi_regime(row["dp5"], row["oi5"]))
+        oi = " · ".join(values) or "нет свежих данных"
+    return (
+        f"{body}\nΔOI: {oi}\n"
         "Наблюдение за движением · до постановки в очередь "
         f"{max(0, row.get('send_started_ms', 0) - row.get('received_ms', 0)) / 1000:.1f} с"
     )

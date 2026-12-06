@@ -119,8 +119,19 @@ class MicrostructureRepository:
         rows = await asyncio.to_thread(self._read_rows, "SELECT symbol,state_json FROM minute_impulse_waves")
         return {row["symbol"]: json.loads(row["state_json"]) for row in rows}
 
+    @staticmethod
+    def _link_minute_delivery(db, candidate_id, outbox_id):
+        db.execute("UPDATE minute_alert_candidates SET outbox_id=? WHERE id=?", (outbox_id, candidate_id))
+        db.execute("""
+            UPDATE microstructure_events SET outbox_id=?,tg_delivery_status='PENDING'
+            WHERE family='minute' AND (symbol,direction,ts_ms,kind) = (
+                SELECT symbol,direction,ts_ms,json_extract(payload,'$.kind')
+                FROM minute_alert_candidates WHERE id=?
+            )
+        """, (outbox_id, candidate_id))
+
     async def save_minute_batch(self, symbol, wave, wave_changed, candidates, received_ms, evaluated_ms, oi15,
-                                *, ended_wave=None, close_price=None):
+                                *, ended_wave=None, close_price=None, breakout_delivery=None):
         def write():
             with self._connection() as db:
                 if wave_changed:
@@ -143,12 +154,17 @@ class MicrostructureRepository:
                             continue
                     payload = asdict(event) | {"raw_kind": event.kind, "evaluated_ms": evaluated_ms,
                                                "oi15": oi15, "episode_ms": episode, "wave_fsm": True}
-                    db.execute("""
+                    candidate = db.execute("""
                         INSERT INTO minute_alert_candidates
                         (symbol,direction,ts_ms,received_ms,payload,reject_reason,delivery_channel)
                         VALUES (?,?,?,?,?,?,?)
                     """, (symbol, event.direction, event.ts_ms, received_ms,
                           json.dumps(payload, allow_nan=False), reason, channel))
+                    if breakout_delivery is not None and event.kind == "BREAKOUT" and reason is None and channel == "telegram":
+                        outbox = db.execute("""
+                            INSERT INTO delivery_outbox(created_at_ms,payload_json) VALUES (?,?)
+                        """, (time.time_ns() // 1_000_000, json.dumps(breakout_delivery, allow_nan=False)))
+                        self._link_minute_delivery(db, candidate.lastrowid, outbox.lastrowid)
                 if (ended_wave is not None and close_price is not None
                         and 0 <= evaluated_ms - ended_wave.origin_ms <= 1_800_000):
                     root = db.execute("""

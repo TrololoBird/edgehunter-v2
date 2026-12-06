@@ -410,15 +410,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                         WHERE family='phase' AND signal_id IN (SELECT value FROM json_each(?))
                     """, (outbox_id, json.dumps(phase_ids)))
                 if minute_alert_id is not None:
-                    db.execute("UPDATE minute_alert_candidates SET outbox_id=? WHERE id=?",
-                               (outbox_id, minute_alert_id))
-                    db.execute("""
-                        UPDATE microstructure_events SET outbox_id=?,tg_delivery_status='PENDING'
-                        WHERE family='minute' AND (symbol,direction,ts_ms,kind) = (
-                            SELECT symbol,direction,ts_ms,json_extract(payload,'$.kind')
-                            FROM minute_alert_candidates WHERE id=?
-                        )
-                    """, (outbox_id, minute_alert_id))
+                    self._link_minute_delivery(db, minute_alert_id, outbox_id)
                 if rebound_signal_id is not None:
                     db.execute("""
                         UPDATE macro_rebound_events SET outbox_id=?,tg_delivery_status='PENDING'

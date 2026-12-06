@@ -179,7 +179,6 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._direct_streams = ()
         self._direct_reconnects = 0
         self._direct_errors = 0
-        self._prime_done = asyncio.Event()
         self._core_warming: set[str] = set()
         self.trade_touches = ActiveTradeTouchTracker()
         self._tracked_tasks: set[asyncio.Task] = set()
@@ -673,7 +672,6 @@ class MarketFeed(UniverseManager, GapRecovery):
                         self._minute_history[symbol] = history
                         self._minute_baselines[symbol] = baseline
         self._core_warming.difference_update(symbols)
-        self._prime_done.set()
 
     def resolve_symbol(self, symbol: str) -> str:
         clean = symbol.upper().replace("/", "").replace(":USDT", "").replace("-", "").strip()
@@ -859,7 +857,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._spot_cvd[symbol] = cumulative
             self._spot_turnover[symbol] = turnover
 
-    def _on_minute_update(self, row, event_ms):
+    def _on_minute_update(self, row, event_ms, *, received_ms=None):
         symbol = row["s"]
         if symbol not in self.minute_symbols:
             return
@@ -868,16 +866,23 @@ class MarketFeed(UniverseManager, GapRecovery):
         history = self._minute_history.get(symbol, ())
         if history and history[-1].ts_ms >= opened:
             return
-        received = now_ms()
+        received = now_ms() if received_ms is None else received_ms
         stamp = opened + 60_000 if closed else int(event_ms or received)
         base = self._minute_baselines.get(symbol)
+        ready = base is not None and base.end_ms == opened
+        lag = received - stamp
+        fresh = 0 <= lag <= self.minute_alert_config.max_ingest_lag_ms if closed else 0 <= lag < 60_000
+        if closed and not fresh:
+            self.minute_counts["tier1_skip:ingest_lag"] += 1
+        elif closed and not ready:
+            self.minute_counts["tier1_skip:history_gap"] += 1
         # Most open-candle updates cannot meet even the turnover gate.
         if not closed and (not base or base.end_ms != opened or
                            float(row["q"]) < max(10_000, 8 * base.turnover)):
             return
         candle = Candle(opened, *(float(row[k]) for k in ("o", "h", "l", "c", "v", "q", "Q")))
         candidates = []
-        if base and base.end_ms == opened and 0 <= received - stamp < 60_000:
+        if ready and fresh:
             def enqueue(candidate):
                 opens = {bar.ts_ms: bar.open for bar in tuple(history)[-14:]}
                 opens[opened] = candle.open
@@ -887,7 +892,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 impulse_bars = (*tuple(history)[-14:], candle) if candidate.kind.startswith("CREEPING_") else (candle,)
                 candidate = replace(
                     candidate, quote_1m=candle.quote_volume,
-                    quote_24h=quote_24h if received - ticker_ms <= 120_000 else None,
+                    quote_24h=quote_24h if 0 <= received - ticker_ms <= 120_000 else None,
                     trades=int(row["n"]) if row.get("n") is not None else None,
                     dp1=dp1, dp5=dp5, dp15=dp15,
                     high=max(bar.high for bar in impulse_bars), low=min(bar.low for bar in impulse_bars),
@@ -916,7 +921,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                     enqueue(creep)
             if event:
                 enqueue(event)
-        if closed or candidates:
+        if (closed and ready and fresh) or candidates:
             atr = wilder_atr(tuple(history)) if closed and candidates else None
             self.queue_drops_total += put_drop_oldest(self.minute_events, (symbol, candle, closed, candidates, received, now_ms(), atr))
         if closed:
@@ -951,19 +956,15 @@ class MarketFeed(UniverseManager, GapRecovery):
             self.minute_counts["closed"] += 1
 
     async def _warm_minute_history(self, symbols):
-        try:
-            await asyncio.wait_for(self._prime_done.wait(), timeout=45.0)
-        except asyncio.TimeoutError:
-            pass
         sem = asyncio.Semaphore(6)
 
         async def warm_one(symbol: str) -> None:
-            if self._stop.is_set() or symbol in self._minute_baselines:
-                return
             async with sem:
+                if self._stop.is_set() or symbol in self._minute_baselines:
+                    return
                 try:
-                    rows = await self.transport.binance_klines(symbol, "1m", 64)
                     cutoff = now_ms()
+                    rows = await self.transport.binance_klines(symbol, "1m", 64)
                     bars = {int(r[0]): Candle(int(r[0]), *map(float, r[1:6]), float(r[7]), float(r[10]))
                             for r in rows if int(r[0]) + 60_000 <= cutoff}
                     bars.update({b.ts_ms: b for b in self._minute_history.get(symbol, ())})
@@ -996,6 +997,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 ), **self.minute_counts}
 
     def _on_firehose_kline(self, row: dict, event_ms: int | None) -> None:
+        received_ms = now_ms()
         self._messages += 1
         if row.get("x") is True:
             stamp = int(row["t"])
@@ -1006,11 +1008,11 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._on_closed_candle(row)
         else:
             self._on_live_candle(row)
-        self._observe_minute(row, event_ms)
+        self._observe_minute(row, event_ms, received_ms=received_ms)
 
-    def _observe_minute(self, row: dict, event_ms: int | None) -> None:
+    def _observe_minute(self, row: dict, event_ms: int | None, *, received_ms: int | None = None) -> None:
         try:
-            self._on_minute_update(row, event_ms)
+            self._on_minute_update(row, event_ms, received_ms=received_ms)
         except Exception:
             self.minute_counts["minute_processing_errors"] += 1
             count = self.minute_counts["minute_processing_errors"]

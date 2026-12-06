@@ -33,7 +33,7 @@ from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFee
 from data.live_touch_tracker import may_touch_plan, needs_intraminute_order, validated_path
 from data.market_feed import MarketFeed, put_drop_oldest
 from delivery.course_card import render_course_card, render_trade_event_reply, with_market_context
-from delivery.outbox import TelegramOutbox
+from delivery.outbox import TelegramOutbox, dispatch_outbox
 from delivery.minute_card import (
     render_macro_rebound_card,
     render_market_dump_batch,
@@ -325,6 +325,9 @@ class EdgeHunterApp:
             self._tasks.append(self._start_supervised(self._major_moves_loop, "v2-major-moves"))
             if self.mode == "all":
                 self._tasks.append(self._start_supervised(self._macro_reminders_loop, "v2-macro-reminders"))
+                self._tasks.append(self._start_supervised(
+                    lambda: dispatch_outbox(self.bot, self.repo), "v2-telegram-outbox",
+                ))
                 self._tasks.append(self._start_supervised(self.bot.run, "v2-telegram"))
                 self._tasks.append(self._start_supervised(self._deliver_strategy_signals, "v2-signal-delivery"))
                 if self.settings.telegram_trade_followup_enabled:
@@ -794,55 +797,67 @@ class EdgeHunterApp:
         while not self._stop.is_set():
             symbol, bar, closed, candidates, received, evaluated, atr = await self.feed.minute_events.get()
             try:
-                previous = waves.get(symbol)
-                if closed and previous is not None and bar.ts_ms + MINUTE <= previous.last_ms:
-                    continue
-                channels = [(event, reason, minute_delivery_channel(event.kind, self.minute_alert_config)
-                             if closed else "internal_trigger") for event, reason in candidates]
-                eligible = [event for event, reason, channel in channels if reason is None and channel == "telegram"]
-                winner = max(eligible, key=lambda event: (ALERT_PRIORITY[event.kind], event.turnover, event.direction),
-                             default=None)
-                wave, opened = observe_impulse_wave(previous, bar, winner, atr) if closed else (previous, False)
-                rows = []
-                for event, reason, channel in channels:
-                    observed = reason is None
-                    episode = wave.origin_ms if wave and wave.direction == event.direction else event.ts_ms
-                    if observed and channel == "telegram" and not (opened and event is winner):
-                        reason = ("wave_latched" if wave is not None else
-                                  "wave_rearmed" if previous is not None else "wave_atr_unavailable")
-                    if observed or channel == "telegram":
-                        rows.append((event, observed, reason, channel, episode))
-                if rows or wave != previous:
-                    stamp = bar.ts_ms + MINUTE if closed else evaluated
-                    _, oi15, _, _ = quantity_oi_deltas(self.feed.pump_dump_oi(symbol), stamp)
-                    ended_wave = previous if closed and previous and (
-                        wave is None or previous.origin_ms != wave.origin_ms
-                    ) else None
-                    await self.repo.save_minute_batch(
-                        symbol, wave, wave != previous, rows, received, evaluated, oi15,
-                        ended_wave=ended_wave, close_price=bar.close,
-                    )
-                if wave is None:
-                    waves.pop(symbol, None)
-                else:
-                    waves[symbol] = wave
-                for event, observed, reason, channel, _ in rows:
-                    if reason:
-                        self.feed.minute_counts[reason] += 1
-                    if not observed:
-                        continue
-                    if closed:
-                        self.coin_states.note_minute_impulse(symbol, event, evaluated)
-                    if event.kind in {"WATCH", "BREAKOUT", "CREEPING_PUMP", "CREEPING_DUMP"}:
-                        self.promote_to_core_hot(symbol, reason=f"minute:{event.kind}")
-                    if symbol in self.feed.symbols:
-                        self._schedule_strategy(symbol)
-                    if channel == "internal_trigger":
-                        self.feed.minute_counts["internal_trigger"] += 1
-                if opened:
-                    self._impulse_pending.set()
+                await self._process_minute_event(waves, symbol, bar, closed, candidates, received, evaluated, atr)
             except Exception as exc:
                 self._record_error("minute_impulse", exc, symbol=symbol, as_of_ms=evaluated)
+
+    async def _process_minute_event(self, waves, symbol, bar, closed, candidates, received, evaluated, atr):
+        assert self.feed is not None
+        previous = waves.get(symbol)
+        if closed and previous is not None and bar.ts_ms + MINUTE <= previous.last_ms:
+            return
+        channels = [(event, reason, minute_delivery_channel(event.kind, self.minute_alert_config)
+                     if closed else "internal_trigger") for event, reason in candidates]
+        eligible = [event for event, reason, channel in channels if reason is None and channel == "telegram"]
+        winner = max(eligible, key=lambda event: (ALERT_PRIORITY[event.kind], event.turnover, event.direction),
+                     default=None)
+        wave, opened = observe_impulse_wave(previous, bar, winner, atr) if closed else (previous, False)
+        rows = []
+        breakout_delivery = None
+        for event, reason, channel in channels:
+            observed = reason is None
+            episode = wave.origin_ms if wave and wave.direction == event.direction else event.ts_ms
+            if observed and channel == "telegram" and not (opened and event is winner):
+                reason = ("wave_latched" if wave is not None else
+                          "wave_rearmed" if previous is not None else "wave_atr_unavailable")
+            if observed and reason is None and channel == "telegram" and event.kind == "BREAKOUT":
+                if self.bot is None or not self.bot.minute_alerts_enabled():
+                    reason = "telegram_route_unavailable"
+                else:
+                    breakout_delivery = {
+                        "topic": self.bot.zone_alert_topic(),
+                        "text": render_minute_card(asdict(event), tier1=True),
+                        "_transport_ttl_ms": 20_000,
+                    }
+            if observed or channel == "telegram":
+                rows.append((event, observed, reason, channel, episode))
+        if rows or wave != previous:
+            ended_wave = previous if closed and previous and (
+                wave is None or previous.origin_ms != wave.origin_ms
+            ) else None
+            await self.repo.save_minute_batch(
+                symbol, wave, wave != previous, rows, received, evaluated, None,
+                ended_wave=ended_wave, close_price=bar.close, breakout_delivery=breakout_delivery,
+            )
+        if wave is None:
+            waves.pop(symbol, None)
+        else:
+            waves[symbol] = wave
+        for event, observed, reason, channel, _ in rows:
+            if reason:
+                self.feed.minute_counts[reason] += 1
+            if not observed:
+                continue
+            if closed:
+                self.coin_states.note_minute_impulse(symbol, event, evaluated)
+            if event.kind in {"WATCH", "BREAKOUT", "CREEPING_PUMP", "CREEPING_DUMP"}:
+                self.promote_to_core_hot(symbol, reason=f"minute:{event.kind}")
+            if symbol in self.feed.symbols:
+                self._schedule_strategy(symbol)
+            if channel == "internal_trigger":
+                self.feed.minute_counts["internal_trigger"] += 1
+        if opened:
+            self._impulse_pending.set()
 
     async def _deliver_strategy_signals(self) -> None:
         assert self.renderer is not None
@@ -1206,7 +1221,7 @@ class EdgeHunterApp:
                 for row in await self.repo.minute_alert_rows(0):
                     now = time.time_ns() // 1_000_000
                     symbol = row["symbol"]
-                    if not row.get("wave_fsm"):
+                    if row["kind"] == "BREAKOUT" or not row.get("wave_fsm"):
                         reason = "legacy_pending"
                     elif now - row["ts_ms"] >= self.minute_alert_config.delivery_ttl_ms:
                         reason = "expired"
