@@ -275,7 +275,17 @@ class _BinanceClosedCandles:
     on_live_candle = None
     on_minute_update = None
 
+    def handle_message(self, client, message):
+        self._received_message_ms = time.time_ns() // 1_000_000
+        try:
+            super().handle_message(client, message)
+        finally:
+            self._received_message_ms = None
+
     def handle_ohlcv(self, client, message):
+        received_ms = getattr(self, "_received_message_ms", None)
+        if received_ms is None:
+            received_ms = time.time_ns() // 1_000_000
         super().handle_ohlcv(client, message)
         row = message.get("k") or {}
         if row.get("x") is True and self.on_closed_candle is not None:
@@ -283,7 +293,7 @@ class _BinanceClosedCandles:
         elif row.get("x") is False and self.on_live_candle is not None:
             self.on_live_candle(row)
         if row.get("i") == "1m" and self.on_minute_update is not None:
-            self.on_minute_update(row, message.get("E"))
+            self.on_minute_update(row, message.get("E"), received_ms=received_ms)
 
 
 class MultiExchangeTransport:

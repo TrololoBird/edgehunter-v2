@@ -75,6 +75,7 @@ from engine.microstructure import (
     evaluate_outcome_horizon,
     major_move_allowed,
     minute_delivery_channel,
+    TIER1_MINUTE_KINDS,
     observe_breakout,
     observe_impulse_wave,
     outcome_window,
@@ -813,18 +814,18 @@ class EdgeHunterApp:
                      default=None)
         wave, opened = observe_impulse_wave(previous, bar, winner, atr) if closed else (previous, False)
         rows = []
-        breakout_delivery = None
+        tier1_delivery = None
         for event, reason, channel in channels:
             observed = reason is None
             episode = wave.origin_ms if wave and wave.direction == event.direction else event.ts_ms
             if observed and channel == "telegram" and not (opened and event is winner):
                 reason = ("wave_latched" if wave is not None else
                           "wave_rearmed" if previous is not None else "wave_atr_unavailable")
-            if observed and reason is None and channel == "telegram" and event.kind == "BREAKOUT":
+            if observed and reason is None and channel == "telegram" and event.kind in TIER1_MINUTE_KINDS:
                 if self.bot is None or not self.bot.minute_alerts_enabled():
                     reason = "telegram_route_unavailable"
                 else:
-                    breakout_delivery = {
+                    tier1_delivery = {
                         "topic": self.bot.zone_alert_topic(),
                         "text": render_minute_card(asdict(event), tier1=True),
                         "_transport_ttl_ms": 20_000,
@@ -837,7 +838,7 @@ class EdgeHunterApp:
             ) else None
             await self.repo.save_minute_batch(
                 symbol, wave, wave != previous, rows, received, evaluated, None,
-                ended_wave=ended_wave, close_price=bar.close, breakout_delivery=breakout_delivery,
+                ended_wave=ended_wave, close_price=bar.close, tier1_delivery=tier1_delivery,
             )
         if wave is None:
             waves.pop(symbol, None)
@@ -1221,7 +1222,7 @@ class EdgeHunterApp:
                 for row in await self.repo.minute_alert_rows(0):
                     now = time.time_ns() // 1_000_000
                     symbol = row["symbol"]
-                    if row["kind"] == "BREAKOUT" or not row.get("wave_fsm"):
+                    if row["kind"] in TIER1_MINUTE_KINDS or not row.get("wave_fsm"):
                         reason = "legacy_pending"
                     elif now - row["ts_ms"] >= self.minute_alert_config.delivery_ttl_ms:
                         reason = "expired"

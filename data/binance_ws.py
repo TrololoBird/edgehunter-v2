@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
 from typing import Callable, Sequence
 
 import orjson
@@ -36,8 +37,10 @@ class _WSListener(picows.WSListener):
         on_message: Callable[[object], None],
         on_error: Callable[[], None],
         on_heartbeat: Callable[[], None] | None = None,
+        *, timestamp_messages: bool = False,
     ) -> None:
         self._on_message = on_message
+        self._timestamp_messages = timestamp_messages
         self._on_error = on_error
         self._on_heartbeat = on_heartbeat
         self._buf = bytearray()
@@ -62,6 +65,7 @@ class _WSListener(picows.WSListener):
             return
         if frame.msg_type not in (picows.WSMsgType.TEXT, picows.WSMsgType.BINARY, picows.WSMsgType.CONTINUATION):
             return
+        received_ms = time.time_ns() // 1_000_000 if self._timestamp_messages else None
         payload = frame.get_payload_as_memoryview()
         if not frame.fin:
             self._buf.extend(payload)
@@ -84,6 +88,8 @@ class _WSListener(picows.WSListener):
                 return
             if self._on_heartbeat is not None:
                 self._on_heartbeat()
+            if received_ms is not None and isinstance(msg, dict):
+                msg["_edgehunter_received_ms"] = received_ms
             self._on_message(msg)
         except Exception:
             self._on_error()
@@ -127,7 +133,10 @@ async def _run_socket(
             started = asyncio.get_running_loop().time()
             tasks: tuple[asyncio.Task, ...] = ()
             try:
-                listener = _WSListener(on_message, stream._message_failed, on_heartbeat=on_heartbeat)
+                listener = _WSListener(
+                    on_message, stream._message_failed, on_heartbeat=on_heartbeat,
+                    timestamp_messages=isinstance(stream, BinanceMinuteFirehose),
+                )
                 transport, _ = await picows.ws_connect(
                     lambda: listener, url, enable_auto_ping=True,
                     auto_ping_idle_timeout=15.0, auto_ping_reply_timeout=10.0,
@@ -281,7 +290,7 @@ class BinanceShardedWS:
 class BinanceMinuteFirehose(BinanceShardedWS):
     """Sharded direct WebSocket client for Binance USD-M 1m klines."""
 
-    def __init__(self, symbols: Sequence[str], *, on_kline: Callable[[dict, int | None], None],
+    def __init__(self, symbols: Sequence[str], *, on_kline: Callable[[dict, int | None, int | None], None],
                  chunk_size: int = MAX_STREAMS_PER_SOCKET, **kw) -> None:
         self.symbols = tuple(dict.fromkeys(s.upper() for s in symbols if s))
         self._on_kline = on_kline
@@ -303,7 +312,7 @@ class BinanceMinuteFirehose(BinanceShardedWS):
         ts = int(opened)
         if self._seen_closed.get(symbol, -1) >= ts:
             return
-        self._on_kline(row, data.get("E"))
+        self._on_kline(row, data.get("E"), msg.get("_edgehunter_received_ms"))
         if row.get("x") is True:
             self._seen_closed[symbol] = ts
         self.messages += 1
