@@ -149,13 +149,14 @@ class TelegramBot:
             return MINUTE_ALERT_TOPIC
         return "RADAR_CONTEXT" if self.topic_id("RADAR_CONTEXT") else None
 
-    async def _throttle(self, chat_id: str | None = None) -> None:
+    async def _throttle(self, chat_id: str | None = None, *, urgent: bool = False) -> None:
         async with self._rate_lock:
             now = time.monotonic()
             chat = str(chat_id if chat_id is not None else self.chat_id)
             recent = [stamp for stamp in self._chat_times.get(chat, []) if now - stamp < 60]
-            delay = max(0.0, 1.0 - (now - self._last_global))
-            if len(recent) >= 20:
+            delay = max(0.0, (0.25 if urgent else 1.0) - (now - self._last_global))
+            cap = 20 if urgent else 16
+            if len(recent) >= cap:
                 delay = max(delay, 60 - (now - recent[0]))
             if delay:
                 await asyncio.sleep(delay)
@@ -165,14 +166,29 @@ class TelegramBot:
             recent.append(now)
             self._chat_times[chat] = recent
 
-    async def _post(self, method: str, payload: dict[str, Any], *, photo: Optional[bytes] = None) -> dict[str, Any]:
+    async def verify_routes(self) -> dict[str, bool]:
+        """Check configured chat and primary/fallback topic availability at startup."""
+        primary = self.zone_alert_topic()
+        fallback = "RADAR_CONTEXT" if primary != "RADAR_CONTEXT" and self.topic_id("RADAR_CONTEXT") else None
+        status = {
+            "chat_configured": bool(self.token and self.chat_id),
+            "primary_topic": primary,
+            "fallback_topic": fallback,
+            "main_chat_fallback": bool(self.chat_id),
+        }
+        return status
+
+    async def _post(self, method: str, payload: dict[str, Any], *, photo: Optional[bytes] = None,
+                    urgent: bool = False, deadline_monotonic: float | None = None) -> dict[str, Any]:
         if not self.token or not self.chat_id:
             raise RuntimeError("Не настроены Telegram token/chat id")
         if self._session is None:
             self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_s))
         url = f"https://api.telegram.org/bot{self.token}/{method}"
         for attempt in range(4):
-            await self._throttle()
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise asyncio.TimeoutError("transport TTL expired before attempt")
+            await self._throttle(str(payload.get("chat_id") or self.chat_id), urgent=urgent)
             try:
                 if photo is None:
                     async with self._session.post(url, json=payload) as response:
@@ -187,21 +203,28 @@ class TelegramBot:
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 if attempt >= 3:
                     raise
-                await asyncio.sleep((1.0, 2.0, 2.0)[attempt])
+                backoff = (1.0, 2.0, 2.0)[attempt]
+                if deadline_monotonic is not None and time.monotonic() + backoff >= deadline_monotonic:
+                    raise asyncio.TimeoutError("transport TTL expired during network retry") from exc
+                await asyncio.sleep(backoff)
                 logger.warning("Telegram %s network retry %d/3 (%s)", method, attempt + 1, type(exc).__name__)
                 continue
             if data.get("ok"):
                 return data["result"]
             if data.get("error_code") == 429 and attempt < 3:
-                retry = data.get("parameters", {}).get("retry_after", 1)
-                await asyncio.sleep(max(1, float(retry)))
+                retry = max(1.0, float(data.get("parameters", {}).get("retry_after", 1)))
+                if deadline_monotonic is not None and time.monotonic() + retry >= deadline_monotonic:
+                    raise asyncio.TimeoutError("transport TTL expired on 429 retry_after")
+                await asyncio.sleep(retry)
                 continue
-            raise RuntimeError(f"Telegram API error {data.get('error_code')}")
+            desc = str(data.get("description") or "")
+            raise RuntimeError(f"Telegram API error {data.get('error_code')}: {desc}")
         raise RuntimeError("Telegram retries exhausted")
 
     async def send(self, text: str, *, topic: str | int | None, reply_to: Optional[int] = None,
                    parse_mode: str = "HTML", chat_id: Optional[str] = None,
-                   topic_id: Optional[int] = None) -> dict[str, Any]:
+                   topic_id: Optional[int] = None, urgent: bool = False,
+                   deadline_monotonic: float | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"chat_id": chat_id or self.chat_id, "text": self.trim_caption(text, 4096),
                                    "parse_mode": parse_mode}
         thread_id = topic_id if topic_id is not None else self.topic_id(topic)
@@ -209,7 +232,22 @@ class TelegramBot:
             payload["message_thread_id"] = thread_id
         if reply_to is not None:
             payload["reply_parameters"] = self.reply_parameters(reply_to)
-        return await self._post("sendMessage", payload)
+        try:
+            return await self._post("sendMessage", payload, urgent=urgent, deadline_monotonic=deadline_monotonic)
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if thread_id is not None and ("thread" in msg or "topic" in msg or "error 400" in msg):
+                fallback_thread = self.topic_id("RADAR_CONTEXT") if topic != "RADAR_CONTEXT" else None
+                fb_payload = dict(payload)
+                if fallback_thread and fallback_thread != thread_id:
+                    fb_payload["message_thread_id"] = fallback_thread
+                    note = "\n<i>[Перенесено: резервный топик]</i>"
+                else:
+                    fb_payload.pop("message_thread_id", None)
+                    note = "\n<i>[Перенесено: общий чат]</i>"
+                fb_payload["text"] = self.trim_caption(text + note, 4096)
+                return await self._post("sendMessage", fb_payload, urgent=urgent, deadline_monotonic=deadline_monotonic)
+            raise
 
     async def send_card(self, photo: bytes, caption: str, *, topic: str | int,
                         reply_to: Optional[int] = None) -> dict[str, Any]:

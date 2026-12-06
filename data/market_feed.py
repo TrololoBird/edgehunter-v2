@@ -171,6 +171,10 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._live_bucket_aggs: dict[tuple[str, str], tuple[int, int, int, float, float, float, float, float | None, float | None, bool]] = {}
         self._mark_index: dict[str, tuple[int, float, float]] = {}
         self.hot_symbols: dict[str, float] = {}
+        self.pinned_symbols: dict[str, dict] = {}
+        self.radar_symbols: dict[str, tuple[float, float]] = {}
+        self.pin_no_slot_count: int = 0
+        self._pin_no_slot_symbols: dict[str, int] = {}
         self._watch_oi_last_attempt: dict[str, int] = {}
         self._minute_gaps: dict[str, tuple[int, int]] = {}
         self._macro_gaps: dict[tuple[str, str], tuple[int, int]] = {}
@@ -357,10 +361,20 @@ class MarketFeed(UniverseManager, GapRecovery):
             if not 0 <= stamp - self._ticker_updates.get(symbol, 0) <= 60_000:
                 missing.append("last_price")
             if not self.store.has_continuous_candles(symbol, "1m", as_of_ms=stamp, min_bars=2):
-                missing.append("1m")
-            if not self.store.has_continuous_candles(symbol, "15m", as_of_ms=stamp, min_bars=14):
+                bars_1m = self.store.candles(symbol, "1m", as_of_ms=stamp, max_items=2, require_taker_buy_quote=False)
+                if (len(bars_1m) != 2 or bars_1m[-1].ts_ms - bars_1m[0].ts_ms != 60_000
+                        or not 0 <= stamp - (bars_1m[-1].ts_ms + 60_000) <= 63_000):
+                    missing.append("1m")
+            bars_15m = self.store.candles(symbol, "15m", as_of_ms=stamp, max_items=14, require_taker_buy_quote=False)
+            w15 = TIMEFRAME_MS["15m"]
+            if (len(bars_15m) < 14
+                    or any(bars_15m[i].ts_ms - bars_15m[i - 1].ts_ms != w15 for i in range(1, len(bars_15m)))
+                    or not 0 <= stamp - (bars_15m[-1].ts_ms + w15) <= w15 + 3_000):
                 missing.append("15m")
-            if not any(0 <= stamp - t <= 180_000 for t in self._binance_oi_qty.get(symbol, {})):
+            oi_hist = self._binance_oi_qty.get(symbol, {})
+            anchor = stamp // 300_000 * 300_000
+            if (not any(0 <= stamp - t <= 180_000 for t in oi_hist)
+                    or not any(0 <= (anchor - 300_000) - t <= 300_000 for t in oi_hist)):
                 missing.append("binance_oi")
             return tuple(missing)
         if symbol not in self.symbols:
@@ -452,7 +466,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         return {"move_24h_pct": self._move_24h.get(symbol), "funding_hours": hours,
                 "funding_8h": rate * 8 / hours if rate is not None and hours else None}
 
-    async def scan_pump_radar(self) -> list[str]:
+    async def scan_pump_radar_scored(self) -> list[tuple[float, str]]:
         rates, intervals = await asyncio.gather(
             self.transport.rest(BINANCE, "fetch_funding_rates", weight=10),
             self.transport.rest(BINANCE, "fetch_funding_intervals"),
@@ -477,7 +491,10 @@ class MarketFeed(UniverseManager, GapRecovery):
                     max(move / 18, 1.0 if hours == 1 else 0, (normalized / 0.0005) if normalized is not None else 0),
                     name,
                 ))
-        return [name for _, name in sorted(scores, reverse=True)]
+        return sorted(scores, key=lambda item: (-item[0], item[1]))
+
+    async def scan_pump_radar(self) -> list[str]:
+        return [name for _, name in await self.scan_pump_radar_scored()]
 
     def phase_derivatives(self, symbol: str, stamp: int) -> dict:
         data = self.store.derivatives(symbol, as_of_ms=stamp) or {}
@@ -987,16 +1004,21 @@ class MarketFeed(UniverseManager, GapRecovery):
             if closed:
                 btc_hist = self._minute_history.get("BTCUSDT")
                 btc_ret15 = None
-                if btc_hist and len(btc_hist) >= 15 and btc_hist[-15].open > 0:
+                if btc_hist and len(btc_hist) >= 15:
                     btc_window = tuple(b for b in btc_hist if opened - 15 * 60_000 <= b.ts_ms < opened)
-                    if len(btc_window) == 15 and btc_window[0].open > 0:
+                    if (len(btc_window) == 15 and btc_window[0].open > 0
+                            and btc_window[-1].ts_ms + 60_000 == opened
+                            and all(btc_window[i].ts_ms - btc_window[i - 1].ts_ms == 60_000 for i in range(1, 15))):
                         btc_ret15 = btc_window[-1].close / btc_window[0].open - 1.0
-                creep = detect_creeping_impulse(
-                    symbol, self._minute_history.get(symbol, ()), candle, stamp, base.turnover,
-                    btc_return_15m=btc_ret15,
-                )
-                if creep is not None:
-                    enqueue(creep)
+                if btc_ret15 is None:
+                    self.minute_counts["tier1_skip:btc_history_gap"] += 1
+                else:
+                    creep = detect_creeping_impulse(
+                        symbol, self._minute_history.get(symbol, ()), candle, stamp, base.turnover,
+                        btc_return_15m=btc_ret15,
+                    )
+                    if creep is not None:
+                        enqueue(creep)
             if event:
                 enqueue(event)
         if closed or candidates:
@@ -1211,13 +1233,18 @@ class MarketFeed(UniverseManager, GapRecovery):
                 self._publish_structure_close(symbol, timeframe, ts + TIMEFRAME_MS[timeframe])
 
     async def _hot_refresh_loop(self) -> None:
+        last_refresh = 0.0
         while not self._stop.is_set():
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=35.0)
+                await asyncio.wait_for(self._stop.wait(), timeout=1.0)
                 return
             except asyncio.TimeoutError:
                 pass
             self.prune_hot()
+            now_m = time.monotonic()
+            if now_m - last_refresh < 35.0:
+                continue
+            last_refresh = now_m
             self.evict_idle_symbols()
             active = [s for s in self.hot_symbols if s not in self.symbols]
             for symbol in active:

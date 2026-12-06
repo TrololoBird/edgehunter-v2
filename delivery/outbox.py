@@ -32,29 +32,46 @@ class TelegramOutbox(TelegramBot):
 async def dispatch_outbox(bot, repo):
     # Delivery owns this queue. A prior process may have sent a claimed message.
     await repo.recover_delivery_claims()
+    if hasattr(bot, "verify_routes"):
+        routes = await bot.verify_routes()
+        logger.info("Telegram outbox routes verified: %s", routes)
     while True:
         row = await repo.claim_delivery()
         if row is None:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.1)
             continue
+        ttl_ms = None
         try:
             payload = json.loads(row["payload_json"])
             ttl_ms = payload.pop("_transport_ttl_ms", None)
+            urgent = bool(payload.pop("_urgent", False))
             age_ms = time.time_ns() // 1_000_000 - row["created_at_ms"]
+            if hasattr(bot, "minute_alerts_enabled") and not bot.minute_alerts_enabled() and not payload.get("chat_id"):
+                await repo.finish_delivery(row["id"], "ROUTE_UNAVAILABLE")
+                continue
             if ttl_ms is not None and age_ms >= ttl_ms:
                 await repo.finish_delivery(row["id"], "DISPATCH_SLA_BREACH")
                 continue
             if age_ms > 10 * 60_000:
-                await repo.finish_delivery(row["id"], "EXPIRED")
+                await repo.finish_delivery(row["id"], "TRANSPORT_EXPIRED")
                 continue
             reply_required = payload.pop("_reply_required", False)
             if row["reply_message_id"] is not None:
                 payload["reply_to"] = row["reply_message_id"]
             elif reply_required:
-                await repo.finish_delivery(row["id"], "EXPIRED")
+                await repo.finish_delivery(row["id"], "ROUTE_UNAVAILABLE")
                 continue
-            timeout_s = CLAIM_TIMEOUT_S if ttl_ms is None else (ttl_ms - age_ms) / 1000
-            result = await asyncio.wait_for(bot.send(**payload), timeout_s)
+            timeout_s = CLAIM_TIMEOUT_S if ttl_ms is None else max(0.05, (ttl_ms - age_ms) / 1000.0)
+            deadline_m = time.monotonic() + timeout_s if ttl_ms is not None else None
+            send_kwargs = dict(payload)
+            if "urgent" not in send_kwargs and urgent:
+                send_kwargs["urgent"] = True
+            if deadline_m is not None:
+                send_kwargs["deadline_monotonic"] = deadline_m
+            result = await asyncio.wait_for(bot.send(**send_kwargs), timeout_s)
+        except asyncio.TimeoutError:
+            await repo.finish_delivery(row["id"], "TRANSPORT_EXPIRED")
+            logger.warning("Telegram outbox transport expired for row %s", row["id"])
         except (Exception, asyncio.CancelledError) as exc:
             await repo.finish_delivery(row["id"], "AMBIGUOUS")
             if isinstance(exc, asyncio.CancelledError):

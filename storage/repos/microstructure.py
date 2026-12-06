@@ -160,7 +160,7 @@ class MicrostructureRepository:
                         VALUES (?,?,?,?,?,?,?)
                     """, (symbol, event.direction, event.ts_ms, received_ms,
                           json.dumps(payload, allow_nan=False), reason, channel))
-                    if breakout_delivery is not None and event.kind == "BREAKOUT" and reason is None and channel == "telegram":
+                    if breakout_delivery is not None and event.kind in {"BREAKOUT", "CREEPING_PUMP", "CREEPING_DUMP"} and reason is None and channel == "telegram":
                         outbox = db.execute("""
                             INSERT INTO delivery_outbox(created_at_ms,payload_json) VALUES (?,?)
                         """, (time.time_ns() // 1_000_000, json.dumps(breakout_delivery, allow_nan=False)))
@@ -185,6 +185,8 @@ class MicrostructureRepository:
                                 text=f"<b>{escape(symbol)} · Пробой {direction} отменён</b>\n"
                                      f"Цена вернулась за уровень {level:.8g} · закрытие 1m {close_price:.8g}",
                                 _reply_required=True,
+                                _urgent=True,
+                                _transport_ttl_ms=20_000,
                             )
                             db.execute("""
                                 INSERT OR IGNORE INTO delivery_outbox

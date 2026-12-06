@@ -5,7 +5,18 @@ import asyncio
 import logging
 import time
 from snapshot.store import AssetMetadata
-from data.feed_values import BINANCE, CORE_ROTATION_SECONDS, HOT_CAPACITY, MAX_CORE_SPREAD_FRACTION, MIN_CORE_TURNOVER, MIN_RADAR_TURNOVER, NON_STRUCTURAL_BASES, now_ms, number
+from data.feed_values import (
+    BINANCE,
+    CORE_ROTATION_SECONDS,
+    MAX_CORE_SPREAD_FRACTION,
+    MIN_CORE_TURNOVER,
+    MIN_RADAR_TURNOVER,
+    NON_STRUCTURAL_BASES,
+    PINNED_CAPACITY,
+    RADAR_CAPACITY,
+    now_ms,
+    number,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -82,7 +93,9 @@ class UniverseManager:
             self._metadata(name, self._minute_quote_24h[name][1])
         for name in tuple(self.hot_symbols):
             if name not in catalog or name in core:
-                self.hot_symbols.pop(name)
+                self.pinned_symbols.pop(name, None)
+                self.radar_symbols.pop(name, None)
+                self.hot_symbols.pop(name, None)
                 logger.info("HOT_TRANSITION symbol=%s action=demote reason=%s", name,
                             "core_promotion" if name in core else "outside_radar")
         logger.info("Universe COURSE_CORE=%d PUMP_DUMP_RADAR=%d HOT_TRACKED=%d CORE_RADAR_RESERVE=%d",
@@ -128,43 +141,171 @@ class UniverseManager:
         for key in [key for key in self._live_candles if key[0] == symbol]:
             self._live_candles.pop(key)
 
-    def prune_hot(self) -> None:
-        stamp = time.monotonic()
-        for symbol, expiry in tuple(self.hot_symbols.items()):
-            if expiry <= stamp:
-                del self.hot_symbols[symbol]
-                logger.info("HOT_TRANSITION symbol=%s action=demote reason=expired", symbol)
+    def _sync_hot_symbols(self) -> None:
+        now_m = time.monotonic()
+        now_w = now_ms()
+        merged: dict[str, float] = {}
+        for sym, info in self.pinned_symbols.items():
+            rem_ms = max(0, info["deadline_ms"] - now_w)
+            merged[sym] = now_m + rem_ms / 1000.0
+        for sym, (_, exp_m) in self.radar_symbols.items():
+            if sym not in merged and exp_m > now_m:
+                merged[sym] = exp_m
+        self.hot_symbols = merged
 
-    def demote_hot(self, symbol: str) -> bool:
-        if symbol in self.symbols or symbol not in self.hot_symbols:
+    def prune_hot(self) -> list[str]:
+        stamp_m = time.monotonic()
+        stamp_w = now_ms()
+        demoted: list[str] = []
+        for symbol, info in tuple(self.pinned_symbols.items()):
+            idle_limit = 60 * 60_000 if info["confirmed"] else 20 * 60_000
+            abs_deadline = info["opened_ms"] + 120 * 60_000
+            idle_deadline = info["last_progress_ms"] + idle_limit
+            info["deadline_ms"] = min(abs_deadline, idle_deadline)
+            if stamp_w >= info["deadline_ms"]:
+                del self.pinned_symbols[symbol]
+                demoted.append(symbol)
+                reason = "pin_abs_timeout" if abs_deadline <= idle_deadline else "pin_idle_timeout"
+                logger.info("HOT_TRANSITION symbol=%s action=demote reason=%s", symbol, reason)
+        for symbol, (_, expiry) in tuple(self.radar_symbols.items()):
+            if expiry <= stamp_m:
+                del self.radar_symbols[symbol]
+                demoted.append(symbol)
+                logger.info("HOT_TRANSITION symbol=%s action=demote reason=expired", symbol)
+        self._sync_hot_symbols()
+        return demoted
+
+    def demote_hot(self, symbol: str, *, reason: str = "manual") -> bool:
+        if symbol in self.symbols:
             return False
-        del self.hot_symbols[symbol]
+        removed = (self.pinned_symbols.pop(symbol, None) is not None) or (self.radar_symbols.pop(symbol, None) is not None)
+        if removed:
+            self._sync_hot_symbols()
+            logger.info("HOT_TRANSITION symbol=%s action=demote reason=%s", symbol, reason)
+        return removed
+
+    def unpin_symbol(self, symbol: str, *, reason: str = "terminal") -> bool:
+        if self.pinned_symbols.pop(symbol, None) is not None:
+            self._sync_hot_symbols()
+            logger.info("HOT_TRANSITION symbol=%s action=unpin reason=%s", symbol, reason)
+            return True
+        return False
+
+    def touch_pin(self, symbol: str, *, confirmed: bool = False) -> bool:
+        info = self.pinned_symbols.get(symbol)
+        if info is None:
+            return False
+        now_w = now_ms()
+        info["last_progress_ms"] = now_w
+        if confirmed:
+            info["confirmed"] = True
+        idle_limit = 60 * 60_000 if info["confirmed"] else 20 * 60_000
+        info["deadline_ms"] = min(info["opened_ms"] + 120 * 60_000, now_w + idle_limit)
+        self._sync_hot_symbols()
         return True
 
-    def promote_hot(self, symbol: str, *, ttl_sec: float = CORE_ROTATION_SECONDS) -> bool:
+    def pin_symbol(self, symbol: str, *, reason: str = "tier1", confirmed: bool = False) -> str:
         self.prune_hot()
         ticker_ms, turnover = self._minute_quote_24h.get(symbol, (0, None))
         if (symbol in self.symbols or symbol not in self.minute_symbols
                 or now_ms() - ticker_ms > 120_000 or (turnover or 0) < MIN_RADAR_TURNOVER):
+            return "INELIGIBLE"
+        if symbol in self.pinned_symbols:
+            self.touch_pin(symbol, confirmed=confirmed)
+            return "UPDATED"
+        if len(self.pinned_symbols) >= PINNED_CAPACITY:
+            self.pin_no_slot_count += 1
+            self._pin_no_slot_symbols[symbol] = now_ms()
+            # Admit to Radar by score if space allows, without expanding Pinned ceiling.
+            self.promote_radar_candidate(symbol, score=float(turnover or 0) / MIN_RADAR_TURNOVER)
+            logger.info("PIN_NO_SLOT symbol=%s pinned=%d/%d reason=%s", symbol, len(self.pinned_symbols), PINNED_CAPACITY, reason)
+            return "NO_SLOT"
+        # Radar -> Pinned frees the Radar slot immediately.
+        self.radar_symbols.pop(symbol, None)
+        now_w = now_ms()
+        idle_limit = 60 * 60_000 if confirmed else 20 * 60_000
+        self.pinned_symbols[symbol] = {
+            "opened_ms": now_w,
+            "last_progress_ms": now_w,
+            "confirmed": confirmed,
+            "reason": reason,
+            "deadline_ms": min(now_w + 120 * 60_000, now_w + idle_limit),
+            "warmup_state": "PENDING",
+            "missing_fields": (),
+        }
+        self._sync_hot_symbols()
+        return "PINNED"
+
+    def promote_radar_candidate(self, symbol: str, *, score: float = 0.0, ttl_sec: float = CORE_ROTATION_SECONDS) -> bool:
+        self.prune_hot()
+        ticker_ms, turnover = self._minute_quote_24h.get(symbol, (0, None))
+        if (symbol in self.symbols or symbol in self.pinned_symbols or symbol not in self.minute_symbols
+                or now_ms() - ticker_ms > 120_000 or (turnover or 0) < MIN_RADAR_TURNOVER):
             return False
-        if symbol in self.hot_symbols:
-            self.hot_symbols[symbol] = time.monotonic() + ttl_sec
+        expiry = time.monotonic() + ttl_sec
+        if symbol in self.radar_symbols:
+            prev_score, _ = self.radar_symbols[symbol]
+            self.radar_symbols[symbol] = (max(prev_score, score), expiry)
+            self._sync_hot_symbols()
             return False
-        if len(self.hot_symbols) >= HOT_CAPACITY:
-            oldest = min(self.hot_symbols, key=self.hot_symbols.get)
-            del self.hot_symbols[oldest]
-            logger.info("HOT_TRANSITION symbol=%s action=demote reason=capacity", oldest)
-        self.hot_symbols[symbol] = time.monotonic() + ttl_sec
+        if len(self.radar_symbols) >= RADAR_CAPACITY:
+            worst = min(self.radar_symbols, key=lambda s: (self.radar_symbols[s][0], s))
+            worst_score, _ = self.radar_symbols[worst]
+            if (score, symbol) <= (worst_score, worst):
+                return False
+            del self.radar_symbols[worst]
+            logger.info("HOT_TRANSITION symbol=%s action=demote reason=radar_capacity", worst)
+        self.radar_symbols[symbol] = (score, expiry)
+        self._sync_hot_symbols()
         return True
+
+    def select_radar_top_k(self, scored: list[tuple[float, str]], *, ttl_sec: float = CORE_ROTATION_SECONDS) -> list[str]:
+        """Atomically select top-K Radar symbols with deterministic tie-breaking, never evicting Pinned."""
+        self.prune_hot()
+        eligible: list[tuple[float, str]] = []
+        seen: set[str] = set()
+        for score, symbol in scored:
+            if symbol in seen or symbol in self.symbols or symbol in self.pinned_symbols or symbol not in self.minute_symbols:
+                continue
+            seen.add(symbol)
+            eligible.append((float(score), symbol))
+        eligible.sort(key=lambda item: (-item[0], item[1]))
+        chosen = eligible[:RADAR_CAPACITY]
+        chosen_set = {sym for _, sym in chosen}
+        expiry = time.monotonic() + ttl_sec
+        newly_promoted: list[str] = []
+        for sym in tuple(self.radar_symbols):
+            if sym not in chosen_set:
+                del self.radar_symbols[sym]
+                logger.info("HOT_TRANSITION symbol=%s action=demote reason=radar_top_k", sym)
+        for score, sym in chosen:
+            if sym not in self.radar_symbols:
+                newly_promoted.append(sym)
+            self.radar_symbols[sym] = (score, expiry)
+        self._sync_hot_symbols()
+        return newly_promoted
+
+    def promote_hot(self, symbol: str, *, ttl_sec: float = CORE_ROTATION_SECONDS, reason: str = "radar",
+                    score: float = 0.0) -> bool:
+        if reason.startswith(("minute:BREAKOUT", "minute:CREEPING_", "phase:")):
+            return self.pin_symbol(symbol, reason=reason, confirmed=reason.startswith("phase:")) == "PINNED"
+        return self.promote_radar_candidate(symbol, score=score, ttl_sec=ttl_sec)
 
     def universe_status(self, symbol: str | None = None) -> dict:
         stamp = time.monotonic()
         hot = tuple(sorted(name for name, expiry in self.hot_symbols.items() if expiry > stamp))
+        pinned = tuple(sorted(self.pinned_symbols))
+        radar = tuple(sorted(self.radar_symbols))
         return {
             "course_core_count": len(self.symbols), "course_core": self.symbols,
             "pump_dump_radar_count": len(self.minute_symbols), "pump_dump_radar": tuple(sorted(self.minute_symbols)),
             "hot_tracked_count": len(hot), "hot_tracked": hot,
-            "symbol_contour": ("COURSE_CORE" if symbol in self.symbols else "HOT_RADAR" if symbol in hot
+            "pinned_count": len(pinned), "pinned_capacity": PINNED_CAPACITY, "pinned": pinned,
+            "radar_count": len(radar), "radar_capacity": RADAR_CAPACITY, "radar": radar,
+            "pin_no_slot_count": self.pin_no_slot_count,
+            "pin_no_slot_symbols": dict(self._pin_no_slot_symbols),
+            "symbol_contour": ("COURSE_CORE" if symbol in self.symbols else "PINNED" if symbol in self.pinned_symbols
+                               else "RADAR" if symbol in self.radar_symbols
                                else "PUMP_DUMP_RADAR" if symbol in self.minute_symbols else None),
         }
 

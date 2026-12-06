@@ -822,7 +822,7 @@ class SnapshotStore:
                 spot = None
             if not live[1]:
                 futures = None
-        return FlowPoint(point.ts_ms, spot, futures, oi if oi is not None else point.oi_usd)
+        return FlowPoint(point.ts_ms, spot, futures, point.oi_usd, oi if oi is not None else point.oi_agg_usd, point.oi_venues_mask)
 
     def latest_market(self, symbol: str) -> Optional[tuple[int, Optional[float], Optional[float], Optional[float], Optional[float]]]:
         return self._last_market.get(symbol)

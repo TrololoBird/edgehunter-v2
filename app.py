@@ -146,7 +146,6 @@ class EdgeHunterApp:
         self._last_pump_archive_check = None
         self._phase_waiting_oi: dict[str, tuple[int, dict[str, Any], tuple[bool, bool]]] = {}
         self._phase_oi_queued: set[str] = set()
-        self._impulse_pending = asyncio.Event()
         self._breakout_pending = asyncio.Event()
         self._zone_watches: dict[str, dict[str, ZoneWatch]] = {}
         self._terminal_zones: dict[str, set[str]] = {}
@@ -157,6 +156,7 @@ class EdgeHunterApp:
         self._priority_symbols: dict[str, None] = {}
         self._strategy_pending = asyncio.Event()
         self._hot_warm_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=5_000)
+        self._warmup_tasks: dict[str, asyncio.Task[None]] = {}
         self.server: Any = None
         self._shutdown_complete = False
         self._runtime_errors: dict[str, int] = {}
@@ -269,9 +269,10 @@ class EdgeHunterApp:
         self.external_feeds.hyperliquid.transport = self.feed.transport
         await self.external_feeds.__aenter__()
         await self._persist_asset_metadata()
+        now_start_ms = time.time_ns() // 1_000_000
         for symbol, st in self.pump_dump_engine.states.items():
-            if st.phase in {"COMPRESSION", "EXPANSION", "SHAKEOUT"}:
-                self.promote_to_core_hot(symbol)
+            if st.phase in {"COMPRESSION", "EXPANSION", "SHAKEOUT"} and now_start_ms - st.last_bar_ts_ms < 60 * 60_000:
+                self.promote_to_core_hot(symbol, reason=f"phase:{st.phase}")
         if self.mode == "engine" and self.settings.telegram_chat_id and self.settings.telegram_token:
 
             self.bot = TelegramOutbox(chat_id=self.settings.telegram_chat_id,
@@ -321,7 +322,6 @@ class EdgeHunterApp:
         if self.server is not None:
             self._tasks.append(self._start_supervised(self.server.serve, "v2-web", fatal=True))
         if self.bot is not None:
-            self._tasks.append(self._start_supervised(self._deliver_impulses, "v2-impulse-delivery"))
             self._tasks.append(self._start_supervised(self._major_moves_loop, "v2-major-moves"))
             if self.mode == "all":
                 self._tasks.append(self._start_supervised(self._macro_reminders_loop, "v2-macro-reminders"))
@@ -820,7 +820,7 @@ class EdgeHunterApp:
             if observed and channel == "telegram" and not (opened and event is winner):
                 reason = ("wave_latched" if wave is not None else
                           "wave_rearmed" if previous is not None else "wave_atr_unavailable")
-            if observed and reason is None and channel == "telegram" and event.kind == "BREAKOUT":
+            if observed and reason is None and channel == "telegram" and event.kind in {"BREAKOUT", "CREEPING_PUMP", "CREEPING_DUMP"}:
                 if self.bot is None or not self.bot.minute_alerts_enabled():
                     reason = "telegram_route_unavailable"
                 else:
@@ -828,6 +828,7 @@ class EdgeHunterApp:
                         "topic": self.bot.zone_alert_topic(),
                         "text": render_minute_card(asdict(event), tier1=True),
                         "_transport_ttl_ms": 20_000,
+                        "_urgent": True,
                     }
             if observed or channel == "telegram":
                 rows.append((event, observed, reason, channel, episode))
@@ -856,8 +857,8 @@ class EdgeHunterApp:
                 self._schedule_strategy(symbol)
             if channel == "internal_trigger":
                 self.feed.minute_counts["internal_trigger"] += 1
-        if opened:
-            self._impulse_pending.set()
+        if opened and self.feed is not None:
+            self.feed.touch_pin(symbol, confirmed=False)
 
     async def _deliver_strategy_signals(self) -> None:
         assert self.renderer is not None
@@ -1175,8 +1176,8 @@ class EdgeHunterApp:
                         row["signal_id"], label, now_ms, row["entry_price"], *outcome,
                     )
 
-    def promote_to_core_hot(self, symbol, *, reason: str = "radar") -> bool:
-        if self.feed.promote_hot(symbol):
+    def promote_to_core_hot(self, symbol, *, reason: str = "radar", score: float = 0.0) -> bool:
+        if self.feed.promote_hot(symbol, reason=reason, score=score):
             put_drop_oldest(self._hot_warm_queue, symbol)
             logger.info("HOT_TRANSITION symbol=%s action=promote reason=%s", symbol, reason)
             return True
@@ -1185,9 +1186,43 @@ class EdgeHunterApp:
     async def _pump_radar(self) -> None:
         while not self._stop.is_set():
             self.feed.prune_hot()
-            for symbol in await self.feed.scan_pump_radar():
-                self.promote_to_core_hot(symbol)
+            scored = await self.feed.scan_pump_radar_scored()
+            for symbol in self.feed.select_radar_top_k(scored):
+                put_drop_oldest(self._hot_warm_queue, symbol)
+                logger.info("HOT_TRANSITION symbol=%s action=promote reason=radar", symbol)
             await asyncio.sleep(15 * 60)
+
+    async def _warm_one_hot_symbol(self, symbol: str) -> None:
+        assert self.feed is not None
+        try:
+            async with asyncio.timeout(3.0):
+                await self.feed.warm_hot_history(symbol)
+                while True:
+                    if symbol not in self.feed.hot_symbols:
+                        return
+                    stamp = time.time_ns() // 1_000_000
+                    gaps = self.feed.incomplete_signal_data(symbol, stamp, allow_hot=True)
+                    if not gaps:
+                        if symbol in self.feed.pinned_symbols:
+                            self.feed.pinned_symbols[symbol]["warmup_state"] = "READY"
+                            self.feed.pinned_symbols[symbol]["missing_fields"] = ()
+                        put_drop_oldest(self.feed.phase_closes, symbol)
+                        return
+                    await asyncio.sleep(0.25)
+        except TimeoutError:
+            gaps = self.feed.incomplete_signal_data(symbol, time.time_ns() // 1_000_000, allow_hot=True)
+            if symbol in self.feed.pinned_symbols:
+                self.feed.pinned_symbols[symbol]["warmup_state"] = "WARMUP_TIMEOUT"
+                self.feed.pinned_symbols[symbol]["missing_fields"] = gaps
+            logger.info("HOT_WARMUP_TIMEOUT symbol=%s reasons=%s", symbol, ",".join(gaps))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if self.feed.demote_hot(symbol, reason="warmup_error"):
+                logger.info("HOT_TRANSITION symbol=%s action=demote reason=warmup_error", symbol)
+            self._record_error("internal_trigger_snapshot", exc, symbol=symbol)
+        finally:
+            self._warmup_tasks.pop(symbol, None)
 
     async def _warm_internal_triggers(self):
         assert self.feed is not None
@@ -1195,67 +1230,11 @@ class EdgeHunterApp:
             symbol = await self._hot_warm_queue.get()
             if self.feed.hot_symbols.get(symbol, 0) <= time.monotonic():
                 continue
-            try:
-                await self.feed.warm_hot_history(symbol)
-            except Exception as exc:
-                if self.feed.demote_hot(symbol):
-                    logger.info("HOT_TRANSITION symbol=%s action=demote reason=warmup_error", symbol)
-                self._record_error("internal_trigger_snapshot", exc, symbol=symbol)
+            existing = self._warmup_tasks.get(symbol)
+            if existing is not None and not existing.done():
                 continue
-            for _ in range(6):
-                stamp = time.time_ns() // 1_000_000
-                gaps = self.feed.incomplete_signal_data(symbol, stamp, allow_hot=True)
-                if not gaps:
-                    put_drop_oldest(self.feed.phase_closes, symbol)
-                    self._impulse_pending.set()
-                    break
-                await asyncio.sleep(1)
-            else:
-                logger.info("HOT_WARMUP_WAIT symbol=%s reasons=%s", symbol, ",".join(gaps))
-
-    async def _deliver_impulses(self):
-        await self._history_ready.wait()
-        while not self._stop.is_set():
-            self._impulse_pending.clear()
-            try:
-                for row in await self.repo.minute_alert_rows(0):
-                    now = time.time_ns() // 1_000_000
-                    symbol = row["symbol"]
-                    if row["kind"] == "BREAKOUT" or not row.get("wave_fsm"):
-                        reason = "legacy_pending"
-                    elif now - row["ts_ms"] >= self.minute_alert_config.delivery_ttl_ms:
-                        reason = "expired"
-                    elif not self.bot.minute_alerts_enabled():
-                        reason = "telegram_topic_required"
-                    elif self.feed.incomplete_signal_data(symbol, now, allow_hot=True):
-                        if symbol in self.feed.hot_symbols:
-                            continue
-                        reason = "data_incomplete"
-                    else:
-                        reason = None
-                    if reason is None:
-                        samples = self.feed.pump_dump_oi(symbol)
-                        stamp = row["ts_ms"]
-                        _, oi15, oi1h, _ = quantity_oi_deltas(samples, stamp)
-                        points = sampled_oi(samples, stamp // 300_000 * 300_000, 300_000, 2)
-                        oi5 = (points[-1][1] / points[0][1] - 1) * 100 if len(points) == 2 else None
-                        row.update(oi5=oi5, oi15=oi15, oi1h=oi1h, send_started_ms=now)
-                        if await self._deliver_market_event(
-                            symbol, render_minute_card(row), allow_hot=True, minute_alert_id=row["id"],
-                            topic=self.bot.zone_alert_topic(),
-                        ):
-                            if not isinstance(self.bot, TelegramOutbox):
-                                await self.repo.finish_minute_alert(row, delivered_ms=time.time_ns() // 1_000_000)
-                            continue
-                        reason = "data_incomplete"
-                    await self.repo.finish_minute_alert(row, reason=reason)
-                    self.feed.minute_counts[reason] += 1
-            except Exception as exc:
-                self._record_error("minute_delivery", exc)
-            try:
-                await asyncio.wait_for(self._impulse_pending.wait(), timeout=5)
-            except TimeoutError:
-                pass
+            task = asyncio.create_task(self._warm_one_hot_symbol(symbol), name=f"warm-{symbol}")
+            self._warmup_tasks[symbol] = task
 
     async def _update_zone_watches(self, snapshot, structures) -> None:
         symbol = snapshot.symbol
@@ -1607,8 +1586,13 @@ class EdgeHunterApp:
     def _update_hot_phase(self, symbol: str, previous_phase: str, phase: str) -> None:
         if phase in {"COMPRESSION", "EXPANSION", "SHAKEOUT"}:
             self.promote_to_core_hot(symbol, reason=f"phase:{phase}")
-        elif phase == "NEUTRAL" and previous_phase != "NEUTRAL" and self.feed.demote_hot(symbol):
-            logger.info("HOT_TRANSITION symbol=%s action=demote reason=neutral prev_phase=%s", symbol, previous_phase)
+            self.feed.touch_pin(symbol, confirmed=(phase != previous_phase))
+        elif phase == "NEUTRAL" and previous_phase != "NEUTRAL":
+            task = self._warmup_tasks.pop(symbol, None)
+            if task is not None and not task.done():
+                task.cancel()
+            if self.feed.unpin_symbol(symbol, reason=f"neutral_from_{previous_phase}") or self.feed.demote_hot(symbol):
+                logger.info("HOT_TRANSITION symbol=%s action=demote reason=neutral prev_phase=%s", symbol, previous_phase)
 
     async def _deliver_market_dump_batches(self) -> None:
         await self._history_ready.wait()

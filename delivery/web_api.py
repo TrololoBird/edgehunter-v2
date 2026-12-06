@@ -462,7 +462,12 @@ def create_app(
             projection_key = (symbol, timeframe, direction, signal_id)
             cached = coin_cache.get(projection_key)
             if cached is not None and time.monotonic() - cached[0] < ttl_s:
-                return cached[1]
+                cached_payload = dict(cached[1])
+                now_c = _now_ms()
+                age_c = max(0, now_c - cached_payload["as_of_ms"])
+                fresh_c = "FRESH" if cached_payload["as_of_ms"] >= recent_snapshot_cutoff(now_c) else "STALE"
+                cached_payload.update(age_ms=age_c, freshness_status=fresh_c, stale=(fresh_c == "STALE"))
+                return cached_payload
             payload = await coin_view(pool, history, symbol, timeframe)
             if payload is None:
                 cached = on_demand_cache.get((symbol, timeframe))
@@ -533,9 +538,18 @@ def create_app(
                        if scenario and scenario.get("signal_id") else [])
             vst_events = working[0]["sources"].get("bingx_vst", {}).get("events", []) if working else []
             model_events = working[0]["sources"].get("candle_simulation", {}).get("events", []) if working else []
+            now_cur = _now_ms()
+            age_ms = max(0, now_cur - payload["as_of_ms"])
+            freshness_status = "FRESH" if payload["as_of_ms"] >= recent_snapshot_cutoff(now_cur) else "STALE"
+            health_snap = await read_snapshot(pool, "system", "health") or {}
+            uni = health_snap.get("universe") or {}
+            tracked_set = set(uni.get("course_core") or ()) | set(uni.get("pinned") or ()) | set(uni.get("radar") or ()) | set(uni.get("hot_tracked") or ())
+            tracking_status = "TRACKED" if (not tracked_set or symbol in tracked_set) else "EVICTED"
             payload.update(
                 scenario=scenario, scenario_direction=scenario.get("direction", direction) if scenario else direction,
-                vst_events=vst_events, model_events=model_events, stale=payload["as_of_ms"] < recent_snapshot_cutoff(_now_ms()),
+                vst_events=vst_events, model_events=model_events,
+                age_ms=age_ms, tracking_status=tracking_status, freshness_status=freshness_status,
+                stale=(freshness_status == "STALE"),
             )
             if len(coin_cache) >= 128:
                 coin_cache.clear()
@@ -701,6 +715,10 @@ def create_app(
         universe = getattr(feed_obj, "universe_status", lambda _: {})(symbol)
         universe = {key: value for key, value in universe.items()
                     if key.endswith("_count") or key == "symbol_contour"}
+        now_cur = _now_ms()
+        age_ms = max(0, now_cur - snapshot.as_of_ms)
+        freshness_status = "FRESH" if snapshot.as_of_ms >= recent_snapshot_cutoff(now_cur) else "STALE"
+        tracking_status = "TRACKED" if universe.get("symbol_contour") in {"COURSE_CORE", "PINNED", "RADAR", "HOT_RADAR"} else "EVICTED"
         vst_events = (working[0]["sources"].get("bingx_vst", {}).get("events", []) if working else [])
         atr_val = getattr(snapshot, f"atr_{timeframe}", snapshot.atr_15m) if timeframe in ("15m", "1h", "4h") else snapshot.atr_15m
         atr_ok = atr_val is not None
@@ -714,6 +732,8 @@ def create_app(
             "vst_events": vst_events,
             "model_events": working[0]["sources"].get("candle_simulation", {}).get("events", []) if working else [],
             "symbol": symbol, "timeframe": timeframe, "as_of_ms": snapshot.as_of_ms,
+            "age_ms": age_ms, "tracking_status": tracking_status, "freshness_status": freshness_status,
+            "stale": freshness_status == "STALE",
             "source_venue": snapshot.source_venue,
             "price": snapshot.price, "tick_size": snapshot.tick_size,
             "has_spot_market": snapshot.has_spot_market,
@@ -974,14 +994,24 @@ def create_app(
         )
         for row in breakout_updates:
             row["evidence"] = json.loads(row.pop("evidence_json"))
-        minute_status = ((await read_snapshot(pool, "system", "health") or {}).get("minute_status", {})
+        health_snap = (await read_snapshot(pool, "system", "health") or {}) if projections_only else {}
+        minute_status = (health_snap.get("minute_status", {})
                          if projections_only else getattr(app.state.feed, "minute_status", lambda: {})())
+        universe = (health_snap.get("universe", {})
+                    if projections_only else getattr(app.state.feed, "universe_status", lambda: {})())
+        health_as_of = health_snap.get("as_of_ms") if projections_only else now_ms
+        age_ms = max(0, now_ms - health_as_of) if health_as_of else 0
+        freshness_status = "FRESH" if (health_as_of and health_as_of >= recent_snapshot_cutoff(now_ms)) else "STALE"
+        active_waves = await app.state.read_pool.fetch_all(
+            "SELECT symbol, state_json FROM minute_impulse_waves ORDER BY symbol LIMIT 100"
+        )
+        episodes = [{"symbol": r["symbol"], **json.loads(r["state_json"])} for r in active_waves]
         delivery = await app.state.read_pool.fetch_all(
             """SELECT COALESCE(SUM(c.delivery_channel='telegram' AND c.reject_reason IS NULL
                                    AND c.delivered_ms IS NULL
                                    AND (o.id IS NULL OR o.state IN ('PENDING','SENDING'))), 0) AS pending,
                       COALESCE(SUM(c.delivery_channel='telegram'
-                                   AND (c.reject_reason='expired' OR o.state='EXPIRED')), 0) AS expired,
+                                   AND (c.reject_reason='expired' OR o.state IN ('EXPIRED','TRANSPORT_EXPIRED','DISPATCH_SLA_BREACH'))), 0) AS expired,
                       COALESCE(SUM(o.state='AMBIGUOUS'),0) AS ambiguous,
                       COALESCE(SUM(o.state='SENT' AND c.delivered_ms-c.received_ms>=180000),0) AS delivered_late,
                       COALESCE(SUM(c.delivery_channel='internal_trigger' AND c.reject_reason IS NULL),0) AS internal,
@@ -991,10 +1021,11 @@ def create_app(
             (now_ms,),
         )
         return _safe({"minute_events": minute_events, "breakout_updates": breakout_updates,
-                      "minute_status": minute_status,
+                      "minute_status": minute_status, "universe": universe, "episodes": episodes,
                       "minute_delivery_1h": delivery[0], "phases": phases, "event_stats": event_stats,
                       "coverage": coverage, "signals": signals, "total_signals": totals[0]["total"],
-                      "config_hash": config_hash, "as_of_ms": now_ms})
+                      "config_hash": config_hash, "as_of_ms": health_as_of or now_ms,
+                      "age_ms": age_ms, "freshness_status": freshness_status})
 
     @app.get("/api/macro-rebound")
     async def macro_rebound() -> dict[str, Any]:

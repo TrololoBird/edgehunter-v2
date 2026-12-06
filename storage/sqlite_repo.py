@@ -425,7 +425,11 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                 db.execute("BEGIN IMMEDIATE")
                 row = db.execute("""
                     UPDATE delivery_outbox SET state='SENDING',sending_started_at_ms=?
-                    WHERE id=(SELECT id FROM delivery_outbox WHERE state='PENDING' ORDER BY id LIMIT 1)
+                    WHERE id=(
+                        SELECT id FROM delivery_outbox WHERE state='PENDING'
+                        ORDER BY CASE WHEN json_extract(payload_json,'$._urgent')=1 THEN 0 ELSE 1 END, id
+                        LIMIT 1
+                    )
                     RETURNING id,created_at_ms,payload_json,sending_started_at_ms,
                         (SELECT parent.telegram_message_id FROM delivery_outbox parent
                          WHERE parent.id=delivery_outbox.reply_outbox_id AND parent.state='SENT') AS reply_message_id
