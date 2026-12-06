@@ -1848,6 +1848,7 @@ class EdgeHunterApp:
                     "ok": readiness["ok"],
                     "queue_drops_total": self.feed.queue_drops_total,
                     "queue_drops": dict(self.feed.queue_drops),
+                    "market_coverage": self.feed.flow_coverage(stamp),
                     "course_core_count": len(self.feed.symbols),
                     "core_symbols": self.feed.symbols,
                     "ready_core_count": len(self.feed.symbols) - len(gaps),

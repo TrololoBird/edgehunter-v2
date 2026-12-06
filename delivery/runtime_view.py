@@ -33,10 +33,15 @@ async def coin_view(pool, history, symbol, timeframe):
     live = payload.pop("live_candles", {}).get(timeframe)
     if live is not None and (not rows or live["ts_ms"] > rows[-1]["ts_ms"]):
         rows.append(live)
+    checklist = dict(payload.get("checklist") or {})
+    atr_by_tf = checklist.pop("atr_by_tf", None)
+    if isinstance(atr_by_tf, dict) and timeframe in atr_by_tf:
+        checklist["atr"] = bool(atr_by_tf[timeframe])
     payload.update(
         timeframe=timeframe,
         candles=rows,
         flows=payload.get("flows", ()),
+        checklist=checklist,
     )
     return payload
 

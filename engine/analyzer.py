@@ -118,7 +118,13 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
             "price_ts_ms": snapshot.price_ts_ms, "flow_anchor_issues": context.anchor_issues,
             "latest_anomaly": max(anomalies, key=lambda item: item.ts_ms) if anomalies else None,
             "checklist": {"price": snapshot.price is not None, "atr": snapshot.atr_15m is not None,
-                          "orderbook": spread is not None, "oi": context.oi_change_pct is not None},
+                          "atr_by_tf": {
+                              "15m": snapshot.atr_15m is not None,
+                              "1h": snapshot.atr_1h is not None,
+                              "4h": snapshot.atr_4h is not None,
+                          },
+                          "orderbook": "wide_spread" if (spread is not None and spread > 8) else (spread is not None),
+                          "oi": context.oi_change_pct is not None},
             "universe": {"symbol_contour": state.universe},
         }
         if snapshot.symbol in feed.symbols:
