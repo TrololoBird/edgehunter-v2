@@ -168,7 +168,6 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._trade_cursors: dict[tuple[str, str], tuple[int, set]] = {}
         self._last_book: dict[tuple[str, str], float] = {}
         self._diagnostic_trade_minutes: dict[tuple[str, str], dict[int, tuple[float, float]]] = {}
-        self._bingx_book_symbols: frozenset[str] = frozenset()
         self._secondary_market: dict[tuple[str, str, str], object] = {}
         self._on_demand_at: dict[str, int] = {}
         self._on_demand_tasks: dict[str, asyncio.Task[MarketSnapshot]] = {}
@@ -1368,7 +1367,7 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     @property
     def queue_drops_total(self) -> int:
-        return sum(self.queue_drops_by_queue.values())
+        return sum(self.queue_drops.values())
 
     @property
     def queue_drops_by_queue(self) -> dict:
@@ -1913,7 +1912,6 @@ class MarketFeed(UniverseManager, GapRecovery):
 
 
     async def _run_subscriptions(self, added):
-        self._bingx_book_symbols = frozenset()
         jobs = [self._start_task(self._refresh_binance_clock())]
         if added:
             jobs.append(self._start_task(self.prime_history(symbols=added)))
@@ -2074,8 +2072,6 @@ class MarketFeed(UniverseManager, GapRecovery):
             if symbol in names:
                 self._secondary_market[venue, names[symbol], kind] = data
 
-        if venue == "bingx":
-            self._bingx_book_symbols = frozenset(names[symbol] for symbol in symbols)
         if client.has.get("watchOrderBookForSymbols"):
             start(venue, "books", client.watch_order_book_for_symbols, (symbols,),
                   lambda book: self._book(venue, book, names))
