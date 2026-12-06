@@ -105,6 +105,8 @@ def evaluate_grid_preset(
         return None, ("GRID_RANGE_TOO_NARROW_FOR_STEP",)
 
     max_distance = float(max(abs(close_decimal - sl_lower), abs(sl_upper - close_decimal)) / close_decimal)
+    if not _valid_contract_spec(min_notional_usdt, contract_size, bingx_max_leverage):
+        return None, ("GRID_MISSING_CONTRACT_SPEC",)
     leverage_ceiling = _leverage_ceiling(max_leverage_cap, bingx_max_leverage)
     if max_distance <= 0:
         leverage = leverage_ceiling
@@ -163,6 +165,8 @@ def build_dca_preset(
 ) -> Optional[DcaPreset]:
     if not math.isfinite(natr) or natr <= 0 or max_leverage_cap < 1:
         return None
+    if not _valid_contract_spec(min_notional_usdt, contract_size, bingx_max_leverage):
+        return None
     close_decimal = Decimal(str(close)) if close is not None and _finite_positive(close) else None
     base_floor = _effective_min_order(
         min_notional_usdt, min_qty=min_qty, contract_size=contract_size, close=close_decimal,
@@ -205,36 +209,27 @@ def build_dca_preset(
                      leverage, deposit.quantize(Decimal("0.01")), side, tp_roi_pct, sl_price)
 
 
-def _leverage_ceiling(cap: int, bingx_max: Optional[Decimal]) -> int:
-    maximum = min(5, max(1, cap))
-    if bingx_max is not None:
-        if not bingx_max.is_finite() or bingx_max <= 0:
-            return 1
-        maximum = min(maximum, int(bingx_max))
-    return max(1, maximum)
+def _valid_contract_spec(min_notional, contract_size, max_leverage):
+    return (all(value is not None and value.is_finite() and value > 0
+                for value in (min_notional, contract_size, max_leverage))
+            and max_leverage >= 1)
 
 
-def _min_notional(value: Optional[Decimal]) -> Decimal:
-    if value is None or not value.is_finite() or value <= 0:
-        return Decimal("5.0")
-    return value
+def _leverage_ceiling(cap: int, bingx_max: Decimal) -> int:
+    return min(5, cap, int(bingx_max))
 
 
 def _effective_min_order(
-    min_notional_usdt: Optional[Decimal],
+    min_notional_usdt: Decimal,
     *,
     min_qty: Optional[Decimal],
-    contract_size: Optional[Decimal],
+    contract_size: Decimal,
     close: Optional[Decimal],
 ) -> Decimal:
-    floor_usdt = _min_notional(min_notional_usdt)
     if (min_qty is not None and min_qty.is_finite() and min_qty > 0
             and close is not None and close.is_finite() and close > 0):
-        c_size = contract_size if contract_size is not None and contract_size.is_finite() and contract_size > 0 else Decimal("1")
-        qty_usdt = min_qty * c_size * close
-        if qty_usdt > floor_usdt:
-            return qty_usdt
-    return floor_usdt
+        return max(min_notional_usdt, min_qty * contract_size * close)
+    return min_notional_usdt
 
 
 def _decimal(value: float | Decimal, name: str) -> Decimal:

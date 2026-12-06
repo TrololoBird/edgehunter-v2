@@ -143,7 +143,6 @@ def analyze_post_impulse(
     minimum_history = 20
     if len(ordered) < minimum_history + impulse_bars + 2:
         return None
-    max_horizon_bars = max(math.ceil(hours * 3_600_000 / bar_interval_ms) for hours in horizons_hours)
     events: list[_Impulse] = []
 
     for index in range(minimum_history + impulse_bars + 1, len(ordered)):
@@ -190,12 +189,12 @@ def analyze_post_impulse(
     analogs = [
         event for event in events
         if event.index != current.index
-        and event.index + max_horizon_bars < len(ordered)
         and (event.direction, event.volume_regime, event.trend, event.tier)
         == (current.direction, current.volume_regime, current.trend, current.tier)
     ]
 
     results: list[HorizonStats] = []
+    used_analogs = set()
     sign = 1 if current.direction == "UP" else -1
     for hours in horizons_hours:
         horizon_bars = math.ceil(hours * 3_600_000 / bar_interval_ms)
@@ -251,6 +250,7 @@ def analyze_post_impulse(
                     hit50 = step
             previous_end = ordered[end_index].ts_ms + bar_interval_ms
             sample_count += 1
+            used_analogs.add(event.index)
             update_count += int(updated_before_50)
             retrace_382_count += int(hit38 is not None)
             retrace_50_count += int(hit50 is not None)
@@ -275,7 +275,7 @@ def analyze_post_impulse(
     return PostImpulseResult(
         as_of_ms, ordered[current_index].ts_ms, current.direction,
         current.volume_regime, current.trend, current_sigma, current_return,
-        len(analogs), tuple(results), len(analogs) < 25,
+        len(used_analogs), tuple(results), any(result.n < 25 for result in results),
     )
 
 

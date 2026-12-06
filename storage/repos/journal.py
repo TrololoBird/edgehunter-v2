@@ -169,11 +169,11 @@ class JournalRepository:
             if close_signal:
                 changed = connection.execute(
                     "UPDATE signals SET state='OUTCOME', closed_at_ms=? "
-                    "WHERE signal_id=? AND state='IN_TRADE'",
+                    "WHERE signal_id=? AND state IN ('IN_TRADE','OUTCOME')",
                     (max(track_a["exit_ts_ms"], track_b["exit_ts_ms"]), signal_id),
                 )
                 if changed.rowcount != 1:
-                    raise ValueError(f"Сигнал не находится в IN_TRADE: {signal_id}")
+                    raise ValueError(f"Сигнал не находится в IN_TRADE/OUTCOME: {signal_id}")
                 trade_journal.sync_model(connection, signal_id)
             tracks_to_save = [("TRACK_A_BE", track_a), ("TRACK_B_HOLD", track_b)]
             if track_c is not None:
@@ -202,7 +202,7 @@ class JournalRepository:
                     "price": outcome["exit_price"], "reason": outcome["exit_reason"],
                     "details": {"pnl_r": outcome.get("pnl_r_net"), "mfe_r": outcome.get("mfe_r"),
                                 "mae_r": outcome.get("mae_r")},
-                },))
+                },), correct_track_close=True)
 
     async def pending_outcome_diagnostics(self, now_ms):
         rows = await asyncio.to_thread(self._read_rows, """

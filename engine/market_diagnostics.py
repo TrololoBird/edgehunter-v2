@@ -16,6 +16,7 @@ def percentile(values, fraction):
 
 
 WIDE_SPREAD_BPS = 8
+KYLE_MIN_NET_FLOW_USD = 100.0
 
 
 def primary_book_checklist(bids, asks) -> tuple[bool, bool]:
@@ -82,8 +83,10 @@ def thin_book_metrics(bars, trade_minutes, books):
         if len(window) == 16 and bar.ts_ms - window[0][0] == 15 * MINUTE_MS:
             deltas = [point[2] for point in window[1:]]
             if all(value is not None for value in deltas):
-                movement = abs(bar.close - window[0][1])
-                lambdas.append((bar.ts_ms, movement / max(abs(sum(deltas)), 1.0)))
+                net_flow = abs(sum(deltas))
+                if net_flow >= KYLE_MIN_NET_FLOW_USD:
+                    movement = abs(bar.close - window[0][1])
+                    lambdas.append((bar.ts_ms, movement / net_flow))
     illiq = median(amihud[-5:]) / max(median(amihud), 1e-12) if len(amihud) >= 60 else None
     kyle = p90 = None
     if lambdas and lambdas[-1][0] == bars[-1].ts_ms:

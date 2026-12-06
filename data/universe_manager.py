@@ -48,15 +48,13 @@ class UniverseManager:
             ticker = rows.get(inst.symbol, {})
             volume = number(ticker.get("quoteVolume")) or 0.0
             move = number(ticker.get("percentage"))
-            if move is not None:
-                self._move_24h[name] = move
             code = f"{spot.safe_currency_code(inst.asset.base)}/USDT"
             spot_market = spot.markets.get(code)
             if spot_market and spot_market.get("spot") and spot_market.get("active") is True:
                 spot_markets[name] = code
             if volume >= MIN_RADAR_TURNOVER:
                 catalog[name] = inst.symbol
-                self._minute_quote_24h[name] = (stamp, volume)
+                self._minute_ticker_24h[name] = (stamp, volume, move)
             book = book_by_symbol.get(name, {})
             bid, ask = number(book.get("bidPrice")), number(book.get("askPrice"))
             if (name in spot_markets and name in catalog and move is not None and abs(move) < 40
@@ -86,11 +84,15 @@ class UniverseManager:
         self._core_warming.update(name for name in core if self.spot_market_symbols.get(name) != new_spot[name])
         self.symbols = core
         self.minute_symbols = catalog
+        for candidates in (self._radar_scheduled, self._radar_promotions):
+            for name in tuple(candidates):
+                if name not in catalog or name in core:
+                    del candidates[name]
         self._all_spot_markets = spot_markets
         self.spot_market_symbols = new_spot
         self.spot_symbols = core
         for name in core:
-            self._metadata(name, self._minute_quote_24h[name][1])
+            self._metadata(name, self._minute_ticker_24h[name][1])
         for name in tuple(self.hot_symbols):
             if name not in catalog or name in core:
                 self.pinned_symbols.pop(name, None)
@@ -167,6 +169,10 @@ class UniverseManager:
                 demoted.append(symbol)
                 reason = "pin_abs_timeout" if abs_deadline <= idle_deadline else "pin_idle_timeout"
                 logger.info("HOT_TRANSITION symbol=%s action=demote reason=%s", symbol, reason)
+        for candidates in (self._radar_scheduled, self._radar_promotions):
+            for symbol, (_, expiry) in tuple(candidates.items()):
+                if expiry <= stamp_m:
+                    del candidates[symbol]
         for symbol, (_, expiry) in tuple(self.radar_symbols.items()):
             if expiry <= stamp_m:
                 del self.radar_symbols[symbol]
@@ -178,6 +184,8 @@ class UniverseManager:
     def demote_hot(self, symbol: str, *, reason: str = "manual") -> bool:
         if symbol in self.symbols:
             return False
+        self._radar_scheduled.pop(symbol, None)
+        self._radar_promotions.pop(symbol, None)
         removed = (self.pinned_symbols.pop(symbol, None) is not None) or (self.radar_symbols.pop(symbol, None) is not None)
         if removed:
             self._sync_hot_symbols()
@@ -206,7 +214,7 @@ class UniverseManager:
 
     def pin_symbol(self, symbol: str, *, reason: str = "tier1", confirmed: bool = False) -> str:
         self.prune_hot()
-        ticker_ms, turnover = self._minute_quote_24h.get(symbol, (0, None))
+        ticker_ms, turnover, _ = self._minute_ticker_24h.get(symbol, (0, None, None))
         if (symbol in self.symbols or symbol not in self.minute_symbols
                 or now_ms() - ticker_ms > 120_000 or (turnover or 0) < MIN_RADAR_TURNOVER):
             return "INELIGIBLE"
@@ -217,11 +225,13 @@ class UniverseManager:
             self.pin_no_slot_count += 1
             self._pin_no_slot_symbols[symbol] = now_ms()
             # Admit to Radar by score if space allows, without expanding Pinned ceiling.
-            self.promote_radar_candidate(symbol, score=float(turnover or 0) / MIN_RADAR_TURNOVER)
+            self.promote_radar_candidate(symbol, score=1.0)
             logger.info("PIN_NO_SLOT symbol=%s pinned=%d/%d reason=%s", symbol, len(self.pinned_symbols), PINNED_CAPACITY, reason)
             return "NO_SLOT"
         # Radar -> Pinned frees the Radar slot immediately.
         self.radar_symbols.pop(symbol, None)
+        self._radar_scheduled.pop(symbol, None)
+        self._radar_promotions.pop(symbol, None)
         now_w = now_ms()
         idle_limit = 60 * 60_000 if confirmed else 20 * 60_000
         self.pinned_symbols[symbol] = {
@@ -238,50 +248,42 @@ class UniverseManager:
 
     def promote_radar_candidate(self, symbol: str, *, score: float = 0.0, ttl_sec: float = CORE_ROTATION_SECONDS) -> bool:
         self.prune_hot()
-        ticker_ms, turnover = self._minute_quote_24h.get(symbol, (0, None))
+        ticker_ms, turnover, _ = self._minute_ticker_24h.get(symbol, (0, None, None))
         if (symbol in self.symbols or symbol in self.pinned_symbols or symbol not in self.minute_symbols
                 or now_ms() - ticker_ms > 120_000 or (turnover or 0) < MIN_RADAR_TURNOVER):
             return False
         expiry = time.monotonic() + ttl_sec
-        if symbol in self.radar_symbols:
-            prev_score, _ = self.radar_symbols[symbol]
-            self.radar_symbols[symbol] = (max(prev_score, score), expiry)
-            self._sync_hot_symbols()
-            return False
-        if len(self.radar_symbols) >= RADAR_CAPACITY:
-            worst = min(self.radar_symbols, key=lambda s: (self.radar_symbols[s][0], s))
-            worst_score, _ = self.radar_symbols[worst]
-            if (score, symbol) <= (worst_score, worst):
-                return False
-            del self.radar_symbols[worst]
-            logger.info("HOT_TRANSITION symbol=%s action=demote reason=radar_capacity", worst)
-        self.radar_symbols[symbol] = (score, expiry)
-        self._sync_hot_symbols()
-        return True
+        previous = self._radar_promotions.get(symbol)
+        self._radar_promotions[symbol] = (max(score, previous[0]) if previous else score, expiry)
+        return symbol in self._apply_radar_ranking()
 
     def select_radar_top_k(self, scored: list[tuple[float, str]], *, ttl_sec: float = CORE_ROTATION_SECONDS) -> list[str]:
-        """Atomically select top-K Radar symbols with deterministic tie-breaking, never evicting Pinned."""
         self.prune_hot()
-        eligible: list[tuple[float, str]] = []
-        seen: set[str] = set()
-        for score, symbol in scored:
-            if symbol in seen or symbol in self.symbols or symbol in self.pinned_symbols or symbol not in self.minute_symbols:
-                continue
-            seen.add(symbol)
-            eligible.append((float(score), symbol))
-        eligible.sort(key=lambda item: (-item[0], item[1]))
-        chosen = eligible[:RADAR_CAPACITY]
-        chosen_set = {sym for _, sym in chosen}
         expiry = time.monotonic() + ttl_sec
-        newly_promoted: list[str] = []
-        for sym in tuple(self.radar_symbols):
-            if sym not in chosen_set:
-                del self.radar_symbols[sym]
-                logger.info("HOT_TRANSITION symbol=%s action=demote reason=radar_top_k", sym)
-        for score, sym in chosen:
-            if sym not in self.radar_symbols:
-                newly_promoted.append(sym)
-            self.radar_symbols[sym] = (score, expiry)
+        self._radar_scheduled = {}
+        for score, symbol in scored:
+            previous = self._radar_scheduled.get(symbol)
+            if previous is None or score > previous[0]:
+                self._radar_scheduled[symbol] = (score, expiry)
+        return self._apply_radar_ranking()
+
+    def _apply_radar_ranking(self):
+        candidates = dict(self._radar_scheduled)
+        for symbol, (score, expiry) in self._radar_promotions.items():
+            if symbol in candidates:
+                planned_score, planned_expiry = candidates[symbol]
+                score, expiry = max(score, planned_score), max(expiry, planned_expiry)
+            candidates[symbol] = score, expiry
+        ordered = sorted(
+            (symbol for symbol in candidates if symbol in self.minute_symbols
+             and symbol not in self.symbols and symbol not in self.pinned_symbols),
+            key=lambda symbol: (-candidates[symbol][0], symbol),
+        )
+        chosen = {symbol: candidates[symbol] for symbol in ordered[:RADAR_CAPACITY]}
+        for symbol in self.radar_symbols.keys() - chosen.keys():
+            logger.info("HOT_TRANSITION symbol=%s action=demote reason=radar_top_k", symbol)
+        newly_promoted = [symbol for symbol in chosen if symbol not in self.radar_symbols]
+        self.radar_symbols = chosen
         self._sync_hot_symbols()
         return newly_promoted
 

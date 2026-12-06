@@ -22,8 +22,6 @@ async def run(args):
         history_hours=settings.grid_dca_history_hours,
         max_symbols_per_cycle=settings.grid_dca_max_symbols_per_cycle,
         http_concurrency=settings.grid_dca_http_concurrency,
-        requests_per_minute_binance=settings.grid_dca_requests_per_minute_binance,
-        requests_per_minute_bingx=settings.grid_dca_requests_per_minute_bingx,
         dca_base_order_usdt=Decimal(str(settings.grid_dca_base_order_usdt)),
     )
     async with MultiExchangeTransport(("binanceusdm", "bingx"), include_spot=False) as transport:

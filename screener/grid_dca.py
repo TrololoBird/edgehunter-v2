@@ -15,7 +15,7 @@ from typing import Optional, Sequence
 
 import polars as pl
 
-from screener.indicators import calculate_indicators
+from screener.indicators import FOUR_HOURS_MS, calculate_indicators
 from screener.presets import DcaPreset, GridPreset, build_dca_preset, evaluate_grid_preset
 from screener.public_feeds import (
     BinanceOpenInterestPoint,
@@ -45,8 +45,6 @@ class ScreenerConfig:
     history_hours: int = 72
     max_symbols_per_cycle: int = 100
     http_concurrency: int = 4
-    requests_per_minute_binance: int = 120
-    requests_per_minute_bingx: int = 120
     oi_max_age_ms: int = 8 * 60 * 60 * 1000
     oi_baseline_tolerance_ms: int = 8 * 60 * 60 * 1000
     funding_max_age_ms: int = 8 * 60 * 60 * 1000
@@ -95,7 +93,6 @@ class ScreenerMetrics:
     bingx_min_notional_usdt: Optional[Decimal] = None
     bingx_max_leverage: Optional[Decimal] = None
     stale_fields: tuple[str, ...] = ()
-    ema50: Optional[float] = None
     bingx_min_qty: Optional[Decimal] = None
     bingx_contract_size: Optional[Decimal] = None
     ema21: Optional[float] = None
@@ -202,7 +199,7 @@ def classify_direction(metrics: ScreenerMetrics) -> str:
             and 25.0 <= range_pos <= 75.0
             and ((adx <= 25.0 and er < 0.25) or (adx <= 30.0 and er <= 0.18))):
         return "NEUTRAL"
-    ema_trend = metrics.ema21 if metrics.ema21 is not None else metrics.ema50
+    ema_trend = metrics.ema21
     if metrics.close is not None and ema_trend is not None:
         if metrics.close > ema_trend:
             return "LONG"
@@ -469,6 +466,13 @@ def classify_metrics(
             "bingx_funding_as_of_ms",
         ) if getattr(metrics, name) is None
     ]
+    for name in ("bingx_tick_size", "bingx_min_notional_usdt", "bingx_max_leverage", "bingx_contract_size"):
+        value = getattr(metrics, name)
+        if value is None:
+            if name not in missing:
+                missing.append(name)
+        elif not value.is_finite() or value <= 0 or (name == "bingx_max_leverage" and value < 1):
+            missing.append(f"INVALID:{name}")
     stale = list(metrics.stale_fields)
     if (metrics.bingx_funding_as_of_ms is not None
             and (metrics.bingx_funding_as_of_ms > metrics.as_of_ms
@@ -838,62 +842,58 @@ class GridDcaScreener:
         pairs: dict[str, PerpetualSymbolPair],
         as_of_ms: int,
     ) -> tuple[dict[str, list[dict[str, object]]], set[str]]:
-        rows_by_asset: dict[str, list[dict[str, object]]] = {}
-        failed: set[str] = set()
-        connected_symbols = set(getattr(self.feed, "symbols", ())) | set(getattr(self.feed.store, "symbols", ()))
-        external: list[tuple[str, str]] = []
-        for asset in selected_assets:
-            pair = pairs[asset]
-            need_external = pair.binance_symbol not in connected_symbols
-            if not need_external:
-                candles = await asyncio.to_thread(
-                    self.feed.store.candles,
-                    pair.binance_symbol, "4h", as_of_ms=as_of_ms,
-                    # Reserve one ring slot for the currently forming bar;
-                    # snapshot() filters it after applying max_items.
-                    max_items=61, require_taker_buy_quote=False,
-                )
-                if len(candles) >= 60:
-                    rows_by_asset[asset] = [
-                        _candle_row(pair.binance_symbol, candle) for candle in candles[-60:]
-                    ]
-                    continue
-                logger.debug(
-                    "Grid/DCA %s has %d closed 4h candles in feed; fetching 60 from Binance REST",
-                    pair.binance_symbol, len(candles),
-                )
-                need_external = True
-            if need_external:
-                external.append((asset, pair.binance_symbol))
-
+        width = FOUR_HOURS_MS
+        expected_open = as_of_ms // width * width - width
+        connected = set(getattr(self.feed, "symbols", ())) | set(getattr(self.feed.store, "symbols", ()))
         semaphore = asyncio.Semaphore(max(1, self.config.http_concurrency))
 
-        async def fetch(asset: str, symbol: str) -> tuple[str, list[list[object]]]:
-            async with semaphore:
-                return asset, await self._binance.klines_4h(symbol, limit=61)
+        def latest_window(rows):
+            ordered = sorted(rows, key=lambda row: row["ts_ms"])[-60:]
+            if (len(ordered) == 60 and ordered[-1]["ts_ms"] == expected_open
+                    and all(b["ts_ms"] - a["ts_ms"] == width for a, b in zip(ordered, ordered[1:]))):
+                return ordered
+            return None
 
-        responses = await asyncio.gather(
-            *(fetch(asset, symbol) for asset, symbol in external), return_exceptions=True,
-        )
-        for (asset, symbol), response in zip(external, responses):
-            if isinstance(response, BaseException):
-                failed.add(symbol)
-                self._log_error("external_klines", response)
-                rows_by_asset[asset] = []
-                continue
-            _, candles = response
-            closed_rows = [
-                {"symbol": symbol, "ts_ms": int(bar[0]), "open": float(bar[1]),
-                 "high": float(bar[2]), "low": float(bar[3]), "close": float(bar[4])}
-                for bar in candles
-                if int(bar[0]) + 4 * 60 * 60 * 1000 <= as_of_ms
-            ]
-            rows_by_asset[asset] = closed_rows[-60:]
-            if len(rows_by_asset[asset]) < 60:
-                logger.warning(
-                    "Grid/DCA %s returned only %d closed 4h candles from Binance REST",
-                    symbol, len(rows_by_asset[asset]),
-                )
+        async def fetch(asset):
+            symbol = pairs[asset].binance_symbol
+            async with semaphore:
+                if symbol in connected:
+                    candles = await asyncio.to_thread(
+                        self.feed.store.candles, symbol, "4h", as_of_ms=as_of_ms,
+                        max_items=61, require_taker_buy_quote=False,
+                    )
+                    archive = latest_window(_candle_row(symbol, candle) for candle in candles
+                                            if candle.ts_ms <= expected_open)
+                    if archive is not None:
+                        return archive
+                candles = await self._binance.klines_4h(symbol, limit=61)
+                rows = []
+                for bar in candles:
+                    stamp = int(bar[0])
+                    if stamp > expected_open:
+                        continue
+                    o, h, low, close = map(float, bar[1:5])
+                    if not (all(math.isfinite(v) and v > 0 for v in (o, h, low, close))
+                            and low <= min(o, close) <= max(o, close) <= h):
+                        raise ValueError(f"Invalid closed 4h candle: {symbol} at {stamp}")
+                    rows.append({"symbol": symbol, "ts_ms": stamp, "open": o,
+                                 "high": h, "low": low, "close": close})
+                window = latest_window(rows)
+                if window is None:
+                    raise ValueError(f"Missing current contiguous 4h window: {symbol}")
+                return window
+
+        responses = await asyncio.gather(*(fetch(asset) for asset in selected_assets), return_exceptions=True)
+        rows_by_asset = {}
+        failed = set()
+        for asset, response in zip(selected_assets, responses, strict=True):
+            if isinstance(response, asyncio.CancelledError):
+                raise response
+            if isinstance(response, Exception):
+                failed.add(pairs[asset].binance_symbol)
+                self._log_error(f"klines:{pairs[asset].binance_symbol}", response)
+            else:
+                rows_by_asset[asset] = response
         return rows_by_asset, failed
 
     def _log_error(self, source: str, exc: BaseException) -> None:

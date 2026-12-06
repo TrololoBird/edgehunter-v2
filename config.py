@@ -57,8 +57,6 @@ class RuntimeConfig:
     grid_dca_history_hours: int = 72
     grid_dca_max_symbols_per_cycle: int = 100
     grid_dca_http_concurrency: int = 4
-    grid_dca_requests_per_minute_binance: int = 120
-    grid_dca_requests_per_minute_bingx: int = 120
     grid_dca_base_order_usdt: float = 10.0
     screener_write_token: str = field(default="", repr=False)
 
@@ -156,12 +154,6 @@ def load_runtime_config(
     http_concurrency = _positive_integer(
         _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_HTTP_CONCURRENCY", "http_concurrency"), 4,
     )
-    binance_rpm = _positive_integer(
-        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_REQUESTS_PER_MINUTE_BINANCE", "requests_per_minute_binance"), 120,
-    )
-    bingx_rpm = _positive_integer(
-        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_REQUESTS_PER_MINUTE_BINGX", "requests_per_minute_bingx"), 120,
-    )
     base_order = _positive_float(
         _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_BASE_ORDER_USDT", "base_order_usdt"),
         10.0, allow_zero=False,
@@ -195,8 +187,7 @@ def load_runtime_config(
         grid_dca_interval_minutes=interval, grid_dca_min_volume_usdt=min_volume,
         grid_dca_max_spread_pct=max_spread, grid_dca_history_hours=history_hours,
         grid_dca_max_symbols_per_cycle=max_symbols, grid_dca_http_concurrency=http_concurrency,
-        grid_dca_requests_per_minute_binance=binance_rpm,
-        grid_dca_requests_per_minute_bingx=bingx_rpm, grid_dca_base_order_usdt=base_order,
+        grid_dca_base_order_usdt=base_order,
         screener_write_token=screener_write_token,
     )
 

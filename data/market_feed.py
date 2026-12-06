@@ -151,8 +151,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self.structure_closes: asyncio.Queue[str] = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
         self.minute_counts = Counter()
         self.queue_drops: Counter = Counter({"minute_events": 0, "phase_closes": 0, "structure_closes": 0})
-        self._minute_quote_24h = {}
-        self._move_24h: dict[str, float] = {}
+        self._minute_ticker_24h = {}
         self._radar_funding: dict[str, tuple[int, float, float | None, int | None]] = {}
         self._all_spot_markets: dict[str, str] = {}
         self._alert_live_oi = {}
@@ -176,6 +175,8 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._mark_index: dict[str, tuple[int, float, float]] = {}
         self.hot_symbols: dict[str, float] = {}
         self.pinned_symbols: dict[str, dict] = {}
+        self._radar_scheduled: dict[str, tuple[float, float]] = {}
+        self._radar_promotions: dict[str, tuple[float, float]] = {}
         self.radar_symbols: dict[str, tuple[float, float]] = {}
         self.pin_no_slot_count: int = 0
         self._pin_no_slot_symbols: dict[str, int] = {}
@@ -437,7 +438,8 @@ class MarketFeed(UniverseManager, GapRecovery):
             observed = venue.get("funding_observed_at_ms")
             fresh = observed is not None and 0 <= stamp - observed <= 300_000
             hours, rate = (venue.get("funding_hours"), venue.get("funding")) if fresh else (None, None)
-        return {"move_24h_pct": self._move_24h.get(symbol), "funding_hours": hours,
+        ticker_ms, _, move = self._minute_ticker_24h.get(symbol, (0, None, None))
+        return {"move_24h_pct": move if 0 <= stamp - ticker_ms <= 120_000 else None, "funding_hours": hours,
                 "funding_8h": rate * 8 / hours if rate is not None and hours else None}
 
     async def scan_pump_radar_scored(self) -> list[tuple[float, str]]:
@@ -448,7 +450,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         stamp = now_ms()
         scores = []
         for name, unified in self.minute_symbols.items():
-            quote_ts, quote = self._minute_quote_24h.get(name, (0, 0))
+            quote_ts, quote, change = self._minute_ticker_24h.get(name, (0, None, None))
             if not 0 <= stamp - quote_ts <= 120_000 or quote is None or quote < MIN_RADAR_TURNOVER:
                 continue
             rate = rates.get(unified, {})
@@ -458,13 +460,15 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._radar_funding[name] = (stamp, hours, raw, int(next_funding) if next_funding else None)
             if name in self.hot_symbols and quote is not None:
                 self._metadata(name, quote, has_spot=name in self._all_spot_markets)
-            move = abs(self._move_24h.get(name, 0))
-            normalized = abs(raw) * 8 / hours if raw is not None else None
-            if move >= 18 or hours == 1 or (normalized is not None and normalized >= 0.0005):
-                scores.append((
-                    max(move / 18, 1.0 if hours == 1 else 0, (normalized / 0.0005) if normalized is not None else 0),
-                    name,
-                ))
+            components = []
+            if change is not None:
+                components.append(abs(change) / 18)
+            if hours == 1:
+                components.append(1.0)
+            if raw is not None:
+                components.append(abs(raw) * 8 / hours / 0.0005)
+            if components and (score := max(components)) >= 1:
+                scores.append((score, name))
         return sorted(scores, key=lambda item: (-item[0], item[1]))
 
     async def scan_pump_radar(self) -> list[str]:
@@ -501,7 +505,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         return data
 
     async def warm_hot_history(self, symbol: str) -> None:
-        _, volume = self._minute_quote_24h.get(symbol, (0, None))
+        _, volume, _ = self._minute_ticker_24h.get(symbol, (0, None, None))
         self._metadata(symbol, volume, has_spot=symbol in self._all_spot_markets)
         await asyncio.gather(
             self._load_one(symbol, "1m", 120), self._load_one(symbol, "15m", 160),
@@ -815,7 +819,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 has_spot = True
                 spot_code = candidate
         metadata = self.store.asset_metadata(symbol)
-        ticker_ms, volume = self._minute_quote_24h.get(symbol, (0, None))
+        ticker_ms, volume, _ = self._minute_ticker_24h.get(symbol, (0, None, None))
         if now_ms() - ticker_ms > 120_000:
             volume = metadata.adv_24h if metadata else None
         self._metadata(symbol, volume, has_spot=has_spot)
@@ -992,7 +996,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 opens[opened] = candle.open
                 prices = [opens.get(opened - (minutes - 1) * 60_000) for minutes in (1, 5, 15)]
                 dp1, dp5, dp15 = [(candle.close / price - 1) * 100 if price else None for price in prices]
-                ticker_ms, quote_24h = self._minute_quote_24h.get(symbol, (0, None))
+                ticker_ms, quote_24h, _ = self._minute_ticker_24h.get(symbol, (0, None, None))
                 impulse_bars = (*tuple(history)[-14:], candle) if candidate.kind.startswith("CREEPING_") else (candle,)
                 candidate = replace(
                     candidate, quote_1m=candle.quote_volume,
@@ -1052,7 +1056,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             else:
                 self._minute_baselines.pop(symbol, None)
             if self.minute_alert_config.shadow_5m_enabled and stamp % RADAR_SHADOW_WIDTH == 0:
-                ticker_ms, quote_24h = self._minute_quote_24h.get(symbol, (0, None))
+                ticker_ms, quote_24h, _ = self._minute_ticker_24h.get(symbol, (0, None, None))
                 if 0 <= received - ticker_ms <= 120_000 and (quote_24h or 0) >= self.minute_alert_config.min_quote_vol_24h_usdt:
                     shadow = shadow_impulse_5m(tuple(history), min_turnover=self.minute_alert_config.min_quote_vol_1m_spike_usdt)
                     if shadow:
@@ -1623,11 +1627,8 @@ class MarketFeed(UniverseManager, GapRecovery):
         for row in rows:
             name = row.get("s")
             quote = number(row.get("q"))
-            if name in self.minute_symbols and quote is not None:
-                self._minute_quote_24h[name] = (stamp, quote)
-                move = number(row.get("P"))
-                if move is not None:
-                    self._move_24h[name] = move
+            if name in self.minute_symbols:
+                self._minute_ticker_24h[name] = (stamp, quote, number(row.get("P")))
             if not name or (name not in self.symbols and name not in self.hot_symbols):
                 continue
             price = number(row.get("c"))

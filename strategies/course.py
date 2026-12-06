@@ -74,7 +74,7 @@ def _range_trap_wick(meta, bars, sign):
     return extreme if base_wick is None else max(base_wick, extreme)
 
 
-def _fallback_target(zone, bars, entry, sign, atr, *, stop=None, cost=0.0):
+def _fallback_target(zone, bars, entry, sign, atr, *, viable):
     meta = zone.structure
     bound = meta.base_low if sign < 0 else meta.base_high
     clean, clamped = [], []
@@ -85,10 +85,7 @@ def _fallback_target(zone, bars, entry, sign, atr, *, stop=None, cost=0.0):
             return False
         if min_dist > 0 and abs(lvl - entry) < min_dist:
             return False
-        if stop is not None and sign * (entry - stop) > 0:
-            if net_reward_risk(entry, stop, lvl, sign, cost) < TARGET_NET_R:
-                return False
-        return True
+        return viable(lvl)
 
     if bound is not None and math.isfinite(bound) and _viable(bound):
         clean.append((bound, meta.timeframe, "base"))
@@ -125,7 +122,7 @@ def _fallback_target(zone, bars, entry, sign, atr, *, stop=None, cost=0.0):
     return min(pool, key=lambda candidate: abs(candidate[0] - entry), default=None)
 
 
-def _targets(zone, levels, entry, sign, bars=(), atr=None, *, stop=None, cost=0.0):
+def _targets(zone, levels, entry, sign, bars, atr, *, stop, cost, tick):
     meta = zone.structure
     intermediate, main = [], []
     for other in levels:
@@ -145,10 +142,21 @@ def _targets(zone, levels, entry, sign, bars=(), atr=None, *, stop=None, cost=0.
         bound = meta.base_high if sign > 0 else meta.base_low
         if sign * (bound - entry) > 0:
             main.append((bound, meta.timeframe, "range", True))
+    def viable(price):
+        rounded = round_to_tick(price, tick, "floor" if sign > 0 else "ceil")
+        return (rounded > 0 and abs(rounded - entry) / entry <= TP2_MAX_FRACTION[meta.timeframe]
+                and net_reward_risk(entry, stop, rounded, sign, cost) >= TARGET_NET_R)
+
     fresh_main = [c[:3] for c in main if c[3]]
-    target = min(fresh_main or [c[:3] for c in main], key=lambda candidate: abs(candidate[0] - entry), default=None)
+    pool = fresh_main or [c[:3] for c in main]
+    def distance(candidate):
+        return abs(candidate[0] - entry)
+    target = min((c for c in pool if viable(c[0])), key=distance, default=None)
     if target is None:
-        target = _fallback_target(zone, bars, entry, sign, atr, stop=stop, cost=cost)
+        target = _fallback_target(zone, bars, entry, sign, atr, viable=viable)
+    if target is None:
+        # Keep the rejected geometry available for diagnostics.
+        target = min(pool, key=distance, default=None)
     return intermediate, target
 
 
@@ -177,12 +185,13 @@ def _has_htf_conflict(tf, htf, direction):
     return directions.get("1d") == opposite
 
 
-def _estimated_cost(snapshot: MarketSnapshot, mode: str) -> float:
-    spread = 0.0003
-    if snapshot.bids and snapshot.asks:
-        bid, ask = snapshot.bids[0][0], snapshot.asks[0][0]
-        if math.isfinite(bid) and math.isfinite(ask) and 0 < bid <= ask:
-            spread = (ask - bid) / ((ask + bid) / 2)
+def _estimated_cost(snapshot: MarketSnapshot, mode: str) -> float | None:
+    if not snapshot.bids or not snapshot.asks:
+        return None
+    bid, ask = snapshot.bids[0][0], snapshot.asks[0][0]
+    if not (math.isfinite(bid) and math.isfinite(ask) and 0 < bid <= ask):
+        return None
+    spread = (ask - bid) / (ask / 2 + bid / 2)
     return 0.0007 + 0.5 * spread if mode == "limit" else 0.001 + spread
 
 
@@ -192,7 +201,7 @@ def net_reward_risk(entry: float, stop: float, target: float, sign: int, cost_pc
     return reward / risk if risk > 0 else 0.0
 
 
-def _stop_buffer(meta, atr, fraction, bars, entry):
+def _stop_buffer(meta, fraction, bars, entry):
     base_width = meta.base_high - meta.base_low
     if meta.kind == "RANGE":
         intact = range_wick_intact(meta, bars)
@@ -248,7 +257,7 @@ def _nested_geometry(zone, levels, sign, atr, tick, fraction, entry, stop, tp2, 
     if refined:
         other = min(refined, key=lambda item: (sign * item.structure.poc, item.zone_id))
         alternate = round_to_tick(other.structure.poc, tick, "nearest")
-        protective = round_to_tick(boundary - sign * _stop_buffer(meta, atr, fraction, (), entry), tick, rounding)
+        protective = round_to_tick(boundary - sign * _stop_buffer(meta, fraction, (), entry), tick, rounding)
         protective = min(protective, stop) if sign > 0 else max(protective, stop)
         if (0 < protective and 0 < sign * (alternate - protective) <= .05 * alternate
                 and sign * (entry - alternate) > 0):
@@ -276,7 +285,9 @@ def price_admission(snapshot: MarketSnapshot, plan: SignalPlan) -> str | None:
     if plan.entry_mode == "limit" and beyond_tp1_progress_limit(price, plan.entry, plan.tp1, sign):
         return "COURSE_TOO_CLOSE_TO_TP1"
     if plan.entry_mode == "next_open":
-        if net_reward_risk(price, plan.sl, plan.tp2, sign, plan.cost_pct or 0.0) < TARGET_NET_R:
+        if plan.cost_pct is None or not math.isfinite(plan.cost_pct) or plan.cost_pct < 0:
+            return "COURSE_COST_UNAVAILABLE"
+        if net_reward_risk(price, plan.sl, plan.tp2, sign, plan.cost_pct) < TARGET_NET_R:
             return "CHASE_REJECTED"
     return None
 
@@ -319,7 +330,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         entry_limit = ENTRY_DIST_ATR_LIMIT[meta.timeframe] * atr
         if meta.kind == "RANGE" and distance > min(entry_limit, (meta.base_high - meta.base_low) / 4):
             return "COURSE_RANGE_TOO_FAR"
-        if distance > entry_limit:
+        elif meta.kind != "RANGE" and distance > entry_limit:
             return "COURSE_ENTRY_TOO_FAR"
         if sign * (price - entry) <= 0:
             return "COURSE_LEVEL_CROSSED"
@@ -447,7 +458,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 ((price, source) for price, source in [(boundary, protection_source), *tighter]
                  if 0 < sign * (entry - price)), key=lambda item: sign * item[0], default=(boundary, protection_source))
             low, high = (boundary, high) if sign > 0 else (low, boundary)
-        buffer = _stop_buffer(meta, atr, buffer_fraction, bars, entry)
+        buffer = _stop_buffer(meta, buffer_fraction, bars, entry)
         stop = round_to_tick(boundary - sign * buffer, tick, rounding)
         risk = sign * (entry - stop)
         if min(entry, stop) <= 0 or risk <= 0:
@@ -459,7 +470,9 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if risk > min(max_stop_atr * atr, MAX_STOP_PCT[tf] * entry):
             return None, "STOP_TOO_WIDE"
         cost = _estimated_cost(snapshot, mode)
-        intermediate, target = _targets(zone, levels, entry, sign, bars, atr, stop=stop, cost=cost)
+        if cost is None:
+            return None, "COURSE_COST_UNAVAILABLE"
+        intermediate, target = _targets(zone, levels, entry, sign, bars, atr, stop=stop, cost=cost, tick=tick)
         if target is None:
             return None, "NO_VIABLE_TARGET"
         target_price, target_tf, target_kind = target
@@ -484,7 +497,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if not 0 < sign * (tp1 - entry) < sign * (tp2 - entry):
             return None, "COURSE_INVALID_TP1"
         weekend_formed = cme_weekend(meta.started_at_ms)[0] and cme_weekend(meta.breakout_at_ms)[0]
-        weekend_cme_warning = (tf in {"5m", "15m", "1h"} and weekend_now) or weekend_formed
+        weekend_cme_warning = (tf in {"15m", "1h"} and weekend_now) or weekend_formed
         nested = _nested_geometry(zone, levels, sign, atr, tick, buffer_fraction, entry, stop, tp2, cost)
         if meta.kind == "PP_EARLY" and (nested.get("base_on_base") or {}).get("short_stop_warning"):
             bob = nested["base_on_base"]
@@ -552,7 +565,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             "tp2_source": {"kind": target_kind, "tf": target_tf}, "tp2_dist_atr": target_distance,
             "tp2_dist_pct": 100 * distance_fraction,
             "rr": rr, "rr_gross": metrics["rr_gross"], "cost_pct": cost,
-            "swing_extended": tf in {"5m", "15m"} and target_distance > 12,
+            "swing_extended": tf == "15m" and target_distance > 12,
             "htf_context": next((item for item in htf if item["direction"]), None),
             "htf_contexts": htf, "entry_revision_ms": meta.entry_revision_ms,
         }
@@ -591,14 +604,16 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             if trap_wick is not None and math.isfinite(trap_wick):
                 boundary_px = min(boundary_px, trap_wick) if sign > 0 else max(boundary_px, trap_wick)
             rounding_dir = "floor" if sign > 0 else "ceil"
-            buf = _stop_buffer(meta, atr, buffer_fraction, bars, entry_px)
+            buf = _stop_buffer(meta, buffer_fraction, bars, entry_px)
             stop_px = round_to_tick(boundary_px - sign * buf, tick, rounding_dir)
             risk_px = sign * (entry_px - stop_px)
             if min(entry_px, stop_px) > 0 and risk_px > 0:
                 metrics.setdefault("risk_pct", 100 * risk_px / entry_px)
                 metrics.setdefault("risk_atr", risk_px / atr)
                 cost_px = _estimated_cost(snapshot, "limit")
-                _, tgt = _targets(zone, levels, entry_px, sign, bars, atr, stop=stop_px, cost=cost_px)
+                tgt = None
+                if cost_px is not None:
+                    _, tgt = _targets(zone, levels, entry_px, sign, bars, atr, stop=stop_px, cost=cost_px, tick=tick)
                 tp2_px = round_to_tick(tgt[0], tick, rounding_dir) if tgt is not None else None
                 rr_val = (net_reward_risk(entry_px, stop_px, tp2_px, sign, cost_px)
                           if tp2_px and tp2_px > 0 else None)

@@ -189,12 +189,17 @@ class BinancePublicFeed:
 class BingXPublicFeed:
     def __init__(self, transport) -> None:
         self.transport = transport
+        self._specs: dict[str, BingXContractSpec] = {}
+        self._specs_expire_at = 0.0
 
     async def contract_specs(self, *, force_refresh: bool = False) -> dict[str, BingXContractSpec]:
         """Return active contract specs, cached for six hours by default."""
-        markets = await self.transport.rest("bingx", "load_markets", force_refresh)
-        swap_markets = [market for market in markets.values() if market.get("swap")]
+        if not force_refresh and time.monotonic() < self._specs_expire_at:
+            return self._specs
+        markets = await self.transport.rest("bingx", "load_markets", True)
         fetched_at_ms = _now_ms()
+        expires_at = time.monotonic() + 6 * 3600
+        swap_markets = [market for market in markets.values() if market.get("swap")]
         result: dict[str, BingXContractSpec] = {}
         ambiguous: set[str] = set()
         for market in swap_markets:
@@ -226,6 +231,8 @@ class BingXPublicFeed:
                 price_multiplier=symbol_multiplier(str(symbol)),
             )
             _store_unique(result, ambiguous, asset_key, item)
+        self._specs = result
+        self._specs_expire_at = expires_at
         return result
 
     async def funding_rates(self) -> dict[str, BingXFundingRate]:

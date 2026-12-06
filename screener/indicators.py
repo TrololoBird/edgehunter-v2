@@ -5,10 +5,6 @@ from __future__ import annotations
 import polars as pl
 
 FOUR_HOURS_MS = 4 * 60 * 60 * 1000
-FEATURE_COLUMNS = (
-    "symbol", "as_of_ms", "candle_ts_ms", "candle_count", "close", "atr", "natr",
-    "er", "adx", "range_low", "range_high", "range_pos_pct", "max_wick_pct",
-)
 
 
 def calculate_indicators(

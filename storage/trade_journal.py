@@ -98,7 +98,7 @@ MODEL_INSERT = """
 """
 
 
-def write_events(db, signal_id, source, events):
+def write_events(db, signal_id, source, events, *, correct_track_close=False):
     db.executemany("""
         INSERT OR IGNORE INTO trade_events
             (signal_id,source,kind,track,event_ts_ms,price,qty,reason,details_json,tg_state)
@@ -107,7 +107,12 @@ def write_events(db, signal_id, source, events):
             SELECT 1 FROM trade_events
             WHERE signal_id=:signal_id AND source=:source AND kind=:kind AND track=:track
         )
+        ON CONFLICT(signal_id,source,kind,track) DO UPDATE SET
+            event_ts_ms=excluded.event_ts_ms, price=excluded.price, qty=excluded.qty,
+            reason=excluded.reason, details_json=excluded.details_json
+        WHERE :correct_track_close AND excluded.kind='TRACK_CLOSED'
     """, [{"signal_id": signal_id, "source": source, "kind": item["kind"],
+           "correct_track_close": correct_track_close,
            "track": item.get("track", ""), "stamp": item["event_ts_ms"],
            "price": item.get("price"), "qty": item.get("qty"), "reason": item.get("reason"),
            "details": json.dumps(item["details"], allow_nan=False) if item.get("details") is not None else None,
