@@ -54,11 +54,43 @@ def higher_context(zone, levels, trends, market_price=None):
     return context
 
 
-def _fallback_target(zone, bars, entry, sign, atr):
+def _range_trap_wick(meta, bars, sign):
+    base_wick = meta.wick_low if sign > 0 else meta.wick_high
+    if meta.kind != "RANGE" or meta.freshness != "DOUBLE_TRAP" or not bars:
+        return base_wick
+    width = TIMEFRAME_MS[meta.timeframe]
+    end_ms = meta.freshness_at_ms
+    trap_bars = [
+        b for b in bars
+        if b.ts_ms >= meta.breakout_at_ms - width
+        and (end_ms is None or b.ts_ms + width <= end_ms)
+    ]
+    if not trap_bars:
+        return base_wick
+    if sign > 0:
+        extreme = min(b.low for b in trap_bars)
+        return extreme if base_wick is None else min(base_wick, extreme)
+    extreme = max(b.high for b in trap_bars)
+    return extreme if base_wick is None else max(base_wick, extreme)
+
+
+def _fallback_target(zone, bars, entry, sign, atr, *, stop=None, cost=0.0):
     meta = zone.structure
     bound = meta.base_low if sign < 0 else meta.base_high
     clean, clamped = [], []
-    if bound is not None and math.isfinite(bound) and sign * (bound - entry) > 0:
+    min_dist = atr if (atr is not None and atr > 0) else 0.0
+
+    def _viable(lvl: float) -> bool:
+        if sign * (lvl - entry) <= 0:
+            return False
+        if min_dist > 0 and abs(lvl - entry) < min_dist:
+            return False
+        if stop is not None and sign * (entry - stop) > 0:
+            if net_reward_risk(entry, stop, lvl, sign, cost) < TARGET_NET_R:
+                return False
+        return True
+
+    if bound is not None and math.isfinite(bound) and _viable(bound):
         clean.append((bound, meta.timeframe, "base"))
     if len(bars) >= 5:
         for i in range(2, len(bars) - 2):
@@ -85,7 +117,7 @@ def _fallback_target(zone, bars, entry, sign, atr):
             lvl = body_lvl if is_spike else raw_lvl
             if meta.base_low < lvl < meta.base_high:
                 continue
-            if sign * (lvl - entry) <= 0:
+            if not _viable(lvl):
                 continue
             target_list = clamped if is_spike else clean
             target_list.append((lvl, meta.timeframe, "swing"))
@@ -93,7 +125,7 @@ def _fallback_target(zone, bars, entry, sign, atr):
     return min(pool, key=lambda candidate: abs(candidate[0] - entry), default=None)
 
 
-def _targets(zone, levels, entry, sign, bars=(), atr=None):
+def _targets(zone, levels, entry, sign, bars=(), atr=None, *, stop=None, cost=0.0):
     meta = zone.structure
     intermediate, main = [], []
     for other in levels:
@@ -116,7 +148,7 @@ def _targets(zone, levels, entry, sign, bars=(), atr=None):
     fresh_main = [c[:3] for c in main if c[3]]
     target = min(fresh_main or [c[:3] for c in main], key=lambda candidate: abs(candidate[0] - entry), default=None)
     if target is None:
-        target = _fallback_target(zone, bars, entry, sign, atr)
+        target = _fallback_target(zone, bars, entry, sign, atr, stop=stop, cost=cost)
     return intermediate, target
 
 
@@ -378,10 +410,13 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         rounding = "floor" if sign > 0 else "ceil"
         protected_range_retest = False
         if meta.kind == "RANGE":
-            wick = meta.wick_low if sign > 0 else meta.wick_high
+            wick = _range_trap_wick(meta, bars, sign)
             if wick is None or not math.isfinite(wick):
                 return None, "COURSE_INVALID_GEOMETRY"
-            if sign * (entry - wick) < 0.25 * atr:
+            if freshness == "DOUBLE_TRAP" and sign * (entry - wick) > 0:
+                boundary = min(boundary, wick) if sign > 0 else max(boundary, wick)
+                low, high = (boundary, high) if sign > 0 else (low, boundary)
+            elif sign * (entry - wick) < 0.25 * atr:
                 same_level = round_to_tick(wick, tick, "nearest") == entry
                 protected_range_retest = same_level and (
                     meta.retest_at_ms is not None or (zone.touches >= 1 and range_wick_intact(meta, bars))
@@ -423,9 +458,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             return None, "COURSE_STOP_TOO_TIGHT"
         if risk > min(max_stop_atr * atr, MAX_STOP_PCT[tf] * entry):
             return None, "STOP_TOO_WIDE"
-        intermediate, target = _targets(zone, levels, entry, sign, bars, atr)
+        cost = _estimated_cost(snapshot, mode)
+        intermediate, target = _targets(zone, levels, entry, sign, bars, atr, stop=stop, cost=cost)
         if target is None:
-            return None, "COURSE_NO_STRUCTURAL_TARGET"
+            return None, "NO_VIABLE_TARGET"
         target_price, target_tf, target_kind = target
         metrics.update(target_price=target_price, target_source_tf=target_tf, target_kind=target_kind)
         tp2 = round_to_tick(target_price, tick, rounding)
@@ -435,7 +471,6 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if distance_fraction > TP2_MAX_FRACTION[tf]:
             return None, "COURSE_TP2_TOO_FAR"
         reward = sign * (tp2 - entry)
-        cost = _estimated_cost(snapshot, mode)
         rr = net_reward_risk(entry, stop, tp2, sign, cost)
         metrics.update(rr_gross=reward / risk, rr_net=rr, cost_pct=cost)
         if rr < TARGET_NET_R:
@@ -551,7 +586,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             sign = 1 if meta.direction == "LONG" else -1
             entry_px = round_to_tick(meta.poc, tick, "nearest")
             low_b, high_b = structure_bounds(meta)
+            trap_wick = _range_trap_wick(meta, bars, sign)
             boundary_px = low_b if sign > 0 else high_b
+            if trap_wick is not None and math.isfinite(trap_wick):
+                boundary_px = min(boundary_px, trap_wick) if sign > 0 else max(boundary_px, trap_wick)
             rounding_dir = "floor" if sign > 0 else "ceil"
             buf = _stop_buffer(meta, atr, buffer_fraction, bars, entry_px)
             stop_px = round_to_tick(boundary_px - sign * buf, tick, rounding_dir)
@@ -559,9 +597,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             if min(entry_px, stop_px) > 0 and risk_px > 0:
                 metrics.setdefault("risk_pct", 100 * risk_px / entry_px)
                 metrics.setdefault("risk_atr", risk_px / atr)
-                _, tgt = _targets(zone, levels, entry_px, sign, bars, atr)
+                cost_px = _estimated_cost(snapshot, "limit")
+                _, tgt = _targets(zone, levels, entry_px, sign, bars, atr, stop=stop_px, cost=cost_px)
                 tp2_px = round_to_tick(tgt[0], tick, rounding_dir) if tgt is not None else None
-                rr_val = (net_reward_risk(entry_px, stop_px, tp2_px, sign, _estimated_cost(snapshot, "limit"))
+                rr_val = (net_reward_risk(entry_px, stop_px, tp2_px, sign, cost_px)
                           if tp2_px and tp2_px > 0 else None)
                 metrics["geometry"] = {
                     "freshness": metrics.get("freshness"),

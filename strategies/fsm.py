@@ -56,6 +56,7 @@ REJECT_REASONS_RU: dict[str, str] = {
     "COURSE_RANGE_TOO_FAR": "Цена слишком далеко от входа относительно ширины диапазона",
     "COURSE_LEVEL_CROSSED": "Цена уже пересекла POC со стороны входа",
     "COURSE_NO_STRUCTURAL_TARGET": "Нет встречного уровня для структурной цели",
+    "NO_VIABLE_TARGET": "Нет достижимой цели с достаточным R:R",
     "COURSE_INVALID_GEOMETRY": "Вход, стоп и цели не образуют допустимый сетап",
     "COURSE_RR_BELOW_3": "Чистый R:R с учётом издержек меньше 3",
     "COURSE_TP2_TOO_FAR": "TP2 дальше допустимого расстояния для таймфрейма",

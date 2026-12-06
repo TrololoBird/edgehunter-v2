@@ -545,6 +545,13 @@ def create_app(
             uni = health_snap.get("universe") or {}
             tracked_set = set(uni.get("course_core") or ()) | set(uni.get("pinned") or ()) | set(uni.get("radar") or ()) | set(uni.get("hot_tracked") or ())
             tracking_status = "TRACKED" if (not tracked_set or symbol in tracked_set) else "EVICTED"
+            pd_rows = await pool.fetch_all("SELECT state_json FROM pump_dump_state WHERE symbol=?", (symbol,))
+            if pd_rows:
+                pd_st = json.loads(pd_rows[0]["state_json"])
+                if isinstance(payload.get("coin_state"), dict):
+                    payload["coin_state"]["macro_invalidation"] = pd_st.get("macro_invalidation") or pd_st.get("last_protected_hl")
+                    payload["coin_state"]["local_invalidation"] = pd_st.get("local_invalidation")
+                    payload["coin_state"]["local_invalidation_ts_ms"] = pd_st.get("local_invalidation_ts_ms")
             payload.update(
                 scenario=scenario, scenario_direction=scenario.get("direction", direction) if scenario else direction,
                 vst_events=vst_events, model_events=model_events,
@@ -610,7 +617,12 @@ def create_app(
         external = app.state.external_snapshot
         positions = getattr(external, "hyperliquid_positions", None)
         phase_state = pump_dump_engine.states.get(symbol) if pump_dump_engine else None
-        phase = {"phase": phase_state.phase, "pump_pct": phase_state.move_pct} if phase_state else None
+        phase = {
+            "phase": phase_state.phase,
+            "pump_pct": phase_state.move_pct,
+            "macro_invalidation": phase_state.macro_invalidation or phase_state.last_protected_hl,
+            "local_invalidation": phase_state.local_invalidation,
+        } if phase_state else None
         market = build_coin_state(snapshot, feed=feed_obj, samples=samples, positions=positions,
                                   phase=phase, trends=selection.structure_trends, zones=zones,
                                   coin_states=coin_states if not is_fallback and provider is None else None,
@@ -750,7 +762,9 @@ def create_app(
                            "orderbook_walls": market.orderbook_walls,
                            "liquidity_pools": liquidity_pools(snapshot, timeframe),
                            "minute_impulses": [item for item in recent_events if item["family"] == "minute"],
-                           "microstructure_events": recent_events},
+                           "microstructure_events": recent_events,
+                           "macro_invalidation": phase.get("macro_invalidation") if phase else None,
+                           "local_invalidation": phase.get("local_invalidation") if phase else None},
             "spread_bps": spread_bps,
             "checklist": {"price": snapshot.price is not None, "atr": atr_ok,
                           "orderbook": orderbook_status,
@@ -885,7 +899,11 @@ def create_app(
                         "symbol": sym, "phase": st.phase, "base_price": st.base_price,
                         "range_low": st.range_low, "range_high": st.range_high,
                         "impulse_high": st.impulse_high, "imp_vwap": st.imp_vwap,
-                        "imp_poc": st.imp_poc, "mss_level": st.last_protected_hl,
+                        "imp_poc": st.imp_poc,
+                        "mss_level": st.macro_invalidation or st.last_protected_hl,
+                        "macro_invalidation": st.macro_invalidation or st.last_protected_hl,
+                        "local_invalidation": st.local_invalidation,
+                        "local_invalidation_ts_ms": st.local_invalidation_ts_ms,
                         "pump_pct": st.move_pct, "last_bar_ts_ms": st.last_bar_ts_ms,
                         "tags": list(st.tags), "fuel_state": st.fuel_state,
                         "pump_character": st.pump_character,
@@ -904,7 +922,11 @@ def create_app(
                             "phase", "base_price", "range_low", "range_high", "impulse_high",
                             "imp_vwap", "imp_poc", "last_bar_ts_ms", "fuel_state", "pump_character",
                         )}, "tags": state.get("tags") or [],
-                        "pump_pct": _pump_move_pct(state), "mss_level": state.get("last_protected_hl"),
+                        "pump_pct": _pump_move_pct(state),
+                        "mss_level": state.get("macro_invalidation") or state.get("last_protected_hl"),
+                        "macro_invalidation": state.get("macro_invalidation") or state.get("last_protected_hl"),
+                        "local_invalidation": state.get("local_invalidation"),
+                        "local_invalidation_ts_ms": state.get("local_invalidation_ts_ms"),
                     })
             if rows and len({row["config_hash"] for row in rows}) == 1:
                 config_hash = rows[0]["config_hash"]

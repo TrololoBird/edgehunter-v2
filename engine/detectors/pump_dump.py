@@ -194,6 +194,8 @@ class PumpDumpSignal:
     observation_kind: str | None = None
     is_trade_entry: bool = False
     send_to_telegram: bool = True
+    macro_invalidation: Optional[float] = None
+    local_invalidation: Optional[float] = None
 
 
 @dataclass(slots=True)
@@ -205,6 +207,9 @@ class SymbolPumpDumpState:
     range_low: Optional[float] = None
     impulse_high: Optional[float] = None
     last_protected_hl: Optional[float] = None
+    macro_invalidation: Optional[float] = None
+    local_invalidation: Optional[float] = None
+    local_invalidation_ts_ms: Optional[int] = None
     cum_pv: float = 0.0
     cum_v: float = 0.0
     imp_vwap: Optional[float] = None
@@ -642,9 +647,19 @@ class PumpDumpEngine:
                 if len(st.poc_bars) > 120:
                     del st.poc_bars[:-120]
                 st.imp_poc = _impulse_poc(st.poc_bars)
+                if st.macro_invalidation is None:
+                    st.macro_invalidation = st.range_low or st.last_protected_hl or st.base_price
                 if (feat.piv_low is not None and feat.piv_low > (st.last_protected_hl or 0)
                         and feat.piv_low < bar.close):
                     st.last_protected_hl = feat.piv_low
+                if st.phase == "EXPANSION" and feat.piv_low is not None and feat.piv_low > 0:
+                    noise_buf = max(0.002 * feat.piv_low, 0.25 * max(0.0, bar.high - bar.low))
+                    cand_local = feat.piv_low - noise_buf
+                    macro_floor = st.macro_invalidation or st.range_low or st.base_price or 0.0
+                    if (cand_local >= macro_floor and cand_local < bar.close
+                            and (st.local_invalidation is None or cand_local > st.local_invalidation)):
+                        st.local_invalidation = cand_local
+                        st.local_invalidation_ts_ms = bar.ts_ms + TIMEFRAME_MS["15m"]
                 if st.impulse_high is None or bar.high > st.impulse_high:
                     st.impulse_high = bar.high
                 if st.phase == "IGNITION":
@@ -784,7 +799,10 @@ class PumpDumpEngine:
                         st.tags.append(tag)
                 st.base_price = low
                 st.impulse_high = max(item.high for item in impulse)
+                st.macro_invalidation = st.range_low or low
                 st.last_protected_hl = feat.piv_low if feat.piv_low and low < feat.piv_low < bar.close else low
+                st.local_invalidation = max(st.macro_invalidation, st.last_protected_hl)
+                st.local_invalidation_ts_ms = bar.ts_ms + TIMEFRAME_MS["15m"]
                 st.cum_pv, st.cum_v = notional, volume
                 st.imp_vwap = notional / volume
                 st.peak_oi_coin = feat.oi_coin
@@ -813,7 +831,10 @@ class PumpDumpEngine:
                     st.tags.append(st.pump_character)
                 st.base_price = low
                 st.impulse_high = max(item.high for item in impulse)
+                st.macro_invalidation = st.range_low or low
                 st.last_protected_hl = feat.piv_low if feat.piv_low and low < feat.piv_low < bar.close else low
+                st.local_invalidation = max(st.macro_invalidation, st.last_protected_hl)
+                st.local_invalidation_ts_ms = bar.ts_ms + TIMEFRAME_MS["15m"]
                 st.cum_pv, st.cum_v = notional, volume
                 st.imp_vwap = notional / volume
                 st.peak_oi_coin = feat.oi_coin
@@ -878,7 +899,10 @@ class PumpDumpEngine:
                         st.tags.append("EARLY_IGNITION")
                 st.base_price = st.base_price or bar.open
                 st.impulse_high = bar.high
-                st.last_protected_hl = st.range_low or feat.piv_low or bar.low
+                st.macro_invalidation = st.range_low or feat.piv_low or bar.low
+                st.last_protected_hl = st.macro_invalidation
+                st.local_invalidation = st.macro_invalidation
+                st.local_invalidation_ts_ms = bar.ts_ms + TIMEFRAME_MS["15m"]
                 volume = bar.volume
                 st.cum_pv = _bar_notional(bar)
                 st.cum_v = volume
@@ -1078,9 +1102,17 @@ class PumpDumpEngine:
                 st.last_dump_signal_id = sig.signal_id
                 return sig
 
+        macro_lvl = st.macro_invalidation or st.last_protected_hl
+        if (st.phase == "EXPANSION" and st.local_invalidation is not None
+                and bar.close < st.local_invalidation
+                and (macro_lvl is None or bar.close >= macro_lvl)
+                and self._cooldown_ok(st, "LOCAL_IMPULSE_INVALIDATION", feat.as_of_ms, cfg.cooldown_exhaustion_ms)):
+            return self._emit(st, feat, "LOCAL_IMPULSE_INVALIDATION", "SHORT", prev_state, 2,
+                              ("LOCAL_INVALIDATION_BREAK", "IMPULSE_STALL_WARN"))
+
         if (st.phase in {"EXPANSION", "SHAKEOUT", "CLIMAX"} and
                 ((st.base_price and bar.close <= st.base_price) or
-                 (st.last_protected_hl and bar.close < st.last_protected_hl
+                 (macro_lvl and bar.close < macro_lvl
                   and pump_pct < min_pump_pct))):
             self.reset_phase(st)
 
@@ -1100,7 +1132,8 @@ class PumpDumpEngine:
     def reset_phase(st: SymbolPumpDumpState) -> None:
         fresh = SymbolPumpDumpState(st.symbol)
         for name in ("phase", "base_price", "range_high", "range_low", "impulse_high",
-                     "last_protected_hl", "cum_pv", "cum_v", "imp_vwap", "imp_poc",
+                     "last_protected_hl", "macro_invalidation", "local_invalidation", "local_invalidation_ts_ms",
+                     "cum_pv", "cum_v", "imp_vwap", "imp_poc",
                      "poc_bars", "ignition_bars", "ignition_vwap_streak", "dump_bars", "last_dump_signal_id",
                      "last_climax_high", "peak_oi_coin", "bleed_low_price", "bleed_last_low_ms"):
             setattr(st, name, getattr(fresh, name))
@@ -1149,7 +1182,9 @@ class PumpDumpEngine:
             pump_pct_from_base=pump_pct,
             vwap_dist_pct=vwap_dist,
             poc_dist_pct=poc_dist,
-            mss_level=st.last_protected_hl,
+            mss_level=st.macro_invalidation or st.last_protected_hl,
+            macro_invalidation=st.macro_invalidation or st.last_protected_hl,
+            local_invalidation=st.local_invalidation,
             rvol_15m=feat.rvol_15m,
             vol_z_15m=feat.vol_z_15m,
             eff_ratio=feat.eff_ratio,

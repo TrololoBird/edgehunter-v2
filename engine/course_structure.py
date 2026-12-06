@@ -78,9 +78,11 @@ def structural_trend(pivots: tuple[Pivot, ...], bars: tuple[Candle, ...] = ()) -
     lows = [p.price for p in pivots if p.side < 0]
     if len(highs) < 2 or len(lows) < 2:
         return 0
-    if highs[-1] > highs[-2] and lows[-1] > lows[-2]:
+    atr = atr14(bars) if bars else None
+    min_step = 0.5 * atr if atr is not None and atr > 0 else 0.0
+    if highs[-1] - highs[-2] >= min_step and lows[-1] - lows[-2] >= min_step and highs[-1] > highs[-2] and lows[-1] > lows[-2]:
         return 0 if bars and bars[-1].close < lows[-1] else 1
-    if highs[-1] < highs[-2] and lows[-1] < lows[-2]:
+    if highs[-2] - highs[-1] >= min_step and lows[-2] - lows[-1] >= min_step and highs[-1] < highs[-2] and lows[-1] < lows[-2]:
         return 0 if bars and bars[-1].close > highs[-1] else -1
     return 0
 

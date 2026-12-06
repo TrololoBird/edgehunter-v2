@@ -271,8 +271,10 @@ class EdgeHunterApp:
         await self._persist_asset_metadata()
         now_start_ms = time.time_ns() // 1_000_000
         for symbol, st in self.pump_dump_engine.states.items():
-            if st.phase in {"COMPRESSION", "EXPANSION", "SHAKEOUT"} and now_start_ms - st.last_bar_ts_ms < 60 * 60_000:
+            if st.phase == "EXPANSION" and now_start_ms - st.last_bar_ts_ms < 60 * 60_000:
                 self.promote_to_core_hot(symbol, reason=f"phase:{st.phase}")
+            elif st.phase in {"COMPRESSION", "SHAKEOUT"} and now_start_ms - st.last_bar_ts_ms < 60 * 60_000:
+                self.promote_to_core_hot(symbol, reason=f"radar_phase:{st.phase}", score=1.0)
         if self.mode == "engine" and self.settings.telegram_chat_id and self.settings.telegram_token:
 
             self.bot = TelegramOutbox(chat_id=self.settings.telegram_chat_id,
@@ -953,7 +955,12 @@ class EdgeHunterApp:
             if stale:
                 effective_phase = "NEUTRAL"
                 effective_pump_pct = None
-        return {"phase": effective_phase, "pump_pct": effective_pump_pct}
+        return {
+            "phase": effective_phase,
+            "pump_pct": effective_pump_pct,
+            "macro_invalidation": phase.macro_invalidation or phase.last_protected_hl,
+            "local_invalidation": phase.local_invalidation,
+        }
 
     async def _deliver_market_event(self, symbol: str, body: str, *,
                                     topic: str | None = MINUTE_ALERT_TOPIC, allow_hot: bool = False,
@@ -1584,9 +1591,11 @@ class EdgeHunterApp:
             await asyncio.sleep(0)
 
     def _update_hot_phase(self, symbol: str, previous_phase: str, phase: str) -> None:
-        if phase in {"COMPRESSION", "EXPANSION", "SHAKEOUT"}:
+        if phase == "EXPANSION":
             self.promote_to_core_hot(symbol, reason=f"phase:{phase}")
             self.feed.touch_pin(symbol, confirmed=(phase != previous_phase))
+        elif phase in {"COMPRESSION", "SHAKEOUT"}:
+            self.promote_to_core_hot(symbol, reason=f"radar_phase:{phase}", score=1.0)
         elif phase == "NEUTRAL" and previous_phase != "NEUTRAL":
             task = self._warmup_tasks.pop(symbol, None)
             if task is not None and not task.done():

@@ -279,6 +279,9 @@ def render_pump_dump_card(pd_sig, state=None) -> str:
             "Признаки истощения смешанные, риск сквиза сохраняется."
             if squeeze_active else "Есть признаки истощения."
         ) + " Бот продолжает наблюдение и проверяет слом на закрытии 15m."
+    elif sig_type == "LOCAL_IMPULSE_INVALIDATION":
+        header = f"⚠️ <b>{symbol} · Локальная отмена импульса · Раннее предупреждение</b>"
+        action_line = "Закрытие 15m ниже локального свинга отмены при сохранённой старшей базе"
     elif sig_type == "DUMP_CONFIRMATION":
         if "MSS_BEAR" in all_tags or "SHORT_TRIGGER" in all_tags:
             header = f"🔻 <b>{symbol} · Подтверждённый слом пампа · SHORT</b>"
@@ -328,11 +331,15 @@ def render_pump_dump_card(pd_sig, state=None) -> str:
         f"Цена: {price_last:.6g} · Движение от базы: {_signed_pct(pump_pct, decimals=1)} · RVOL: {rvol:.2f}×",
         f"Признаки детектора · ΔOI 15m (Binance): {oi15} · Фандинг 8h: {f8}",
     ]
-    mss_lvl = getattr(pd_sig, "mss_level", None)
-    if sig_type in {"PUMP_EXHAUSTION", "CLIMAX_WARNING", "CLIMAX_SHORT_WATCH", "DUMP_CONFIRMATION"}:
+    mss_lvl = getattr(pd_sig, "macro_invalidation", None) or getattr(pd_sig, "mss_level", None)
+    local_lvl = getattr(pd_sig, "local_invalidation", None)
+    if sig_type in {"LOCAL_IMPULSE_INVALIDATION", "PUMP_EXHAUSTION", "CLIMAX_WARNING", "CLIMAX_SHORT_WATCH", "DUMP_CONFIRMATION"}:
+        if local_lvl is not None and isfinite(local_lvl) and local_lvl > 0 and price_last > 0:
+            dist_local = (local_lvl - price_last) / price_last * 100.0
+            lines.append(f"Локальная отмена импульса: {local_lvl:.6g} ({_signed_pct(dist_local, decimals=1)})")
         if mss_lvl is not None and isfinite(mss_lvl) and mss_lvl > 0 and price_last > 0:
             dist_mss = (mss_lvl - price_last) / price_last * 100.0
-            label = "Уровень слома" if sig_type == "DUMP_CONFIRMATION" else "Уровень наблюдения"
+            label = "Слом старшей структуры" if sig_type in {"DUMP_CONFIRMATION", "LOCAL_IMPULSE_INVALIDATION"} else "Уровень наблюдения"
             lines.append(f"{label}: {mss_lvl:.6g} ({_signed_pct(dist_mss, decimals=1)})")
         if (f8_raw is not None and f8_raw <= -0.003) or squeeze_active:
             lines.append("Риск сквиза: высокий (отрицательный фандинг / топливо сквиза)")

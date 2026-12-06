@@ -287,8 +287,8 @@ class UniverseManager:
 
     def promote_hot(self, symbol: str, *, ttl_sec: float = CORE_ROTATION_SECONDS, reason: str = "radar",
                     score: float = 0.0) -> bool:
-        if reason.startswith(("minute:BREAKOUT", "minute:CREEPING_", "phase:")):
-            return self.pin_symbol(symbol, reason=reason, confirmed=reason.startswith("phase:")) == "PINNED"
+        if reason.startswith(("minute:BREAKOUT", "minute:CREEPING_", "phase:EXPANSION", "plan:")):
+            return self.pin_symbol(symbol, reason=reason, confirmed=reason.startswith("phase:EXPANSION")) == "PINNED"
         return self.promote_radar_candidate(symbol, score=score, ttl_sec=ttl_sec)
 
     def universe_status(self, symbol: str | None = None) -> dict:
