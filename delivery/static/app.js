@@ -260,32 +260,38 @@
     }, 0);
     const zonePrimitive = new CourseZonePrimitive(price, main);
     main.attachPrimitive(zonePrimitive);
-    state.charts = { price, main, zoneLines: [], zonePrimitive };
-    syncFlowPanes();
+    state.charts = { price, main, zoneLines: [], zonePrimitive, magnetLabels: [] };
+    const refreshLabels = () => scheduleMagnetLabels(state.charts);
+    price.timeScale().subscribeVisibleLogicalRangeChange(refreshLabels);
+    price.timeScale().subscribeSizeChange(refreshLabels);
+    $('price-chart').addEventListener('pointerup', refreshLabels);
+    $('price-chart').addEventListener('dblclick', refreshLabels);
   }
 
-  function syncFlowPanes() {
+  function syncFlowPanes(hasOi, hasCvd) {
     const ch = state.charts;
     const visible = $('show-flow-panes').checked;
     $('flow-legend').hidden = !visible;
     if (!ch) return;
-    if (!visible) {
-      for (const key of ['futures', 'spot', 'oiLine']) {
-        if (ch[key]) ch.price.removeSeries(ch[key]);
-        ch[key] = null;
-      }
-      return;
+    hasOi &&= visible;
+    hasCvd &&= visible;
+    if (Boolean(ch.oiLine) === hasOi && Boolean(ch.futures) === hasCvd) return;
+    for (const key of ['futures', 'spot', 'oiLine']) {
+      if (ch[key]) ch.price.removeSeries(ch[key]);
+      ch[key] = null;
     }
-    if (ch.oiLine) return;
     const add = (title, color, pane) => ch.price.addSeries(LightweightCharts.LineSeries, {
       title, color, lineWidth: 2, priceLineVisible: false, lastValueVisible: false,
       priceFormat: { type: 'custom', formatter: fmtUsd },
     }, pane);
-    ch.oiLine = add('OI', C.blue, 1);
-    ch.spot = add('Spot', C.green, 2);
-    ch.futures = add('Perp', C.blue, 2);
+    if (hasOi) ch.oiLine = add('OI', C.blue, 1);
+    if (hasCvd) {
+      const pane = hasOi ? 2 : 1;
+      ch.spot = add('Spot', C.green, pane);
+      ch.futures = add('Perp', C.blue, pane);
+    }
     for (const series of [ch.oiLine, ch.spot]) {
-      series.priceScale().applyOptions({ scaleMargins: { top: 0.25, bottom: 0.15 }, minimumWidth: 84 });
+      series?.priceScale().applyOptions({ scaleMargins: { top: 0.25, bottom: 0.15 }, minimumWidth: 84 });
     }
     ch.price.panes().forEach((pane, index) => pane.setStretchFactor(index === 0 ? 4 : 1.2));
   }
@@ -435,7 +441,9 @@
     const visibleFutures = futuresPoints.filter(point => point.time >= start);
     const first = Math.min(visibleSpot[0]?.time ?? Infinity, visibleFutures[0]?.time ?? Infinity);
     const last = Math.max(visibleSpot.at(-1)?.time ?? -Infinity, visibleFutures.at(-1)?.time ?? -Infinity);
-    $('cvd-window').textContent = Number.isFinite(first) && last > first
+    const useful = points => points.length >= 2 && points.some(point => point.value !== points[0].value);
+    const cvdUseful = last > first && (useful(visibleSpot) || useful(visibleFutures));
+    $('cvd-window').textContent = cvdUseful
       ? `окно ${timeWithMinutes.format(first * 1000)}–${timeWithMinutes.format(last * 1000)} UTC (${Math.round((last - first) / 60)} мин) · обновл. ${timeWithSeconds.format(last * 1000)} UTC`
       : 'Недостаточно истории для ТФ';
     for (const id of ['scenario-snapshot', 'oi-snapshot', 'cvd-snapshot', 'liq-snapshot']) {
@@ -484,11 +492,10 @@
         const venuesN = (data.derivatives?.oi_venues || []).length;
         oiLeg.textContent = oiFromFlowsAgg ? `OI (${venuesN || 'agg'} бирж)` : 'OI Binance';
       }
-      const useful = points => points.length >= 2 && new Set(points.map(p => p.value)).size >= 2;
-      const cvdUseful = last > first && (useful(visibleSpot) || useful(visibleFutures));
-      $('oi-empty').hidden = useful(oi);
-      $('oi-empty').textContent = 'Недостаточно истории для ТФ';
-      ch.oiLine?.setData(useful(oi) ? oi : []);
+      const oiUseful = useful(oi);
+      syncFlowPanes(oiUseful, cvdUseful);
+      $('oi-empty').hidden = oiUseful;
+      ch.oiLine?.setData(oi);
       for (const [series, points] of [[ch.spot, visibleSpot], [ch.futures, visibleFutures]]) {
         series?.setData(cvdUseful && useful(points) ? points.map(point => ({ ...point, value: point.value - points[0].value })) : []);
       }
@@ -744,6 +751,8 @@
     if (!ch) return;
     ch.zoneLines.forEach(line => { ch.main.removePriceLine(line); });
     ch.zoneLines = [];
+    ch.magnetLabels = [];
+    ch.currentPrice = data.candles?.at(-1)?.close ?? data.price;
     const activeScenario = selectedZoneScenario(data);
     const linked = activeScenario?.zone;
     const linkedId = activeScenario?.zone_id || linked?.zone_id || state.selectedZoneId || null;
@@ -761,37 +770,37 @@
     const addLine = (price, color, title, style = 0, label = true, scale = false) => {
       if (!Number.isFinite(price)) return;
       if (scale) prices.push(price);
-      ch.zoneLines.push(ch.main.createPriceLine({
+      const line = ch.main.createPriceLine({
         price, color, title, lineWidth: 1, lineStyle: style, axisLabelVisible: label,
-      }));
+      });
+      ch.zoneLines.push(line);
+      return line;
     };
     ch.zonePrimitive.setZones(zones.filter(zone => state.allZones || primary.has(zone) || zone.zone_id === linkedId), ch.barTimes, linkedId);
     if ($('show-magnets').checked) {
       const higherTf = ['4h', '1d', '1w'].includes(data.timeframe);
-      const candidates = (data.liquidation?.bins || []).filter(bin => !higherTf || bin.hyperliquid_usd > 0);
-      const top = candidates.filter(bin => bin.price > data.price).sort((a, b) => b.notional_usd - a.notional_usd).slice(0, 3);
-      const bottom = candidates.filter(bin => bin.price <= data.price).sort((a, b) => b.notional_usd - a.notional_usd).slice(0, 3);
-      const selected = [...top, ...bottom].sort((a, b) => b.notional_usd - a.notional_usd);
-      const high = Math.max(...(data.candles || []).map(bar => bar.high), data.price);
-      const low = Math.min(...(data.candles || []).map(bar => bar.low), data.price);
-      const labeled = [data.price];
+      const volume = bin => higherTf ? bin.hyperliquid_usd : bin.notional_usd;
+      const candidates = (data.liquidation?.bins || []).filter(bin =>
+        Number.isFinite(bin.price) && ['long', 'short'].includes(bin.side) && volume(bin) > 0);
+      const byVolume = (a, b) => volume(b) - volume(a);
+      const top = candidates.filter(bin => bin.price > data.price).sort(byVolume).slice(0, 3);
+      const bottom = candidates.filter(bin => bin.price <= data.price).sort(byVolume).slice(0, 3);
+      const selected = [...top, ...bottom].sort(byVolume);
       for (const bin of selected) {
-        if (!Number.isFinite(bin.price) || !['long', 'short'].includes(bin.side)) continue;
         const short = bin.side === 'short';
         const side = short ? 'S' : 'L';
-        const showLabel = labeled.every(price => Math.abs(bin.price - price) >= (high - low) * .015);
-        if (showLabel) labeled.push(bin.price);
         const hasFact = bin.hyperliquid_usd > 0;
         const hasEstimate = !higherTf && bin.cex_est_usd > 0;
         const { Dashed, Solid } = LightweightCharts.LineStyle;
-        if (hasFact) {
-          const value = hasEstimate ? `HL ${fmtUsd(bin.hyperliquid_usd)} / CEX ${fmtUsd(bin.cex_est_usd)}`
-            : fmtUsd(bin.hyperliquid_usd);
-          addLine(bin.price, short ? '#34d399' : '#fb7185', `${value} ${side}`, Solid, showLabel, true);
-        }
         if (hasEstimate) {
-          addLine(bin.price, short ? '#67e8f9' : '#fbbf24',
-            hasFact ? '' : `${fmtUsd(bin.cex_est_usd)} ${side}`, Dashed, showLabel && !hasFact, true);
+          const line = addLine(bin.price, short ? '#67e8f9' : '#fbbf24',
+            hasFact ? '' : `${fmtUsd(bin.cex_est_usd)} ${side}`, Dashed, false, true);
+          if (!hasFact) ch.magnetLabels.push({ price: bin.price, line, visible: false });
+        }
+        if (hasFact) {
+          const line = addLine(bin.price, short ? '#34d399' : '#fb7185',
+            `${fmtUsd(bin.hyperliquid_usd)} ${side}`, Solid, false, true);
+          ch.magnetLabels.push({ price: bin.price, line, visible: false });
         }
       }
     }
@@ -817,6 +826,28 @@
         maxValue: Math.max(info.priceRange.maxValue, ...prices),
       }};
     }});
+    scheduleMagnetLabels(ch);
+  }
+
+  function scheduleMagnetLabels(ch) {
+    if (ch.magnetFrame) return;
+    ch.magnetFrame = requestAnimationFrame(() => {
+      ch.magnetFrame = null;
+      const height = ch.price.panes()[0].getHeight();
+      const spacing = Math.max(18, height * .015);
+      const priceY = Number.isFinite(ch.currentPrice) ? ch.main.priceToCoordinate(ch.currentPrice) : null;
+      const occupied = priceY == null ? [] : [priceY];
+      for (const label of ch.magnetLabels) {
+        const y = ch.main.priceToCoordinate(label.price);
+        const visible = y != null && y >= 0 && y <= height
+          && occupied.every(other => Math.abs(y - other) >= spacing);
+        if (visible) occupied.push(y);
+        if (visible !== label.visible) {
+          label.line.applyOptions({ axisLabelVisible: visible });
+          label.visible = visible;
+        }
+      }
+    });
   }
 
   function drawScenarioStrip(scenario, direction, timeframe, tickSize, coinData = null) {
@@ -1641,8 +1672,7 @@
   }));
   $('show-magnets').addEventListener('change', () => { if (state.coin) drawZoneLines(state.coin); });
   $('show-flow-panes').addEventListener('change', () => {
-    syncFlowPanes();
-    if (state.coin && state.charts?.oiLine) drawCoin(state.coin, { preserveViewport: true });
+    if (state.coin) drawCoin(state.coin, { preserveViewport: true });
   });
   $('all-zones').addEventListener('change',event=>{state.allZones=event.target.checked;if(state.coin)drawZoneLines(state.coin);});
   $('scale-mode-btn')?.addEventListener('click', () => {
@@ -1652,6 +1682,7 @@
     btn.setAttribute('aria-pressed', String(state.logScale));
     if (state.charts?.main) {
       state.charts.main.priceScale('right').applyOptions({ mode: state.logScale ? 1 : 0 });
+      scheduleMagnetLabels(state.charts);
     }
   });
   $('zone-tier-filter')?.addEventListener('click', (ev) => {
