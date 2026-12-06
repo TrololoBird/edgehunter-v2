@@ -773,7 +773,7 @@ def create_app(
             "spread_bps": spread_bps,
             "checklist": {"price": snapshot.price is not None, "atr": atr_ok,
                           "orderbook": orderbook_status,
-                          "oi": flow.oi_change_pct is not None},
+                          "oi": (derivatives or {}).get("oi_usd") is not None},
             "orderbook_wide_spread": primary_book_checklist(snapshot.bids, snapshot.asks)[1],
             "derivatives": derivatives, "flow_anchor_issues": flow.anchor_issues,
             "secondary_market": getattr(feed_obj, "secondary_market", lambda _: {})(symbol),

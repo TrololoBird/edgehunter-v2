@@ -285,7 +285,7 @@
     ch.spot = add('Spot', C.green, 2);
     ch.futures = add('Perp', C.blue, 2);
     for (const series of [ch.oiLine, ch.spot]) {
-      series.priceScale().applyOptions({ scaleMargins: { top: 0.15, bottom: 0.15 }, minimumWidth: 84 });
+      series.priceScale().applyOptions({ scaleMargins: { top: 0.25, bottom: 0.15 }, minimumWidth: 84 });
     }
     ch.price.panes().forEach((pane, index) => pane.setStretchFactor(index === 0 ? 4 : 1.2));
   }
@@ -361,7 +361,8 @@
         for (const label of labels.sort((a, b) => a.priority - b.priority || a.y - b.y)) {
           if (label.y < 0 || label.y > mediaSize.height) continue;
           const w = context.measureText(label.text).width + 10;
-          const x = Math.min(label.x, mediaSize.width - w);
+          if (label.x + w > mediaSize.width - 90 && label.priority && ['5m', '15m'].some(tf => label.text.endsWith(tf))) continue;
+          const x = Math.min(label.x, mediaSize.width - w - 8);
           const y = Math.min(Math.max(label.y - 16, 0), mediaSize.height - 15);
           if (painted.some(p => Math.abs(p.y - y) < 16 && p.x < x + w && x < p.x + p.w)) continue;
           context.fillStyle = C.card;
@@ -434,9 +435,9 @@
     const visibleFutures = futuresPoints.filter(point => point.time >= start);
     const first = Math.min(visibleSpot[0]?.time ?? Infinity, visibleFutures[0]?.time ?? Infinity);
     const last = Math.max(visibleSpot.at(-1)?.time ?? -Infinity, visibleFutures.at(-1)?.time ?? -Infinity);
-    $('cvd-window').textContent = Number.isFinite(first)
+    $('cvd-window').textContent = Number.isFinite(first) && last > first
       ? `окно ${timeWithMinutes.format(first * 1000)}–${timeWithMinutes.format(last * 1000)} UTC (${Math.round((last - first) / 60)} мин) · обновл. ${timeWithSeconds.format(last * 1000)} UTC`
-      : 'нет точек потока';
+      : 'Недостаточно истории для ТФ';
     for (const id of ['scenario-snapshot', 'oi-snapshot', 'cvd-snapshot', 'liq-snapshot']) {
       $(id).textContent = data.as_of_ms ? `срез ${timeWithSeconds.format(data.as_of_ms)} UTC` : '';
     }
@@ -483,10 +484,13 @@
         const venuesN = (data.derivatives?.oi_venues || []).length;
         oiLeg.textContent = oiFromFlowsAgg ? `OI (${venuesN || 'agg'} бирж)` : 'OI Binance';
       }
-      $('oi-empty').hidden = oi.length > 0;
-      ch.oiLine?.setData(oi);
+      const useful = points => points.length >= 2 && new Set(points.map(p => p.value)).size >= 2;
+      const cvdUseful = last > first && (useful(visibleSpot) || useful(visibleFutures));
+      $('oi-empty').hidden = useful(oi);
+      $('oi-empty').textContent = 'Недостаточно истории для ТФ';
+      ch.oiLine?.setData(useful(oi) ? oi : []);
       for (const [series, points] of [[ch.spot, visibleSpot], [ch.futures, visibleFutures]]) {
-        series?.setData(points.map(point => ({ ...point, value: point.value - points[0].value })));
+        series?.setData(cvdUseful && useful(points) ? points.map(point => ({ ...point, value: point.value - points[0].value })) : []);
       }
       drawZoneLines(data);
       if (range) scale.setVisibleLogicalRange(range);
@@ -763,21 +767,31 @@
     };
     ch.zonePrimitive.setZones(zones.filter(zone => state.allZones || primary.has(zone) || zone.zone_id === linkedId), ch.barTimes, linkedId);
     if ($('show-magnets').checked) {
-      for (const bin of data.liquidation?.bins || []) {
+      const higherTf = ['4h', '1d', '1w'].includes(data.timeframe);
+      const candidates = (data.liquidation?.bins || []).filter(bin => !higherTf || bin.hyperliquid_usd > 0);
+      const top = candidates.filter(bin => bin.price > data.price).sort((a, b) => b.notional_usd - a.notional_usd).slice(0, 3);
+      const bottom = candidates.filter(bin => bin.price <= data.price).sort((a, b) => b.notional_usd - a.notional_usd).slice(0, 3);
+      const selected = [...top, ...bottom].sort((a, b) => b.notional_usd - a.notional_usd);
+      const high = Math.max(...(data.candles || []).map(bar => bar.high), data.price);
+      const low = Math.min(...(data.candles || []).map(bar => bar.low), data.price);
+      const labeled = [data.price];
+      for (const bin of selected) {
         if (!Number.isFinite(bin.price) || !['long', 'short'].includes(bin.side)) continue;
         const short = bin.side === 'short';
-        const side = short ? 'ликв. шортов' : 'ликв. лонгов';
+        const side = short ? 'S' : 'L';
+        const showLabel = labeled.every(price => Math.abs(bin.price - price) >= (high - low) * .015);
+        if (showLabel) labeled.push(bin.price);
         const hasFact = bin.hyperliquid_usd > 0;
-        const hasEstimate = bin.cex_est_usd > 0;
+        const hasEstimate = !higherTf && bin.cex_est_usd > 0;
         const { Dashed, Solid } = LightweightCharts.LineStyle;
         if (hasFact) {
           const value = hasEstimate ? `HL ${fmtUsd(bin.hyperliquid_usd)} / CEX ${fmtUsd(bin.cex_est_usd)}`
             : fmtUsd(bin.hyperliquid_usd);
-          addLine(bin.price, short ? '#34d399' : '#fb7185', `${value} · ${side}`, Solid, true, true);
+          addLine(bin.price, short ? '#34d399' : '#fb7185', `${value} ${side}`, Solid, showLabel, true);
         }
         if (hasEstimate) {
           addLine(bin.price, short ? '#67e8f9' : '#fbbf24',
-            hasFact ? '' : `${fmtUsd(bin.cex_est_usd)} · ${side}`, Dashed, !hasFact, true);
+            hasFact ? '' : `${fmtUsd(bin.cex_est_usd)} ${side}`, Dashed, showLabel && !hasFact, true);
         }
       }
     }
@@ -872,7 +886,8 @@
       const preview = scenario?.geometry?.preview ? ' · геометрия предварительная' : '';
       const issues = anchorIssues?.length
         ? ` · <span class="muted" tabindex="0" title="${esc(anchorIssues.join(' · '))}">Диагностика потока</span>` : '';
-      updateHtml($('scenario-body'), `${esc(reject + missing + preview)}${issues} · чеклист: ${esc(Object.entries(checks || {}).map(([k,v]) => `${k} ${v === true ? '✓' : (v === false || v == null) ? '—' : `⚠ ${v}`}`).join(' / '))}`);
+      const checklist = Object.entries(checks || {}).map(([k,v]) => `${k} ${v === true ? '✓' : (v === false || v == null) ? '—' : `⚠ ${v}`}`).join(' / ');
+      updateHtml($('scenario-body'), `${esc(reject + missing + preview)}${issues}${checklist ? ` · чеклист: ${esc(checklist)}` : ''}`);
       showCourseIndicators(indicators);
       return;
     }

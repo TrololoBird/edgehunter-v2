@@ -65,12 +65,8 @@ def thin_book_metrics(bars, trade_minutes, books, *, as_of_ms=None):
             buy = bar.taker_buy_quote
             if buy is not None and 0 <= buy <= bar.quote_volume:
                 delta["binanceusdm"] = 2 * buy - bar.quote_volume
-        for venue, minutes in trade_minutes.items():
-            sample = minutes.get(bar.ts_ms)
-            if sample is not None and isfinite(sample[0]) and sample[0] > 0:
-                quote.setdefault(venue, sample[0])
-                if isfinite(sample[1]):
-                    delta.setdefault(venue, sample[1])
+        # Use one continuous, canonical venue. Intermittent secondary streams
+        # otherwise change the venue set every minute and invalidate the tail.
 
         if quote and isfinite(bar.close) and isfinite(bar.open) and min(bar.close, bar.open) > 0:
             amihud.append((bar.ts_ms, frozenset(quote), abs(log(bar.close) - log(bar.open)) / sum(quote.values())))
@@ -107,7 +103,10 @@ def thin_book_metrics(bars, trade_minutes, books, *, as_of_ms=None):
         _, delta_venues, kyle = lambdas[-1]
         history = [value for _, venues, value in lambdas[:-1] if venues == delta_venues]
         kyle_count = len(history)
-        p90 = percentile(history, .9)
+        if len(history) >= 60:
+            p90 = percentile(history, .9)
+        else:
+            kyle = None
     breach = kyle is not None and p90 is not None and kyle > max(p90, 0.0)
     views = {venue: ((None, None, frame["status"]) if "status" in frame
                      else book_imbalance(frame.get("bids", ()), frame.get("asks", ())))

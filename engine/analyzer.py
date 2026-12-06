@@ -126,7 +126,7 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
                               "4h": snapshot.atr_4h is not None,
                           },
                           "orderbook": "wide_spread" if wide_spread else orderbook_ok,
-                          "oi": context.oi_change_pct is not None},
+                          "oi": (derivatives or {}).get("oi_usd") is not None},
             "universe": {"symbol_contour": state.universe},
         }
         if snapshot.symbol in feed.symbols:
