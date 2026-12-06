@@ -16,6 +16,7 @@ from engine.detectors.minute_impulse import (
     liquidity_rejection as liquidity_rejection,
     major_move_allowed as major_move_allowed,
     minute_delivery_channel as minute_delivery_channel,
+    TIER1_MINUTE_KINDS as TIER1_MINUTE_KINDS,
     observe_impulse_wave as observe_impulse_wave,
 )
 

@@ -47,6 +47,8 @@ ALERT_OI_HISTORY_TTL_MS = 720_000
 FLOW_FRESH_MAX_AGE_MS = 180_000
 SPOT_HEALTH_ANCHORS = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
 EVENT_QUEUE_MAXSIZE = 5_000
+CLOCK_REFRESH_SECONDS = 300
+MAX_CLOCK_RTT_MS = 1_000
 
 
 def put_drop_oldest(queue: asyncio.Queue, item: object) -> int:
@@ -108,6 +110,8 @@ class MarketFeed(UniverseManager, GapRecovery):
         self.top_n = top_n
         self.on_demand = on_demand
         self.minute_alert_config = minute_alert_config or MinuteAlertConfig()
+        self.clock_offset_ms: int | None = None
+        self._minute_ws_closed: dict[str, int] = {}
         self.symbols: tuple[str, ...] = ()
         self.spot_symbols: tuple[str, ...] = ()
         self.spot_market_symbols: dict[str, str] = {}
@@ -857,6 +861,30 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._spot_cvd[symbol] = cumulative
             self._spot_turnover[symbol] = turnover
 
+    def server_now_ms(self) -> int | None:
+        offset = self.clock_offset_ms
+        return now_ms() + offset if offset is not None else None
+
+    async def _sync_binance_clock(self) -> None:
+        local_start_ms = now_ms()
+        started = time.monotonic_ns()
+        try:
+            async with asyncio.timeout(MAX_CLOCK_RTT_MS / 1000):
+                response = await self.transport.rest(BINANCE, "fapiPublicGetTime")
+            rtt_ms = (time.monotonic_ns() - started) // 1_000_000
+            server_ms = int(response["serverTime"])
+            if not 0 <= rtt_ms <= MAX_CLOCK_RTT_MS or server_ms <= 0:
+                raise ValueError("invalid Binance clock sample")
+            self.clock_offset_ms = server_ms - (local_start_ms + rtt_ms // 2)
+        except Exception as exc:
+            self.minute_counts["clock_sync_errors"] += 1
+            logger.warning("Binance server time sample rejected: %s", type(exc).__name__)
+
+    async def _refresh_binance_clock(self) -> None:
+        while not self._stop.is_set():
+            await asyncio.sleep(CLOCK_REFRESH_SECONDS)
+            await self._sync_binance_clock()
+
     def _on_minute_update(self, row, event_ms, *, received_ms=None):
         symbol = row["s"]
         if symbol not in self.minute_symbols:
@@ -864,15 +892,27 @@ class MarketFeed(UniverseManager, GapRecovery):
         opened = int(row["t"])
         closed = row.get("x") is True
         history = self._minute_history.get(symbol, ())
-        if history and history[-1].ts_ms >= opened:
+        rest_overlap = bool(closed and history and history[-1].ts_ms == opened)
+        if self._minute_ws_closed.get(symbol, -1) >= opened or (
+            history and history[-1].ts_ms >= opened and not rest_overlap
+        ):
             return
         received = now_ms() if received_ms is None else received_ms
-        stamp = opened + 60_000 if closed else int(event_ms or received)
-        base = self._minute_baselines.get(symbol)
+        stamp = opened + MINUTE_MS if closed else int(event_ms or received)
+        if rest_overlap:
+            history = tuple(history)[:-1]
+            base = MinuteBaseline.from_bars(history)
+        else:
+            base = self._minute_baselines.get(symbol)
         ready = base is not None and base.end_ms == opened
-        lag = received - stamp
-        fresh = 0 <= lag <= self.minute_alert_config.max_ingest_lag_ms if closed else 0 <= lag < 60_000
-        if closed and not fresh:
+        offset = self.clock_offset_ms
+        lag = received + offset - stamp if offset is not None else None
+        fresh = lag is not None and (
+            -500 <= lag <= self.minute_alert_config.max_ingest_lag_ms if closed else 0 <= lag < MINUTE_MS
+        )
+        if closed and offset is None:
+            self.minute_counts["tier1_skip:clock_unsynced"] += 1
+        elif closed and not fresh:
             self.minute_counts["tier1_skip:ingest_lag"] += 1
         elif closed and not ready:
             self.minute_counts["tier1_skip:history_gap"] += 1
@@ -907,27 +947,30 @@ class MarketFeed(UniverseManager, GapRecovery):
 
             event = base.evaluate(symbol, candle, stamp, closed)
             if closed:
-                btc_hist = self._minute_history.get("BTCUSDT")
-                btc_ret15 = None
-                if btc_hist and len(btc_hist) >= 15 and btc_hist[-15].open > 0:
-                    btc_window = tuple(b for b in btc_hist if opened - 15 * 60_000 <= b.ts_ms < opened)
-                    if len(btc_window) == 15 and btc_window[0].open > 0:
-                        btc_ret15 = btc_window[-1].close / btc_window[0].open - 1.0
-                creep = detect_creeping_impulse(
-                    symbol, self._minute_history.get(symbol, ()), candle, stamp, base.turnover,
-                    btc_return_15m=btc_ret15,
-                )
-                if creep is not None:
-                    enqueue(creep)
+                btc_hist = self._minute_history.get("BTCUSDT", ())
+                btc_window = tuple(b for b in btc_hist if opened - 15 * MINUTE_MS <= b.ts_ms < opened)
+                btc_complete = len(btc_window) == 15 and all(
+                    b.ts_ms == opened - (15 - index) * MINUTE_MS for index, b in enumerate(btc_window)
+                ) and btc_window[0].open > 0
+                if btc_complete:
+                    creep = detect_creeping_impulse(
+                        symbol, history, candle, stamp, base.turnover,
+                        btc_return_15m=btc_window[-1].close / btc_window[0].open - 1.0,
+                    )
+                    if creep is not None:
+                        enqueue(creep)
+                else:
+                    self.minute_counts["tier1_skip:creeping_btc_history_gap"] += 1
             if event:
                 enqueue(event)
-        if (closed and ready and fresh) or candidates:
+        if closed or candidates:
             atr = wilder_atr(tuple(history)) if closed and candidates else None
             self.queue_drops_total += put_drop_oldest(self.minute_events, (symbol, candle, closed, candidates, received, now_ms(), atr))
         if closed:
+            self._minute_ws_closed[symbol] = opened
             history = self._minute_history.setdefault(symbol, deque(maxlen=60))
-            if history and history[-1].ts_ms >= opened:
-                return
+            if rest_overlap:
+                history.pop()
             if history and history[-1].ts_ms + 60_000 != opened:
                 self.minute_counts["gaps"] += 1
                 self._queue_minute_gap(symbol, history[-1].ts_ms + MINUTE_MS, opened)
@@ -955,6 +998,16 @@ class MarketFeed(UniverseManager, GapRecovery):
                                     shadow.rvol, shadow.delta)
             self.minute_counts["closed"] += 1
 
+    def _install_warmed_minute_history(self, symbol, rows, *, cutoff):
+        bars = {int(r[0]): Candle(int(r[0]), *map(float, r[1:6]), float(r[7]), float(r[10]))
+                for r in rows if int(r[0]) + MINUTE_MS <= cutoff}
+        bars.update({b.ts_ms: b for b in self._minute_history.get(symbol, ())})
+        history = deque((bars[t] for t in sorted(bars)[-60:]), maxlen=60)
+        baseline = MinuteBaseline.from_bars(tuple(history))
+        if baseline:
+            self._minute_history[symbol] = history
+            self._minute_baselines[symbol] = baseline
+
     async def _warm_minute_history(self, symbols):
         sem = asyncio.Semaphore(6)
 
@@ -963,16 +1016,12 @@ class MarketFeed(UniverseManager, GapRecovery):
                 if self._stop.is_set() or symbol in self._minute_baselines:
                     return
                 try:
-                    cutoff = now_ms()
-                    rows = await self.transport.binance_klines(symbol, "1m", 64)
-                    bars = {int(r[0]): Candle(int(r[0]), *map(float, r[1:6]), float(r[7]), float(r[10]))
-                            for r in rows if int(r[0]) + 60_000 <= cutoff}
-                    bars.update({b.ts_ms: b for b in self._minute_history.get(symbol, ())})
-                    history = deque((bars[t] for t in sorted(bars)[-60:]), maxlen=60)
-                    baseline = MinuteBaseline.from_bars(tuple(history))
-                    if baseline:
-                        self._minute_history[symbol] = history
-                        self._minute_baselines[symbol] = baseline
+                    server_now = self.server_now_ms()
+                    if server_now is None:
+                        return
+                    cutoff = server_now - 2_000
+                    rows = await self.transport.binance_klines(symbol, "1m", 64, end_ms=cutoff)
+                    self._install_warmed_minute_history(symbol, rows, cutoff=cutoff)
                 except Exception as exc:
                     self.minute_counts["warm_errors"] += 1
                     logger.warning("Minute warmup %s: %s", symbol, type(exc).__name__)
@@ -996,8 +1045,8 @@ class MarketFeed(UniverseManager, GapRecovery):
                     self._gap_inflight is not None and self._gap_inflight not in self._minute_gaps
                 ), **self.minute_counts}
 
-    def _on_firehose_kline(self, row: dict, event_ms: int | None) -> None:
-        received_ms = now_ms()
+    def _on_firehose_kline(self, row: dict, event_ms: int | None, received_ms: int | None = None) -> None:
+        received_ms = now_ms() if received_ms is None else received_ms
         self._messages += 1
         if row.get("x") is True:
             stamp = int(row["t"])
@@ -1683,6 +1732,7 @@ class MarketFeed(UniverseManager, GapRecovery):
     async def run(self, *, duration_s=None, rotation_interval_s: float = CORE_ROTATION_SECONDS):
         if rotation_interval_s <= 0:
             raise ValueError("rotation_interval_s must be positive")
+        await self._sync_binance_clock()
         self._started = time.monotonic()
         deadline = self._started + duration_s if duration_s is not None else math.inf
         rotate_at = self._started + rotation_interval_s
@@ -1736,7 +1786,7 @@ class MarketFeed(UniverseManager, GapRecovery):
 
 
     async def _run_subscriptions(self, added):
-        jobs = []
+        jobs = [self._start_task(self._refresh_binance_clock())]
         if added:
             jobs.append(self._start_task(self.prime_history(symbols=added)))
 
