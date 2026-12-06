@@ -30,7 +30,9 @@ from data.ccxt_transport import (
     aggregate_derivatives,
 )
 from data.live_touch_tracker import ActiveTradeTouchTracker
-from data.feed_values import BINANCE, CORE_ROTATION_SECONDS, MINUTE_MS, MIN_RADAR_TURNOVER, now_ms, number
+from data.feed_values import (
+    BINANCE, CORE_ROTATION_SECONDS, MINUTE_MS, MIN_RADAR_TURNOVER, now_ms, number, set_clock_offset_ms,
+)
 from data.universe_manager import UniverseManager
 from data.gap_recovery import GapRecovery
 from engine.detectors.radar_shadow import WIDTH as RADAR_SHADOW_WIDTH, shadow_impulse_5m
@@ -141,6 +143,8 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._basis_history: dict[str, dict[int, float]] = {}
         self._public_context_at: dict[str, float] = {}
         self._public_sem = asyncio.Semaphore(5)
+        self._secondary_sem = asyncio.Semaphore(5)
+        self._binance_fapi_sem = asyncio.Semaphore(5)
         self._messages = 0
         self._stream_errors = 0
         self._rest_errors = 0
@@ -718,10 +722,14 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     async def _load_oi(self, symbol: str, *, interactive: bool = False) -> None:
         instrument = self.transport.instruments[BINANCE][symbol]
-        hist_15m = await self.transport.open_interest_history(instrument, "15m", 96, interactive=interactive)
+        if interactive:
+            hist_15m = await self.transport.open_interest_history(instrument, "15m", 96, interactive=True)
+            hist_5m = await self.transport.open_interest_history(instrument, "5m", 4, interactive=True)
+        else:
+            async with self._public_sem:
+                hist_15m = await self.transport.open_interest_history(instrument, "15m", 96, interactive=False)
+                hist_5m = await self.transport.open_interest_history(instrument, "5m", 4, interactive=False)
         self._ingest_oi_rows(symbol, hist_15m, store_flow=True)
-        # Keep the trailing 5m buckets so minute/phase detectors stay accurate between 15m closes.
-        hist_5m = await self.transport.open_interest_history(instrument, "5m", 4, interactive=interactive)
         self._ingest_oi_rows(symbol, hist_5m, store_flow=True)
         if not interactive:
             price_by_ts = {}
@@ -735,26 +743,30 @@ class MarketFeed(UniverseManager, GapRecovery):
             ref_price = ref_bar.close if ref_bar and ref_bar.close > 0 else (
                 price_by_ts[max(price_by_ts)] if price_by_ts else None
             )
-            for alt in self.transport.by_asset.get(instrument.asset, ()):
-                if alt.venue not in ("bybit", "okx"):
-                    continue
-                try:
-                    alt_rows = await self.transport.open_interest_history(alt, "15m", 96, interactive=False)
-                except Exception as exc:
-                    log_rest_failure(logger, alt.venue, f"OI hist {alt.symbol}", exc)
-                    continue
-                for row in alt_rows:
-                    stamp = row.get("timestamp")
-                    val = number(row.get("openInterestValue"))
-                    px = price_by_ts.get(int(stamp)) if stamp is not None else None
-                    if px is None:
-                        px = ref_price
-                    if val is None and px is not None:
-                        amt = number(row.get("openInterestAmount"))
-                        if amt is not None:
-                            val = amt * px * (alt.multiplier / instrument.multiplier)
-                    if stamp is not None and val is not None and val > 0:
-                        self.transport.record_derivative(alt, DerivativePoint(int(stamp), val))
+
+            async def load_alt_oi(alt):
+                async with self._secondary_sem:
+                    try:
+                        alt_rows = await self.transport.open_interest_history(alt, "15m", 96, interactive=False)
+                    except Exception as exc:
+                        log_rest_failure(logger, alt.venue, f"OI hist {alt.symbol}", exc)
+                        return
+                    for row in alt_rows:
+                        stamp = row.get("timestamp")
+                        val = number(row.get("openInterestValue"))
+                        px = price_by_ts.get(int(stamp)) if stamp is not None else None
+                        if px is None:
+                            px = ref_price
+                        if val is None and px is not None:
+                            amt = number(row.get("openInterestAmount"))
+                            if amt is not None:
+                                val = amt * px * (alt.multiplier / instrument.multiplier)
+                        if stamp is not None and val is not None and val > 0:
+                            self.transport.record_derivative(alt, DerivativePoint(int(stamp), val))
+
+            alts = [alt for alt in self.transport.by_asset.get(instrument.asset, ()) if alt.venue in ("bybit", "okx")]
+            if alts:
+                await asyncio.gather(*(load_alt_oi(alt) for alt in alts), return_exceptions=True)
 
     async def _load_ls_ratio(self, symbol: str, *, limit: int = 96, interactive: bool = False) -> None:
         rows = await self.transport.top_long_short_position_history(
@@ -815,34 +827,54 @@ class MarketFeed(UniverseManager, GapRecovery):
     async def _hydrate_public_context(
         self, symbol: str, *, full: bool = True, refresh_funding: bool = False, interactive: bool = False,
     ) -> None:
-        async with self._public_sem:
-            tasks: list[tuple[str, Any]] = [
-                ("ls_ratio", self._load_ls_ratio(symbol, limit=96 if full else 4, interactive=interactive)),
-                ("basis", self._load_basis_history(symbol, limit=96 if full else 4, interactive=interactive)),
-            ]
-            if symbol not in self._leverage_tiers:
-                tasks.append(("leverage_tiers", self._load_leverage_tiers(symbol, interactive=interactive)))
-            if full or refresh_funding or symbol not in self._funding_history:
-                tasks.append(("funding_hist", self._load_funding_history(symbol, limit=24, interactive=interactive)))
-            results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
-            for (op, _), res in zip(tasks, results):
-                if isinstance(res, Exception):
-                    self._rest_errors += 1
-                    log_rest_failure(logger, BINANCE, f"{op} {symbol}", res)
-            self._public_context_at[symbol] = time.monotonic()
+        async def run_lsr():
+            async with self._public_sem:
+                await self._load_ls_ratio(symbol, limit=96 if full else 4, interactive=interactive)
+
+        async def run_basis():
+            async with self._binance_fapi_sem:
+                await self._load_basis_history(symbol, limit=96 if full else 4, interactive=interactive)
+
+        async def run_tiers():
+            async with self._secondary_sem:
+                await self._load_leverage_tiers(symbol, interactive=interactive)
+
+        async def run_funding():
+            async with self._binance_fapi_sem:
+                await self._load_funding_history(symbol, limit=24, interactive=interactive)
+
+        tasks: list[tuple[str, Any]] = [
+            ("ls_ratio", run_lsr()),
+            ("basis", run_basis()),
+        ]
+        if symbol not in self._leverage_tiers:
+            tasks.append(("leverage_tiers", run_tiers()))
+        if full or refresh_funding or symbol not in self._funding_history:
+            tasks.append(("funding_hist", run_funding()))
+        results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
+        for (op, _), res in zip(tasks, results):
+            if isinstance(res, Exception):
+                self._rest_errors += 1
+                log_rest_failure(logger, BINANCE, f"{op} {symbol}", res)
+        self._public_context_at[symbol] = time.monotonic()
 
     async def prime_history(self, *, limit: int = 499, symbols: tuple[str, ...] | None = None) -> None:
+        if self.clock_offset_ms is None:
+            await self._sync_binance_clock()
         symbols = self.symbols if symbols is None else symbols
         semaphore = asyncio.Semaphore(8)
         stamp = now_ms()
 
         async def load(symbol, tf):
-            sem = self._public_sem if tf == "oi" else semaphore
-            async with sem:
+            if tf == "oi":
                 try:
-                    if tf == "oi":
-                        await self._load_oi(symbol)
-                    else:
+                    await self._load_oi(symbol)
+                except Exception as exc:
+                    self._rest_errors += 1
+                    log_rest_failure(logger, BINANCE, f"prime {symbol} oi", exc)
+                return
+            async with semaphore:
+                try:
                         width = TIMEFRAME_MS[tf]
                         existing = self.store.candles(symbol, tf, as_of_ms=stamp, max_items=limit,
                                                       require_taker_buy_quote=False)
@@ -871,8 +903,6 @@ class MarketFeed(UniverseManager, GapRecovery):
                     self._rest_errors += 1
                     log_rest_failure(logger, BINANCE, f"prime {symbol} {tf}", exc)
 
-        await asyncio.gather(*(load(s, tf) for tf in (*TIMEFRAME_MS, "oi") for s in symbols))
-        await asyncio.gather(*(self._hydrate_public_context(s, full=True) for s in symbols), return_exceptions=True)
         spot_sem = asyncio.Semaphore(6)
 
         async def seed_spot(symbol: str) -> None:
@@ -882,7 +912,12 @@ class MarketFeed(UniverseManager, GapRecovery):
             async with spot_sem:
                 await self._seed_spot_cvd_from_1m(symbol, spot_code, as_of_ms=now_ms())
 
-        await asyncio.gather(*(seed_spot(s) for s in symbols), return_exceptions=True)
+        await asyncio.gather(
+            *(load(s, tf) for tf in (*TIMEFRAME_MS, "oi") for s in symbols),
+            *(self._hydrate_public_context(s, full=True) for s in symbols),
+            *(seed_spot(s) for s in symbols),
+            return_exceptions=True,
+        )
         end_ms = now_ms()
         for symbol in symbols:
             self._seed_futures_cvd_from_closed_1m(symbol, as_of_ms=end_ms)
@@ -1096,7 +1131,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         return now_ms() + offset if offset is not None else None
 
     async def _sync_binance_clock(self) -> None:
-        local_start_ms = now_ms()
+        local_start_ms = time.time_ns() // 1_000_000
         started = time.monotonic_ns()
         try:
             async with asyncio.timeout(MAX_CLOCK_RTT_MS / 1000):
@@ -1106,6 +1141,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             if not 0 <= rtt_ms <= MAX_CLOCK_RTT_MS or server_ms <= 0:
                 raise ValueError("invalid Binance clock sample")
             self.clock_offset_ms = server_ms - (local_start_ms + rtt_ms // 2)
+            set_clock_offset_ms(self.clock_offset_ms)
         except Exception as exc:
             self.minute_counts["clock_sync_errors"] += 1
             logger.warning("Binance server time sample rejected: %s", type(exc).__name__)
@@ -1127,7 +1163,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             history and history[-1].ts_ms >= opened and not rest_overlap
         ):
             return
-        received = now_ms() if received_ms is None else received_ms
+        received = (time.time_ns() // 1_000_000) if received_ms is None else received_ms
         stamp = opened + MINUTE_MS if closed else int(event_ms or received)
         if rest_overlap:
             history = tuple(history)[:-1]

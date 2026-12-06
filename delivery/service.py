@@ -12,6 +12,7 @@ import uvicorn
 
 from config import load_runtime_config
 from core.types import Candle, MarketSnapshot, StructureLevel, Zone
+from data.feed_values import now_ms as _shared_now_ms, set_clock_offset_ms
 from delivery.card_renderer import CardRenderer
 from delivery.course_card import render_course_card, render_trade_event_reply
 from engine.course_structure import closed_series
@@ -65,9 +66,18 @@ class TelegramDelivery:
         levels = coin["liquidation"]
         return f"{symbol} · верхний магнит {levels.get('top_magnet')} · нижний {levels.get('bottom_magnet')}"
 
+    async def _sync_clock_from_health(self):
+        health = await read_snapshot(self.pool, "system", "health")
+        if health is not None:
+            offset = health.get("clock_offset_ms")
+            if offset is None:
+                offset = (health.get("market_coverage") or {}).get("clock_offset_ms")
+            set_clock_offset_ms(offset)
+
     async def publish_signals(self):
         while True:
-            stamp = time.time_ns() // 1_000_000
+            await self._sync_clock_from_health()
+            stamp = _shared_now_ms()
             projections = await self.pool.fetch_all("""
                 SELECT snapshot_key,payload_json FROM runtime_snapshots
                 WHERE kind='coin' AND as_of_ms>=?
@@ -153,9 +163,10 @@ class TelegramDelivery:
     async def macro_reminders(self):
         local = timezone(timedelta(hours=3))
         while True:
-            stamp = time.time_ns() // 1_000_000
+            await self._sync_clock_from_health()
+            stamp = _shared_now_ms()
             for row in await self.repo.due_macro_events(stamp + 15 * 60_000, stamp + 20 * 60_000):
-                now = time.time_ns() // 1_000_000
+                now = _shared_now_ms()
                 minutes = (row["ts_ms"] - now) // 60_000
                 if minutes < 15:
                     continue
@@ -171,9 +182,10 @@ class TelegramDelivery:
             await asyncio.sleep(30)
 
     async def followups(self):
-        watermark = await self.repo.get_or_init_followup_watermark(time.time_ns() // 1_000_000)
+        await self._sync_clock_from_health()
+        watermark = await self.repo.get_or_init_followup_watermark(_shared_now_ms())
         while True:
-            await self.repo.skip_expired_ambiguous_followups(time.time_ns() // 1_000_000)
+            await self.repo.skip_expired_ambiguous_followups(_shared_now_ms())
             for row in await self.repo.pending_trade_events_for_telegram(watermark):
                 sibling = await self.repo.claim_simultaneous_track_close(row)
                 claimed_ids = (row["id"], sibling["id"]) if sibling is not None else row["id"]
@@ -183,7 +195,7 @@ class TelegramDelivery:
                     chat_id=row["tg_chat_id"], topic_id=row["tg_topic_id"], reply_to=row["tg_root_msg_id"],
                     text=render_trade_event_reply(row, sibling=sibling),
                 )
-                retry_at = ((time.time_ns() // 1_000_000) + result.retry_after_s * 1000
+                retry_at = (_shared_now_ms() + result.retry_after_s * 1000
                             if result.retry_after_s is not None else None)
                 await self.repo.finish_trade_followup(claimed_ids, result.status,
                                                       message_id=result.message_id, retry_at_ms=retry_at)

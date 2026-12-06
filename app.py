@@ -33,6 +33,7 @@ from core.instruments import canonical_asset_key
 from screener.grid_dca import detect_grid_kill_switches, format_grid_kill_switch_alert
 from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
 from data.ccxt_transport import IncompleteTradePagination
+from data.feed_values import now_ms as _exchange_now_ms
 from data.live_touch_tracker import may_touch_plan, needs_intraminute_order, validated_path
 from data.market_feed import MarketFeed, put_drop_oldest
 from delivery.course_card import render_course_card, render_trade_event_reply, terminal_link, with_market_context
@@ -144,7 +145,7 @@ class EdgeHunterApp:
         self._tasks: list[asyncio.Task[Any]] = []
         self._queued_candle: dict[tuple[str, str], int] = {}
         self._queued_flow: dict[str, int] = {}
-        self._process_start_ms = time.time_ns() // 1_000_000
+        self._process_start_ms = _exchange_now_ms()
         self._historical_paths: dict[tuple[str, int, float, float, float, float], tuple] = {}
         self._last_analyzed = 0.0
         self._last_hot_published = 0.0
@@ -252,13 +253,13 @@ class EdgeHunterApp:
     async def run(self) -> None:
         await self.repo.initialize()
         closed_artifacts = await self.repo.invalidate_degraded_unpublished_course(
-            "QNTUSDT", time.time_ns() // 1_000_000,
+            "QNTUSDT", _exchange_now_ms(),
         )
         if closed_artifacts:
             logger.info("QNTUSDT COURSE data-degraded unpublished plans closed without fill: %d", closed_artifacts)
-        self._followup_watermark_ms = await self.repo.get_or_init_followup_watermark(time.time_ns() // 1_000_000)
+        self._followup_watermark_ms = await self.repo.get_or_init_followup_watermark(_exchange_now_ms())
         states, cooldowns = await self.repo.load_pump_dump_state(
-            self.pump_dump_engine.config.config_hash, time.time_ns() // 1_000_000 - 4 * 3_600_000,
+            self.pump_dump_engine.config.config_hash, _exchange_now_ms() - 4 * 3_600_000,
         )
         for state in states:
             self.pump_dump_engine.states[state["symbol"]] = SymbolPumpDumpState(**state)
@@ -272,10 +273,12 @@ class EdgeHunterApp:
         self.feed.on_recovered_candles = self._archive_recovered_candles
         self.feed.on_binance_oi_update = self._phase_oi_updated
         await self.feed.__aenter__()
+        await self.feed._sync_binance_clock()
+        self._process_start_ms = _exchange_now_ms()
         self.external_feeds.hyperliquid.transport = self.feed.transport
         await self.external_feeds.__aenter__()
         await self._persist_asset_metadata()
-        now_start_ms = time.time_ns() // 1_000_000
+        now_start_ms = _exchange_now_ms()
         for symbol, st in self.pump_dump_engine.states.items():
             if st.phase == "EXPANSION" and now_start_ms - st.last_bar_ts_ms < 60 * 60_000:
                 self.promote_to_core_hot(symbol, reason=f"phase:{st.phase}")
@@ -448,7 +451,7 @@ class EdgeHunterApp:
         await self._history_ready.wait()
         stale_after = self.settings.grid_dca_interval_minutes * 3 * 60
         while not self._stop.is_set():
-            started_ms = time.time_ns() // 1_000_000
+            started_ms = _exchange_now_ms()
             core = self.feed.symbols
             child = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "screener.worker", "--db", str(self.db_path),
@@ -497,7 +500,7 @@ class EdgeHunterApp:
             except (OSError, sqlite3.Error) as exc:
                 self._record_error("grid_dca_watchdog", exc)
                 continue
-            now_ms = time.time_ns() // 1_000_000
+            now_ms = _exchange_now_ms()
             if now_ms - max(started_ms, updated_ms or 0) >= stale_after * 1000:
                 return "stale"
 
@@ -530,7 +533,7 @@ class EdgeHunterApp:
     async def _seed_parquet(self) -> None:
         assert self.feed is not None
         await self._history_ready.wait()
-        seed_as_of = time.time_ns() // 1_000_000
+        seed_as_of = _exchange_now_ms()
         for symbol in self.feed.symbols:
             for timeframe in ("1m", "5m", "15m", "1h", "4h", "1d", "1w"):
                 rows = self.feed.store.candles(symbol, timeframe, as_of_ms=seed_as_of)
@@ -545,7 +548,7 @@ class EdgeHunterApp:
         root = Path(self.recorder.root)
         if not root.is_dir():
             return 0
-        cutoff_ms = time.time_ns() // 1_000_000
+        cutoff_ms = _exchange_now_ms()
         from snapshot.store import DEFAULT_CANDLE_CAPACITY
 
         loaded = 0
@@ -571,7 +574,7 @@ class EdgeHunterApp:
                     logger.warning("Parquet hydrate skipped %s/%s: %s", symbol, timeframe, exc)
                     continue
                 live = {bar.ts_ms for bar in self.feed.store.candles(
-                    symbol, timeframe, as_of_ms=time.time_ns() // 1_000_000,
+                    symbol, timeframe, as_of_ms=_exchange_now_ms(),
                     require_taker_buy_quote=False,
                 )}
                 loaded += self.feed.store.merge_candles(
@@ -598,7 +601,7 @@ class EdgeHunterApp:
         started = time.monotonic()
         warned = False
         while not self._stop.is_set():
-            now_ms = time.time_ns() // 1_000_000
+            now_ms = _exchange_now_ms()
             ready, total = self.feed.core_signal_readiness(now_ms)
             btc_ready = not self.feed.incomplete_signal_data("BTCUSDT", now_ms)
             if btc_ready and ((total and ready * 10 >= total * 7) or time.monotonic() - started >= 90):
@@ -614,13 +617,13 @@ class EdgeHunterApp:
     def _core_data_gaps(self, symbol: str) -> tuple[str, ...]:
         if not self._history_ready.is_set() or self.feed is None:
             return ("startup_warmup",)
-        return self.feed.incomplete_signal_data(symbol, time.time_ns() // 1_000_000)
+        return self.feed.incomplete_signal_data(symbol, _exchange_now_ms())
 
     async def _signal_lifecycle_loop(self) -> None:
         assert self.feed is not None
         while not self._stop.is_set():
             try:
-                now_ms = time.time_ns() // 1_000_000
+                now_ms = _exchange_now_ms()
                 active = await self.repo.active_signals()
                 self.feed.trade_touches.set_active(row["symbol"] for row in active)
                 for row in active:
@@ -673,7 +676,7 @@ class EdgeHunterApp:
             return complete
 
     async def _resolve_replay_paths(self, row, candles):
-        now = time.time_ns() // 1_000_000
+        now = _exchange_now_ms()
         symbol = row["symbol"]
         paths = {}
         for bar in candles:
@@ -754,7 +757,7 @@ class EdgeHunterApp:
 
     async def _archive_loop(self) -> None:
         while not self._stop.is_set():
-            now_ms = time.time_ns() // 1_000_000
+            now_ms = _exchange_now_ms()
             try:
                 await self._archive_market_updates(now_ms)
             except Exception as exc:
@@ -900,7 +903,7 @@ class EdgeHunterApp:
         await self._history_ready.wait()
         while not self._stop.is_set():
             try:
-                since = time.time_ns() // 1_000_000 - 10 * 60_000
+                since = _exchange_now_ms() - 10 * 60_000
                 stamp = since + 10 * 60_000
                 eligible = tuple(symbol for symbol in self.feed.symbols
                                  if not self.feed.incomplete_signal_data(symbol, stamp))
@@ -910,7 +913,7 @@ class EdgeHunterApp:
                     photo = None
                     snapshot = None
                     try:
-                        snapshot = self.feed.store.build_snapshot(row["symbol"], as_of_ms=time.time_ns() // 1_000_000)
+                        snapshot = self.feed.store.build_snapshot(row["symbol"], as_of_ms=_exchange_now_ms())
                         setup = row.get("setup") or {}
                         zone_bounds = setup.get("zone_bounds")
                         if not isinstance(zone_bounds, (list, tuple)) or len(zone_bounds) < 2:
@@ -925,7 +928,7 @@ class EdgeHunterApp:
                     row = await self.repo.get_signal(row["signal_id"])
                     if (row is None or row["state"] not in {"PENDING", "IN_TRADE"}
                             or row["tg_root_msg_id"] is not None
-                            or self.feed.incomplete_signal_data(row["symbol"], time.time_ns() // 1_000_000)):
+                            or self.feed.incomplete_signal_data(row["symbol"], _exchange_now_ms())):
                         continue
                     row["setup"] = json.loads(row["setup_json"] or "{}")
                     await self.bot.publish_trade_event(
@@ -946,7 +949,7 @@ class EdgeHunterApp:
     async def _deliver_trade_events(self) -> None:
         assert self.bot is not None
         while not self._stop.is_set():
-            await self.repo.skip_expired_ambiguous_followups(time.time_ns() // 1_000_000)
+            await self.repo.skip_expired_ambiguous_followups(_exchange_now_ms())
             rows = await self.repo.pending_trade_events_for_telegram(self._followup_watermark_ms)
             for row in rows:
                 sibling = await self.repo.claim_simultaneous_track_close(row)
@@ -958,7 +961,7 @@ class EdgeHunterApp:
                     chat_id=row["tg_chat_id"], topic_id=row["tg_topic_id"],
                     reply_to=row["tg_root_msg_id"], text=text,
                 )
-                retry_at = (time.time_ns() // 1_000_000 + result.retry_after_s * 1000
+                retry_at = (_exchange_now_ms() + result.retry_after_s * 1000
                             if result.retry_after_s is not None else None)
                 await self.repo.finish_trade_followup(
                     claimed_ids, result.status, message_id=result.message_id, retry_at_ms=retry_at,
@@ -1002,7 +1005,7 @@ class EdgeHunterApp:
                                     breakout_item: dict | None = None,
                                     show_oi: bool = True) -> bool:
         assert self.feed is not None and self.bot is not None
-        now = time.time_ns() // 1_000_000
+        now = _exchange_now_ms()
         if self.feed.incomplete_signal_data(symbol, now, allow_hot=allow_hot):
             return False
         snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now)
@@ -1038,7 +1041,7 @@ class EdgeHunterApp:
                 await self.repo.mark_major_move_delivered(*key, stamp)
                 cooldowns[key] = stamp
                 self._major_move_acks.pop(key)
-            now = time.time_ns() // 1_000_000
+            now = _exchange_now_ms()
             for symbol in MAJOR_MOVE_THRESHOLDS:
                 latest = self.feed.store.latest_candle(symbol, "1m", as_of_ms=now,
                                                        require_taker_buy_quote=False)
@@ -1113,7 +1116,7 @@ class EdgeHunterApp:
         logger.info("v2-macro-rebound detector registered for %s", ",".join(MACRO_REBOUND_SYMBOLS))
         last_checked: dict[str, int] = {}
         while not self._stop.is_set():
-            now_ms = time.time_ns() // 1_000_000
+            now_ms = _exchange_now_ms()
             events = []
             for symbol in MACRO_REBOUND_SYMBOLS:
                 try:
@@ -1244,7 +1247,7 @@ class EdgeHunterApp:
                 while True:
                     if symbol not in self.feed.hot_symbols:
                         return
-                    stamp = time.time_ns() // 1_000_000
+                    stamp = _exchange_now_ms()
                     gaps = self.feed.incomplete_signal_data(symbol, stamp, allow_hot=True)
                     if not gaps:
                         if symbol in self.feed.pinned_symbols:
@@ -1254,7 +1257,7 @@ class EdgeHunterApp:
                         return
                     await asyncio.sleep(0.25)
         except TimeoutError:
-            gaps = self.feed.incomplete_signal_data(symbol, time.time_ns() // 1_000_000, allow_hot=True)
+            gaps = self.feed.incomplete_signal_data(symbol, _exchange_now_ms(), allow_hot=True)
             if symbol in self.feed.pinned_symbols:
                 self.feed.pinned_symbols[symbol]["warmup_state"] = "WARMUP_TIMEOUT"
                 self.feed.pinned_symbols[symbol]["missing_fields"] = gaps
@@ -1396,7 +1399,7 @@ class EdgeHunterApp:
             changes.append((state, None))
             occupied.add(level)
         if changes or retired:
-            observed_ms = time.time_ns() // 1_000_000
+            observed_ms = _exchange_now_ms()
             await self.repo.save_zone_watches(changes, observed_ms, retired)
             self._zone_watches[symbol] = next_watches
             completed.update(terminal_ids)
@@ -1408,7 +1411,7 @@ class EdgeHunterApp:
         while not self._stop.is_set():
             self._breakout_pending.clear()
             try:
-                await self._deliver_breakout_batch(time.time_ns() // 1_000_000)
+                await self._deliver_breakout_batch(_exchange_now_ms())
             except Exception as exc:
                 self._record_error("breakout_watch_delivery", exc)
             try:
@@ -1470,7 +1473,7 @@ class EdgeHunterApp:
                     await self._finish_breakout_delivery([key])
 
     async def _finish_breakout_delivery(self, keys: list[tuple[str, str]]) -> None:
-        delivered = time.time_ns() // 1_000_000
+        delivered = _exchange_now_ms()
         self._zone_alert_acks.update(dict.fromkeys(keys, delivered))
         await self.repo.finish_zone_alerts([(key, delivered, None) for key in keys])
         for key in keys:
@@ -1485,7 +1488,7 @@ class EdgeHunterApp:
     async def _phase_closes(self):
         assert self.feed is not None
         await self._history_ready.wait()
-        now_seed = time.time_ns() // 1_000_000
+        now_seed = _exchange_now_ms()
         for sym, st in tuple(self.pump_dump_engine.states.items()):
             needs_seed = st.phase == "EXPANSION" and (
                 st.local_invalidation is None
@@ -1507,7 +1510,7 @@ class EdgeHunterApp:
             if is_oi_retry:
                 self._phase_oi_queued.discard(symbol)
             try:
-                now_ms = time.time_ns() // 1_000_000
+                now_ms = _exchange_now_ms()
                 gaps = self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True)
                 if gaps:
                     logger.info("PHASE_SKIP symbol=%s close_ms=%s reasons=%s", symbol, closed_at, ",".join(gaps))
@@ -1677,7 +1680,7 @@ class EdgeHunterApp:
             return
         while not self._stop.is_set():
             self._market_dump_pending.clear()
-            if await self._flush_market_dump_queue(time.time_ns() // 1_000_000):
+            if await self._flush_market_dump_queue(_exchange_now_ms()):
                 await asyncio.sleep(1)
             else:
                 await self._market_dump_pending.wait()
@@ -1853,7 +1856,7 @@ class EdgeHunterApp:
         assert self.feed is not None
         next_zone_prune = 0.0
         while not self._stop.is_set():
-            now_ms = time.time_ns() // 1_000_000
+            now_ms = _exchange_now_ms()
             if self._history_ready.is_set() and time.monotonic() >= next_zone_prune:
                 cutoff = now_ms - 3 * TIMEFRAME_MS["1d"]
                 for symbol, zone_id in await self.repo.prune_zone_watches(cutoff, BREAKOUT_WATCH_TFS):
@@ -1876,7 +1879,7 @@ class EdgeHunterApp:
                     pending.pop(symbol, None)
                     if symbol not in self.feed.symbols:
                         continue
-                    now_ms = time.time_ns() // 1_000_000
+                    now_ms = _exchange_now_ms()
                     try:
                         snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
                         fresh_phase = self._fresh_phase_context(symbol, snapshot.price)
@@ -1927,7 +1930,7 @@ class EdgeHunterApp:
                     if sym not in hot_targets:
                         continue
                     try:
-                        await self._publish_hot_snapshot(sym, time.time_ns() // 1_000_000)
+                        await self._publish_hot_snapshot(sym, _exchange_now_ms())
                     except Exception as exc:
                         self._record_error("hot_snapshot_publish", exc, symbol=sym)
                     await asyncio.sleep(0.01)
@@ -1940,7 +1943,7 @@ class EdgeHunterApp:
         from execution.outcome_diagnostics import classify_outcome, diagnosis_deadline
 
         while not self._stop.is_set():
-            now = time.time_ns() // 1_000_000
+            now = _exchange_now_ms()
             for row in await self.repo.pending_outcome_diagnostics(now):
                 anchor = ((row["exit_ts_ms"] - 1) // MINUTE) * MINUTE
                 bars = await asyncio.to_thread(
@@ -2019,7 +2022,7 @@ class EdgeHunterApp:
 
         try:
             while not self._stop.is_set():
-                stamp = time.time_ns() // 1_000_000
+                stamp = _exchange_now_ms()
                 writer = self.recorder.status()
                 gaps = self.feed.core_signal_gaps(stamp)
                 spot_stale_count, spot_stale_anchors = self.feed.spot_freshness(stamp)
@@ -2053,6 +2056,7 @@ class EdgeHunterApp:
                     "lifecycle_state": readiness["lifecycle_state"],
                     "warmup_elapsed_s": readiness["warmup_elapsed_s"],
                     "venues": self.feed.venue_stats(), **asdict(self.feed.stats), "as_of_ms": stamp,
+                    "clock_offset_ms": self.feed.clock_offset_ms or 0,
                     "ok": readiness["ok"],
                     "queue_drops_total": self.feed.queue_drops_total,
                     "queue_drops": dict(self.feed.queue_drops),
@@ -2153,7 +2157,7 @@ class EdgeHunterApp:
         else:
             calendar = (self.external_snapshot.macro or {}).get("macro_calendar")
             if isinstance(calendar, list):
-                await self.repo.sync_macro_events(calendar, time.time_ns() // 1_000_000)
+                await self.repo.sync_macro_events(calendar, _exchange_now_ms())
         if self.web_app is not None:
             self.web_app.state.external_snapshot = self.external_snapshot
         self._refresh_integration_status()
@@ -2217,7 +2221,7 @@ class EdgeHunterApp:
     async def _bingx_vst_loop(self) -> None:
         key, secret = self.settings.bingx_api_key, self.settings.bingx_api_secret
         assert key and secret
-        watermark = await self.repo.get_or_init_vst_watermark(time.time_ns() // 1_000_000)
+        watermark = await self.repo.get_or_init_vst_watermark(_exchange_now_ms())
         async with BingXVSTClient(key, secret) as client:
             adapter = BingXVSTAdapter(
                 client, self.repo, self.settings, self._vst_status,
@@ -2300,9 +2304,9 @@ class EdgeHunterApp:
             for event_id, ack in tuple(self._macro_acks.items()):
                 await self.repo.mark_macro_notified(event_id, *ack)
                 self._macro_acks.pop(event_id)
-            now = time.time_ns() // 1_000_000
+            now = _exchange_now_ms()
             for row in await self.repo.due_macro_events(now + 15 * MINUTE, now + 20 * MINUTE):
-                stamp = time.time_ns() // 1_000_000
+                stamp = _exchange_now_ms()
                 left = (row["ts_ms"] - stamp) // MINUTE
                 if left < 15:
                     continue
@@ -2315,7 +2319,7 @@ class EdgeHunterApp:
                     f" · прогноз {forecast} / пред. {previous}", topic="Новости и макро / Календарь",
                 )
                 event_id = row["event_id"]
-                ack = time.time_ns() // 1_000_000, message["message_id"]
+                ack = _exchange_now_ms(), message["message_id"]
                 self._macro_acks[event_id] = ack
                 await self.repo.mark_macro_notified(event_id, *ack)
                 self._macro_acks.pop(event_id)

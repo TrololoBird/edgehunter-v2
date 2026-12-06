@@ -42,5 +42,18 @@ def number(value):
         return None
     return parsed if math.isfinite(parsed) else None
 
-def now_ms():
-    return time.time_ns() // 1_000_000
+_clock_offset_ms: int = 0
+
+
+def set_clock_offset_ms(offset_ms: int | None) -> None:
+    global _clock_offset_ms
+    if offset_ms is not None and abs(int(offset_ms)) <= 86_400_000:
+        _clock_offset_ms = int(offset_ms)
+
+
+def get_clock_offset_ms() -> int:
+    return _clock_offset_ms
+
+
+def now_ms() -> int:
+    return time.time_ns() // 1_000_000 + _clock_offset_ms

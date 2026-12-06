@@ -30,6 +30,7 @@ from delivery.working_trades import (
     LIFECYCLE_FIELDS, SIGNALS, cohort_filter, lifecycle_summary, model_summary, read_working_trades, vst_summary,
 )
 from data.external_feeds import MACRO_SOURCES
+from data.feed_values import now_ms as _shared_now_ms, set_clock_offset_ms
 from engine.coin_state import CoinStates, build_coin_state, liquidity_pools
 from engine.course_structure import STRUCTURE_TFS
 from engine.levels import LevelEngine
@@ -283,6 +284,11 @@ def create_app(
     async def health() -> dict[str, Any]:
         if projections_only:
             payload = await read_snapshot(pool, "system", "health") or {}
+            set_clock_offset_ms(
+                payload.get("clock_offset_ms")
+                if payload.get("clock_offset_ms") is not None
+                else (payload.get("market_coverage") or {}).get("clock_offset_ms")
+            )
             healthy = bool(payload.get("ok") and payload.get("as_of_ms", 0) >= recent_snapshot_cutoff(_now_ms()))
             fresh_tickers = payload.get("fresh_tickers")
             if fresh_tickers is None:
@@ -416,7 +422,7 @@ def create_app(
         data = dict(projection["metrics"] if projection else getattr(snap, "macro", {}) or {})
         for key in ("US10Y", "DXY", "USDJPY", "Gold", "Oil", "Nasdaq", "SPY", "VIX", "ETF_flows"):
             data.setdefault(key, None)
-        now_ms = int(time.time() * 1000)
+        now_ms = _now_ms()
         events = []
         macro_payload = data.get("macro_calendar")
         if isinstance(macro_payload, list):
@@ -581,6 +587,14 @@ def create_app(
             age_ms = max(0, now_cur - payload["as_of_ms"])
             freshness_status = "FRESH" if payload["as_of_ms"] >= recent_snapshot_cutoff(now_cur) else "STALE"
             health_snap = await read_snapshot(pool, "system", "health") or {}
+            offset = health_snap.get("clock_offset_ms")
+            if offset is None:
+                offset = (health_snap.get("market_coverage") or {}).get("clock_offset_ms")
+            if offset is not None:
+                set_clock_offset_ms(offset)
+                now_cur = _now_ms()
+                age_ms = max(0, now_cur - payload["as_of_ms"])
+                freshness_status = "FRESH" if payload["as_of_ms"] >= recent_snapshot_cutoff(now_cur) else "STALE"
             in_core_now, tracking_status, current_contour = _live_contour_status(health_snap, symbol)
             if not in_core_now:
                 width = TIMEFRAME_MS[timeframe]
@@ -951,7 +965,7 @@ def create_app(
         engine = app.state.pump_dump_engine
         phases = []
         config_hash = engine.config.config_hash if engine else None
-        now_ms = time.time_ns() // 1_000_000
+        now_ms = _now_ms()
         if engine is not None:
             for sym, st in sorted(engine.states.items()):
                 if st.phase != "NEUTRAL" and (
@@ -1649,7 +1663,7 @@ def _size(path: Path) -> int:
 
 
 def _now_ms() -> int:
-    return time.time_ns() // 1_000_000
+    return _shared_now_ms()
 
 
 
