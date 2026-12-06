@@ -158,3 +158,4 @@ summary { cursor: pointer; }
 .scalp-chips button[data-setup-chip="WATCH"][aria-pressed="true"] { border-color: var(--amber); color: var(--amber); }
 #scanner-anomalies { scroll-margin-top: 11rem; }
 #course-indicators { font-size: .76rem; color: var(--muted); margin-top: .35rem; }
+.stale-banner { padding: .5rem .65rem; margin-bottom: .5rem; border-radius: .45rem; border: 1px solid var(--amber); background: rgba(245, 158, 11, 0.12); color: var(--amber); font-size: .78rem; font-weight: 500; }

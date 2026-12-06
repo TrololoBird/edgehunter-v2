@@ -33,13 +33,14 @@
           <div class="terminal-chart">
             <div id="price-chart" class="price-chart" aria-label="Свечи, OI и CVD"></div>
             <div class="sub-label sub-label-row">
-              <span>OI Binance</span><span id="oi-snapshot" class="snapshot-time"></span>
+              <span id="oi-legend">OI</span><span id="oi-snapshot" class="snapshot-time"></span>
               <span id="oi-empty" hidden>Нет данных OI</span>
               <span id="cvd-spot-legend">Spot CVD</span><span>Perp CVD</span>
               <span id="cvd-snapshot" class="snapshot-time"></span><span id="cvd-window"></span>
             </div>
           </div>
           <aside id="scenario-detail" class="decision-rail" tabindex="-1">
+            <div id="stale-banner" class="stale-banner" hidden></div>
             <div id="scenario-strip" class="scenario-strip" aria-live="polite"></div>
             <div class="panel-head"><span id="scenario-state" class="badge"></span><time id="plan-countdown"></time></div>
             <div id="scenario-snapshot" class="snapshot-time"></div>

@@ -260,12 +260,14 @@
     }, 0);
     const flowFormat = { type: 'custom', formatter: fmtUsd };
     const oiLine = price.addSeries(LightweightCharts.LineSeries,
-      { color: C.blue, lineWidth: 2, priceLineVisible: false, priceFormat: flowFormat, title: 'OI' }, 1);
+      { color: C.blue, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, priceFormat: flowFormat, title: 'OI' }, 1);
     const spot = price.addSeries(LightweightCharts.LineSeries,
-      { color: C.green, lineWidth: 2, priceLineVisible: false, priceFormat: flowFormat, title: 'Spot' }, 2);
+      { color: C.green, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, priceFormat: flowFormat, title: 'Spot' }, 2);
     const futures = price.addSeries(LightweightCharts.LineSeries,
-      { color: C.blue, lineWidth: 2, priceLineVisible: false, priceFormat: flowFormat, title: 'Perp' }, 2);
-    price.panes().forEach((pane, index) => pane.setStretchFactor(index === 0 ? 4 : 1));
+      { color: C.blue, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, priceFormat: flowFormat, title: 'Perp' }, 2);
+    oiLine.priceScale().applyOptions({ scaleMargins: { top: 0.15, bottom: 0.15 }, minimumWidth: 84 });
+    spot.priceScale().applyOptions({ scaleMargins: { top: 0.15, bottom: 0.15 }, minimumWidth: 84 });
+    price.panes().forEach((pane, index) => pane.setStretchFactor(index === 0 ? 4 : 1.2));
     const zonePrimitive = new CourseZonePrimitive(price, main);
     main.attachPrimitive(zonePrimitive);
     state.charts = { price, main, oiLine, spot, futures, zoneLines: [], zonePrimitive };
@@ -434,7 +436,15 @@
       ] : [];
       ch.markers ??= LightweightCharts.createSeriesMarkers(ch.main, []);
       ch.markers.setMarkers(markers.sort((a, b) => a.time - b.time));
-      const oi = dedupSeries(data.oi_history ?? flows, 'oi_usd', width);
+      const hasOiHist = Array.isArray(data.oi_history) && data.oi_history.length > 0;
+      const oiFromFlowsAgg = !hasOiHist && !flows.some(f => f.oi_usd != null) && flows.some(f => f.oi_agg_usd != null);
+      const oiField = oiFromFlowsAgg ? 'oi_agg_usd' : 'oi_usd';
+      const oi = dedupSeries(hasOiHist ? data.oi_history : flows, oiField, width);
+      const oiLeg = $('oi-legend');
+      if (oiLeg) {
+        const venuesN = (data.derivatives?.oi_venues || []).length;
+        oiLeg.textContent = oiFromFlowsAgg ? `OI (${venuesN || 'agg'} бирж)` : 'OI Binance';
+      }
       $('oi-empty').hidden = oi.length > 0;
       ch.oiLine.setData(oi);
       for (const [series, points] of [[ch.spot, visibleSpot], [ch.futures, visibleFutures]]) {
@@ -476,6 +486,22 @@
       const noSpot = data.has_spot_market === false || !hasSpotPts;
       spotLeg.innerHTML = `<i style="background:${noSpot ? C.muted : C.green}"></i>${noSpot ? 'Spot CVD (нет на Binance)' : 'Spot CVD'}`;
       spotLeg.classList.toggle('muted', noSpot);
+    }
+    const isStale = data.freshness_status === 'STALE' || data.stale === true;
+    const isEvicted = data.tracking_status === 'EVICTED';
+    const staleBanner = $('stale-banner');
+    if (staleBanner) {
+      if (isStale || isEvicted) {
+        const ageSec = data.age_ms != null ? Math.round(data.age_ms / 1000) : null;
+        const parts = [];
+        if (isStale) parts.push(`Снимок устарел${ageSec != null ? ` (${ageSec} с)` : ''}`);
+        if (isEvicted) parts.push('EVICTED (вне активного наблюдения)');
+        staleBanner.textContent = `⚠ ${parts.join(' · ')} — актуальные сценарии и индикаторы заблокированы`;
+        staleBanner.hidden = false;
+      } else {
+        staleBanner.hidden = true;
+        staleBanner.textContent = '';
+      }
     }
     drawScenarioStrip(activeScenario, data.scenario_direction, data.timeframe, data.tick_size, data);
     drawScenario(activeScenario, data.checklist, data.scenario_direction, data.flow_anchor_issues, data.indicator_context, data.tick_size, data);
@@ -560,11 +586,38 @@
     ].join('');
   }
 
+  function defaultZoneForTimeframe(data) {
+    const tf = data.timeframe;
+    const zones = (data.zones || []).filter(z => z.structure?.timeframe === tf && z.is_active);
+    if (!zones.length) return null;
+    const dir = data.scenario_direction || state.direction;
+    const targetSide = dir === 'SHORT' ? 'resistance' : 'support';
+    const preferred = zones.filter(z => z.side === targetSide);
+    const pool = preferred.length ? preferred : zones;
+    const px = Number(data.price);
+    if (Number.isFinite(px)) {
+      return pool.slice().sort((a, b) => {
+        const da = px >= a.low && px <= a.high ? 0 : Math.min(Math.abs(px - a.low), Math.abs(px - a.high));
+        const db = px >= b.low && px <= b.high ? 0 : Math.min(Math.abs(px - b.low), Math.abs(px - b.high));
+        return da - db || (b.score || 0) - (a.score || 0);
+      })[0];
+    }
+    return pool.slice().sort((a, b) => (b.score || 0) - (a.score || 0))[0];
+  }
+
   function selectedZoneScenario(data) {
     if (!data) return null;
     const base = data.scenario;
     const baseZoneId = base?.zone_id || base?.zone?.zone_id || null;
-    const targetId = state.selectedZoneId || baseZoneId;
+    const baseTf = base?.plan?.structure_tf || base?.zone?.structure?.timeframe || null;
+    let targetId = state.selectedZoneId;
+    if (!targetId) {
+      if (baseZoneId && (!baseTf || baseTf === data.timeframe)) {
+        targetId = baseZoneId;
+      } else {
+        targetId = defaultZoneForTimeframe(data)?.zone_id || baseZoneId;
+      }
+    }
     if (!targetId || targetId === baseZoneId) {
       if (!base) return null;
       if (base.zone || !base.zone_id) return base;
@@ -590,7 +643,7 @@
       : allVisible.filter(zone => tierMap.get(zone.zone_id) === state.zoneTierFilter);
     $('zone-count').textContent = `${zones.length} зон`;
     const targetSide = state.direction === 'LONG' ? 'support' : 'resistance';
-    const activeId = state.selectedZoneId || data.scenario?.zone_id || data.scenario?.zone?.zone_id || null;
+    const activeId = state.selectedZoneId || selectedZoneScenario(data)?.zone_id || data.scenario?.zone_id || data.scenario?.zone?.zone_id || null;
     const rows = zones.map(zone => {
       const row = document.createElement('div');
       const isSelected = Boolean(activeId && zone.zone_id === activeId);
@@ -710,12 +763,26 @@
   }
 
   function drawScenario(scenario, checks, direction, anchorIssues, indicators, tickSize, coinData = null) {
+    const isBlocked = coinData && (coinData.freshness_status === 'STALE' || coinData.stale === true || coinData.tracking_status === 'EVICTED');
+    const selectedZone = scenario?.zone;
+    const zoneShort = selectedZone?.zone_id ? selectedZone.zone_id.slice(0, 10) : scenario?.zone_id ? scenario.zone_id.slice(0, 10) : null;
+    const zoneTf = selectedZone?.structure?.timeframe || scenario?.plan?.structure_tf || null;
+    const zoneType = selectedZone ? formatZoneLabel(selectedZone) : setupLabel(scenario?.plan?.setup_kind, scenario?.plan?.strategy_id);
+    const zoneRange = selectedZone ? `${fmtTickPrice(selectedZone.low, tickSize)}–${fmtTickPrice(selectedZone.high, tickSize)}` : null;
+    const zoneHeader = zoneShort ? `${zoneShort} · ${[zoneTf, zoneType, zoneRange].filter(Boolean).join(' · ')}` : null;
+    if (isBlocked) {
+      $('scenario-state').textContent = zoneHeader ? `Заблокировано · ${zoneHeader}` : 'Снимок устарел';
+      $('scenario-state').className = 'badge amber';
+      updateHtml($('scenario-body'), 'Актуальные сценарии заблокированы из-за устаревшего или вытесненного снимка.');
+      updateHtml($('course-indicators'), '<div class="muted">Индикаторы заблокированы (STALE / EVICTED)</div>');
+      return;
+    }
     const plan = scenario?.plan;
     const geometry = planGeometry(plan);
     const fresh = freshnessLabel(geometry.freshness || scenario?.freshness);
     const nonCore = coinData && coinData.in_core === false && !(coinData.structure_decisions || []).length;
-    const context = [direction, setupLabel(plan?.setup_kind, plan?.strategy_id), plan?.structure_tf, fresh, tradeState(scenario?.state)].filter(Boolean);
-    $('scenario-state').textContent = (coinPending && !plan && !scenario) ? 'Загрузка…' : plan ? context.join(' · ') : nonCore ? 'Вне CORE' : 'Нет валидного плана';
+    const context = [zoneHeader, direction, setupLabel(plan?.setup_kind, plan?.strategy_id), fresh, tradeState(scenario?.state)].filter(Boolean);
+    $('scenario-state').textContent = (coinPending && !plan && !scenario) ? 'Загрузка…' : plan ? context.join(' · ') : zoneHeader ? `${zoneHeader} · ${nonCore ? 'Вне CORE' : 'Нет плана'}` : nonCore ? 'Вне CORE' : 'Нет валидного плана';
     $('scenario-state').className = `badge ${fresh === 'WATCH' || scenario?.zone_tier === 'WATCH_BY_FACT' ? 'amber' : plan ? direction === 'LONG' ? 'green' : 'red' : ''}`;
     if (!plan) {
       if (coinPending && !scenario) {
