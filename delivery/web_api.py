@@ -33,7 +33,7 @@ from engine.coin_state import CoinStates, build_coin_state, liquidity_pools
 from engine.course_structure import STRUCTURE_TFS
 from engine.levels import LevelEngine
 from engine.liq_map import LiquidationMapEngine, cex_input_from_binance_quantity, stop_liquidation_magnet
-from engine.market_diagnostics import trajectory_metrics
+from engine.market_diagnostics import primary_book_checklist, trajectory_metrics
 from engine.detectors.macro_rebound import MACRO_REBOUND_HORIZONS
 from engine.microstructure import (
     OUTCOME_HORIZONS,
@@ -347,6 +347,8 @@ def create_app(
         return _safe({
             "queue_drops_total": getattr(app.state.feed, "queue_drops_total", None),
             "queue_drops": dict(getattr(app.state.feed, "queue_drops", {}) or {}),
+            "queue_drops_by_queue": getattr(app.state.feed, "queue_drops_by_queue", None),
+            "bingx_books": getattr(app.state.feed, "bingx_book_health", lambda _: None)(now_ms),
             "reference_symbol": "BTCUSDT" if reference is not None else None,
             "spot_cvd_15m": reference.spot_cvd_15m if reference is not None else None,
             "futures_cvd_15m": reference.futures_cvd_15m if reference is not None else None,
@@ -769,6 +771,7 @@ def create_app(
             "checklist": {"price": snapshot.price is not None, "atr": atr_ok,
                           "orderbook": orderbook_status,
                           "oi": flow.oi_change_pct is not None},
+            "orderbook_wide_spread": primary_book_checklist(snapshot.bids, snapshot.asks)[1],
             "derivatives": derivatives, "flow_anchor_issues": flow.anchor_issues,
             "secondary_market": getattr(feed_obj, "secondary_market", lambda _: {})(symbol),
             "liquidation": {**asdict(liq), "observed_events": [

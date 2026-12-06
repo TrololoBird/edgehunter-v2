@@ -7,6 +7,7 @@ import time
 from dataclasses import asdict
 from typing import Any, Optional
 from core.types import AnomalyEvent
+from engine.detectors.minute_impulse import TIER1_MINUTE_KINDS
 from storage.repos.json_values import _json_value
 
 
@@ -131,7 +132,7 @@ class MicrostructureRepository:
         """, (outbox_id, candidate_id))
 
     async def save_minute_batch(self, symbol, wave, wave_changed, candidates, received_ms, evaluated_ms, oi15,
-                                *, ended_wave=None, close_price=None, breakout_delivery=None):
+                                *, ended_wave=None, close_price=None, tier1_delivery=None):
         def write():
             with self._connection() as db:
                 if wave_changed:
@@ -160,10 +161,10 @@ class MicrostructureRepository:
                         VALUES (?,?,?,?,?,?,?)
                     """, (symbol, event.direction, event.ts_ms, received_ms,
                           json.dumps(payload, allow_nan=False), reason, channel))
-                    if breakout_delivery is not None and event.kind in {"BREAKOUT", "CREEPING_PUMP", "CREEPING_DUMP"} and reason is None and channel == "telegram":
+                    if tier1_delivery is not None and event.kind in TIER1_MINUTE_KINDS and reason is None and channel == "telegram":
                         outbox = db.execute("""
                             INSERT INTO delivery_outbox(created_at_ms,payload_json) VALUES (?,?)
-                        """, (time.time_ns() // 1_000_000, json.dumps(breakout_delivery, allow_nan=False)))
+                        """, (time.time_ns() // 1_000_000, json.dumps(tier1_delivery, allow_nan=False)))
                         self._link_minute_delivery(db, candidate.lastrowid, outbox.lastrowid)
                 if (ended_wave is not None and close_price is not None
                         and 0 <= evaluated_ms - ended_wave.origin_ms <= 1_800_000):

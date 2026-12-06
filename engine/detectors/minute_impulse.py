@@ -55,6 +55,9 @@ def minute_delivery_channel(kind, config: MinuteAlertConfig):
     return "telegram"
 
 
+TIER1_MINUTE_KINDS = frozenset({"BREAKOUT", "CREEPING_PUMP", "CREEPING_DUMP"})
+
+
 ALERT_PRIORITY = {
     "WATCH": 0, "CREEPING_PUMP": 1, "CREEPING_DUMP": 1,
     "BREAKOUT": 3,

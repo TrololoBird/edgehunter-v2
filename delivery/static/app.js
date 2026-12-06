@@ -542,6 +542,15 @@
       ['Amihud · 5m / 24h', fmt(data.illiq_ratio, 2), ''],
       ['Kyle λ · 15m', data.kyle_lambda == null ? '—' : Number(data.kyle_lambda).toExponential(2), ''],
       ['OBI · Binance / BingX', `${fmt(data.obi_binance, 2)} / ${fmt(data.obi_bingx, 2)}`, ''],
+      ...((data.orderbook_wide_spread || data.book_checks?.binance === 'wide_spread') ? [['Стакан Binance', 'Широкий спред', 'amber-text']] : []),
+      ...(data.book_checks?.bingx && data.book_checks.bingx !== 'ok' ? [[
+        'Стакан BingX', ({not_subscribed: 'Вне подписки', missing_book: 'Нет кадров',
+          stale_book: 'Кадр устарел', empty_side: 'Пустая сторона'})[data.book_checks.bingx] || data.book_checks.bingx,
+        data.book_checks.bingx === 'not_subscribed' ? '' : 'amber-text',
+      ]] : []),
+      ...(data.checklist_reasons?.atr?.length ? [[
+        'ATR', data.checklist_reasons.atr.join(' · '), 'amber-text',
+      ]] : []),
       ...(data.thin_book_risk ? [['THIN_BOOK_RISK', 'Разреженная ликвидность', 'amber-text']] : []),
       ...(data.sl_before_liq_magnet ? [['SL_BEFORE_LIQ_MAGNET', fmtPrice(data.sl_before_liq_magnet.price), 'amber-text']] : []),
       ...(tags.daily_keltner?.touched && data.scenario_direction === 'LONG' ? [['1D Keltner', 'Нижняя граница', 'green']] : []),
@@ -1353,6 +1362,14 @@
       ['Loop lag p95 / max, ms', `${fmt(data.loop_lag_p95_ms, 0)} / ${fmt(data.loop_lag_max_ms, 0)}`],
       ['Delivery RSS MiB', data.delivery_rss_bytes == null ? '—' : fmt(data.delivery_rss_bytes/1048576,1)],
       ['Пропущенные события',data.queue_drops_total], ['Возраст Parquet, с',fmt(data.watchdog?.parquet_flush_age_ms / 1000,1)], ['VST snapshots',data.watchdog?.vst_snapshots],['Данные',data.data_quality_ok == null?'нет фида':data.data_quality_ok?'OK':'проверить'],['Аптайм, ч',fmt(data.uptime_sec/3600,2)],['Свежие тикеры',`${data.fresh_tickers ?? data.ready_core_count ?? 0} / ${data.symbols_loaded ?? 0}`],['Последняя сделка Binance, с',data.binance_trade_age_ms == null ? '—' : fmt(data.binance_trade_age_ms/1000,1)],['WS lag, ms',fmt(data.ws_lag_ms ?? data.ws_latency_ms ?? data.latest_ws_delay_ms,0)],['WS decode errors',fmt(data.ws_decode_errors ?? data.decode_errors,0)],['SQLite WAL',data.sqlite_wal?.mode],['WAL bytes',fmt(data.sqlite_wal?.wal_bytes,0)],['Parquet files',fmt(data.parquet?.files,0)],['WS reconnects',fmt(data.ws_reconnects,0)]];
+    const bingxBooks = data.bingx_books;
+    if (bingxBooks) {
+      entries.push(['Стаканы BingX · покрытие CORE', `${bingxBooks.subscribed} / ${bingxBooks.core}`],
+        ['Стаканы BingX · исправные подписки', `${bingxBooks.healthy} / ${bingxBooks.subscribed}`]);
+    }
+    for (const [queue, count] of Object.entries(data.queue_drops_by_queue || {})) {
+      entries.push([`Пропуски · ${queue}`, fmt(count, 0)]);
+    }
     const watchdog = data.watchdog || {};
     entries.push(['Пропуски 1m BTC / ETH / SOL', ['BTCUSDT','ETHUSDT','SOLUSDT']
       .map(symbol => fmt(watchdog.anchor_missing_1m?.[symbol], 0)).join(' / ')],

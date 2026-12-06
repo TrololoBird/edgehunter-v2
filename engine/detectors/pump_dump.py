@@ -632,6 +632,7 @@ class PumpDumpEngine:
         self, symbol: str, as_of_ms: int, feat: Optional[PumpDumpFeatures],
     ) -> Optional[PumpDumpSignal]:
         """Advance one symbol using features observed at the given decision time."""
+        cfg = self.config
         st = self.get_state(symbol)
         if feat is None:
             if as_of_ms - st.last_bar_ts_ms >= 2 * TIMEFRAME_MS["15m"]:
@@ -699,7 +700,6 @@ class PumpDumpEngine:
         if not is_new_bar:
             return None
 
-        cfg = self.config
         prev_state = st.phase
         base = st.base_price or feat.range_mid or bar.close
         min_pump_pct = 18.0 if (feat.adv_24h or 0) >= 200_000_000 else cfg.min_pump_pct

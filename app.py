@@ -75,6 +75,7 @@ from engine.microstructure import (
     evaluate_outcome_horizon,
     major_move_allowed,
     minute_delivery_channel,
+    TIER1_MINUTE_KINDS,
     observe_breakout,
     observe_impulse_wave,
     outcome_window,
@@ -91,7 +92,6 @@ from snapshot.history_provider import CandleHistoryProvider
 from storage.parquet_recorder import ParquetRecorder, read_closed_candles, read_flow
 from storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
 from strategies.diagnostics import StrategyRejectDiagnostics
-from strategies.market_context import sampled_oi
 
 logger = logging.getLogger(__name__)
 BREAKOUT_TELEGRAM_PRIORITY = {"4h": 0, "1h": 1}
@@ -825,18 +825,18 @@ class EdgeHunterApp:
         wave, opened = (observe_impulse_wave(previous, bar, winner, atr, retrace_dist=retrace_dist)
                         if closed else (previous, False))
         rows = []
-        breakout_delivery = None
+        tier1_delivery = None
         for event, reason, channel in channels:
             observed = reason is None
             episode = wave.origin_ms if wave and wave.direction == event.direction else event.ts_ms
             if observed and channel == "telegram" and not (opened and event is winner):
                 reason = ("wave_latched" if wave is not None else
                           "wave_rearmed" if previous is not None else "wave_atr_unavailable")
-            if observed and reason is None and channel == "telegram" and event.kind in {"BREAKOUT", "CREEPING_PUMP", "CREEPING_DUMP"}:
+            if observed and reason is None and channel == "telegram" and event.kind in TIER1_MINUTE_KINDS:
                 if self.bot is None or not self.bot.minute_alerts_enabled():
                     reason = "telegram_route_unavailable"
                 else:
-                    breakout_delivery = {
+                    tier1_delivery = {
                         "topic": self.bot.zone_alert_topic(),
                         "text": render_minute_card(asdict(event), tier1=True),
                         "_transport_ttl_ms": 20_000,
@@ -850,7 +850,7 @@ class EdgeHunterApp:
             ) else None
             await self.repo.save_minute_batch(
                 symbol, wave, wave != previous, rows, received, evaluated, None,
-                ended_wave=ended_wave, close_price=bar.close, breakout_delivery=breakout_delivery,
+                ended_wave=ended_wave, close_price=bar.close, tier1_delivery=tier1_delivery,
             )
         if wave is None:
             waves.pop(symbol, None)
@@ -1876,6 +1876,8 @@ class EdgeHunterApp:
                     "queue_drops_total": self.feed.queue_drops_total,
                     "queue_drops": dict(self.feed.queue_drops),
                     "market_coverage": self.feed.flow_coverage(stamp),
+                    "queue_drops_by_queue": self.feed.queue_drops_by_queue,
+                    "bingx_books": self.feed.bingx_book_health(stamp),
                     "course_core_count": len(self.feed.symbols),
                     "core_symbols": self.feed.symbols,
                     "ready_core_count": len(self.feed.symbols) - len(gaps),

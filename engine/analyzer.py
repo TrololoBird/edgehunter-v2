@@ -12,7 +12,7 @@ from core.math_utils import round_to_tick
 from core.types import AnomalyEvent
 from data.market_feed import MarketFeed
 from engine.liq_map import stop_liquidation_magnet
-from engine.market_diagnostics import thin_book_metrics
+from engine.market_diagnostics import primary_book_checklist, thin_book_metrics
 from engine.coin_state import build_coin_state, plan_liquidity
 from engine.levels import LevelEngine
 from engine.microstructure import detect_market_anomalies
@@ -110,8 +110,9 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
         context = flow_confirmation(snapshot, flows, oi_qty_samples=oi_samples)
         impulse = snapshot_post_impulse(snapshot)
         thin_book = thin_book_metrics(snapshot.candles_1m or (), trade_minutes, books)
+        orderbook_ok, wide_spread = primary_book_checklist(snapshot.bids, snapshot.asks)
         market = {
-            **thin_book,
+            **thin_book, "orderbook_wide_spread": wide_spread,
             "risk_tags": ["THIN_BOOK_RISK"] if thin_book["thin_book_risk"] else [],
             "stop_liquidation_magnets": stop_risks,
             "spread_bps": spread, "derivatives": derivatives, "live_candles": live,

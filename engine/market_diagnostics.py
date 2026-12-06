@@ -15,6 +15,19 @@ def percentile(values, fraction):
     return ordered[left] + (ordered[min(left + 1, len(ordered) - 1)] - ordered[left]) * (position - left)
 
 
+WIDE_SPREAD_BPS = 8
+
+
+def primary_book_checklist(bids, asks) -> tuple[bool, bool]:
+    if not bids or not asks:
+        return False, False
+    bid, bid_qty = bids[0]
+    ask, ask_qty = asks[0]
+    if not all(isfinite(value) and value > 0 for value in (bid, ask, bid_qty, ask_qty)) or ask <= bid:
+        return False, False
+    return True, 20_000 * (ask - bid) / (ask + bid) > WIDE_SPREAD_BPS
+
+
 def book_imbalance(bids, asks):
     if not bids or not asks:
         return None, None, "missing_book"
@@ -24,7 +37,7 @@ def book_imbalance(bids, asks):
     if ask <= bid:
         return None, None, "crossed_book"
     spread = 20_000 * (ask - bid) / (ask + bid)
-    if spread > 8:
+    if spread > WIDE_SPREAD_BPS:
         return None, spread, "wide_spread"
     if len(bids) < 20 or len(asks) < 20:
         return None, spread, "insufficient_depth"
@@ -77,7 +90,8 @@ def thin_book_metrics(bars, trade_minutes, books):
         _, kyle = lambdas[-1]
         p90 = percentile([value for _, value in lambdas[:-1]], .9)
     breach = kyle is not None and p90 is not None and kyle > max(p90, 0.0)
-    views = {venue: book_imbalance(frame.get("bids", ()), frame.get("asks", ()))
+    views = {venue: ((None, None, frame["status"]) if "status" in frame
+                     else book_imbalance(frame.get("bids", ()), frame.get("asks", ())))
              for venue in ("binance", "bingx") if (frame := books.get(venue)) is not None}
     binance = views.get("binance", (None, None, "missing_book"))
     bingx = views.get("bingx", (None, None, "missing_book"))
