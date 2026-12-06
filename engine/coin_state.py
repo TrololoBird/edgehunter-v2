@@ -149,10 +149,10 @@ def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=N
             empty = "Нет пары точек OI на закрытых границах 15m или минутной истории"
         elif liq.cex_est is not None and not liq.cex_est.available:
             empty = liq.cex_est.note
-        elif cex.oi_delta_usd <= 0:
-            empty = "Нет положительной ΔOI для оценки новых позиций"
-        else:
+        elif liq.cex_est is not None and liq.cex_est.excluded_out_of_range > 0:
             empty = "Нет актуальных расчётных корзин в рабочем диапазоне"
+        else:
+            empty = "Нет активных расчётных корзин CEX (24ч)"
         if positions is None:
             empty += " · данные Hyperliquid недоступны"
     check = getattr(feed, "incomplete_signal_data", None)

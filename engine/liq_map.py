@@ -1,5 +1,6 @@
 """Hybrid liquidation map keeping verified Hyperliquid facts separate from CEX estimates."""
 
+from bisect import bisect_right
 import math
 from dataclasses import dataclass, replace
 from typing import Optional, Sequence
@@ -35,22 +36,44 @@ class CexEstimateInput:
     )
     maintenance_margin_pct: float = 0.005
     max_leverage: float | None = None
+    candles_15m: Optional[tuple[Candle, ...]] = None
+    oi_samples: Optional[tuple[tuple[int, float], ...]] = None
+    candles_1m: Optional[tuple[Candle, ...]] = None
+
+
+def _causal_oi_at(
+    sample_ts: Sequence[int], sample_vals: Sequence[float], target_ms: int,
+    *, tolerance_ms: int = 240_000,
+) -> float | None:
+    idx = bisect_right(sample_ts, target_ms) - 1
+    if idx < 0 or target_ms - sample_ts[idx] > tolerance_ms:
+        return None
+    val = sample_vals[idx]
+    return val if math.isfinite(val) and val > 0 else None
 
 
 def cex_input_from_binance_quantity(snapshot, samples, *, max_leverage=None):
-    bars = snapshot.candles_15m or ()
-    if not bars or not snapshot.price:
+    bars_15m = tuple(
+        bar for bar in (snapshot.candles_15m or ())
+        if bar.ts_ms + 900_000 <= snapshot.as_of_ms
+    )[-96:]
+    if not bars_15m or not snapshot.price or not math.isfinite(snapshot.price) or snapshot.price <= 0:
         return None
-    end = bars[-1].ts_ms + 900_000
-    if not 0 <= snapshot.as_of_ms - end < 900_000:
+    ordered_samples = tuple(sorted((int(ts), float(qty)) for ts, qty in samples if ts <= snapshot.as_of_ms))
+    if len(ordered_samples) < 2:
         return None
-    points = sampled_oi(samples, end, 900_000, 2)
-    if len(points) != 2 or not snapshot.candles_1m:
-        return None
-    (_, before), (_, after) = points
+    end = bars_15m[-1].ts_ms + 900_000
+    last_delta_usd = None
+    if 0 <= snapshot.as_of_ms - end < 900_000:
+        points = sampled_oi(ordered_samples, end, 900_000, 2)
+        if len(points) == 2:
+            (_, before), (_, after) = points
+            last_delta_usd = (after - before) * bars_15m[-1].close
+    candles_1m = tuple(snapshot.candles_1m or ())
     return CexEstimateInput(
-        (after - before) * bars[-1].close, bars[-1].close, snapshot.as_of_ms, end,
-        tuple(snapshot.candles_1m), 60_000, max_leverage=max_leverage,
+        last_delta_usd, snapshot.price, snapshot.as_of_ms, end,
+        candles_1m, 60_000, max_leverage=max_leverage,
+        candles_15m=bars_15m, oi_samples=ordered_samples, candles_1m=candles_1m,
     )
 
 
@@ -216,11 +239,24 @@ class LiquidationMapEngine:
                                 oldest_age_ms=max(ages, default=None), newest_age_ms=min(ages, default=None))
 
     def _cex_layer(self, source: Optional[CexEstimateInput], as_of_ms: int, reference_price: Optional[float] = None) -> Optional[LiquidationLayer]:
-        if source is None:
+        if source is None or source.as_of_ms != as_of_ms:
             return None
+        leverage_grid = tuple((leverage, weight) for leverage, weight in source.leverage_grid
+                              if source.max_leverage is None or leverage <= source.max_leverage)
+        total_weight = sum(weight for _, weight in leverage_grid)
+        if total_weight <= 0:
+            return LiquidationLayer("CEX Est", (), False, note="Нет допустимого плеча для расчётной сетки",
+                                    reason="no_supported_leverage")
+        if any(leverage <= 1 or weight < 0 for leverage, weight in source.leverage_grid):
+            raise ValueError("Некорректная сетка плеч")
+
+        if source.candles_15m is not None:
+            return self._cex_cumulative_24h_layer(
+                source, as_of_ms, reference_price, leverage_grid, total_weight,
+            )
+
         if (
-            source.as_of_ms != as_of_ms
-            or source.oi_delta_usd is None
+            source.oi_delta_usd is None
             or source.reference_price is None
             or source.oi_delta_started_at_ms is None
             or source.price_history is None
@@ -232,17 +268,9 @@ class LiquidationMapEngine:
             or not math.isfinite(source.reference_price)
         ):
             return None
-        leverage_grid = tuple((leverage, weight) for leverage, weight in source.leverage_grid
-                              if source.max_leverage is None or leverage <= source.max_leverage)
-        total_weight = sum(weight for _, weight in leverage_grid)
-        if total_weight <= 0:
-            return LiquidationLayer("CEX Est", (), False, note="Нет допустимого плеча для расчётной сетки",
-                                    reason="no_supported_leverage")
-        if any(leverage <= 1 or weight < 0 for leverage, weight in source.leverage_grid):
-            raise ValueError("Некорректная сетка плеч")
         if source.oi_delta_usd <= 0:
             return LiquidationLayer(
-                "CEX Est", (), True, note="Нет положительной дельты OI: новые корзины не оцениваются"
+                "CEX Est", (), True, note="Нет активных расчётных корзин CEX (24ч)"
             )
         bins = []
         burned = 0
@@ -263,6 +291,123 @@ class LiquidationMapEngine:
                 bins.append(LiqBin(liq_price, side, allocated, ("cex_est",), 1))
         return LiquidationLayer("CEX Est", tuple(bins), True, burned_baskets=burned,
                                 note="Оценка распределена симметрично по сторонам; это не фактические позиции")
+
+    def _cex_cumulative_24h_layer(
+        self,
+        source: CexEstimateInput,
+        as_of_ms: int,
+        reference_price: Optional[float],
+        leverage_grid: tuple[tuple[float, float], ...],
+        total_weight: float,
+    ) -> Optional[LiquidationLayer]:
+        bars_15m = tuple(
+            bar for bar in (source.candles_15m or ())
+            if bar.ts_ms + 900_000 <= as_of_ms
+        )[-96:]
+        samples = source.oi_samples or ()
+        if not bars_15m or len(samples) < 2:
+            return None
+        sample_ts = [item[0] for item in samples]
+        sample_vals = [item[1] for item in samples]
+        mmr = source.maintenance_margin_pct
+        baskets: list[list] = []
+        burned = 0
+
+        for bar in bars_15m:
+            # 1. Sweep open baskets hit by this 15m candle before adding new flow.
+            if baskets:
+                kept: list[list] = []
+                for basket in baskets:
+                    side, liq_px = basket[1], basket[2]
+                    hit = (side == "long" and bar.low <= liq_px) or (side == "short" and bar.high >= liq_px)
+                    if hit:
+                        burned += 1
+                    else:
+                        kept.append(basket)
+                baskets = kept
+
+            # 2. Causal OI delta across the 15m boundaries.
+            bar_close_ms = bar.ts_ms + 900_000
+            q_start = _causal_oi_at(sample_ts, sample_vals, bar.ts_ms)
+            q_end = _causal_oi_at(sample_ts, sample_vals, bar_close_ms)
+            if q_start is None or q_end is None:
+                continue
+            delta_qty = q_end - q_start
+
+            # 3. Positive OI delta opens directional leveraged baskets.
+            if delta_qty > 0:
+                if not math.isfinite(bar.close) or bar.close <= 0:
+                    continue
+                delta_usd = delta_qty * bar.close
+                qv, tbq = bar.quote_volume, bar.taker_buy_quote
+                if (qv is not None and math.isfinite(qv) and qv > 0
+                        and tbq is not None and math.isfinite(tbq) and 0 <= tbq <= qv):
+                    ratio = tbq / qv
+                elif bar.close > bar.open:
+                    ratio = 0.55
+                elif bar.close < bar.open:
+                    ratio = 0.45
+                else:
+                    ratio = 0.50
+                long_share = max(0.30, min(0.70, ratio))
+                short_share = 1.0 - long_share
+                for leverage, weight in leverage_grid:
+                    if weight == 0:
+                        continue
+                    gross = delta_usd * weight / total_weight
+                    long_px = bar.close * (1.0 - 1.0 / leverage) / max(1e-6, 1.0 - mmr)
+                    short_px = bar.close * (1.0 + 1.0 / leverage) / (1.0 + mmr)
+                    if long_share > 0 and gross * long_share > 0:
+                        baskets.append([bar_close_ms, "long", long_px, gross * long_share])
+                    if short_share > 0 and gross * short_share > 0:
+                        baskets.append([bar_close_ms, "short", short_px, gross * short_share])
+            # 4. Non-positive OI delta scales down open baskets proportionally.
+            elif q_start > 0 and baskets:
+                scale = max(0.0, 1.0 - abs(delta_qty) / q_start)
+                if scale <= 0.0:
+                    baskets.clear()
+                else:
+                    for basket in baskets:
+                        basket[3] *= scale
+
+        # 5. Final sweep by trailing 1m candles + current reference_price, then 24h half-life decay.
+        last_15m_close = bars_15m[-1].ts_ms + 900_000
+        trail_1m = [
+            c for c in (source.candles_1m or ())
+            if c.ts_ms >= last_15m_close and c.ts_ms + 60_000 <= as_of_ms
+        ]
+        min_1m_low = min((c.low for c in trail_1m if math.isfinite(c.low)), default=None)
+        max_1m_high = max((c.high for c in trail_1m if math.isfinite(c.high)), default=None)
+        final_ref = reference_price if reference_price is not None else source.reference_price
+
+        bins: list[LiqBin] = []
+        for created_ts_ms, side, liq_px, notional in baskets:
+            if side == "long":
+                if (min_1m_low is not None and min_1m_low <= liq_px) or (
+                    final_ref is not None and final_ref <= liq_px
+                ):
+                    burned += 1
+                    continue
+            else:
+                if (max_1m_high is not None and max_1m_high >= liq_px) or (
+                    final_ref is not None and final_ref >= liq_px
+                ):
+                    burned += 1
+                    continue
+            decay = 0.5 ** (max(0, as_of_ms - created_ts_ms) / 86_400_000)
+            decayed = notional * decay
+            if decayed > 0 and math.isfinite(decayed):
+                bins.append(LiqBin(liq_px, side, decayed, ("cex_est",), 1))
+
+        if not bins:
+            return LiquidationLayer(
+                "CEX Est", (), True, burned_baskets=burned,
+                note="Нет активных расчётных корзин CEX (24ч)",
+            )
+        return LiquidationLayer(
+            "CEX Est", tuple(bins), True, burned_baskets=burned,
+            note="Накопительная 24ч оценка Binance с направленным перекосом, sweep и decay; это не фактические позиции",
+        )
 
     @staticmethod
     def _basket_burned(source: CexEstimateInput, side: str, liq_price: float) -> bool:
