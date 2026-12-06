@@ -471,7 +471,8 @@ def create_app(
                 fresh_c = "FRESH" if cached_payload["as_of_ms"] >= recent_snapshot_cutoff(now_c) else "STALE"
                 cached_payload.update(age_ms=age_c, freshness_status=fresh_c, stale=(fresh_c == "STALE"))
                 return cached_payload
-            payload = await coin_view(pool, history, symbol, timeframe)
+            now_cur = _now_ms()
+            payload = await coin_view(pool, history, symbol, timeframe, now_ms=now_cur)
             if payload is None:
                 cached = on_demand_cache.get((symbol, timeframe))
                 if cached is not None and time.monotonic() - cached[0] < 45.0:
@@ -546,8 +547,37 @@ def create_app(
             freshness_status = "FRESH" if payload["as_of_ms"] >= recent_snapshot_cutoff(now_cur) else "STALE"
             health_snap = await read_snapshot(pool, "system", "health") or {}
             uni = health_snap.get("universe") or {}
-            tracked_set = set(uni.get("course_core") or ()) | set(uni.get("pinned") or ()) | set(uni.get("radar") or ()) | set(uni.get("hot_tracked") or ())
-            tracking_status = "TRACKED" if (not tracked_set or symbol in tracked_set) else "EVICTED"
+            core_set = set(health_snap.get("core_symbols") or ()) | set(uni.get("course_core") or ())
+            pinned_set = set(uni.get("pinned") or ())
+            radar_set = set(uni.get("radar") or ())
+            tracked_set = core_set | pinned_set | radar_set | set(uni.get("hot_tracked") or ())
+            in_core_now = symbol in core_set if core_set else True
+            tracking_status = "TRACKED" if (not core_set or symbol in tracked_set) else "EVICTED"
+            current_contour = (
+                "COURSE_CORE" if symbol in core_set
+                else "PINNED" if symbol in pinned_set
+                else "RADAR" if symbol in radar_set
+                else "OUTSIDE_CORE"
+            )
+            if not in_core_now:
+                width = TIMEFRAME_MS[timeframe]
+                bars = payload.get("candles") or []
+                if not bars or now_cur - bars[-1]["ts_ms"] >= 2 * width:
+                    fresh_bars = await _fetch_binance_klines(symbol, timeframe, limit=300)
+                    if fresh_bars:
+                        by_ts = {b["ts_ms"]: b for b in bars}
+                        for b in fresh_bars:
+                            by_ts[b["ts_ms"]] = b
+                        payload["candles"] = [by_ts[ts] for ts in sorted(by_ts)[-500:]]
+            bars_now = payload.get("candles") or []
+            if bars_now:
+                candles_as_of = min(now_cur, bars_now[-1]["ts_ms"] + TIMEFRAME_MS[timeframe])
+                payload["candles_as_of_ms"] = candles_as_of
+                if not in_core_now or freshness_status == "STALE":
+                    payload["price"] = bars_now[-1]["close"]
+                    payload["price_ts_ms"] = candles_as_of
+            payload["universe"] = {**(payload.get("universe") or {}), "symbol_contour": current_contour}
+            payload["in_core"] = in_core_now
             pd_rows = await pool.fetch_all("SELECT state_json FROM pump_dump_state WHERE symbol=?", (symbol,))
             if pd_rows:
                 pd_st = json.loads(pd_rows[0]["state_json"])

@@ -21,18 +21,74 @@ async def read_snapshot(pool, kind, key):
     return json.loads(rows[0]["payload_json"]) if rows else None
 
 
-async def coin_view(pool, history, symbol, timeframe):
+def _rollup_from_1m(history, symbol: str, timeframe: str, start_ms: int, end_ms: int) -> list[dict]:
+    width = TIMEFRAME_MS[timeframe]
+    min_start = end_ms - 48 * TIMEFRAME_MS["1h"]
+    scan_start = max((start_ms // width) * width, (min_start // width) * width)
+    if scan_start >= end_ms:
+        return []
+    bars_1m = history.window(symbol, "1m", start_ms=scan_start, end_ms=end_ms)
+    if not bars_1m:
+        return []
+    buckets: dict[int, list] = {}
+    for bar in bars_1m:
+        bucket_ts = (bar.ts_ms // width) * width
+        if bucket_ts >= scan_start:
+            buckets.setdefault(bucket_ts, []).append(bar)
+    rolled: list[dict] = []
+    for bucket_ts in sorted(buckets):
+        group = buckets[bucket_ts]
+        qvs = [b.quote_volume for b in group if b.quote_volume is not None]
+        tbqs = [b.taker_buy_quote for b in group if b.taker_buy_quote is not None]
+        rolled.append({
+            "ts_ms": bucket_ts,
+            "open": group[0].open,
+            "high": max(b.high for b in group),
+            "low": min(b.low for b in group),
+            "close": group[-1].close,
+            "volume": sum(b.volume for b in group),
+            "quote_volume": sum(qvs) if len(qvs) == len(group) else None,
+            "taker_buy_quote": sum(tbqs) if len(tbqs) == len(group) else None,
+        })
+    return rolled
+
+
+def _load_coin_candles(
+    history, symbol: str, timeframe: str, *, end_ms: int, snapshot_ms: int, live: dict | None,
+) -> list[dict]:
+    width = TIMEFRAME_MS[timeframe]
+    candles = history.candles(symbol, timeframe, as_of_ms=end_ms, max_items=500)
+    rows = [_candle_dict(bar) for bar in candles]
+    snapshot_fresh = snapshot_ms >= recent_snapshot_cutoff(end_ms)
+    need_rollup = (
+        timeframe in {"5m", "15m", "1h", "4h"}
+        and (not rows or end_ms - rows[-1]["ts_ms"] > width)
+        and (live is None or not snapshot_fresh or live["ts_ms"] <= (rows[-1]["ts_ms"] if rows else -1))
+    )
+    if need_rollup:
+        rollup_start = (rows[-1]["ts_ms"] + width) if rows else (end_ms - 500 * width)
+        for rolled in _rollup_from_1m(history, symbol, timeframe, rollup_start, end_ms):
+            if not rows or rolled["ts_ms"] > rows[-1]["ts_ms"]:
+                rows.append(rolled)
+    if live is not None:
+        if not rows or live["ts_ms"] > rows[-1]["ts_ms"]:
+            rows.append(live)
+        elif live["ts_ms"] == rows[-1]["ts_ms"] and snapshot_fresh:
+            rows[-1] = live
+    return rows[-500:]
+
+
+async def coin_view(pool, history, symbol, timeframe, *, now_ms: int | None = None):
     payload = await read_snapshot(pool, "coin", symbol)
     if payload is None:
         return None
     stamp = payload["as_of_ms"]
-    candles = await asyncio.to_thread(
-        history.candles, symbol, timeframe, as_of_ms=stamp, max_items=500,
-    )
-    rows = [_candle_dict(bar) for bar in candles]
+    candle_end_ms = now_ms if now_ms is not None else stamp
     live = payload.pop("live_candles", {}).get(timeframe)
-    if live is not None and (not rows or live["ts_ms"] > rows[-1]["ts_ms"]):
-        rows.append(live)
+    rows = await asyncio.to_thread(
+        _load_coin_candles, history, symbol, timeframe,
+        end_ms=candle_end_ms, snapshot_ms=stamp, live=live,
+    )
     checklist = dict(payload.get("checklist") or {})
     atr_by_tf = checklist.pop("atr_by_tf", None)
     if isinstance(atr_by_tf, dict) and timeframe in atr_by_tf:

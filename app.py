@@ -1908,7 +1908,7 @@ class EdgeHunterApp:
                     "parquet_writer": writer,
                     "runtime_errors": dict(self._runtime_errors),
                     "universe": {key: value for key, value in self.feed.universe_status().items()
-                                 if key.endswith("_count")},
+                                 if key.endswith("_count") or key in ("pinned", "radar")},
                     "minute_status": self.feed.minute_status(),
                     "binance_trade_age_ms": (max(0, stamp - self.feed.last_binance_trade_ms)
                                              if self.feed.last_binance_trade_ms else None),
