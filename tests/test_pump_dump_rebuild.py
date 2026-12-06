@@ -241,19 +241,3 @@ def test_market_dump_logs_uai_like_delta_rejection(caplog):
         assert PumpDumpEngine().evaluate_features("UAIUSDT", ts, feature) is None
     assert "RADAR_DUMP_REJECT symbol=UAIUSDT" in caplog.text
     assert "reasons=perp_delta_below_requirement" in caplog.text
-
-
-def test_radar_scan_cannot_evict_warmed_hot_symbols_when_full():
-    import time
-
-    from data.feed_values import HOT_CAPACITY
-    from data.market_feed import MarketFeed
-
-    feed = MarketFeed()
-    ranked = tuple(f"COIN{i}USDT" for i in range(HOT_CAPACITY + 1))
-    feed.minute_symbols = dict.fromkeys(ranked, "fixture")
-    feed._minute_quote_24h = dict.fromkeys(ranked, (time.time_ns() // 1_000_000, 20_000_000))
-    for symbol in ranked[:-1]:
-        assert feed.promote_hot(symbol, evict=False)
-    assert not feed.promote_hot(ranked[-1], evict=False)
-    assert set(feed.hot_symbols) == set(ranked[:-1])

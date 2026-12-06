@@ -365,10 +365,9 @@ class SignalsRepository:
         def read():
             with self._connection() as connection:
                 rows = [dict(row) for row in connection.execute(
-                    """SELECT signal_id,symbol,strategy_id,direction,entry_price,sl_price,tp1_price,tp2_price,setup_json,state,
-                              entry_fill_px,rr_net,admitted_at_ms
+                    """SELECT signal_id,symbol,strategy_id,direction,entry_price,sl_price,tp1_price,tp2_price,setup_json,state,entry_fill_px,rr_net
                        FROM signals WHERE tg_root_msg_id IS NULL AND state IN ('PENDING','IN_TRADE')
-                       AND COALESCE(admitted_at_ms, MAX(formed_at_ms, COALESCE(CAST(SUBSTR(snapshot_ref, 10) AS INTEGER), 0))) >= ?
+                       AND MAX(formed_at_ms, COALESCE(CAST(SUBSTR(snapshot_ref, 10) AS INTEGER), 0)) >= ?
                        AND entry_price IS NOT NULL AND sl_price IS NOT NULL AND tp1_price IS NOT NULL
                        AND logic_version=?
                        AND (? IS NULL OR symbol IN (SELECT value FROM json_each(?)))

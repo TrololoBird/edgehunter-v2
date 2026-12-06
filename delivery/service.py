@@ -4,17 +4,19 @@ import asyncio
 import json
 import logging
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from html import escape
 
 import uvicorn
 
 from config import load_runtime_config
+from core.types import MarketSnapshot, StructureLevel, Zone
 from delivery.card_renderer import CardRenderer
 from delivery.course_card import render_course_card, render_trade_event_reply
 from engine.liq_map import stop_liquidation_magnet
-from delivery.outbox import SIGNAL_SEND_BUDGET_MS, dispatch_outbox
-from delivery.runtime_view import read_snapshot
+from delivery.outbox import dispatch_outbox
+from delivery.runtime_view import read_snapshot, recent_snapshot_cutoff
 from delivery.tg_bot import TelegramBot
 from delivery.web_api import ReadOnlySQLitePool, _normalize_symbol, create_app
 from snapshot.history_provider import CandleHistoryProvider
@@ -64,22 +66,41 @@ class TelegramDelivery:
     async def publish_signals(self):
         while True:
             stamp = time.time_ns() // 1_000_000
-            for row in await self.repo.unpublished_pending_signals(stamp - SIGNAL_SEND_BUDGET_MS):
+            projections = await self.pool.fetch_all("""
+                SELECT snapshot_key,payload_json FROM runtime_snapshots
+                WHERE kind='coin' AND as_of_ms>=?
+                    AND json_extract(payload_json,'$.coin_state.data_complete')=1
+            """, (recent_snapshot_cutoff(stamp),))
+            ready = {row["snapshot_key"]: json.loads(row["payload_json"]) for row in projections}
+            for row in await self.repo.unpublished_pending_signals(stamp - 600_000, eligible_symbols=tuple(ready)):
                 try:
-                    coin = await read_snapshot(self.pool, "coin", row["symbol"])
-                    if (coin is None or not coin["coin_state"].get("data_complete")
-                            or not any(item.get("matched") and item.get("signal_id") == row["signal_id"]
-                                       for item in coin.get("structure_decisions", ()))):
-                        continue
-                    await self._publish(row, coin, stamp)
+                    await self._publish(row, ready[row["symbol"]], stamp)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     logger.warning("Signal publication failed: %s", type(exc).__name__)
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(5)
+
+    @staticmethod
+    def _zones(coin):
+        return [Zone(**{**zone, "structure": StructureLevel(**zone["structure"])})
+                for zone in coin["zones"] if zone.get("is_active") and zone.get("structure")]
 
     async def _publish(self, row, coin, stamp):
-        symbol = row["symbol"]
+        symbol, setup = row["symbol"], row["setup"]
+        tf = setup["structure_tf"]
+        bars = await asyncio.to_thread(self.history.candles, symbol, tf,
+                                       as_of_ms=coin["as_of_ms"], max_items=100)
+        snapshot = MarketSnapshot(symbol, coin["as_of_ms"], price=coin["price"], tick_size=coin["tick_size"])
+        snapshot = replace(snapshot, **{f"candles_{tf}": bars})
+        try:
+            zones = self._zones(coin)
+            photo = await self._render("course_plan", {
+                "snapshot": snapshot, "plan": row, "zone_bounds": setup.get("zone_bounds"), "structures": zones,
+            })
+        except Exception as exc:
+            logger.info("Card unavailable, sending caption: %s", type(exc).__name__)
+            photo = None
         latest = await self.repo.get_signal(row["signal_id"])
         if latest is None or latest["state"] not in {"PENDING", "IN_TRADE"} or latest["tg_root_msg_id"]:
             return
@@ -92,12 +113,7 @@ class TelegramDelivery:
                                              (coin.get("liquidation") or {}).get("bins", ()))
         text = render_course_card(latest, anomalies=anomalies, tick_size=coin["tick_size"],
                                   market_price=coin["price"], stop_magnet=magnet)
-        if latest.get("admitted_at_ms") is None:
-            return
-        deadline = latest["admitted_at_ms"] + SIGNAL_SEND_BUDGET_MS
-        remaining = (deadline - time.time_ns() // 1_000_000) / 1000
-        if remaining > 0:
-            await asyncio.wait_for(self.bot.publish_trade_event(latest["signal_id"], text, first=True), remaining)
+        await self.bot.publish_trade_event(latest["signal_id"], text, first=True, photo=photo)
 
     async def macro_reminders(self):
         local = timezone(timedelta(hours=3))
