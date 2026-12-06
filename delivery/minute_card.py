@@ -5,6 +5,7 @@ from html import escape
 from math import isfinite
 
 from core.math_utils import round_to_tick
+from delivery.course_card import terminal_link
 from delivery.tg_bot import TelegramBot
 from engine.microstructure import LABELS as ZONE_LABELS
 
@@ -109,7 +110,8 @@ def render_minute_card(row, *, tier1=False):
         f" · Дельта ({window}): {row['imbalance']:+.1%} · Сделок (1м): {trades}"
     )
     if tier1:
-        return body + "\nНаблюдение за движением"
+        link = terminal_link(row["symbol"], tf="15m" if row["kind"].startswith("CREEPING_") else "1m", direction=row["direction"])
+        return body + "\nНаблюдение за движением" + (f"\n{link}" if link else "")
     if row.get("oi_error"):
         oi = escape(row["oi_error"])
     else:
@@ -235,7 +237,7 @@ _FUNDING_WINDOW_LABELS = {
 }
 
 
-def render_pump_dump_card(pd_sig, state=None) -> str:
+def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
     """Render human-readable Pump/Dump radar card with zero raw enums and single OI source."""
     symbol = escape(str(getattr(pd_sig, "symbol", "")))
     sig_type = str(getattr(pd_sig, "signal_type", ""))
@@ -326,27 +328,33 @@ def render_pump_dump_card(pd_sig, state=None) -> str:
     if human_tags:
         meta_parts.append(", ".join(human_tags[:3]))
 
+    def _px(val):
+        return _tick_price(val, tick_size) if tick_size is not None else f"{val:.6g}"
+
     lines = [
         header,
-        f"Цена: {price_last:.6g} · Движение от базы: {_signed_pct(pump_pct, decimals=1)} · RVOL: {rvol:.2f}×",
+        f"Цена: {_px(price_last)} · Движение от базы: {_signed_pct(pump_pct, decimals=1)} · RVOL: {rvol:.2f}×",
         f"Признаки детектора · ΔOI 15m (Binance): {oi15} · Фандинг 8h: {f8}",
     ]
     mss_lvl = getattr(pd_sig, "macro_invalidation", None) or getattr(pd_sig, "mss_level", None)
     local_lvl = getattr(pd_sig, "local_invalidation", None)
     if sig_type in {"LOCAL_IMPULSE_INVALIDATION", "PUMP_EXHAUSTION", "CLIMAX_WARNING", "CLIMAX_SHORT_WATCH", "DUMP_CONFIRMATION"}:
-        if local_lvl is not None and isfinite(local_lvl) and local_lvl > 0 and price_last > 0:
+        mss_txt = _px(mss_lvl) if (mss_lvl is not None and isfinite(mss_lvl) and mss_lvl > 0) else None
+        local_txt = _px(local_lvl) if (local_lvl is not None and isfinite(local_lvl) and local_lvl > 0) else None
+        if local_txt is not None and local_txt != mss_txt and price_last > 0:
             dist_local = (local_lvl - price_last) / price_last * 100.0
-            lines.append(f"Локальная отмена импульса: {local_lvl:.6g} ({_signed_pct(dist_local, decimals=1)})")
-        if mss_lvl is not None and isfinite(mss_lvl) and mss_lvl > 0 and price_last > 0:
+            lines.append(f"Локальная отмена импульса: {local_txt} ({_signed_pct(dist_local, decimals=1)})")
+        if mss_txt is not None and price_last > 0:
             dist_mss = (mss_lvl - price_last) / price_last * 100.0
-            label = "Слом старшей структуры" if sig_type in {"DUMP_CONFIRMATION", "LOCAL_IMPULSE_INVALIDATION"} else "Уровень наблюдения"
-            lines.append(f"{label}: {mss_lvl:.6g} ({_signed_pct(dist_mss, decimals=1)})")
+            lines.append(f"Слом старшей структуры: {mss_txt} ({_signed_pct(dist_mss, decimals=1)})")
         if (f8_raw is not None and f8_raw <= -0.003) or squeeze_active:
             lines.append("Риск сквиза: высокий (отрицательный фандинг / топливо сквиза)")
     if action_line:
         lines.append(action_line)
     if meta_parts:
         lines.append(" · ".join(meta_parts))
+    if link := terminal_link(str(getattr(pd_sig, "symbol", "")), tf="15m", direction=getattr(pd_sig, "direction", None)):
+        lines.append(link)
     return TelegramBot.trim_caption("\n".join(lines), limit=750)
 
 

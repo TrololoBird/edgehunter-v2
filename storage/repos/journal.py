@@ -79,6 +79,36 @@ class JournalRepository:
               time.time_ns() // 1_000_000, watermark_ms, limit))
         return [dict(row) for row in rows]
 
+    async def claim_simultaneous_track_close(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        if row.get("kind") != "TRACK_CLOSED" or row.get("track") not in {"TRACK_A_BE", "TRACK_B_HOLD"}:
+            return None
+        def write():
+            with self._connection() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                sibling = connection.execute("""
+                    SELECT e.*,s.symbol,s.direction,s.tg_chat_id,s.tg_topic_id,s.tg_root_msg_id
+                    FROM trade_events e JOIN signals s ON s.signal_id=e.signal_id
+                    WHERE e.signal_id=? AND e.source=? AND e.kind='TRACK_CLOSED'
+                      AND e.event_ts_ms=? AND COALESCE(e.reason,'')=COALESCE(?,'')
+                      AND e.id!=? AND e.track IN ('TRACK_A_BE','TRACK_B_HOLD')
+                      AND e.tg_state IN ('PENDING','RETRY')
+                    ORDER BY e.id ASC LIMIT 1
+                """, (row["signal_id"], row["source"], row["event_ts_ms"], row.get("reason"), row["id"])).fetchone()
+                if sibling is None:
+                    return None
+                changed = connection.execute("""
+                    UPDATE trade_events SET tg_state='SENDING'
+                    WHERE id IN (?,?) AND tg_state IN ('PENDING','RETRY') AND NOT EXISTS (
+                        SELECT 1 FROM trade_events pause WHERE pause.signal_id=?
+                          AND pause.tg_state IN ('AMBIGUOUS_VERIFY','ROOT_UNAVAILABLE','SENDING')
+                    )
+                """, (row["id"], sibling["id"], row["signal_id"]))
+                if changed.rowcount != 2:
+                    connection.rollback()
+                    return None
+                return dict(sibling)
+        return await self._run_write(write)
+
     async def claim_trade_followup(self, event_id: int) -> bool:
         def write():
             with self._connection() as connection:
@@ -93,16 +123,20 @@ class JournalRepository:
         return await self._run_write(write)
 
     async def finish_trade_followup(
-        self, event_id: int, status: str, *, message_id: int | None = None, retry_at_ms: int | None = None,
+        self, event_id: int | tuple[int, ...] | list[int], status: str, *, message_id: int | None = None, retry_at_ms: int | None = None,
     ) -> None:
         if status == "AMBIGUOUS_VERIFY":
             retry_at_ms = time.time_ns() // 1_000_000 + 120_000
+        ids = (event_id,) if isinstance(event_id, int) else tuple(event_id)
+        if not ids:
+            return
+        placeholders = ",".join("?" for _ in ids)
         def write():
             with self._connection() as connection:
-                connection.execute("""
+                connection.execute(f"""
                     UPDATE trade_events SET tg_state=?,tg_message_id=?,tg_retry_at_ms=?
-                    WHERE id=? AND tg_state='SENDING'
-                """, (status, message_id, retry_at_ms, event_id))
+                    WHERE id IN ({placeholders}) AND tg_state='SENDING'
+                """, (status, message_id, retry_at_ms, *ids))
         await self._run_write(write)
 
     async def record_trade_events(self, signal_id: str, events, *, source: str = trade_journal.MODEL) -> None:

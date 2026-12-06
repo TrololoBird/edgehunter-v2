@@ -813,7 +813,17 @@ class EdgeHunterApp:
         eligible = [event for event, reason, channel in channels if reason is None and channel == "telegram"]
         winner = max(eligible, key=lambda event: (ALERT_PRIORITY[event.kind], event.turnover, event.direction),
                      default=None)
-        wave, opened = observe_impulse_wave(previous, bar, winner, atr) if closed else (previous, False)
+        retrace_dist = None
+        if closed and winner is not None and winner.kind.startswith("CREEPING_"):
+            bars_15m = self.feed.store.candles(symbol, "15m", as_of_ms=bar.ts_ms + MINUTE, max_items=20,
+                                               require_taker_buy_quote=False)
+            atr_15m = atr14(bars_15m)
+            if atr_15m is not None:
+                retrace_dist = max(0.75 * atr_15m, 2.0 * (atr or 0.0))
+            elif atr:
+                retrace_dist = 3.0 * atr
+        wave, opened = (observe_impulse_wave(previous, bar, winner, atr, retrace_dist=retrace_dist)
+                        if closed else (previous, False))
         rows = []
         breakout_delivery = None
         for event, reason, channel in channels:
@@ -918,9 +928,11 @@ class EdgeHunterApp:
             await self.repo.skip_expired_ambiguous_followups(time.time_ns() // 1_000_000)
             rows = await self.repo.pending_trade_events_for_telegram(self._followup_watermark_ms)
             for row in rows:
-                text = render_trade_event_reply(row)
-                if not await self.repo.claim_trade_followup(row["id"]):
+                sibling = await self.repo.claim_simultaneous_track_close(row)
+                claimed_ids = (row["id"], sibling["id"]) if sibling is not None else row["id"]
+                if sibling is None and not await self.repo.claim_trade_followup(row["id"]):
                     continue
+                text = render_trade_event_reply(row, sibling=sibling)
                 result = await self.bot.send_trade_followup(
                     chat_id=row["tg_chat_id"], topic_id=row["tg_topic_id"],
                     reply_to=row["tg_root_msg_id"], text=text,
@@ -928,7 +940,7 @@ class EdgeHunterApp:
                 retry_at = (time.time_ns() // 1_000_000 + result.retry_after_s * 1000
                             if result.retry_after_s is not None else None)
                 await self.repo.finish_trade_followup(
-                    row["id"], result.status, message_id=result.message_id, retry_at_ms=retry_at,
+                    claimed_ids, result.status, message_id=result.message_id, retry_at_ms=retry_at,
                 )
                 if result.status in {"AMBIGUOUS_VERIFY", "ROOT_UNAVAILABLE", "FAILED"}:
                     logger.warning("Telegram follow-up event %s: %s", row["id"], result.status)
@@ -986,7 +998,7 @@ class EdgeHunterApp:
         anomalies = await self.repo.recent_card_anomalies(symbol, now)
         text = with_market_context(
             body, market.market_context(), anomalies=anomalies,
-            show_oi=show_oi, market_price=snapshot.price,
+            show_oi=show_oi, market_price=snapshot.price, as_of_ms=now,
         )
         if isinstance(self.bot, TelegramOutbox):
             await self.bot.send(text, topic=topic, phase_signal_id=phase_signal_id, minute_alert_id=minute_alert_id)
@@ -1450,7 +1462,12 @@ class EdgeHunterApp:
         await self._history_ready.wait()
         now_seed = time.time_ns() // 1_000_000
         for sym, st in tuple(self.pump_dump_engine.states.items()):
-            if st.phase == "EXPANSION" and st.local_invalidation is None:
+            needs_seed = st.phase == "EXPANSION" and (
+                st.local_invalidation is None
+                or (st.range_low is None and st.base_price is not None
+                    and st.macro_invalidation is not None and st.macro_invalidation > st.base_price)
+            )
+            if needs_seed:
                 bars_15m = self.feed.store.candles(sym, "15m", as_of_ms=now_seed, require_taker_buy_quote=False)
                 if self.pump_dump_engine.seed_local_invalidation(st, bars_15m, self.pump_dump_engine.config):
                     await self.repo.save_pump_dump_state(
@@ -1573,8 +1590,11 @@ class EdgeHunterApp:
                         and not batch_pending
                         and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
                         and not self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True)):
+                    meta = self.feed.store.asset_metadata(symbol)
                     await self._deliver_market_event(
-                        symbol, render_pump_dump_card(pd_sig, state), topic=self.bot.zone_alert_topic(),
+                        symbol,
+                        render_pump_dump_card(pd_sig, state, tick_size=meta.tick_size if meta else None),
+                        topic=self.bot.zone_alert_topic(),
                         allow_hot=True, phase_signal_id=pd_sig.signal_id, show_oi=False,
                     )
                 if self.bot is not None and (

@@ -140,15 +140,17 @@ class TelegramDelivery:
         while True:
             await self.repo.skip_expired_ambiguous_followups(time.time_ns() // 1_000_000)
             for row in await self.repo.pending_trade_events_for_telegram(watermark):
-                if not await self.repo.claim_trade_followup(row["id"]):
+                sibling = await self.repo.claim_simultaneous_track_close(row)
+                claimed_ids = (row["id"], sibling["id"]) if sibling is not None else row["id"]
+                if sibling is None and not await self.repo.claim_trade_followup(row["id"]):
                     continue
                 result = await self.bot.send_trade_followup(
                     chat_id=row["tg_chat_id"], topic_id=row["tg_topic_id"], reply_to=row["tg_root_msg_id"],
-                    text=render_trade_event_reply(row),
+                    text=render_trade_event_reply(row, sibling=sibling),
                 )
                 retry_at = ((time.time_ns() // 1_000_000) + result.retry_after_s * 1000
                             if result.retry_after_s is not None else None)
-                await self.repo.finish_trade_followup(row["id"], result.status,
+                await self.repo.finish_trade_followup(claimed_ids, result.status,
                                                       message_id=result.message_id, retry_at_ms=retry_at)
             await asyncio.sleep(1)
 

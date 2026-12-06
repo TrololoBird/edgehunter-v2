@@ -295,10 +295,13 @@ class ImpulseWave:
     extreme: float
     atr: float
     last_ms: int
+    kind: str = "BREAKOUT"
+    retrace_dist: float | None = None
 
 
 def observe_impulse_wave(
     state: ImpulseWave | None, bar: Candle, event: MinuteImpulse | None, atr: float | None,
+    *, retrace_dist: float | None = None,
 ) -> tuple[ImpulseWave | None, bool]:
     """Latch on a qualified close and rearm after an observed ATR retracement or reversal."""
     stamp = bar.ts_ms + MINUTE
@@ -306,7 +309,11 @@ def observe_impulse_wave(
         if stamp <= state.last_ms:
             return state, False
         sign = 1 if state.direction == "LONG" else -1
-        retraced = sign * bar.close <= sign * state.extreme - .5 * state.atr
+        threshold = (
+            state.retrace_dist if state.retrace_dist is not None and state.retrace_dist > 0
+            else (2.0 * state.atr if state.kind.startswith("CREEPING_") else 0.5 * state.atr)
+        )
+        retraced = sign * bar.close <= sign * state.extreme - threshold
         reversed_impulse = event is not None and event.direction != state.direction
         if not retraced and not reversed_impulse:
             extreme = max(state.extreme, bar.high) if sign > 0 else min(state.extreme, bar.low)
@@ -317,4 +324,5 @@ def observe_impulse_wave(
     if event is None or not atr:
         return state, False
     extreme = bar.high if event.direction == "LONG" else bar.low
-    return ImpulseWave(event.direction, stamp, extreme, atr, stamp), True
+    dist = retrace_dist if event.kind.startswith("CREEPING_") else None
+    return ImpulseWave(event.direction, stamp, extreme, atr, stamp, event.kind, dist), True

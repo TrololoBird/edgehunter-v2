@@ -235,6 +235,7 @@ class SymbolPumpDumpState:
     dump_bars: int = 0
     last_dump_signal_id: Optional[str] = None
     last_climax_high: Optional[float] = None
+    last_exhaustion_high: Optional[float] = None
     compression_notified_start_ms: Optional[int] = None
     cooldowns: dict[str, int] = field(default_factory=dict)
     bid_depth_history: list[float] = field(default_factory=list)
@@ -659,7 +660,7 @@ class PumpDumpEngine:
                     del st.poc_bars[:-120]
                 st.imp_poc = _impulse_poc(st.poc_bars)
                 if st.macro_invalidation is None:
-                    st.macro_invalidation = st.range_low or st.last_protected_hl or st.base_price
+                    st.macro_invalidation = st.range_low or st.base_price or st.last_protected_hl
                 if (feat.piv_low is not None and feat.piv_low > (st.last_protected_hl or 0)
                         and feat.piv_low < bar.close):
                     st.last_protected_hl = feat.piv_low
@@ -1046,9 +1047,14 @@ class PumpDumpEngine:
                 feat.perp_norm_delta_15m is not None and feat.perp_norm_delta_15m < 0
                 and (feat.spot_norm_delta_15m is None or feat.spot_norm_delta_15m < 0)
             )
+            new_exhaust_extreme = st.impulse_high is not None and (
+                st.last_exhaustion_high is None or st.impulse_high > st.last_exhaustion_high
+            )
             if (feat.oi_chg_15m is not None and feat.oi_chg_15m < cfg.pump_exhaustion_oi_15m_max
                     and exhaustion_cvd and feat.rvol_15m >= cfg.min_active_rvol
+                    and new_exhaust_extreme
                     and self._cooldown_ok(st, "PUMP_EXHAUSTION", feat.as_of_ms, cfg.cooldown_exhaustion_ms)):
+                st.last_exhaustion_high = st.impulse_high
                 return self._emit(st, feat, "PUMP_EXHAUSTION", "SHORT", prev_state, 3,
                                   ("OI_DROP", "NEG_CVD", "ACTIVE_RVOL"))
             if (pump_pct > cfg.squeeze_warning_min_pct
@@ -1149,11 +1155,20 @@ class PumpDumpEngine:
 
     @staticmethod
     def seed_local_invalidation(st: SymbolPumpDumpState, closed_bars: Sequence[Candle], cfg: PumpDumpConfig) -> bool:
-        """Deterministically initialize local_invalidation from closed swing lows without signal emission."""
-        if st.phase != "EXPANSION" or st.local_invalidation is not None or not closed_bars:
+        """Deterministically initialize macro/local invalidation from closed swing lows without signal emission."""
+        if st.phase != "EXPANSION" or not closed_bars:
             return False
-        if st.macro_invalidation is None:
-            st.macro_invalidation = st.range_low or st.last_protected_hl or st.base_price
+        changed = False
+        true_macro = st.range_low or st.base_price or st.last_protected_hl
+        if st.macro_invalidation is None or (
+            true_macro is not None and st.range_low is None and st.base_price is not None
+            and st.macro_invalidation > st.base_price
+        ):
+            if st.macro_invalidation != true_macro:
+                st.macro_invalidation = true_macro
+                changed = True
+        if st.local_invalidation is not None:
+            return changed
         macro_floor = st.macro_invalidation or st.range_low or st.base_price or 0.0
         last_bar = closed_bars[-1]
         piv, piv_ts = _latest_confirmed_swing_low(closed_bars[-96:], cfg.swing_left, cfg.swing_right)
@@ -1168,7 +1183,7 @@ class PumpDumpEngine:
             st.local_invalidation = macro_floor
             st.local_invalidation_ts_ms = last_bar.ts_ms + TIMEFRAME_MS["15m"]
             return True
-        return False
+        return changed
 
     @staticmethod
     def reset_phase(st: SymbolPumpDumpState) -> None:
@@ -1177,7 +1192,7 @@ class PumpDumpEngine:
                      "last_protected_hl", "macro_invalidation", "local_invalidation", "local_invalidation_ts_ms",
                      "cum_pv", "cum_v", "imp_vwap", "imp_poc",
                      "poc_bars", "ignition_bars", "ignition_vwap_streak", "dump_bars", "last_dump_signal_id",
-                     "last_climax_high", "peak_oi_coin", "bleed_low_price", "bleed_last_low_ms"):
+                     "last_climax_high", "last_exhaustion_high", "peak_oi_coin", "bleed_low_price", "bleed_last_low_ms"):
             setattr(st, name, getattr(fresh, name))
         st.tags = [tag for tag in st.tags if tag != "POST_PUMP_BLEED"]
 

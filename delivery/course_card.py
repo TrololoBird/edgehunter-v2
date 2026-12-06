@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from html import escape
@@ -107,7 +108,23 @@ def _flow_interpretation(spot_cvd, perp_cvd) -> str | None:
     return None
 
 
-def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_oi=True, market_price=None):
+def terminal_link(symbol: str, *, tf: str = "15m", direction: str | None = None,
+                  signal_id: str | None = None, label: str = "Открыть терминал") -> str | None:
+    origin = os.getenv("EDGEHUNTER_PUBLIC_WEB_URL", "").rstrip("/")
+    parsed = urlsplit(origin)
+    if not (parsed.scheme == "https" and parsed.netloc and not parsed.username and not parsed.query and not parsed.fragment):
+        return None
+    params = {"tab": "terminal", "symbol": symbol, "tf": tf}
+    if direction in SIDES:
+        params["direction"] = direction
+    if signal_id:
+        params["signal_id"] = signal_id
+    query = urlencode(params)
+    return f'<a href="{escape(origin + "/?" + query, quote=True)}">{escape(label)}</a>'
+
+
+def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_oi=True,
+                        market_price=None, as_of_ms=None):
     oi = ctx.get("oi_chg_15m")
     parts = []
     phase = PHASES.get(ctx.get("phase"))
@@ -150,14 +167,20 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_o
         breakouts = events("breakout_watch")
         event_line = f"\nПробои: {breakouts or '—'} · Импульсы: {impulses or '—'}"
     if anomalies:
+        ref_ts = as_of_ms if as_of_ms is not None else time.time_ns() // 1_000_000
         labels = []
         for item in anomalies:
             kind = item.get("kind")
             z = item.get("z_score")
+            ts_ms = item.get("ts_ms")
+            age_m = max(0, round((ref_ts - ts_ms) / 60_000)) if isinstance(ts_ms, (int, float)) else None
+            age_txt = f" ({age_m}м назад)" if age_m is not None and age_m >= 1 else ""
             if kind == "price_z" and isinstance(z, (int, float)):
-                labels.append("После резкого пролива (30м)" if z < 0 else "Резкий импульс цены (30м)")
-            elif kind == "oi_qty_5m_z":
-                labels.append("Всплеск OI (5м)")
+                base_lbl = "После резкого пролива (30м)" if z < 0 else "Резкий импульс цены (30м)"
+                labels.append(f"{base_lbl}{age_txt}")
+            elif kind == "oi_qty_5m_z" and isinstance(z, (int, float)):
+                base_lbl = f"Всплеск OI {z:+.1f}σ" if z > 0 else f"Сброс OI {z:+.1f}σ"
+                labels.append(f"{base_lbl}{age_txt}")
         if labels:
             event_line += f"\nФон 30м: {' · '.join(dict.fromkeys(labels))}"
     spot_cvd = ctx.get("spot_cvd_15m")
@@ -282,12 +305,8 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
         risks.insert(0, f"SL_BEFORE_LIQ_MAGNET {_pool_price(stop_magnet['price'], tick_size)}")
     if risks:
         lines.append("⚠️ " + " · ".join(escape(risk) for risk in risks))
-    origin = os.getenv("EDGEHUNTER_PUBLIC_WEB_URL", "").rstrip("/")
-    parsed = urlsplit(origin)
-    if parsed.scheme == "https" and parsed.netloc and not parsed.username and not parsed.query and not parsed.fragment:
-        query = urlencode({"tab": "terminal", "symbol": symbol, "tf": tf,
-                           "direction": direction, "signal_id": row["signal_id"]})
-        lines.append(f'<a href="{escape(origin + "/?" + query, quote=True)}">Открыть терминал</a>')
+    if link := terminal_link(symbol, tf=tf, direction=direction, signal_id=row["signal_id"]):
+        lines.append(link)
     caption = "\n".join(lines)
     if caption_units(caption) > 750:
         index = 4 + len(alternative)
@@ -296,7 +315,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
     return TelegramBot.trim_caption(caption, limit=750)
 
 
-def render_trade_event_reply(event):
+def render_trade_event_reply(event, *, sibling=None):
     source = "BingX VST · демо" if event["source"] == "bingx_vst" else "Модель · 1m Binance"
     labels = {
         "ENTRY_FILLED": "Вход исполнен", "ENTRY_PARTIAL": "Вход исполнен частично",
@@ -309,11 +328,15 @@ def render_trade_event_reply(event):
         "ORDER_REJECTED": "Ордер отклонён",
     }
     tracks = {"TRACK_A_BE": "A · TP1 + безубыток", "TRACK_B_HOLD": "B · удержание"}
-    kind = labels.get(event["kind"], event["kind"])
+    kind = "Треки закрыты" if sibling is not None and event["kind"] == "TRACK_CLOSED" else labels.get(event["kind"], event["kind"])
     track = event["track"]
     direction = SIDES.get(event["direction"], "—")
     text = f"<b>{escape(event['symbol'])} · {direction} · {source}</b>\n{escape(kind)}"
-    if track:
+    if sibling is not None and track and sibling.get("track"):
+        pair = sorted((track, sibling["track"]))
+        pair_txt = " + ".join(tracks.get(item, item) for item in pair)
+        text += f" · {escape(pair_txt)}"
+    elif track:
         text += f" · {escape(tracks.get(track, track))}"
     if event.get("price") is not None:
         text += f" · {_price(event['price'])}"
