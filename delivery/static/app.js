@@ -258,19 +258,36 @@
     const main = price.addSeries(LightweightCharts.CandlestickSeries, {
       upColor: C.green, downColor: C.red, borderVisible: false, wickUpColor: C.green, wickDownColor: C.red,
     }, 0);
-    const flowFormat = { type: 'custom', formatter: fmtUsd };
-    const oiLine = price.addSeries(LightweightCharts.LineSeries,
-      { color: C.blue, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, priceFormat: flowFormat, title: 'OI' }, 1);
-    const spot = price.addSeries(LightweightCharts.LineSeries,
-      { color: C.green, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, priceFormat: flowFormat, title: 'Spot' }, 2);
-    const futures = price.addSeries(LightweightCharts.LineSeries,
-      { color: C.blue, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, priceFormat: flowFormat, title: 'Perp' }, 2);
-    oiLine.priceScale().applyOptions({ scaleMargins: { top: 0.15, bottom: 0.15 }, minimumWidth: 84 });
-    spot.priceScale().applyOptions({ scaleMargins: { top: 0.15, bottom: 0.15 }, minimumWidth: 84 });
-    price.panes().forEach((pane, index) => pane.setStretchFactor(index === 0 ? 4 : 1.2));
     const zonePrimitive = new CourseZonePrimitive(price, main);
     main.attachPrimitive(zonePrimitive);
-    state.charts = { price, main, oiLine, spot, futures, zoneLines: [], zonePrimitive };
+    state.charts = { price, main, zoneLines: [], zonePrimitive };
+    syncFlowPanes();
+  }
+
+  function syncFlowPanes() {
+    const ch = state.charts;
+    const visible = $('show-flow-panes').checked;
+    $('flow-legend').hidden = !visible;
+    if (!ch) return;
+    if (!visible) {
+      for (const key of ['futures', 'spot', 'oiLine']) {
+        if (ch[key]) ch.price.removeSeries(ch[key]);
+        ch[key] = null;
+      }
+      return;
+    }
+    if (ch.oiLine) return;
+    const add = (title, color, pane) => ch.price.addSeries(LightweightCharts.LineSeries, {
+      title, color, lineWidth: 2, priceLineVisible: false, lastValueVisible: false,
+      priceFormat: { type: 'custom', formatter: fmtUsd },
+    }, pane);
+    ch.oiLine = add('OI', C.blue, 1);
+    ch.spot = add('Spot', C.green, 2);
+    ch.futures = add('Perp', C.blue, 2);
+    for (const series of [ch.oiLine, ch.spot]) {
+      series.priceScale().applyOptions({ scaleMargins: { top: 0.15, bottom: 0.15 }, minimumWidth: 84 });
+    }
+    ch.price.panes().forEach((pane, index) => pane.setStretchFactor(index === 0 ? 4 : 1.2));
   }
 
   class CourseZonePrimitive {
@@ -293,6 +310,7 @@
       const scale = this.chart.timeScale();
       target.useMediaCoordinateSpace(({ context, mediaSize }) => {
         context.save();
+        const labels = [];
         for (const zone of this.zones) {
           const meta = zone.structure || {};
           const start = this.barTimes.find(time => time >= (meta.started_at_ms ?? 0) / 1000);
@@ -313,6 +331,11 @@
           const rectHeight = Math.max(1, Math.abs(bottom - top));
           context.fillStyle = color + (isSelected ? '3d' : zone.legacy ? '12' : rangeCollapsed ? '1a' : '26');
           context.fillRect(left, rectTop, length, rectHeight);
+          if (zone.is_active && meta.timeframe) {
+            const side = meta.kind === 'RANGE' ? 'RANGE' : zone.side === 'support' ? 'SUP' : 'RES';
+            labels.push({ text: `${side} ${meta.timeframe}`, color, x: left + 5, y: rectTop,
+              priority: isSelected ? 0 : 1 });
+          }
           if (isSelected) {
             context.strokeStyle = color;
             context.lineWidth = 2;
@@ -331,6 +354,21 @@
             context.lineTo(mediaSize.width, y);
             context.stroke();
           }
+        }
+        const painted = [];
+        context.font = '600 11px Inter, system-ui, sans-serif';
+        context.textBaseline = 'middle';
+        for (const label of labels.sort((a, b) => a.priority - b.priority || a.y - b.y)) {
+          if (label.y < 0 || label.y > mediaSize.height) continue;
+          const w = context.measureText(label.text).width + 10;
+          const x = Math.min(label.x, mediaSize.width - w);
+          const y = Math.min(Math.max(label.y - 16, 0), mediaSize.height - 15);
+          if (painted.some(p => Math.abs(p.y - y) < 16 && p.x < x + w && x < p.x + p.w)) continue;
+          context.fillStyle = C.card;
+          context.fillRect(x, y, w, 15);
+          context.fillStyle = label.color;
+          context.fillText(label.text, x + 5, y + 7.5);
+          painted.push({ x, y, w });
         }
         context.restore();
       });
@@ -446,9 +484,9 @@
         oiLeg.textContent = oiFromFlowsAgg ? `OI (${venuesN || 'agg'} бирж)` : 'OI Binance';
       }
       $('oi-empty').hidden = oi.length > 0;
-      ch.oiLine.setData(oi);
+      ch.oiLine?.setData(oi);
       for (const [series, points] of [[ch.spot, visibleSpot], [ch.futures, visibleFutures]]) {
-        series.setData(points.map(point => ({ ...point, value: point.value - points[0].value })));
+        series?.setData(points.map(point => ({ ...point, value: point.value - points[0].value })));
       }
       drawZoneLines(data);
       if (range) scale.setVisibleLogicalRange(range);
@@ -536,10 +574,14 @@
     const rows = [
       ['До Entry', distance, 'blue'], ['Course HTF', htf, ''],
       ['BTC 15m', tags.btc_change_15m == null ? '—' : percent(tags.btc_change_15m), ''],
-      ['Spot / Perp', tags.spot_perp_lead || '—', tags.spot_perp_lead === 'PERP_ONLY' ? 'amber-text' : ''],
+      ['Spot / Perp', ({
+        NO_SPOT: 'Нет спотового рынка',
+        SPOT_PERP_ALIGNED: 'Сонаправлены',
+        SPOT_PERP_DIVERGENT: 'Разнонаправлены',
+      })[tags.spot_perp_lead] || '—', tags.spot_perp_lead === 'SPOT_PERP_DIVERGENT' ? 'amber-text' : ''],
       ['Basis', tags.basis == null ? '—' : percent(100 * tags.basis, 3), tags.basis_warning ? 'amber-text' : ''],
       ['Absorption', fmt(tags.absorption_ratio, 2), ''],
-      ['Amihud · 5m / 24h', fmt(data.illiq_ratio, 2), ''],
+      ['Amihud · 5m / база', fmt(data.illiq_ratio, 2), ''],
       ['Kyle λ · 15m', data.kyle_lambda == null ? '—' : Number(data.kyle_lambda).toExponential(2), ''],
       ['OBI · Binance / BingX', `${fmt(data.obi_binance, 2)} / ${fmt(data.obi_bingx, 2)}`, ''],
       ...((data.orderbook_wide_spread || data.book_checks?.binance === 'wide_spread') ? [['Стакан Binance', 'Широкий спред', 'amber-text']] : []),
@@ -720,6 +762,25 @@
       }));
     };
     ch.zonePrimitive.setZones(zones.filter(zone => state.allZones || primary.has(zone) || zone.zone_id === linkedId), ch.barTimes, linkedId);
+    if ($('show-magnets').checked) {
+      for (const bin of data.liquidation?.bins || []) {
+        if (!Number.isFinite(bin.price) || !['long', 'short'].includes(bin.side)) continue;
+        const short = bin.side === 'short';
+        const side = short ? 'ликв. шортов' : 'ликв. лонгов';
+        const hasFact = bin.hyperliquid_usd > 0;
+        const hasEstimate = bin.cex_est_usd > 0;
+        const { Dashed, Solid } = LightweightCharts.LineStyle;
+        if (hasFact) {
+          const value = hasEstimate ? `HL ${fmtUsd(bin.hyperliquid_usd)} / CEX ${fmtUsd(bin.cex_est_usd)}`
+            : fmtUsd(bin.hyperliquid_usd);
+          addLine(bin.price, short ? '#34d399' : '#fb7185', `${value} · ${side}`, Solid, true, true);
+        }
+        if (hasEstimate) {
+          addLine(bin.price, short ? '#67e8f9' : '#fbbf24',
+            hasFact ? '' : `${fmtUsd(bin.cex_est_usd)} · ${side}`, Dashed, !hasFact, true);
+        }
+      }
+    }
     const plan = activeScenario?.plan;
     if (plan) {
       const geometry = planGeometry(plan);
@@ -1563,6 +1624,11 @@
     syncUrl({ push: true });
     loadCoin();
   }));
+  $('show-magnets').addEventListener('change', () => { if (state.coin) drawZoneLines(state.coin); });
+  $('show-flow-panes').addEventListener('change', () => {
+    syncFlowPanes();
+    if (state.coin && state.charts?.oiLine) drawCoin(state.coin, { preserveViewport: true });
+  });
   $('all-zones').addEventListener('change',event=>{state.allZones=event.target.checked;if(state.coin)drawZoneLines(state.coin);});
   $('scale-mode-btn')?.addEventListener('click', () => {
     state.logScale = !state.logScale;

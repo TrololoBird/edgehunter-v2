@@ -27,12 +27,12 @@
     <section id="view-terminal" class="view active">
       <div class="panel chart-panel">
         <div class="panel-head"><div><h1 id="coin-title">BTCUSDT</h1><span id="quote-meta" class="muted">Ожидание среза…</span><div id="coin-telemetry" class="telemetry-bar"></div></div>
-          <div class="toolbar"><select id="timeframe"><option>15m</option><option>5m</option><option>1m</option><option>1h</option><option>4h</option><option>1d</option><option>1w</option></select><div class="segmented"><button data-direction="LONG" class="selected long">Long</button><button data-direction="SHORT" class="short">Short</button></div><label class="toggle"><input type="checkbox" id="all-zones"><span>Все зоны</span></label><button type="button" id="scale-mode-btn" title="Шкала цены Linear / Log">Log</button><button type="button" id="events-toggle">События</button><button type="button" id="chart-png">PNG</button></div></div>
+          <div class="toolbar"><select id="timeframe"><option>15m</option><option>5m</option><option>1m</option><option>1h</option><option>4h</option><option>1d</option><option>1w</option></select><div class="segmented"><button data-direction="LONG" class="selected long">Long</button><button data-direction="SHORT" class="short">Short</button></div><label class="toggle"><input type="checkbox" id="all-zones"><span>Все зоны</span></label><label class="toggle"><input type="checkbox" id="show-magnets" checked><span>Магниты</span></label><label class="toggle"><input type="checkbox" id="show-flow-panes" checked aria-controls="price-chart flow-legend"><span>OI/CVD</span></label><button type="button" id="scale-mode-btn" title="Шкала цены Linear / Log">Log</button><button type="button" id="events-toggle">События</button><button type="button" id="chart-png">PNG</button></div></div>
         <div id="timeframe-context" class="timeframe-context" aria-label="Course HTF"></div>
         <div class="terminal-grid">
           <div class="terminal-chart">
             <div id="price-chart" class="price-chart" aria-label="Свечи, OI и CVD"></div>
-            <div class="sub-label sub-label-row">
+            <div id="flow-legend" class="sub-label sub-label-row">
               <span id="oi-legend">OI</span><span id="oi-snapshot" class="snapshot-time"></span>
               <span id="oi-empty" hidden>Нет данных OI</span>
               <span id="cvd-spot-legend">Spot CVD</span><span>Perp CVD</span>
