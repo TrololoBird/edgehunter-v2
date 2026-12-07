@@ -262,7 +262,7 @@ class EdgeHunterApp:
             self.pump_dump_engine.config.config_hash, _exchange_now_ms() - 4 * 3_600_000,
         )
         for state in states:
-            self.pump_dump_engine.states[state["symbol"]] = SymbolPumpDumpState(**state)
+            self.pump_dump_engine.states[state["symbol"]] = SymbolPumpDumpState.from_dict(state)
         for row in cooldowns:
             state = self.pump_dump_engine.get_state(row["symbol"])
             key = row["signal_type"]

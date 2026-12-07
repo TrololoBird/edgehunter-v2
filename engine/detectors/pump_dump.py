@@ -5,7 +5,7 @@ import hashlib
 import json
 import logging
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Optional, Sequence
 import numpy as np
 from core.math_utils import round_to_tick
@@ -251,12 +251,18 @@ class SymbolPumpDumpState:
     last_exhaustion_high: Optional[float] = None
     local_hl_5m: Optional[float] = None
     last_5m_bar_ts_ms: int = 0
+    drawdown_from_high_pct: Optional[float] = None
     backside_short_plan: Optional[dict[str, Any]] = None
     continuation_long_plan: Optional[dict[str, Any]] = None
     pump_trade_plan: Optional[dict[str, Any]] = None
     compression_notified_start_ms: Optional[int] = None
     cooldowns: dict[str, int] = field(default_factory=dict)
     bid_depth_history: list[float] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> SymbolPumpDumpState:
+        allowed = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in raw.items() if k in allowed})
 
     @property
     def move_pct(self) -> Optional[float]:
