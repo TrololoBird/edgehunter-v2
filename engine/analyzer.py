@@ -134,6 +134,8 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
                           "oi": has_oi},
             "universe": {"symbol_contour": state.universe},
             "backside_short_plan": (phase_context or {}).get("backside_short_plan"),
+            "continuation_long_plan": (phase_context or {}).get("continuation_long_plan"),
+            "pump_trade_plan": (phase_context or {}).get("pump_trade_plan"),
         }
         market["coin_state"] = {
             **state.market_context(),
@@ -142,6 +144,8 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
                 "local_invalidation": phase_context.get("local_invalidation"),
                 "local_hl_5m": phase_context.get("local_hl_5m"),
                 "backside_short_plan": phase_context.get("backside_short_plan"),
+                "continuation_long_plan": phase_context.get("continuation_long_plan"),
+                "pump_trade_plan": phase_context.get("pump_trade_plan"),
             } if isinstance(phase_context, dict) else {}),
         }
         if snapshot.symbol in feed.symbols:

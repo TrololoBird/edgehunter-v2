@@ -1006,6 +1006,8 @@ class EdgeHunterApp:
             "local_invalidation": phase.local_invalidation,
             "local_hl_5m": phase.local_hl_5m,
             "backside_short_plan": phase.backside_short_plan,
+            "continuation_long_plan": phase.continuation_long_plan,
+            "pump_trade_plan": phase.pump_trade_plan,
         }
 
     async def _deliver_market_event(self, symbol: str, body: str, *,
@@ -1497,12 +1499,25 @@ class EdgeHunterApp:
 
     async def _evaluate_phase_5m(self, symbol: str, closed_at: int | None, trigger_kind: str) -> None:
         assert self.feed is not None
-        state = self.pump_dump_engine.states.get(symbol)
-        if state is None or state.phase not in {"EXPANSION", "PREP", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP"}:
-            return
+        now_ms = _exchange_now_ms()
+        state = self.pump_dump_engine.get_state(symbol)
         if state.phase == "DUMP" and state.backside_short_plan is None:
             return
-        now_ms = _exchange_now_ms()
+        if state.phase in {"NEUTRAL", "COMPRESSION"}:
+            if trigger_kind != "5m":
+                return
+            recent_5m = self.feed.store.candles(symbol, "5m", as_of_ms=now_ms, max_items=6, require_taker_buy_quote=False)
+            if len(recent_5m) < 4:
+                return
+            cur_5m = recent_5m[-1]
+            if cur_5m.close <= cur_5m.open:
+                return
+            lo_6 = min(b.low for b in recent_5m)
+            span_5m = max(cur_5m.high - cur_5m.low, 1e-12)
+            if lo_6 <= 0 or ((cur_5m.close - lo_6) / lo_6 < 0.08 and (cur_5m.close - cur_5m.open) < 2.5 * span_5m):
+                return
+        elif state.phase not in {"IGNITION", "EXPANSION", "PREP", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP"}:
+            return
         if self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True):
             return
         snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
@@ -1526,6 +1541,7 @@ class EdgeHunterApp:
         if (pd_sig is not None or state.phase != previous_phase
                 or state.local_hl_5m != previous_state.get("local_hl_5m")
                 or state.last_5m_bar_ts_ms != previous_state.get("last_5m_bar_ts_ms")
+                or state.pump_trade_plan != previous_state.get("pump_trade_plan")
                 or state.backside_short_plan != previous_state.get("backside_short_plan")):
             await self.repo.save_pump_dump_state(
                 pd_sig, asdict(state), self.pump_dump_engine.config.config_hash, delivery_status="NOT_QUEUED",
@@ -1902,6 +1918,8 @@ class EdgeHunterApp:
             },
             "universe": {"symbol_contour": state.universe},
             "backside_short_plan": pd_st.backside_short_plan if pd_st is not None else None,
+            "continuation_long_plan": pd_st.continuation_long_plan if pd_st is not None else None,
+            "pump_trade_plan": pd_st.pump_trade_plan if pd_st is not None else None,
         }
         market["coin_state"] = {
             **state.market_context(),
@@ -1911,6 +1929,8 @@ class EdgeHunterApp:
                 "local_hl_5m": pd_st.local_hl_5m,
                 "local_invalidation_ts_ms": pd_st.local_invalidation_ts_ms,
                 "backside_short_plan": pd_st.backside_short_plan,
+                "continuation_long_plan": pd_st.continuation_long_plan,
+                "pump_trade_plan": pd_st.pump_trade_plan,
             } if pd_st is not None else {}),
         }
         snap_row = CoinAnalysisSnapshot.from_analysis(

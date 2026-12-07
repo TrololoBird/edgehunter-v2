@@ -229,6 +229,7 @@ _PUMP_DUMP_TAG_LABELS = {
     "SHORT_TRIGGER": "подтверждение слома",
     "SHORT_BUILDUP_DUMP": "набор шортов",
     "LIQUIDATION_CASCADE": "каскад ликвидаций",
+    "NEAR_OVERHEAD_RES": "сопротивление <=5% выше",
 }
 
 _FUNDING_WINDOW_LABELS = {
@@ -269,9 +270,15 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
 
     action_line = None
     squeeze_active = "SQUEEZE_FUEL_ACTIVE" in all_tags
-    if sig_type == "EARLY_IGNITION":
+    if sig_type == "IGNITION":
+        header = f"🚀 <b>{symbol} · Импульс 5m (IGNITION) · LONG-радар</b>"
+        action_line = "Импульс 5m: прорыв с объёмом >=5×, ростом OI и положительной дельтой"
+    elif sig_type == "EARLY_IGNITION":
         header = f"🚀 <b>{symbol} · Старт разгона · LONG-радар</b>"
         action_line = "Старт разгона: подтверждён объёмом, ростом OI и положительным CVD"
+    elif sig_type == "CONTINUATION_LONG":
+        header = f"📈 <b>{symbol} · Откат на продолжение · LONG-план</b>"
+        action_line = "Здоровый откат на падающем объёме с удержанием OI"
     elif sig_type == "SQUEEZE_WARNING":
         header = f"⚠️ <b>{symbol} · Активный шорт-сквиз · Защита</b>"
         action_line = "Активный шорт-сквиз: не шортить до расчёта фандинга и разворота OI/CVD"
@@ -342,26 +349,44 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
     mss_lvl = getattr(pd_sig, "macro_invalidation", None) or getattr(pd_sig, "mss_level", None)
     local_lvl = getattr(pd_sig, "local_invalidation", None)
     hl_5m = getattr(pd_sig, "local_hl_5m", None) or (getattr(state, "local_hl_5m", None) if state is not None else None)
-    plan = getattr(pd_sig, "backside_short_plan", None) or (getattr(state, "backside_short_plan", None) if state is not None else None)
-    if sig_type in {"LOCAL_IMPULSE_INVALIDATION", "PUMP_EXHAUSTION", "CLIMAX_WARNING", "CLIMAX_SHORT_WATCH", "DUMP_CONFIRMATION", "DUMP_START"}:
+    plan = (
+        getattr(pd_sig, "pump_trade_plan", None)
+        or getattr(pd_sig, "backside_short_plan", None)
+        or (getattr(state, "pump_trade_plan", None) if state is not None else None)
+        or (getattr(state, "backside_short_plan", None) if state is not None else None)
+    )
+    if sig_type == "IGNITION":
+        base_lvl = getattr(state, "base_price", None) if state is not None else mss_lvl
+        high_lvl = getattr(state, "impulse_high", None) if state is not None else None
+        if base_lvl and high_lvl:
+            lines.append(f"Тип плана: IGNITION 5m · База {_px(base_lvl)} · Пик {_px(high_lvl)}")
+        if "NEAR_OVERHEAD_RES" in all_tags:
+            lines.append("⚠️ Контекст: рядом сопротивление (<=5%) старшего ТФ")
+    if sig_type in {"LOCAL_IMPULSE_INVALIDATION", "PUMP_EXHAUSTION", "CLIMAX_WARNING", "CLIMAX_SHORT_WATCH", "DUMP_CONFIRMATION", "DUMP_START", "CONTINUATION_LONG"}:
         mss_txt = _px(mss_lvl) if (mss_lvl is not None and isfinite(mss_lvl) and mss_lvl > 0) else None
         local_txt = _px(local_lvl) if (local_lvl is not None and isfinite(local_lvl) and local_lvl > 0) else None
         hl5_txt = _px(hl_5m) if (hl_5m is not None and isfinite(hl_5m) and hl_5m > 0) else None
         if sig_type in {"DUMP_START", "PUMP_EXHAUSTION"} and hl5_txt is not None:
             lines.append(f"Слом 5m HL: {hl5_txt}")
-        elif local_txt is not None and local_txt != mss_txt and price_last > 0:
+        elif sig_type != "CONTINUATION_LONG" and local_txt is not None and local_txt != mss_txt and price_last > 0:
             dist_local = (local_lvl - price_last) / price_last * 100.0
             lines.append(f"Локальная отмена импульса: {local_txt} ({_signed_pct(dist_local, decimals=1)})")
-        if mss_txt is not None and price_last > 0 and sig_type != "DUMP_START":
+        if mss_txt is not None and price_last > 0 and sig_type not in {"DUMP_START", "CONTINUATION_LONG"}:
             dist_mss = (mss_lvl - price_last) / price_last * 100.0
             lines.append(f"Слом старшей структуры: {mss_txt} ({_signed_pct(dist_mss, decimals=1)})")
-        if sig_type in {"DUMP_START", "PUMP_EXHAUSTION"} and isinstance(plan, dict) and plan.get("sl_price"):
+        if sig_type in {"DUMP_START", "PUMP_EXHAUSTION", "CONTINUATION_LONG"} and isinstance(plan, dict) and plan.get("sl_price"):
             ez_lo, ez_hi = plan.get("entry_zone_low"), plan.get("entry_zone_high")
             entry_txt = f"{_px(ez_lo)}–{_px(ez_hi)}" if ez_lo and ez_hi and ez_lo != ez_hi else _px(plan.get("entry_price") or ez_lo)
             rr2 = plan.get("rr_tp2")
             rr_txt = f"{rr2:.2f}" if isinstance(rr2, (int, float)) else "—"
+            plan_kind = plan.get("plan_kind")
+            if plan_kind == "CONTINUATION_LONG":
+                model = "Micro Pullback" if plan.get("model_kind") == "MICRO_PULLBACK" else "TC Fibs OTE"
+                plan_title = f"Тип плана: {model} (LONG)"
+            else:
+                plan_title = "Тип плана: Backside Short (откат/OTE)"
             lines.append(
-                f"План Backside Short (откат/OTE): Entry {entry_txt} · SL {_px(plan['sl_price'])} · "
+                f"{plan_title} · Entry {entry_txt} · SL {_px(plan['sl_price'])} · "
                 f"TP1 {_px(plan['tp1_price'])} · TP2 {_px(plan['tp2_price'])} · RR {rr_txt}"
             )
             dd_pct = plan.get("drawdown_from_high_pct")
@@ -369,7 +394,7 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
                 lines.append(f"Импульс ушёл (-{abs(float(dd_pct or 0.0)):.0f}% от пика) — в рынок не бить, ждать откат в OTE")
                 action_line = None
             elif plan.get("status") == "INFO_LOW_RR":
-                lines.append("Инфо-план: RR ниже порога (1.5 / 2.0), без триггера входа")
+                lines.append("Инфо-план: RR ниже порога, без триггера входа")
         if (f8_raw is not None and f8_raw <= -0.003) or squeeze_active:
             lines.append("Риск сквиза: высокий (отрицательный фандинг / топливо сквиза)")
     if action_line:
