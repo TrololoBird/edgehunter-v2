@@ -617,7 +617,10 @@ class EdgeHunterApp:
     def _core_data_gaps(self, symbol: str) -> tuple[str, ...]:
         if not self._history_ready.is_set() or self.feed is None:
             return ("startup_warmup",)
-        return self.feed.incomplete_signal_data(symbol, _exchange_now_ms())
+        contour = self.feed.universe_status(symbol).get("symbol_contour")
+        return self.feed.incomplete_signal_data(
+            symbol, _exchange_now_ms(), allow_hot=contour in {"PINNED", "RADAR", "HOT_RADAR"},
+        )
 
     async def _signal_lifecycle_loop(self) -> None:
         assert self.feed is not None
@@ -952,11 +955,11 @@ class EdgeHunterApp:
             await self.repo.skip_expired_ambiguous_followups(_exchange_now_ms())
             rows = await self.repo.pending_trade_events_for_telegram(self._followup_watermark_ms)
             for row in rows:
-                sibling = await self.repo.claim_simultaneous_track_close(row)
-                claimed_ids = (row["id"], sibling["id"]) if sibling is not None else row["id"]
-                if sibling is None and not await self.repo.claim_trade_followup(row["id"]):
+                siblings = await self.repo.claim_simultaneous_track_close(row)
+                claimed_ids = (row["id"], *(s["id"] for s in siblings)) if siblings else row["id"]
+                if not siblings and not await self.repo.claim_trade_followup(row["id"]):
                     continue
-                text = render_trade_event_reply(row, sibling=sibling)
+                text = render_trade_event_reply(row, sibling=siblings)
                 result = await self.bot.send_trade_followup(
                     chat_id=row["tg_chat_id"], topic_id=row["tg_topic_id"],
                     reply_to=row["tg_root_msg_id"], text=text,

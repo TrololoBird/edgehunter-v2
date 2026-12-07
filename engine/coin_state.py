@@ -170,7 +170,7 @@ def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=N
     contour = status.get("symbol_contour")
     gaps = data_gaps
     if gaps is None:
-        gaps = (check(snapshot.symbol, snapshot.as_of_ms, allow_hot=contour == "HOT_RADAR")
+        gaps = (check(snapshot.symbol, snapshot.as_of_ms, allow_hot=contour in {"PINNED", "RADAR", "HOT_RADAR"})
                 if check else ("feed_unavailable",))
     walls = (coin_states if coin_states is not None else CoinStates()).book_walls(snapshot, feed)
     oi_15 = quantity_oi_deltas(samples, snapshot.as_of_ms)[1]

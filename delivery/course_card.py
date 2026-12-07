@@ -210,7 +210,14 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_o
         regime_parts.append(b_txt)
     elif b_tag:
         regime_parts.append(b_tag)
-    lines = [f"{body}\n<b>Рыночный фон</b>"]
+    body_lines = []
+    link_lines = []
+    for line in str(body).splitlines():
+        if line.startswith('<a href="') and line.endswith(">Открыть терминал</a>"):
+            link_lines.append(line)
+        else:
+            body_lines.append(line)
+    lines = [f"{chr(10).join(body_lines)}\n<b>Рыночный фон</b>"]
     if parts:
         lines.append(" · ".join(parts))
     if has_cvd:
@@ -223,6 +230,7 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_o
         lines.append(escape(" · ".join(regime_parts)))
     if event_line:
         lines.append(event_line.lstrip("\n"))
+    lines.extend(link_lines)
     return "\n".join(lines)
 
 
@@ -374,14 +382,17 @@ def render_trade_event_reply(event, *, sibling=None):
         "ORDER_OPEN": "Ордер выставлен",
         "ORDER_REJECTED": "Ордер отклонён",
     }
-    tracks = {"TRACK_A_BE": "A · TP1 + безубыток", "TRACK_B_HOLD": "B · удержание"}
-    kind = "Треки закрыты" if sibling is not None and event["kind"] == "TRACK_CLOSED" else labels.get(event["kind"], event["kind"])
+    tracks = {"TRACK_A_BE": "A · TP1 + безубыток", "TRACK_B_HOLD": "B · удержание", "TRACK_C_BE_1R": "C · БУ 1R"}
+    siblings = list(sibling) if isinstance(sibling, (list, tuple)) else ([sibling] if sibling is not None else [])
+    kind = "Треки закрыты" if siblings and event["kind"] == "TRACK_CLOSED" else labels.get(event["kind"], event["kind"])
     track = event["track"]
     direction = SIDES.get(event["direction"], "—")
     text = f"<b>{escape(event['symbol'])} · {direction} · {source}</b>\n{escape(kind)}"
-    if sibling is not None and track and sibling.get("track"):
-        pair = sorted((track, sibling["track"]))
-        pair_txt = " + ".join(tracks.get(item, item) for item in pair)
+    all_tracks = [item for item in (track, *(s.get("track") for s in siblings)) if item]
+    if siblings and len(all_tracks) >= 2:
+        order = {"TRACK_A_BE": 0, "TRACK_B_HOLD": 1, "TRACK_C_BE_1R": 2}
+        ordered = sorted(dict.fromkeys(all_tracks), key=lambda item: (order.get(item, 99), item))
+        pair_txt = " + ".join(tracks.get(item, item) for item in ordered)
         text += f" · {escape(pair_txt)}"
     elif track:
         text += f" · {escape(tracks.get(track, track))}"

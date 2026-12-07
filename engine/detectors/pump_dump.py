@@ -611,6 +611,21 @@ class PumpDumpEngine:
             self.states[symbol] = SymbolPumpDumpState(symbol=symbol)
         return self.states[symbol]
 
+    @staticmethod
+    def _tighten_expansion_invalidation(st: SymbolPumpDumpState, bar: Candle, feat: PumpDumpFeatures) -> None:
+        if st.phase != "EXPANSION" or st.base_price is None or st.base_price <= 0:
+            return
+        if st.last_protected_hl != st.base_price or len(feat.impulse_24h) < 4:
+            return
+        ref_high = max(bar.close, st.impulse_high or bar.close)
+        if (ref_high - st.base_price) / st.base_price < 0.40:
+            return
+        cand_low = min(item.low for item in feat.impulse_24h[-4:])
+        if st.base_price < cand_low < bar.close:
+            st.last_protected_hl = cand_low
+            st.local_invalidation = max(st.local_invalidation or 0.0, cand_low)
+            st.local_invalidation_ts_ms = bar.ts_ms + TIMEFRAME_MS["15m"]
+
     def evaluate(
         self,
         snapshot: MarketSnapshot,
@@ -681,6 +696,7 @@ class PumpDumpEngine:
                     if st.local_invalidation is None and macro_floor > 0:
                         st.local_invalidation = macro_floor
                         st.local_invalidation_ts_ms = bar.ts_ms + TIMEFRAME_MS["15m"]
+                    self._tighten_expansion_invalidation(st, bar, feat)
                 if st.impulse_high is None or bar.high > st.impulse_high:
                     st.impulse_high = bar.high
                 if st.phase == "IGNITION":
@@ -823,6 +839,7 @@ class PumpDumpEngine:
                 st.last_protected_hl = feat.piv_low if feat.piv_low and low < feat.piv_low < bar.close else low
                 st.local_invalidation = max(st.macro_invalidation, st.last_protected_hl)
                 st.local_invalidation_ts_ms = bar.ts_ms + TIMEFRAME_MS["15m"]
+                self._tighten_expansion_invalidation(st, bar, feat)
                 st.cum_pv, st.cum_v = notional, volume
                 st.imp_vwap = notional / volume
                 st.peak_oi_coin = feat.oi_coin
@@ -855,6 +872,7 @@ class PumpDumpEngine:
                 st.last_protected_hl = feat.piv_low if feat.piv_low and low < feat.piv_low < bar.close else low
                 st.local_invalidation = max(st.macro_invalidation, st.last_protected_hl)
                 st.local_invalidation_ts_ms = bar.ts_ms + TIMEFRAME_MS["15m"]
+                self._tighten_expansion_invalidation(st, bar, feat)
                 st.cum_pv, st.cum_v = notional, volume
                 st.imp_vwap = notional / volume
                 st.peak_oi_coin = feat.oi_coin
@@ -1042,7 +1060,18 @@ class PumpDumpEngine:
                     return sig
 
         # 7b. Exhaustion / Squeeze Warning when DUMP did not confirm
-        if st.phase in {"EXPANSION", "SHAKEOUT", "CLIMAX"} and pump_pct > cfg.pump_exhaustion_min_pct:
+        drawdown_from_high = (
+            (st.impulse_high - bar.close) / st.impulse_high
+            if st.impulse_high is not None and st.impulse_high > 0
+            else 0.0
+        )
+        if st.phase == "EXPANSION" and drawdown_from_high >= 0.25:
+            st.phase = "DUMP"
+            st.had_expansion_or_dump_ts = feat.as_of_ms
+            st.dump_bars = 0
+            return None
+
+        if st.phase in {"EXPANSION", "SHAKEOUT", "CLIMAX"} and pump_pct > cfg.pump_exhaustion_min_pct and drawdown_from_high < 0.25:
             exhaustion_cvd = (
                 feat.perp_norm_delta_15m is not None and feat.perp_norm_delta_15m < 0
                 and (feat.spot_norm_delta_15m is None or feat.spot_norm_delta_15m < 0)

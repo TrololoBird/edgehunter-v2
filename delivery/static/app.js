@@ -58,7 +58,7 @@
   const fmtPrice = (value) => {
     if (value === null || value === undefined || !Number.isFinite(Number(value))) return '—';
     const n = Number(value), a = Math.abs(n);
-    const digits = a >= 1000 ? 1 : a >= 10 ? 2 : a >= 1 ? 3 : a > 0 ? Math.max(4, Math.min(12, 2 - Math.floor(Math.log10(a)))) : 4;
+    const digits = a >= 1000 ? 1 : a >= 10 ? 2 : a >= 1 ? 3 : a > 0 ? Math.max(4, Math.min(12, 4 - Math.floor(Math.log10(a)))) : 4;
     return n.toLocaleString('ru-RU', { maximumFractionDigits: digits });
   };
   const fmtUsd = (value) => {
@@ -452,7 +452,8 @@
   }
 
   function renderQuote(price, stamp, label) {
-    $('quote-meta').textContent = `${fmtPrice(price)} · ${label} ${timeWithSeconds.format(stamp)} UTC · ${state.tf}`;
+    const priceText = state.coin?.tick_size ? fmtTickPrice(price, state.coin.tick_size) : fmtPrice(price);
+    $('quote-meta').textContent = `${priceText} · ${label} ${timeWithSeconds.format(stamp)} UTC · ${state.tf}`;
   }
 
   function drawCoin(data, { preserveViewport = false } = {}) {
@@ -548,16 +549,19 @@
     const f8 = deriv.funding_8h !== null && deriv.funding_8h !== undefined ? `${fmt(Number(deriv.funding_8h) * 100, 3)}%` : '—';
     const spreadBps = data.spread_bps != null ? `${fmt(data.spread_bps, 2)} bps` : '—';
     const breadth = market?.context_tags?.core_breadth;
+    const rawGaps = market?.data_gaps || [];
+    const visibleGaps = rawGaps.filter(g => g !== 'outside_core' && !(data.has_spot_market === false && g === 'spot_flow'));
+    const showIncomplete = market?.data_complete === false && visibleGaps.length > 0;
     updateHtml($('coin-telemetry'), [
-      `<span class="tele-pill">Цена <b>${fmtTickPrice(data.price, data.tick_size)}</b></span>`,
+      `<span class="tele-pill">Цена <b id="coin-telemetry-price">${fmtTickPrice(data.price, data.tick_size)}</b></span>`,
       `<span class="tele-pill">OI <b>${fmtUsd(deriv.oi_usd)}</b> (${(deriv.oi_venues || []).length} бирж)</span>`,
       `<span class="tele-pill">Funding 8h <b>${f8}</b></span>`,
       `<span class="tele-pill">Spread <b>${spreadBps}</b></span>`,
       `<span class="tele-pill">ΔCVD 15m <b>${fmtDeltaUsd(data.spot_cvd_15m)} / ${fmtDeltaUsd(data.futures_cvd_15m)}</b></span>`,
       breadth?.covered ? `<span class="tele-pill" title="Охват ${breadth.covered}/${breadth.core_alts}">CORE S/R <b>${percent(breadth.support_pct, 1)} / ${percent(breadth.resistance_pct, 1)}</b></span>` : '',
       market?.phase ? `<span class="tele-pill">Фаза <b>${esc(market.phase)}</b></span>` : '',
-      market?.data_complete === false
-        ? `<span class="tele-pill amber-text" title="${esc(feedScope + ' Локальные пропуски: ' + (market.data_gaps || []).join(', '))}">Неполные потоки · эта пара</span>` : '',
+      showIncomplete
+        ? `<span class="tele-pill amber-text" title="${esc(feedScope + ' Локальные пропуски: ' + visibleGaps.join(', '))}">Неполные потоки · эта пара</span>` : '',
       data.has_spot_market === false ? `<span class="tele-pill amber-text">PERP-ONLY</span>` : '',
     ].filter(Boolean).join(''));
     if (state.selectedZoneId && !(data.zones || []).some(z => z.zone_id === state.selectedZoneId)
@@ -763,6 +767,21 @@
     return base;
   }
 
+  const zoneSourceLabels = {
+    course_poc_5m: 'POC 5m', course_poc_15m: 'POC 15m', course_poc_1h: 'POC 1h', course_poc_4h: 'POC 4h', course_poc_1d: 'POC 1d', course_poc_1w: 'POC 1w',
+    course_pp_early_5m: 'Ранний ПП 5m', course_pp_early_15m: 'Ранний ПП 15m', course_pp_early_1h: 'Ранний ПП 1h', course_pp_early_4h: 'Ранний ПП 4h', course_pp_early_1d: 'Ранний ПП 1d',
+    course_pp_true_5m: 'Истинный ПП 5m', course_pp_true_15m: 'Истинный ПП 15m', course_pp_true_1h: 'Истинный ПП 1h', course_pp_true_4h: 'Истинный ПП 4h', course_pp_true_1d: 'Истинный ПП 1d',
+    course_range_5m: 'Диапазон 5m', course_range_15m: 'Диапазон 15m', course_range_1h: 'Диапазон 1h', course_range_4h: 'Диапазон 4h', course_range_1d: 'Диапазон 1d',
+    course_flip_poc_5m: 'Flip POC 5m', course_flip_poc_15m: 'Flip POC 15m', course_flip_poc_1h: 'Flip POC 1h', course_flip_poc_4h: 'Flip POC 4h', course_flip_poc_1d: 'Flip POC 1d',
+  };
+  const formatZoneSource = (src) => {
+    if (zoneSourceLabels[src]) return zoneSourceLabels[src];
+    const m = String(src || '').match(/^course_(pp_early|pp_true|flip_poc|poc|range)_(.+)$/i);
+    if (!m) return src;
+    const kinds = { poc: 'POC', pp_early: 'Ранний ПП', pp_true: 'Истинный ПП', range: 'Диапазон', flip_poc: 'Flip POC' };
+    return `${kinds[m[1].toLowerCase()] || m[1]} ${m[2]}`;
+  };
+
   function drawZoneList(data) {
     const lastPrice = data.price ?? NaN;
     const tierMap = new Map();
@@ -781,11 +800,11 @@
       const isSelected = Boolean(activeId && zone.zone_id === activeId);
       const tier = tierMap.get(zone.zone_id);
       const tierBadge = tier === 'WATCH_BY_FACT'
-        ? '<span class="tag amber-text">WATCH_BY_FACT</span>'
+        ? '<span class="tag amber-text">Наблюдение</span>'
         : tier === 'LIMIT_READY'
-          ? '<span class="tag green">LIMIT_READY</span>'
+          ? '<span class="tag green">Лимит готов</span>'
           : tier === 'USED_RETEST'
-            ? '<span class="tag muted">USED_RETEST</span>'
+            ? '<span class="tag muted">Ретест</span>'
             : '';
       row.className = `zone-row${isSelected ? ' selected' : ''}`;
       row.setAttribute('data-zone-id', zone.zone_id);
@@ -796,7 +815,9 @@
       const distPct = Number.isFinite(lastPrice) && lastPrice > 0
         ? (inZone ? 'В ЗОНЕ' : `${fmt(Math.min(Math.abs(lastPrice - zone.low), Math.abs(lastPrice - zone.high)) / lastPrice * 100, 2)}%`)
         : '—';
-      row.innerHTML = `<div><span class="tag ${sideBadge}">${esc(formatZoneLabel(zone))}</span> ${tierBadge}<span class="price-range">${fmtTickPrice(zone.low, data.tick_size)} – ${fmtTickPrice(zone.high, data.tick_size)}</span><span class="tag">${esc(distPct)}</span><span class="tag">${esc((zone.sources || []).join(', '))}</span><span class="tag">${esc([freshnessLabel(zone.structure?.freshness), zone.legacy ? 'Архив' : '', ...(zone.tags || [])].filter(Boolean).join(' · '))}</span></div><span class="zone-score">${fmt(zone.score, 2)}</span><span class="muted">×${esc(zone.touches)}</span>`;
+      const sourcesText = (zone.sources || []).map(formatZoneSource).filter(Boolean).join(' · ');
+      const metaText = [freshnessLabel(zone.structure?.freshness), zone.legacy ? 'Архив' : '', ...(zone.tags || [])].filter(Boolean).join(' · ');
+      row.innerHTML = `<div class="zone-main"><span class="tag ${sideBadge}">${esc(formatZoneLabel(zone))}</span>${tierBadge ? ` ${tierBadge}` : ''} <span class="price-range">${fmtTickPrice(zone.low, data.tick_size)} – ${fmtTickPrice(zone.high, data.tick_size)}</span> <span class="tag">· ${esc(distPct)}</span>${sourcesText ? ` <span class="tag">· ${esc(sourcesText)}</span>` : ''}${metaText ? ` <span class="tag">· ${esc(metaText)}</span>` : ''}</div><span class="zone-score">${fmt(zone.score, 2)}</span><span class="muted">×${esc(zone.touches)}</span>`;
       return row.outerHTML;
     });
     const listEl = $('zones-list');
@@ -1120,14 +1141,43 @@
   }
 
   function drawLiquidation(liq, emptyReason) {
-    const bins = liq?.bins || [];
-    const max = Math.max(1, ...bins.map(x => Number(x.notional_usd) || 0));
-    $('liq-bars').replaceChildren(...bins.slice(0, 12).map(bin => {
-      const row = document.createElement('div'); row.className = 'liq-row';
+    const rawBins = liq?.bins || [];
+    const grouped = new Map();
+    for (const bin of rawBins) {
       const side = bin.side === 'short' ? 'short' : 'long';
-      const factWidth = 100 * (bin.hyperliquid_usd || 0) / max;
-      const cexWidth = 100 * (bin.cex_est_usd || 0) / max;
-      row.innerHTML = `<span class="price-range ${side === 'long' ? 'red' : 'green'}">${fmtPrice(bin.price)}</span><div class="liq-track"><i class="liq-layer fact ${side}" style="width:${factWidth}%"></i><i class="liq-layer cex ${side}" style="width:${cexWidth}%"></i></div><span class="liq-usd">${fmtUsd(bin.notional_usd)}</span>`;
+      const label = fmtPrice(bin.price);
+      const key = `${side}|${label}`;
+      const usd = Number(bin.notional_usd) || 0;
+      const fact = Number(bin.hyperliquid_usd) || 0;
+      const cex = Number(bin.cex_est_usd) || 0;
+      const prev = grouped.get(key);
+      if (prev) {
+        prev.notional_usd += usd;
+        prev.hyperliquid_usd += fact;
+        prev.cex_est_usd += cex;
+        prev._wpx += (Number(bin.price) || 0) * usd;
+        if (prev.notional_usd > 0) prev.price = prev._wpx / prev.notional_usd;
+      } else {
+        grouped.set(key, {
+          side, label, price: Number(bin.price) || 0, _wpx: (Number(bin.price) || 0) * usd,
+          notional_usd: usd, hyperliquid_usd: fact, cex_est_usd: cex,
+        });
+      }
+    }
+    const clusters = Array.from(grouped.values());
+    const maxRaw = Math.max(0, ...clusters.map(x => x.notional_usd));
+    const bins = clusters
+      .filter(x => maxRaw > 0 && x.notional_usd >= 0.05 * maxRaw)
+      .sort((a, b) => b.notional_usd - a.notional_usd)
+      .slice(0, 8)
+      .sort((a, b) => a.price - b.price);
+    const max = Math.max(1, ...bins.map(x => x.notional_usd));
+    $('liq-bars').replaceChildren(...bins.map(bin => {
+      const row = document.createElement('div'); row.className = 'liq-row';
+      const side = bin.side;
+      const factWidth = 100 * bin.hyperliquid_usd / max;
+      const cexWidth = 100 * bin.cex_est_usd / max;
+      row.innerHTML = `<span class="price-range ${side === 'long' ? 'red' : 'green'}">${esc(bin.label)}</span><div class="liq-track"><i class="liq-layer fact ${side}" style="width:${factWidth}%"></i><i class="liq-layer cex ${side}" style="width:${cexWidth}%"></i></div><span class="liq-usd">${fmtUsd(bin.notional_usd)}</span>`;
       return row;
     }));
     if (!bins.length) $('liq-bars').textContent = emptyReason || 'Нет расчётных уровней';
@@ -1686,10 +1736,12 @@
         const quote = (data.prices || []).find(x=>x.symbol===state.symbol);
         if (quote?.price != null && quote.price_ts_ms != null
             && data.as_of_ms - quote.price_ts_ms <= 120000) {
-          renderQuote(quote.price, quote.price_ts_ms, 'котировка');
           const coin = state.coin;
           const oldPrice = coin.price;
           coin.price = quote.price;
+          renderQuote(quote.price, quote.price_ts_ms, 'котировка');
+          const priceEl = $('coin-telemetry-price');
+          if (priceEl) priceEl.textContent = fmtTickPrice(quote.price, coin.tick_size);
           if ((coin.zones || []).some(zone =>
             zoneVisible(zone, oldPrice) !== zoneVisible(zone, coin.price) ||
             zoneLinePrice(zone, oldPrice) !== zoneLinePrice(zone, coin.price))) {

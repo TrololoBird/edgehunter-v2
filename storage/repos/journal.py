@@ -79,39 +79,65 @@ class JournalRepository:
               time.time_ns() // 1_000_000, watermark_ms, limit))
         return [dict(row) for row in rows]
 
-    async def claim_simultaneous_track_close(self, row: dict[str, Any]) -> dict[str, Any] | None:
-        if row.get("kind") != "TRACK_CLOSED" or row.get("track") not in {"TRACK_A_BE", "TRACK_B_HOLD"}:
-            return None
+    async def claim_simultaneous_track_close(self, row: dict[str, Any]) -> list[dict[str, Any]]:
+        tracks = ("TRACK_A_BE", "TRACK_B_HOLD", "TRACK_C_BE_1R")
+        if row.get("kind") != "TRACK_CLOSED" or row.get("track") not in tracks:
+            return []
         def write():
             with self._connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                sibling = connection.execute("""
+                siblings = connection.execute("""
                     SELECT e.*,s.symbol,s.direction,s.tg_chat_id,s.tg_topic_id,s.tg_root_msg_id
                     FROM trade_events e JOIN signals s ON s.signal_id=e.signal_id
                     WHERE e.signal_id=? AND e.source=? AND e.kind='TRACK_CLOSED'
                       AND e.event_ts_ms=? AND COALESCE(e.reason,'')=COALESCE(?,'')
-                      AND e.id!=? AND e.track IN ('TRACK_A_BE','TRACK_B_HOLD')
+                      AND e.id!=? AND e.track IN ('TRACK_A_BE','TRACK_B_HOLD','TRACK_C_BE_1R')
                       AND e.tg_state IN ('PENDING','RETRY')
-                    ORDER BY e.id ASC LIMIT 1
-                """, (row["signal_id"], row["source"], row["event_ts_ms"], row.get("reason"), row["id"])).fetchone()
-                if sibling is None:
-                    return None
-                changed = connection.execute("""
+                    ORDER BY e.id ASC
+                """, (row["signal_id"], row["source"], row["event_ts_ms"], row.get("reason"), row["id"])).fetchall()
+                if not siblings:
+                    return []
+                claim_ids = [row["id"], *(s["id"] for s in siblings)]
+                placeholders = ",".join("?" for _ in claim_ids)
+                changed = connection.execute(f"""
                     UPDATE trade_events SET tg_state='SENDING'
-                    WHERE id IN (?,?) AND tg_state IN ('PENDING','RETRY') AND NOT EXISTS (
+                    WHERE id IN ({placeholders}) AND tg_state IN ('PENDING','RETRY') AND NOT EXISTS (
                         SELECT 1 FROM trade_events pause WHERE pause.signal_id=?
                           AND pause.tg_state IN ('AMBIGUOUS_VERIFY','ROOT_UNAVAILABLE','SENDING')
                     )
-                """, (row["id"], sibling["id"], row["signal_id"]))
-                if changed.rowcount != 2:
+                """, (*claim_ids, row["signal_id"]))
+                if changed.rowcount != len(claim_ids):
                     connection.rollback()
-                    return None
-                return dict(sibling)
+                    return []
+                if row.get("source") == trade_journal.MODEL:
+                    connection.execute("""
+                        UPDATE trade_events SET tg_state='SKIPPED_INFO',tg_retry_at_ms=NULL
+                        WHERE signal_id=? AND source='candle_simulation' AND kind='POSITION_CLOSED'
+                          AND event_ts_ms=? AND tg_state IN ('PENDING','RETRY')
+                    """, (row["signal_id"], row["event_ts_ms"]))
+                return [dict(s) for s in siblings]
         return await self._run_write(write)
 
     async def claim_trade_followup(self, event_id: int) -> bool:
         def write():
             with self._connection() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                meta = connection.execute(
+                    "SELECT signal_id,source,kind,event_ts_ms FROM trade_events WHERE id=?",
+                    (event_id,),
+                ).fetchone()
+                if meta is not None and meta["source"] == trade_journal.MODEL and meta["kind"] == "POSITION_CLOSED":
+                    has_track_close = connection.execute("""
+                        SELECT 1 FROM trade_events
+                        WHERE signal_id=? AND source='candle_simulation' AND kind='TRACK_CLOSED'
+                          AND event_ts_ms=? LIMIT 1
+                    """, (meta["signal_id"], meta["event_ts_ms"])).fetchone()
+                    if has_track_close is not None:
+                        connection.execute("""
+                            UPDATE trade_events SET tg_state='SKIPPED_INFO',tg_retry_at_ms=NULL
+                            WHERE id=? AND tg_state IN ('PENDING','RETRY')
+                        """, (event_id,))
+                        return False
                 changed = connection.execute("""
                     UPDATE trade_events SET tg_state='SENDING'
                     WHERE id=? AND tg_state IN ('PENDING','RETRY') AND NOT EXISTS (
@@ -119,6 +145,12 @@ class JournalRepository:
                           AND pause.tg_state IN ('AMBIGUOUS_VERIFY','ROOT_UNAVAILABLE','SENDING')
                     )
                 """, (event_id,))
+                if changed.rowcount == 1 and meta is not None and meta["source"] == trade_journal.MODEL and meta["kind"] == "TRACK_CLOSED":
+                    connection.execute("""
+                        UPDATE trade_events SET tg_state='SKIPPED_INFO',tg_retry_at_ms=NULL
+                        WHERE signal_id=? AND source='candle_simulation' AND kind='POSITION_CLOSED'
+                          AND event_ts_ms=? AND tg_state IN ('PENDING','RETRY')
+                    """, (meta["signal_id"], meta["event_ts_ms"]))
                 return changed.rowcount == 1
         return await self._run_write(write)
 

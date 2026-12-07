@@ -68,6 +68,7 @@ class WatchdogAlertMonitor:
         self._degraded_since_ms: int | None = None
         self._recovery_ms: int | None = None
         self._incident_active = False
+        self._incident_sent = False
         self._pending_recovery_ms: int | None = None
         self._last_breaker_openings: dict[str, int] = {}
 
@@ -192,12 +193,18 @@ class WatchdogAlertMonitor:
         if self._pending_recovery_ms is not None and ok is True and spot_stale == 0:
             rec_ms = self._pending_recovery_ms
             self._pending_recovery_ms = None
+            was_sent = self._incident_sent
             self._incident_active = False
-            return [(
-                "recovered",
-                f"✅ <b>Watchdog · Восстановлено</b>\n"
-                f"Состояние: READY (recovery_ms={rec_ms}) · ready_core={ready}/{core}",
-            )]
+            self._incident_sent = False
+            prev_rec = self._last_sent_ms.get("recovered")
+            if was_sent and (prev_rec is None or now_ms - prev_rec >= self.cooldown_ms):
+                self._last_sent_ms["recovered"] = now_ms
+                return [(
+                    "recovered",
+                    f"✅ <b>Watchdog · Восстановлено</b>\n"
+                    f"Состояние: READY (recovery_ms={rec_ms}) · ready_core={ready}/{core}",
+                )]
+            return []
 
         spot_anchors = health.get("spot_stale_anchors") or ()
         spot_outage = ok is False or (spot_stale > 0 and (bool(spot_anchors) or spot_stale > 10))
@@ -251,5 +258,7 @@ class WatchdogAlertMonitor:
             prev_sent = self._last_sent_ms.get(key)
             if prev_sent is None or now_ms - prev_sent >= self.cooldown_ms:
                 self._last_sent_ms[key] = now_ms
+                if key == "incident":
+                    self._incident_sent = True
                 due.append((key, message))
         return due
