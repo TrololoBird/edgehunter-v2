@@ -1507,6 +1507,8 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._put_event("structure_closes", self.structure_closes, symbol)
         if timeframe == "15m":
             self._put_event("phase_closes", self.phase_closes, (symbol, close_ms))
+        elif timeframe == "5m":
+            self._put_event("phase_closes", self.phase_closes, (symbol, close_ms, "5m"))
 
     def _on_closed_candle(self, row: dict) -> None:
         symbol, timeframe = row["s"], row["i"]
@@ -1526,6 +1528,8 @@ class MarketFeed(UniverseManager, GapRecovery):
                         self._live_candles.pop((symbol, tf), None)
                     if tf == "15m":
                         self._put_event("phase_closes", self.phase_closes, (symbol, close_ms))
+                    elif tf == "5m":
+                        self._put_event("phase_closes", self.phase_closes, (symbol, close_ms, "5m"))
                 if rolled:
                     self._put_event("structure_closes", self.structure_closes, symbol)
             elif inserted and timeframe != "1m":

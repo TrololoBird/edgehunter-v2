@@ -618,10 +618,13 @@ def create_app(
             pd_rows = await pool.fetch_all("SELECT state_json FROM pump_dump_state WHERE symbol=?", (symbol,))
             if pd_rows:
                 pd_st = json.loads(pd_rows[0]["state_json"])
+                payload["backside_short_plan"] = pd_st.get("backside_short_plan")
                 if isinstance(payload.get("coin_state"), dict):
                     payload["coin_state"]["macro_invalidation"] = pd_st.get("macro_invalidation") or pd_st.get("last_protected_hl")
                     payload["coin_state"]["local_invalidation"] = pd_st.get("local_invalidation")
+                    payload["coin_state"]["local_hl_5m"] = pd_st.get("local_hl_5m")
                     payload["coin_state"]["local_invalidation_ts_ms"] = pd_st.get("local_invalidation_ts_ms")
+                    payload["coin_state"]["backside_short_plan"] = pd_st.get("backside_short_plan")
                     _round_invalidations(payload["coin_state"], payload.get("tick_size"))
             payload.update(
                 scenario=scenario, scenario_direction=scenario.get("direction", direction) if scenario else direction,
@@ -693,6 +696,8 @@ def create_app(
             "pump_pct": phase_state.move_pct,
             "macro_invalidation": phase_state.macro_invalidation or phase_state.last_protected_hl,
             "local_invalidation": phase_state.local_invalidation,
+            "local_hl_5m": phase_state.local_hl_5m,
+            "backside_short_plan": phase_state.backside_short_plan,
         } if phase_state else None
         market = build_coin_state(snapshot, feed=feed_obj, samples=samples, positions=positions,
                                   phase=phase, trends=selection.structure_trends, zones=zones,
@@ -836,7 +841,10 @@ def create_app(
                            "minute_impulses": [item for item in recent_events if item["family"] == "minute"],
                            "microstructure_events": recent_events,
                            "macro_invalidation": phase.get("macro_invalidation") if phase else None,
-                           "local_invalidation": phase.get("local_invalidation") if phase else None},
+                           "local_invalidation": phase.get("local_invalidation") if phase else None,
+                           "local_hl_5m": phase.get("local_hl_5m") if phase else None,
+                           "backside_short_plan": phase.get("backside_short_plan") if phase else None},
+            "backside_short_plan": phase.get("backside_short_plan") if phase else None,
             "spread_bps": spread_bps,
             "checklist": {"price": snapshot.price is not None, "atr": atr_ok,
                           "orderbook": orderbook_status,

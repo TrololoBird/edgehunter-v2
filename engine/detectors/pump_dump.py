@@ -8,6 +8,7 @@ import math
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional, Sequence
 import numpy as np
+from core.math_utils import round_to_tick
 from core.types import Candle, MarketSnapshot
 from snapshot.store import TIMEFRAME_MS, LiquidationPoint
 
@@ -137,6 +138,9 @@ class PumpDumpFeatures:
     closed_4h_bars: tuple[Candle, ...] = ()
     closed_1h_bars: tuple[Candle, ...] = ()
     last_closed_5m: Candle | None = None
+    closed_5m_bars: tuple[Candle, ...] = ()
+    atr_5m: Optional[float] = None
+    tick_size: Optional[float] = None
     oi_to_adv_24h: Optional[float] = None
 
 
@@ -196,6 +200,9 @@ class PumpDumpSignal:
     send_to_telegram: bool = True
     macro_invalidation: Optional[float] = None
     local_invalidation: Optional[float] = None
+    local_hl_5m: Optional[float] = None
+    backside_short_plan: Optional[dict[str, Any]] = None
+    drawdown_from_high_pct: Optional[float] = None
 
 
 @dataclass(slots=True)
@@ -209,6 +216,9 @@ class SymbolPumpDumpState:
     last_protected_hl: Optional[float] = None
     macro_invalidation: Optional[float] = None
     local_invalidation: Optional[float] = None
+    local_hl_5m: Optional[float] = None
+    backside_short_plan: Optional[dict[str, Any]] = None
+    drawdown_from_high_pct: Optional[float] = None
     local_invalidation_ts_ms: Optional[int] = None
     cum_pv: float = 0.0
     cum_v: float = 0.0
@@ -236,6 +246,9 @@ class SymbolPumpDumpState:
     last_dump_signal_id: Optional[str] = None
     last_climax_high: Optional[float] = None
     last_exhaustion_high: Optional[float] = None
+    local_hl_5m: Optional[float] = None
+    last_5m_bar_ts_ms: int = 0
+    backside_short_plan: Optional[dict[str, Any]] = None
     compression_notified_start_ms: Optional[int] = None
     cooldowns: dict[str, int] = field(default_factory=dict)
     bid_depth_history: list[float] = field(default_factory=list)
@@ -397,6 +410,174 @@ def _latest_confirmed_swing_low(bars: Sequence[Candle], left: int, right: int) -
         if pivot.low == min(b.low for b in window):
             return pivot.low, pivot.ts_ms + TIMEFRAME_MS["15m"]
     return None, None
+
+
+def _atr5m(bars: Sequence[Candle], period: int = 14) -> Optional[float]:
+    if len(bars) < 2:
+        return None
+    tail = bars[-(period + 1):]
+    trs = [
+        max(cur.high - cur.low, abs(cur.high - prev.close), abs(cur.low - prev.close))
+        for prev, cur in zip(tail, tail[1:])
+    ]
+    return sum(trs) / len(trs) if trs else None
+
+
+def _find_5m_swing_low(
+    bars_5m: Sequence[Candle], base_price: Optional[float], impulse_high: Optional[float],
+) -> Optional[float]:
+    if not bars_5m:
+        return None
+    min_hl_floor = (
+        base_price + 0.35 * (impulse_high - base_price)
+        if base_price is not None and impulse_high is not None and impulse_high > base_price > 0
+        else 0.0
+    )
+    high_cap = impulse_high if impulse_high is not None and impulse_high > 0 else float("inf")
+    n = len(bars_5m)
+    for wing in (2, 1):
+        if n < 2 * wing + 1:
+            continue
+        for idx in range(n - 1 - wing, wing - 1, -1):
+            piv = bars_5m[idx].low
+            if not (min_hl_floor < piv < high_cap):
+                continue
+            left_ok = all(bars_5m[idx - k].low > piv for k in range(1, wing + 1))
+            right_ok = all(bars_5m[idx + k].low > piv for k in range(1, wing + 1))
+            if left_ok and right_ok:
+                return piv
+    if n >= 4:
+        for span in (5, 4):
+            cand = min(bar.low for bar in bars_5m[-span:])
+            if min_hl_floor < cand < high_cap:
+                return cand
+    return None
+
+
+def compute_backside_short_plan(
+    *,
+    impulse_high: float,
+    bars_5m: Sequence[Candle],
+    local_hl_5m: Optional[float],
+    imp_vwap: Optional[float],
+    imp_poc: Optional[float],
+    base_price: Optional[float],
+    atr_5m: Optional[float],
+    price_now: float,
+    spread_bps: Optional[float] = None,
+    tick_size: Optional[float] = None,
+    breakout_price: Optional[float] = None,
+    as_of_ms: int = 0,
+) -> Optional[dict[str, Any]]:
+    """Build deterministic Backside Short plan on OTE retracement after 5m structural break."""
+    if not bars_5m or impulse_high <= 0 or price_now <= 0:
+        return None
+    lows = [bar.low for bar in bars_5m[-3:] if bar.low > 0]
+    if breakout_price is not None and breakout_price > 0:
+        lows.append(breakout_price)
+    if price_now > 0:
+        lows.append(price_now)
+    leg_low = min(lows) if lows else price_now
+    leg_high = float(impulse_high)
+    if leg_high <= leg_low:
+        return None
+    leg_span = leg_high - leg_low
+
+    def _r(val: float, mode: str = "nearest") -> float:
+        if tick_size is not None and math.isfinite(tick_size) and tick_size > 0:
+            return round_to_tick(val, tick_size, mode)
+        return float(f"{val:.6g}")
+
+    ote_low = leg_low + 0.618 * leg_span
+    ote_high = leg_low + 0.705 * leg_span
+    corr_low = leg_low + 0.50 * leg_span
+    corr_high = leg_low + 0.786 * leg_span
+
+    zone_low, zone_high = ote_low, ote_high
+    for confluence in (local_hl_5m, imp_vwap):
+        if confluence is not None and math.isfinite(confluence) and corr_low <= confluence <= corr_high:
+            if confluence < zone_low:
+                zone_low = confluence
+            elif confluence > zone_high:
+                zone_high = confluence
+
+    if local_hl_5m is not None and math.isfinite(local_hl_5m) and ote_low <= local_hl_5m <= ote_high:
+        entry_raw = local_hl_5m
+    else:
+        entry_raw = 0.5 * (zone_low + zone_high)
+
+    zone_low_r = _r(zone_low, "floor")
+    zone_high_r = _r(zone_high, "ceil")
+    entry_r = _r(entry_raw, "nearest")
+    if zone_high_r < zone_low_r:
+        zone_low_r, zone_high_r = zone_high_r, zone_low_r
+
+    atr_buf = 0.3 * atr_5m if atr_5m is not None and math.isfinite(atr_5m) and atr_5m > 0 else 0.005 * leg_high
+    sl_r = _r(leg_high + atr_buf, "ceil")
+    if sl_r <= entry_r:
+        return None
+
+    magnets = [
+        lvl for lvl in (imp_vwap, imp_poc)
+        if lvl is not None and math.isfinite(lvl) and 0 < lvl < entry_r and (entry_r - lvl) / entry_r >= 0.05
+    ]
+    tp1_raw = max(magnets) if magnets else entry_r * 0.92
+    tp1_r = _r(tp1_raw, "nearest")
+
+    if base_price is not None and math.isfinite(base_price) and 0 < base_price < tp1_r * 0.97:
+        tp2_raw = base_price
+    else:
+        ext_low = leg_low - 0.5 * leg_span
+        if 0 < ext_low < tp1_r * 0.97:
+            tp2_raw = ext_low
+        elif base_price is not None and math.isfinite(base_price) and 0 < base_price < tp1_r:
+            tp2_raw = base_price
+        else:
+            tp2_raw = tp1_r * 0.88
+    tp2_r = _r(tp2_raw, "nearest")
+    if tp2_r <= 0:
+        tp2_r = _r(tp1_r * 0.88, "nearest")
+
+    spread_frac = max(0.0, float(spread_bps)) / 10_000.0 if spread_bps is not None else 0.0
+    cost_pct = 0.0007 + 0.5 * spread_frac
+    risk_frac = (sl_r - entry_r) / entry_r + cost_pct
+    rew1_frac = (entry_r - tp1_r) / entry_r - cost_pct
+    rew2_frac = (entry_r - tp2_r) / entry_r - cost_pct
+    rr_tp1 = rew1_frac / risk_frac if risk_frac > 0 else 0.0
+    rr_tp2 = rew2_frac / risk_frac if risk_frac > 0 else 0.0
+
+    drawdown = (leg_high - price_now) / leg_high if leg_high > 0 else 0.0
+    if drawdown >= 0.25:
+        status = "WAIT_PULLBACK_OTE"
+        actionable = False
+    elif rr_tp1 < 1.5 and rr_tp2 < 2.0:
+        status = "INFO_LOW_RR"
+        actionable = False
+    else:
+        status = "ACTIVE_OTE"
+        actionable = True
+
+    return {
+        "leg_high": leg_high,
+        "leg_low": leg_low,
+        "local_hl_5m": local_hl_5m,
+        "atr_5m": atr_5m,
+        "entry_zone_low": zone_low_r,
+        "entry_zone_high": zone_high_r,
+        "entry_price": entry_r,
+        "sl_price": sl_r,
+        "tp1_price": tp1_r,
+        "tp2_price": tp2_r,
+        "risk_pct": round(risk_frac * 100.0, 2),
+        "rr_tp1": round(rr_tp1, 2),
+        "rr_tp2": round(rr_tp2, 2),
+        "drawdown_from_high_pct": round(drawdown * 100.0, 2),
+        "status": status,
+        "actionable": actionable,
+        "entry_retested": bool(zone_low_r <= price_now <= zone_high_r),
+        "invalidation_reason": None,
+        "created_at_ms": as_of_ms,
+    }
 
 
 def _bar_notional(bar: Candle) -> float:
@@ -595,6 +776,9 @@ def compute_pump_dump_features(
         btc_move_1h_pct=(derivatives or {}).get("btc_move_1h_pct"),
         closed_4h_bars=bars_4h, closed_1h_bars=tuple(bars_1h),
         last_closed_5m=bars_5m[-1] if bars_5m else None,
+        closed_5m_bars=tuple(bars_5m[-96:]),
+        atr_5m=_atr5m(bars_5m),
+        tick_size=snapshot.tick_size,
         oi_to_adv_24h=oi_to_adv,
     )
 
@@ -642,6 +826,183 @@ class PumpDumpEngine:
             oi_as_of_ms=oi_as_of_ms,
         )
         return self.evaluate_features(snapshot.symbol, snapshot.as_of_ms, feat)
+
+    def evaluate_5m(
+        self,
+        snapshot: MarketSnapshot,
+        spot_flow: Sequence[tuple[int, float, float]],
+        liquidations: Sequence[LiquidationPoint],
+        *,
+        derivatives: Optional[dict[str, Any]] = None,
+        oi_samples: Sequence[tuple[int, float]] = (),
+        oi_as_of_ms: int | None = None,
+        breakout_price: Optional[float] = None,
+    ) -> Optional[PumpDumpSignal]:
+        """Evaluate closed 5m bars (and 1m BREAKOUT DOWN) for PREP -> DUMP_START."""
+        st = self.get_state(snapshot.symbol)
+        if st.phase not in {"EXPANSION", "PREP", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP"}:
+            return None
+        feat = compute_pump_dump_features(
+            snapshot, spot_flow, liquidations, derivatives=derivatives, oi_samples=oi_samples, state=st, cfg=self.config,
+            oi_as_of_ms=oi_as_of_ms,
+        )
+        if feat is None:
+            return None
+        return self._step_5m_features(st, feat, breakout_price=breakout_price, allow_trigger=True)
+
+    def _step_5m_features(
+        self,
+        st: SymbolPumpDumpState,
+        feat: PumpDumpFeatures,
+        *,
+        breakout_price: Optional[float] = None,
+        allow_trigger: bool = True,
+    ) -> Optional[PumpDumpSignal]:
+        bars_5m = feat.closed_5m_bars
+        if not bars_5m:
+            return None
+        bar_5m = bars_5m[-1]
+        is_new_5m = bar_5m.ts_ms > st.last_5m_bar_ts_ms
+        if not is_new_5m and breakout_price is None:
+            return None
+
+        if is_new_5m:
+            st.last_5m_bar_ts_ms = bar_5m.ts_ms
+            if st.phase in {"EXPANSION", "PREP", "SHAKEOUT", "CLIMAX"} and (st.impulse_high is None or bar_5m.high > st.impulse_high):
+                st.impulse_high = bar_5m.high
+            plan = st.backside_short_plan
+            if isinstance(plan, dict) and plan.get("status") not in {"INVALIDATED_SL", "MISSED_TP1"}:
+                if plan.get("entry_zone_low") and plan.get("entry_zone_high"):
+                    if bar_5m.high >= plan["entry_zone_low"] and bar_5m.low <= plan["entry_zone_high"]:
+                        plan["entry_retested"] = True
+                if plan.get("sl_price") and bar_5m.close > plan["sl_price"]:
+                    plan["status"] = "INVALIDATED_SL"
+                    plan["actionable"] = False
+                    plan["invalidation_reason"] = "sl_reclaimed_5m"
+                    if st.phase == "DUMP_START":
+                        st.phase = "EXPANSION"
+                        st.impulse_high = max(st.impulse_high or 0.0, bar_5m.high)
+                        st.local_hl_5m = None
+                        st.local_invalidation = st.macro_invalidation or st.base_price
+                        st.tags = [tag for tag in st.tags if tag not in {"PREP", "DUMP_START"}]
+                elif plan.get("tp1_price") and bar_5m.low <= plan["tp1_price"] and not plan.get("entry_retested"):
+                    plan["status"] = "MISSED_TP1"
+                    plan["actionable"] = False
+                    plan["invalidation_reason"] = "tp1_without_retest"
+
+        if st.phase not in {"EXPANSION", "PREP", "SHAKEOUT", "CLIMAX"}:
+            return None
+
+        prev_state = st.phase
+        base = st.base_price or feat.range_mid or bar_5m.close
+        pump_pct = ((st.impulse_high or bar_5m.close) - base) / base * 100.0 if base > 0 else 0.0
+        ref_px = breakout_price if breakout_price is not None and breakout_price > 0 else bar_5m.close
+        rvol_5m = _rvol_and_z(bars_5m, min(48, len(bars_5m)))[0]
+        red_5m_spike = bar_5m.close < bar_5m.open and rvol_5m >= 2.0
+        funding_turning = feat.funding_8h_norm is not None and feat.funding_8h_norm >= -0.0001
+        overheated = (
+            "UNSUPPORTED_PUMP" in st.tags
+            or st.pump_character == "UNSUPPORTED_PUMP"
+            or "LATE_OI_MEATGRINDER" in st.tags
+            or red_5m_spike
+            or funding_turning
+        )
+        if st.phase == "EXPANSION" and pump_pct >= 30.0 and overheated:
+            st.phase = "PREP"
+            if "PREP" not in st.tags:
+                st.tags.append("PREP")
+
+        prev_hl = st.local_hl_5m
+        if prev_hl is None and len(bars_5m) >= 5:
+            prev_hl = _find_5m_swing_low(bars_5m[:-1], st.base_price, st.impulse_high)
+            if prev_hl is not None:
+                st.local_hl_5m = prev_hl
+                st.local_invalidation = prev_hl
+                st.local_invalidation_ts_ms = bars_5m[-2].ts_ms + TIMEFRAME_MS["5m"]
+
+        perp_5m_delta = (
+            (2.0 * bar_5m.taker_buy_quote - bar_5m.quote_volume) / bar_5m.quote_volume
+            if bar_5m.quote_volume and bar_5m.taker_buy_quote is not None and bar_5m.quote_volume > 0
+            else None
+        )
+        delta_neg = (
+            (perp_5m_delta is not None and perp_5m_delta < 0.0)
+            or (feat.perp_norm_delta_15m is not None and feat.perp_norm_delta_15m < 0.0)
+            or (feat.spot_norm_delta_15m is not None and feat.spot_norm_delta_15m < 0.0)
+        )
+        oi_drop = (
+            (feat.oi_chg_15m is not None and feat.oi_chg_15m <= 0.0)
+            or (feat.oi_chg_1h is not None and feat.oi_chg_1h < 0.0)
+        )
+        drawdown = (
+            (st.impulse_high - ref_px) / st.impulse_high
+            if st.impulse_high is not None and st.impulse_high > 0
+            else 0.0
+        )
+
+        hl_broken = prev_hl is not None and ref_px < prev_hl
+        if hl_broken and (delta_neg or oi_drop):
+            plan = compute_backside_short_plan(
+                impulse_high=st.impulse_high or bar_5m.high,
+                bars_5m=bars_5m,
+                local_hl_5m=prev_hl,
+                imp_vwap=st.imp_vwap,
+                imp_poc=st.imp_poc,
+                base_price=st.base_price,
+                atr_5m=feat.atr_5m,
+                price_now=ref_px,
+                spread_bps=feat.spread_bps,
+                tick_size=feat.tick_size,
+                breakout_price=breakout_price,
+                as_of_ms=feat.as_of_ms,
+            )
+            st.backside_short_plan = plan
+            st.had_expansion_or_dump_ts = feat.as_of_ms
+            st.dump_bars = 0
+            if drawdown >= 0.25:
+                st.phase = "DUMP"
+            else:
+                st.phase = "DUMP_START"
+                if "DUMP_START" not in st.tags:
+                    st.tags.append("DUMP_START")
+            if allow_trigger and self._cooldown_ok(st, "DUMP_START", feat.as_of_ms, self.config.cooldown_exhaustion_ms):
+                rules = ["BREAK_5M_HL", "NEG_DELTA" if delta_neg else "OI_DROP"]
+                if breakout_price is not None:
+                    rules.append("MINUTE_BREAKOUT_TRIGGER")
+                if drawdown >= 0.25:
+                    rules.append("WAIT_PULLBACK_OTE")
+                sig = self._emit(st, feat, "DUMP_START", "SHORT", prev_state, len(rules), tuple(rules))
+                st.last_dump_signal_id = sig.signal_id
+                return sig
+            return None
+
+        if drawdown >= 0.25 and st.phase in {"EXPANSION", "PREP"}:
+            if st.impulse_high:
+                st.backside_short_plan = compute_backside_short_plan(
+                    impulse_high=st.impulse_high,
+                    bars_5m=bars_5m,
+                    local_hl_5m=prev_hl or st.local_invalidation,
+                    imp_vwap=st.imp_vwap,
+                    imp_poc=st.imp_poc,
+                    base_price=st.base_price,
+                    atr_5m=feat.atr_5m,
+                    price_now=ref_px,
+                    spread_bps=feat.spread_bps,
+                    tick_size=feat.tick_size,
+                    breakout_price=breakout_price,
+                    as_of_ms=feat.as_of_ms,
+                )
+            st.phase = "DUMP"
+            st.had_expansion_or_dump_ts = feat.as_of_ms
+            st.dump_bars = 0
+            return None
+
+        new_hl = _find_5m_swing_low(bars_5m, st.base_price, st.impulse_high)
+        if new_hl is not None and new_hl < bar_5m.close and (st.local_hl_5m is None or new_hl > st.local_hl_5m):
+            st.local_hl_5m = new_hl
+            st.local_invalidation = new_hl
+            st.local_invalidation_ts_ms = bar_5m.ts_ms + TIMEFRAME_MS["5m"]
+        return None
 
     def evaluate_features(
         self, symbol: str, as_of_ms: int, feat: Optional[PumpDumpFeatures],
@@ -721,9 +1082,9 @@ class PumpDumpEngine:
         min_pump_pct = 18.0 if (feat.adv_24h or 0) >= 200_000_000 else cfg.min_pump_pct
         pump_pct = ((st.impulse_high or bar.close) - base) / base * 100.0 if base > 0 else 0.0
         st.recent_signal_ts = [ts for ts in st.recent_signal_ts if feat.as_of_ms - ts <= 86_400_000]
-        if st.phase in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP"} and feat.oi_coin:
+        if st.phase in {"IGNITION", "EXPANSION", "PREP", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP"} and feat.oi_coin:
             st.peak_oi_coin = max(st.peak_oi_coin or 0.0, feat.oi_coin)
-        if st.phase in {"EXPANSION", "DUMP"}:
+        if st.phase in {"EXPANSION", "PREP", "DUMP_START", "DUMP"}:
             st.had_expansion_or_dump_ts = feat.as_of_ms
 
         oi_held = (
@@ -753,7 +1114,7 @@ class PumpDumpEngine:
         re_ignition_watch = (
             st.had_expansion_or_dump_ts is not None
             and feat.as_of_ms - st.had_expansion_or_dump_ts <= 14 * 86_400_000
-            and st.phase in {"NEUTRAL", "COMPRESSION", "SHAKEOUT", "DUMP"}
+            and st.phase in {"NEUTRAL", "COMPRESSION", "SHAKEOUT", "DUMP_START", "DUMP"}
             and (feat.oi_chg_4h or 0.0) > 5.0
             and feat.funding_8h_norm is not None and feat.funding_8h_norm < -0.0002
             and (st.last_protected_hl is None or bar.close >= st.last_protected_hl)
@@ -769,12 +1130,18 @@ class PumpDumpEngine:
             tags.append(st.pump_character)
         if st.phase == "CLIMAX":
             tags.append("CLIMAX_SHORT_WATCH")
+        if st.phase in {"PREP", "DUMP_START"}:
+            tags.append(st.phase)
         if st.phase == "POST_PUMP_BLEED":
             tags.append("POST_PUMP_BLEED")
         st.tags = tags
         prior_basis = st.last_basis
         if feat.basis is not None:
             st.last_basis = feat.basis
+
+        sig_5m = self._step_5m_features(st, feat, allow_trigger=True)
+        if sig_5m is not None:
+            return sig_5m
 
         if st.phase == "POST_PUMP_BLEED":
             close_ms = bar.ts_ms + TIMEFRAME_MS["15m"]
@@ -879,6 +1246,7 @@ class PumpDumpEngine:
                 st.poc_bars = [(item.low, item.high, item.volume) for item in impulse]
                 st.imp_poc = _impulse_poc(st.poc_bars)
                 actual_move_pct = (feat.price_last / low - 1.0) * 100.0
+                self._step_5m_features(st, feat, allow_trigger=False)
                 if actual_move_pct < cfg.late_overextended_pct and st.pump_character == "STRUCTURAL_PUMP":
                     if len(st.recent_signal_ts) <= 1 and (feat.oi_chg_15m or 0.0) >= 2.5:
                         if "EARLY_IGNITION" not in st.tags:
@@ -998,8 +1366,8 @@ class PumpDumpEngine:
             if bar.close > (st.imp_vwap or 0.0) and (feat.perp_norm_delta_15m or 0.0) > 0 and feat.rvol_15m >= 1.8:
                 st.phase = "EXPANSION"
 
-        # 6. EXPANSION / SHAKEOUT -> CLIMAX
-        if st.phase in {"EXPANSION", "SHAKEOUT"} and pump_pct >= min_pump_pct:
+        # 6. EXPANSION / PREP / SHAKEOUT -> CLIMAX
+        if st.phase in {"EXPANSION", "PREP", "SHAKEOUT"} and pump_pct >= min_pump_pct:
             climax_bar = (feat.rvol_15m >= cfg.rvol_climax or feat.vol_z_15m >= cfg.vol_z_climax) and (
                 (feat.upper_wick >= cfg.upper_wick_min and feat.eff_ratio <= cfg.eff_max)
                 or (bar.close < bar.open and bar.high >= (st.impulse_high or bar.high))
@@ -1033,8 +1401,8 @@ class PumpDumpEngine:
             feat.quote_volume_5m and net_long_liquidations >=
             feat.quote_volume_5m * cfg.min_liquidation_turnover_fraction
         )
-        # 7. CLIMAX / EXPANSION -> DUMP (blocked while SQUEEZE_FUEL_ACTIVE or RE_IGNITION_WATCH or green candle)
-        if st.phase in {"CLIMAX", "EXPANSION", "SHAKEOUT"} and pump_pct >= min_pump_pct and st.last_protected_hl and st.imp_vwap:
+        # 7. CLIMAX / EXPANSION / PREP / DUMP_START -> DUMP (blocked while SQUEEZE_FUEL_ACTIVE or RE_IGNITION_WATCH or green candle)
+        if st.phase in {"CLIMAX", "EXPANSION", "PREP", "SHAKEOUT", "DUMP_START"} and pump_pct >= min_pump_pct and st.last_protected_hl and st.imp_vwap:
             closed_5m = feat.last_closed_5m
             break_5m = (
                 closed_5m is not None
@@ -1065,13 +1433,27 @@ class PumpDumpEngine:
             if st.impulse_high is not None and st.impulse_high > 0
             else 0.0
         )
-        if st.phase == "EXPANSION" and drawdown_from_high >= 0.25:
+        if st.phase in {"EXPANSION", "PREP"} and drawdown_from_high >= 0.25:
             st.phase = "DUMP"
             st.had_expansion_or_dump_ts = feat.as_of_ms
             st.dump_bars = 0
+            if st.impulse_high and feat.closed_5m_bars:
+                st.backside_short_plan = compute_backside_short_plan(
+                    impulse_high=st.impulse_high,
+                    bars_5m=feat.closed_5m_bars,
+                    local_hl_5m=st.local_hl_5m or st.local_invalidation,
+                    imp_vwap=st.imp_vwap,
+                    imp_poc=st.imp_poc,
+                    base_price=st.base_price,
+                    atr_5m=feat.atr_5m,
+                    price_now=bar.close,
+                    spread_bps=feat.spread_bps,
+                    tick_size=feat.tick_size,
+                    as_of_ms=feat.as_of_ms,
+                )
             return None
 
-        if st.phase in {"EXPANSION", "SHAKEOUT", "CLIMAX"} and pump_pct > cfg.pump_exhaustion_min_pct and drawdown_from_high < 0.25:
+        if st.phase in {"EXPANSION", "PREP", "SHAKEOUT", "CLIMAX"} and pump_pct > cfg.pump_exhaustion_min_pct and drawdown_from_high < 0.25:
             exhaustion_cvd = (
                 feat.perp_norm_delta_15m is not None and feat.perp_norm_delta_15m < 0
                 and (feat.spot_norm_delta_15m is None or feat.spot_norm_delta_15m < 0)
@@ -1095,7 +1477,7 @@ class PumpDumpEngine:
                                   ("EXTREME_NEG_FUNDING", "SQUEEZE_PRESSURE"))
 
         # POST_PUMP_BLEED: closed support break, episode OI drawdown and fading volume.
-        if (st.phase in {"EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP"}
+        if (st.phase in {"EXPANSION", "PREP", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP"}
                 and st.peak_oi_coin and feat.oi_coin and feat.oi_coin <= 0.60 * st.peak_oi_coin
                 and feat.rvol_15m < 1.5 and st.last_protected_hl is not None
                 and (bleed_break := _bleed_break(feat, st.last_protected_hl))):
@@ -1164,7 +1546,7 @@ class PumpDumpEngine:
             return self._emit(st, feat, "LOCAL_IMPULSE_INVALIDATION", "SHORT", prev_state, 2,
                               ("LOCAL_INVALIDATION_BREAK", "IMPULSE_STALL_WARN"))
 
-        if (st.phase in {"EXPANSION", "SHAKEOUT", "CLIMAX"} and
+        if (st.phase in {"EXPANSION", "PREP", "SHAKEOUT", "CLIMAX"} and
                 ((st.base_price and bar.close <= st.base_price) or
                  (macro_lvl and bar.close < macro_lvl
                   and pump_pct < min_pump_pct))):
@@ -1173,8 +1555,8 @@ class PumpDumpEngine:
         if prev_state == "IGNITION" and st.phase == "EXPANSION":
             return self._emit(st, feat, "PUMP_EXPANSION", "LONG", prev_state, 2, ("HOLD_VWAP", "EXPANSION_CONFIRMED"))
 
-        # 8. DUMP -> NEUTRAL
-        if st.phase == "DUMP":
+        # 8. DUMP / DUMP_START -> NEUTRAL
+        if st.phase in {"DUMP", "DUMP_START"}:
             retrace = ((st.impulse_high - bar.close) / (st.impulse_high - base)
                        if st.impulse_high and st.impulse_high > base > 0 else 0)
             if retrace >= 0.75 or st.dump_bars > 100 or (not st.impulse_high and bar.close >= base):
@@ -1219,11 +1601,12 @@ class PumpDumpEngine:
         fresh = SymbolPumpDumpState(st.symbol)
         for name in ("phase", "base_price", "range_high", "range_low", "impulse_high",
                      "last_protected_hl", "macro_invalidation", "local_invalidation", "local_invalidation_ts_ms",
+                     "local_hl_5m", "last_5m_bar_ts_ms", "backside_short_plan",
                      "cum_pv", "cum_v", "imp_vwap", "imp_poc",
                      "poc_bars", "ignition_bars", "ignition_vwap_streak", "dump_bars", "last_dump_signal_id",
                      "last_climax_high", "last_exhaustion_high", "peak_oi_coin", "bleed_low_price", "bleed_last_low_ms"):
             setattr(st, name, getattr(fresh, name))
-        st.tags = [tag for tag in st.tags if tag != "POST_PUMP_BLEED"]
+        st.tags = [tag for tag in st.tags if tag not in {"POST_PUMP_BLEED", "PREP", "DUMP_START"}]
 
     @staticmethod
     def _cooldown_ok(st: SymbolPumpDumpState, signal_type: str, now_ms: int, cooldown_ms: int) -> bool:
@@ -1249,8 +1632,25 @@ class PumpDumpEngine:
         pump_pct = st.move_pct or 0.0
         vwap_dist = ((feat.price_last - st.imp_vwap) / st.imp_vwap * 100.0) if st.imp_vwap else None
         poc_dist = ((feat.price_last - st.imp_poc) / st.imp_poc * 100.0) if st.imp_poc else None
-        entry_px = feat.price_last
-        sl_px = tp1_px = tp2_px = rr_net = None
+        plan = st.backside_short_plan if isinstance(st.backside_short_plan, dict) else None
+        entry_px = (
+            float(plan["entry_price"])
+            if signal_type == "DUMP_START" and plan and plan.get("entry_price")
+            else feat.price_last
+        )
+        sl_px = float(plan["sl_price"]) if signal_type == "DUMP_START" and plan and plan.get("sl_price") else None
+        tp1_px = float(plan["tp1_price"]) if signal_type == "DUMP_START" and plan and plan.get("tp1_price") else None
+        tp2_px = float(plan["tp2_price"]) if signal_type == "DUMP_START" and plan and plan.get("tp2_price") else None
+        rr_net = float(plan["rr_tp2"]) if signal_type == "DUMP_START" and plan and plan.get("rr_tp2") is not None else None
+        dd_high_pct = (
+            round((st.impulse_high - feat.price_last) / st.impulse_high * 100.0, 2)
+            if st.impulse_high and st.impulse_high > 0
+            else None
+        )
+        obs_kind = (
+            "CLIMAX_WARNING" if signal_type == "CLIMAX_WARNING"
+            else (plan.get("status") if signal_type == "DUMP_START" and plan else None)
+        )
         return PumpDumpSignal(
             signal_id=f"{feat.symbol}:{signal_type}:{feat.as_of_ms}",
             ts_ms=feat.as_of_ms,
@@ -1271,6 +1671,9 @@ class PumpDumpEngine:
             mss_level=st.macro_invalidation or st.last_protected_hl,
             macro_invalidation=st.macro_invalidation or st.last_protected_hl,
             local_invalidation=st.local_invalidation,
+            local_hl_5m=st.local_hl_5m,
+            backside_short_plan=dict(plan) if plan is not None else None,
+            drawdown_from_high_pct=dd_high_pct,
             rvol_15m=feat.rvol_15m,
             vol_z_15m=feat.vol_z_15m,
             eff_ratio=feat.eff_ratio,
@@ -1299,10 +1702,15 @@ class PumpDumpEngine:
             tp1_price=tp1_px,
             tp2_price=tp2_px,
             rr_net=rr_net,
-            bar_close_ms=feat.last_closed_15m.ts_ms + TIMEFRAME_MS["15m"],
+            bar_close_ms=(
+                feat.last_closed_5m.ts_ms + TIMEFRAME_MS["5m"]
+                if signal_type == "DUMP_START" and feat.last_closed_5m is not None
+                else feat.last_closed_15m.ts_ms + TIMEFRAME_MS["15m"]
+            ),
             oi_to_adv_24h=feat.oi_to_adv_24h,
             oi_adv_available=feat.oi_to_adv_24h is not None,
-            observation_kind="CLIMAX_WARNING" if signal_type == "CLIMAX_WARNING" else None,
+            observation_kind=obs_kind,
+            is_trade_entry=bool(signal_type == "DUMP_START" and plan and plan.get("actionable")),
             send_to_telegram=(self.config.tg_send_late_overextended_pump if signal_type == "LATE_OVEREXTENDED_PUMP" else True),
         )
 

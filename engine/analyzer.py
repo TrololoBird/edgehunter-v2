@@ -133,6 +133,16 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
                           "orderbook": "wide_spread" if wide_spread else orderbook_ok,
                           "oi": has_oi},
             "universe": {"symbol_contour": state.universe},
+            "backside_short_plan": (phase_context or {}).get("backside_short_plan"),
+        }
+        market["coin_state"] = {
+            **state.market_context(),
+            **({
+                "macro_invalidation": phase_context.get("macro_invalidation"),
+                "local_invalidation": phase_context.get("local_invalidation"),
+                "local_hl_5m": phase_context.get("local_hl_5m"),
+                "backside_short_plan": phase_context.get("backside_short_plan"),
+            } if isinstance(phase_context, dict) else {}),
         }
         if snapshot.symbol in feed.symbols:
             market["indicator_context"] = {

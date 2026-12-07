@@ -21,7 +21,8 @@ SOURCES = {"structure": "структура", "range_boundary": "граница 
            "fixed_ohlcv_profile": "профиль", "atr_capped_parent": "база ATR", "local_break_swing": "свинг слома",
            "zone": "зона", "range": "диапазон", "swing": "свинг", "trend": "тренд"}
 PHASES = {"COMPRESSION": "Сжатие", "IGNITION": "Импульс", "EXPANSION": "Разгон",
-          "SHAKEOUT": "Откат", "CLIMAX": "Кульминация", "DUMP": "Слив"}
+          "PREP": "Подготовка к дампу", "SHAKEOUT": "Откат", "CLIMAX": "Кульминация",
+          "DUMP_START": "Старт дампа", "DUMP": "Слив", "POST_PUMP_BLEED": "Слив после пампа"}
 SIDES = {"LONG": "Лонг", "SHORT": "Шорт"}
 VST_REASONS = {
     "VST_CONTRACT_UNAVAILABLE": "Контракт отсутствует на демо-счёте",

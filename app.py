@@ -280,9 +280,9 @@ class EdgeHunterApp:
         await self._persist_asset_metadata()
         now_start_ms = _exchange_now_ms()
         for symbol, st in self.pump_dump_engine.states.items():
-            if st.phase == "EXPANSION" and now_start_ms - st.last_bar_ts_ms < 60 * 60_000:
+            if st.phase in {"EXPANSION", "PREP"} and now_start_ms - st.last_bar_ts_ms < 60 * 60_000:
                 self.promote_to_core_hot(symbol, reason=f"phase:{st.phase}")
-            elif st.phase in {"COMPRESSION", "SHAKEOUT"} and now_start_ms - st.last_bar_ts_ms < 60 * 60_000:
+            elif st.phase in {"COMPRESSION", "SHAKEOUT", "DUMP_START"} and now_start_ms - st.last_bar_ts_ms < 60 * 60_000:
                 self.promote_to_core_hot(symbol, reason=f"radar_phase:{st.phase}", score=1.0)
         if self.mode == "engine" and self.settings.telegram_chat_id and self.settings.telegram_token:
 
@@ -892,6 +892,11 @@ class EdgeHunterApp:
                 self.coin_states.note_minute_impulse(symbol, event, evaluated)
             if event.kind in {"WATCH", "BREAKOUT", "CREEPING_PUMP", "CREEPING_DUMP"}:
                 self.promote_to_core_hot(symbol, reason=f"minute:{event.kind}")
+            if closed and observed and event.kind == "BREAKOUT" and event.direction == "SHORT":
+                pd_st = self.pump_dump_engine.states.get(symbol)
+                if (pd_st is not None and pd_st.phase in {"EXPANSION", "PREP", "SHAKEOUT", "CLIMAX"}
+                        and pd_st.local_hl_5m is not None and bar.close < pd_st.local_hl_5m):
+                    put_drop_oldest(self.feed.phase_closes, (symbol, bar.ts_ms + MINUTE, "breakout_short"))
             if symbol in self.feed.symbols:
                 self._schedule_strategy(symbol)
             if channel == "internal_trigger":
@@ -999,6 +1004,8 @@ class EdgeHunterApp:
             "pump_pct": effective_pump_pct,
             "macro_invalidation": phase.macro_invalidation or phase.last_protected_hl,
             "local_invalidation": phase.local_invalidation,
+            "local_hl_5m": phase.local_hl_5m,
+            "backside_short_plan": phase.backside_short_plan,
         }
 
     async def _deliver_market_event(self, symbol: str, body: str, *,
@@ -1488,6 +1495,53 @@ class EdgeHunterApp:
             self._phase_oi_queued.add(symbol)
             put_drop_oldest(self.feed.phase_closes, (symbol, pending[0], True))
 
+    async def _evaluate_phase_5m(self, symbol: str, closed_at: int | None, trigger_kind: str) -> None:
+        assert self.feed is not None
+        state = self.pump_dump_engine.states.get(symbol)
+        if state is None or state.phase not in {"EXPANSION", "PREP", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP"}:
+            return
+        if state.phase == "DUMP" and state.backside_short_plan is None:
+            return
+        now_ms = _exchange_now_ms()
+        if self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True):
+            return
+        snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
+        if snapshot.price is None or snapshot.price <= 0:
+            return
+        previous_phase = state.phase
+        previous_state = asdict(state)
+        breakout_px = snapshot.price if trigger_kind == "breakout_short" else None
+        samples = self.feed.pump_dump_oi(symbol)
+        liqs = self.feed.store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms)
+        derivs = self.feed.phase_derivatives(symbol, now_ms)
+        try:
+            pd_sig = self.pump_dump_engine.evaluate_5m(
+                snapshot, self.feed.pump_dump_spot_flow(symbol), liqs,
+                derivatives=derivs, oi_samples=samples, oi_as_of_ms=now_ms,
+                breakout_price=breakout_px,
+            )
+        except Exception:
+            self.pump_dump_engine.states[symbol] = SymbolPumpDumpState(**previous_state)
+            raise
+        if (pd_sig is not None or state.phase != previous_phase
+                or state.local_hl_5m != previous_state.get("local_hl_5m")
+                or state.last_5m_bar_ts_ms != previous_state.get("last_5m_bar_ts_ms")
+                or state.backside_short_plan != previous_state.get("backside_short_plan")):
+            await self.repo.save_pump_dump_state(
+                pd_sig, asdict(state), self.pump_dump_engine.config.config_hash, delivery_status="NOT_QUEUED",
+            )
+        self._update_hot_phase(symbol, previous_phase, state.phase)
+        if (pd_sig is not None and pd_sig.send_to_telegram and self.bot is not None
+                and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
+                and not self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True)):
+            meta = self.feed.store.asset_metadata(symbol)
+            await self._deliver_market_event(
+                symbol,
+                render_pump_dump_card(pd_sig, state, tick_size=meta.tick_size if meta else None),
+                topic=self.bot.zone_alert_topic(),
+                allow_hot=True, phase_signal_id=pd_sig.signal_id, show_oi=False,
+            )
+
     async def _phase_closes(self):
         assert self.feed is not None
         await self._history_ready.wait()
@@ -1508,6 +1562,13 @@ class EdgeHunterApp:
             put_drop_oldest(self.feed.phase_closes, symbol)
         while not self._stop.is_set():
             item = await self.feed.phase_closes.get()
+            if isinstance(item, tuple) and len(item) == 3 and isinstance(item[2], str):
+                try:
+                    await self._evaluate_phase_5m(item[0], item[1], item[2])
+                except Exception as exc:
+                    self._record_error("pump_dump_5m_eval", exc, symbol=item[0])
+                await asyncio.sleep(0)
+                continue
             symbol, closed_at = item[:2] if isinstance(item, tuple) else (item, None)
             is_oi_retry = isinstance(item, tuple) and len(item) == 3
             if is_oi_retry:
@@ -1634,7 +1695,7 @@ class EdgeHunterApp:
                         allow_hot=True, phase_signal_id=pd_sig.signal_id, show_oi=False,
                     )
                 if self.bot is not None and (
-                    state.phase in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP", "POST_PUMP_BLEED"}
+                    state.phase in {"IGNITION", "EXPANSION", "PREP", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP", "POST_PUMP_BLEED"}
                     or "RE_IGNITION_WATCH" in state.tags
                 ):
                     try:
@@ -1661,10 +1722,10 @@ class EdgeHunterApp:
             await asyncio.sleep(0)
 
     def _update_hot_phase(self, symbol: str, previous_phase: str, phase: str) -> None:
-        if phase == "EXPANSION":
+        if phase in {"EXPANSION", "PREP"}:
             self.promote_to_core_hot(symbol, reason=f"phase:{phase}")
             self.feed.touch_pin(symbol, confirmed=(phase != previous_phase))
-        elif phase in {"COMPRESSION", "SHAKEOUT"}:
+        elif phase in {"COMPRESSION", "SHAKEOUT", "DUMP_START", "DUMP"}:
             self.promote_to_core_hot(symbol, reason=f"radar_phase:{phase}", score=1.0)
         elif phase == "NEUTRAL" and previous_phase != "NEUTRAL":
             task = self._warmup_tasks.pop(symbol, None)
@@ -1840,13 +1901,16 @@ class EdgeHunterApp:
                 "oi": derivs.get("oi_usd") is not None or bool(oi_samples),
             },
             "universe": {"symbol_contour": state.universe},
+            "backside_short_plan": pd_st.backside_short_plan if pd_st is not None else None,
         }
         market["coin_state"] = {
             **state.market_context(),
             **({
                 "macro_invalidation": pd_st.macro_invalidation or pd_st.last_protected_hl,
                 "local_invalidation": pd_st.local_invalidation,
+                "local_hl_5m": pd_st.local_hl_5m,
                 "local_invalidation_ts_ms": pd_st.local_invalidation_ts_ms,
+                "backside_short_plan": pd_st.backside_short_plan,
             } if pd_st is not None else {}),
         }
         snap_row = CoinAnalysisSnapshot.from_analysis(
