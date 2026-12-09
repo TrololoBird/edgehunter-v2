@@ -206,7 +206,7 @@ class EdgeHunterApp:
         self._runtime_errors[source] = self._runtime_errors.get(source, 0) + 1
         message = str(exc)
         for secret in (self.settings.bingx_api_key, self.settings.bingx_api_secret,
-                       self.settings.screener_write_token, self.settings.telegram_token):
+                       self.settings.telegram_token):
             if secret:
                 message = message.replace(secret, "<redacted>")
         message = re.sub(r"https?://[^\s]+", "<url>", message)
@@ -301,7 +301,6 @@ class EdgeHunterApp:
             web = create_app(db_path=self.db_path, parquet_dir=self.parquet_path, feed=self.feed, external_snapshot=self.external_snapshot,
                              initialize_db=False, reject_diagnostics=self.reject_diagnostics,
                              runtime_errors=self._runtime_errors, integrations=self.integrations,
-                             screener_write_token=self.settings.screener_write_token,
                              screener_snapshot_max_age_ms=2 * self.settings.grid_dca_interval_minutes * 60_000,
                              pump_dump_engine=self.pump_dump_engine, archive_status=self.recorder.status,
                              coin_states=self.coin_states)

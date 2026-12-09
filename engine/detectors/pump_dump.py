@@ -583,9 +583,12 @@ def compute_backside_short_plan(
     if sl_r <= entry_r:
         return None
 
+    tp1_ceiling = min(entry_r, price_now)
     magnets = [
         lvl for lvl in (imp_vwap, imp_poc)
-        if lvl is not None and math.isfinite(lvl) and 0 < lvl < entry_r and (entry_r - lvl) / entry_r >= 0.05
+        if lvl is not None and math.isfinite(lvl)
+        and 0 < lvl < tp1_ceiling
+        and (entry_r - lvl) / entry_r >= 0.05
     ]
     tp1_raw = max(magnets) if magnets else entry_r * 0.92
     tp1_r = _round_px(tp1_raw, tick_size, "nearest")
@@ -607,11 +610,20 @@ def compute_backside_short_plan(
     risk_frac, rr_tp1, rr_tp2 = _plan_rr_metrics(entry_r, sl_r, tp1_r, tp2_r, sign=-1, spread_bps=spread_bps)
 
     drawdown = (leg_high - price_now) / leg_high if leg_high > 0 else 0.0
-    if drawdown >= 0.25:
-        status = "WAIT_PULLBACK_OTE"
+    invalidation_reason: Optional[str] = None
+    valid = True
+    if tp1_r >= tp1_ceiling or tp2_r >= tp1_r:
+        status = "INFO_TP1_PASSED"
         actionable = False
-    elif rr_tp1 < 1.5 and rr_tp2 < 2.0:
+        valid = False
+        invalidation_reason = "price_past_tp1"
+    elif rr_tp1 < 1.5 or rr_tp2 < 2.0:
         status = "INFO_LOW_RR"
+        actionable = False
+        valid = False
+        invalidation_reason = "low_rr"
+    elif drawdown >= 0.25:
+        status = "WAIT_PULLBACK_OTE"
         actionable = False
     else:
         status = "ACTIVE_OTE"
@@ -620,26 +632,30 @@ def compute_backside_short_plan(
     return {
         "plan_kind": "BACKSIDE_SHORT",
         "direction": "SHORT",
+        "valid": valid,
         "leg_high": leg_high,
         "leg_low": leg_low,
         "local_hl_5m": local_hl_5m,
         "atr_5m": atr_5m,
-        "entry_zone_low": zone_low_r,
-        "entry_zone_high": zone_high_r,
-        "entry_price": entry_r,
-        "sl_price": sl_r,
-        "tp1_price": tp1_r,
-        "tp2_price": tp2_r,
+        "entry_zone_low": zone_low_r if valid else None,
+        "entry_zone_high": zone_high_r if valid else None,
+        "entry_price": entry_r if valid else None,
+        "sl_price": sl_r if valid else None,
+        "tp1_price": tp1_r if valid else None,
+        "tp2_price": tp2_r if valid else None,
         "risk_pct": round(risk_frac * 100.0, 2),
         "rr_tp1": round(rr_tp1, 2),
         "rr_tp2": round(rr_tp2, 2),
         "drawdown_from_high_pct": round(drawdown * 100.0, 2),
         "status": status,
         "actionable": actionable,
-        "entry_retested": bool(zone_low_r <= price_now <= zone_high_r),
-        "invalidation_reason": None,
+        "entry_retested": bool(valid and zone_low_r <= price_now <= zone_high_r),
+        "invalidation_reason": invalidation_reason,
         "created_at_ms": as_of_ms,
     }
+
+
+build_backside_short_plan = compute_backside_short_plan
 
 
 def compute_continuation_long_plan(
@@ -1182,8 +1198,11 @@ class PumpDumpEngine:
                 as_of_ms=feat.as_of_ms,
             )
             st.backside_short_plan = plan
-            if plan is not None:
+            plan_valid = isinstance(plan, dict) and bool(plan.get("valid", True)) and bool(plan.get("actionable"))
+            if plan_valid:
                 st.pump_trade_plan = plan
+            elif isinstance(st.pump_trade_plan, dict) and st.pump_trade_plan.get("plan_kind") == "BACKSIDE_SHORT":
+                st.pump_trade_plan = None
             st.had_expansion_or_dump_ts = feat.as_of_ms
             st.dump_bars = 0
             if drawdown >= 0.25:
@@ -1192,7 +1211,8 @@ class PumpDumpEngine:
                 st.phase = "DUMP_START"
                 if "DUMP_START" not in st.tags:
                     st.tags.append("DUMP_START")
-            if allow_trigger and self._cooldown_ok(st, "DUMP_START", feat.as_of_ms, self.config.cooldown_exhaustion_ms):
+            plan_publishable = isinstance(plan, dict) and bool(plan.get("valid", True))
+            if plan_publishable and allow_trigger and self._cooldown_ok(st, "DUMP_START", feat.as_of_ms, self.config.cooldown_exhaustion_ms):
                 rules = ["BREAK_5M_HL", "NEG_DELTA" if delta_neg else "OI_DROP"]
                 if breakout_price is not None:
                     rules.append("MINUTE_BREAKOUT_TRIGGER")
@@ -1220,8 +1240,10 @@ class PumpDumpEngine:
                     as_of_ms=feat.as_of_ms,
                 )
                 st.backside_short_plan = plan
-                if plan is not None:
+                if isinstance(plan, dict) and plan.get("valid", True) and plan.get("actionable"):
                     st.pump_trade_plan = plan
+                elif isinstance(st.pump_trade_plan, dict) and st.pump_trade_plan.get("plan_kind") == "BACKSIDE_SHORT":
+                    st.pump_trade_plan = None
             st.phase = "DUMP"
             st.had_expansion_or_dump_ts = feat.as_of_ms
             st.dump_bars = 0
@@ -1911,7 +1933,10 @@ class PumpDumpEngine:
         else:
             active_plan = st.pump_trade_plan if isinstance(st.pump_trade_plan, dict) else None
         plan = st.backside_short_plan if isinstance(st.backside_short_plan, dict) else None
-        has_plan = signal_type in {"DUMP_START", "CONTINUATION_LONG"} and active_plan is not None
+        plan_valid = isinstance(active_plan, dict) and bool(active_plan.get("valid", True)) and not str(active_plan.get("status") or "").startswith("INFO")
+        has_plan = signal_type in {"DUMP_START", "CONTINUATION_LONG"} and plan_valid
+        published_backside = dict(plan) if (isinstance(plan, dict) and bool(plan.get("valid", True)) and not str(plan.get("status") or "").startswith("INFO")) else None
+        published_active = dict(active_plan) if (isinstance(active_plan, dict) and plan_valid) else None
         entry_px = (
             float(active_plan["entry_price"])
             if has_plan and active_plan.get("entry_price")
@@ -1928,7 +1953,7 @@ class PumpDumpEngine:
         )
         obs_kind = (
             "CLIMAX_WARNING" if signal_type == "CLIMAX_WARNING"
-            else (active_plan.get("status") if has_plan else None)
+            else (active_plan.get("status") if isinstance(active_plan, dict) else None)
         )
         return PumpDumpSignal(
             signal_id=f"{feat.symbol}:{signal_type}:{feat.as_of_ms}",
@@ -1951,9 +1976,9 @@ class PumpDumpEngine:
             macro_invalidation=st.macro_invalidation or st.last_protected_hl,
             local_invalidation=st.local_invalidation,
             local_hl_5m=st.local_hl_5m,
-            backside_short_plan=dict(plan) if plan is not None else None,
-            continuation_long_plan=dict(st.continuation_long_plan) if isinstance(st.continuation_long_plan, dict) else None,
-            pump_trade_plan=dict(active_plan) if active_plan is not None else None,
+            backside_short_plan=published_backside,
+            continuation_long_plan=dict(st.continuation_long_plan) if (isinstance(st.continuation_long_plan, dict) and not str(st.continuation_long_plan.get("status") or "").startswith("INFO")) else None,
+            pump_trade_plan=published_active,
             drawdown_from_high_pct=dd_high_pct,
             rvol_15m=feat.rvol_15m,
             vol_z_15m=feat.vol_z_15m,

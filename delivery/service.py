@@ -207,8 +207,7 @@ async def serve_delivery(db_path, parquet_path, port):
     pool = ReadOnlySQLitePool(db_path, size=2)
     renderer = CardRenderer(workers=4)
     app = create_app(db_path=db_path, parquet_dir=parquet_path,
-                     initialize_db=False, projections_only=True,
-                     screener_write_token=settings.screener_write_token)
+                     initialize_db=False, projections_only=True)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port))
     tasks = []
     bot = None

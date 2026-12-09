@@ -605,8 +605,6 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None) -> tuple[lis
 
             yield from range_levels(snapshot, tf, bars, pivots[tf], dominant, minutes)
             yield from reversal_levels(snapshot.symbol, tf, bars, pivots[tf])
-            if tf in ("5m", "15m", "1h", "4h"):
-                yield from figure_levels(snapshot.symbol, tf, bars, pivots[tf], dominant)
 
         levels.extend(cached(tf, "structure", (bars[-1].ts_ms, bars, senior), structures))
     parents = sorted(levels, key=lambda z: (z.structure.breakout_at_ms, z.zone_id), reverse=True)

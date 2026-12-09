@@ -3,50 +3,417 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from collections import Counter
-from dataclasses import replace
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 from typing import Any
 
 from core.math_utils import round_to_tick
-from core.types import AnomalyEvent
+from core.types import AnomalyEvent, MarketSnapshot
 from data.market_feed import MarketFeed
+from engine.coin_state import CoinStates, build_coin_state, plan_liquidity
+from engine.levels import LevelEngine
 from engine.liq_map import stop_liquidation_magnet
 from engine.market_diagnostics import primary_book_checklist, thin_book_metrics
-from engine.coin_state import build_coin_state, plan_liquidity
-from engine.levels import LevelEngine
 from engine.microstructure import detect_market_anomalies
+from snapshot.store import TIMEFRAME_MS
 from storage.repos.runtime import CoinAnalysisSnapshot
 from storage.sqlite_repo import SQLiteRepo
 from strategies.course import STRATEGIES as COURSE_STRATEGIES
 from strategies.course import course_decisions, course_zone_tier
 from strategies.course_context import (
-    _btc_changes, cme_weekend, course_admission_context, daily_keltner, indicator_context,
-    market_indicator_context, session_tag_utc,
+    _btc_changes,
+    cme_weekend,
+    daily_keltner,
+    indicator_context,
+    market_indicator_context,
+    session_tag_utc,
 )
 from strategies.diagnostics import record_course_rejection
 from strategies.market_context import flow_confirmation
 from strategies.post_impulse import snapshot_post_impulse
-from snapshot.store import TIMEFRAME_MS
+
+_SNAPSHOT_SEQ_FIELDS = (
+    "candles_1m", "candles_5m", "candles_15m", "candles_1h", "candles_4h",
+    "candles_1d", "candles_1w", "zones", "anomalies", "liq_levels", "bids", "asks",
+)
 
 
-async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: SQLiteRepo,
-                   *, phase_context=None, admit_course=None, retire_pending=None,
-                   coin_states=None, level_engine=None, publish_snapshot=None) -> dict[str, Any]:
-    positions = getattr(external, "hyperliquid_positions", external)
-    data_gaps = feed.incomplete_signal_data(snapshot.symbol, snapshot.as_of_ms)
-    selection = (level_engine or LevelEngine()).build(snapshot)
-    await asyncio.sleep(0)
-    snapshot = replace(snapshot, zones=selection.zones)
+def _freeze_seq(value: Any) -> Any:
+    if value is None or isinstance(value, tuple):
+        return value
+    if isinstance(value, Iterable) and not isinstance(value, (str, bytes, dict)):
+        return tuple(value)
+    return value
+
+
+def _freeze_snapshot(snapshot: Any) -> Any:
+    if not isinstance(snapshot, MarketSnapshot):
+        return snapshot
+    changes: dict[str, Any] = {}
+    for field in _SNAPSHOT_SEQ_FIELDS:
+        val = getattr(snapshot, field, None)
+        if val is not None and not isinstance(val, tuple):
+            changes[field] = _freeze_seq(val)
+    return replace(snapshot, **changes) if changes else snapshot
+
+
+@dataclass(frozen=True, slots=True)
+class _DetachedStoreView:
+    derivatives_snapshot: dict[str, Any] | None
+
+    def derivatives(self, _symbol: str, *, as_of_ms: int | None = None) -> dict[str, Any] | None:
+        return self.derivatives_snapshot
+
+
+@dataclass(frozen=True, slots=True)
+class _DetachedFeedView:
+    store: _DetachedStoreView
+    leverage: float | None
+    mmr: float
+    ls_ratios_val: Any
+    spot_act_val: str | None
+    univ_status_val: dict[str, Any]
+    basis_hist_val: tuple[Any, ...]
+    mark_idx_val: dict[str, Any] | None
+    funding_hist_val: tuple[Any, ...]
+    pred_fund_val: dict[str, Any]
+    hlp_pos_val: float | None
+    data_gaps_val: tuple[str, ...]
+
+    def leverage_tier(self, _symbol: str) -> tuple[float | None, float]:
+        return self.leverage, self.mmr
+
+    def long_short_ratios(self, _symbol: str) -> Any:
+        return self.ls_ratios_val
+
+    def incomplete_signal_data(self, _symbol: str, _as_of_ms: int, *, allow_hot: bool = False) -> tuple[str, ...]:
+        return self.data_gaps_val
+
+    def spot_activity(self, _symbol: str, _as_of_ms: int) -> str | None:
+        return self.spot_act_val
+
+    def universe_status(self, _symbol: str) -> dict[str, Any]:
+        return self.univ_status_val
+
+    def basis_history(self, _symbol: str) -> tuple[Any, ...]:
+        return self.basis_hist_val
+
+    def breakout_mark_index(self, _symbol: str, _stamp: int) -> dict[str, Any] | None:
+        return self.mark_idx_val
+
+    def funding_history(self, _symbol: str) -> tuple[Any, ...]:
+        return self.funding_hist_val
+
+    def predicted_fundings(self, _symbol: str) -> dict[str, Any]:
+        return self.pred_fund_val
+
+    def hlp_position_usd(self, _symbol: str) -> float | None:
+        return self.hlp_pos_val
+
+
+@dataclass(frozen=True, slots=True)
+class _DetachedCoinStatesView:
+    walls: tuple[dict[str, Any], ...]
+
+    def book_walls(self, _snapshot: Any, _feed: Any) -> tuple[dict[str, Any], ...]:
+        return self.walls
+
+
+def _compute_analysis_stage1(
+    snapshot: Any,
+    level_engine: LevelEngine | None,
+    detached_feed: _DetachedFeedView,
+    detached_coin_states: _DetachedCoinStatesView,
+    oi_samples: tuple[Any, ...],
+    positions: Any,
+    phase_copy: dict[str, Any] | None,
+    data_gaps: tuple[str, ...],
+    hl_wallet_coverage: dict[str, Any] | None,
+    macro_events: tuple[Any, ...],
+    btc_dp15: float | None,
+) -> tuple[Any, Any, tuple[Any, ...], Any]:
+    engine = level_engine if level_engine is not None else LevelEngine()
+    selection = engine.build(snapshot)
+    snapshot_with_zones = replace(snapshot, zones=selection.zones)
+    anomalies = tuple(detect_market_anomalies(snapshot_with_zones, selection.zones, oi_samples))
+    state = build_coin_state(
+        snapshot_with_zones,
+        feed=detached_feed,
+        samples=oi_samples,
+        positions=positions,
+        phase=phase_copy,
+        trends=selection.structure_trends,
+        zones=selection.zones,
+        coin_states=detached_coin_states,
+        data_gaps=data_gaps,
+        hl_wallet_coverage=hl_wallet_coverage,
+    )
+    macro_window = any(
+        isinstance(row, dict)
+        and isinstance(row.get("ts_ms"), (int, float))
+        and -15 * 60_000 <= row["ts_ms"] - snapshot_with_zones.as_of_ms <= 30 * 60_000
+        for row in macro_events
+    )
+    weekend, cme_closed = cme_weekend(snapshot_with_zones.as_of_ms)
+    keltner = daily_keltner(snapshot_with_zones)
+    tags = {
+        **state.context_tags,
+        "macro_window": macro_window,
+        "btc_change_15m": btc_dp15,
+        "weekend_cme_cohort": weekend,
+        "weekend_cme_closed": cme_closed,
+        "session_tag": session_tag_utc(snapshot_with_zones.as_of_ms),
+        "daily_keltner": keltner,
+        "course_htf": {
+            tf: trend for tf, trend in (selection.structure_trends or {}).items()
+            if tf in {"1h", "4h", "1d"}
+        },
+    }
+    state = replace(state, context_tags=tags)
+    return selection, snapshot_with_zones, anomalies, state
+
+
+def _compute_course_stage(
+    snapshot: Any,
+    selection: Any,
+    phase_copy: dict[str, Any] | None,
+    admission_context: dict[str, Any],
+) -> tuple[list[Any], dict[str, Any]]:
+    diagnostics: dict[str, Any] = {}
+    evaluation = course_decisions(
+        snapshot,
+        list(selection.structure_levels),
+        dict(selection.structure_trends or {}),
+        diagnostics=diagnostics,
+        phase_context=phase_copy,
+        **admission_context,
+    )
+    return evaluation, diagnostics
+
+
+def _build_plan_context(
+    snapshot: Any,
+    selection: Any,
+    state: Any,
+    derivatives: dict[str, Any] | None,
+    diagnostics: dict[str, Any],
+    plan: Any,
+    zone: Any,
+) -> dict[str, Any]:
+    geometry = diagnostics[zone.zone_id]["geometry"]
+    target_zones = {}
+    long = plan.direction == "LONG"
+    for target in ("tp1", "tp2"):
+        source = geometry[f"{target}_source"]
+        if source["kind"] != "zone":
+            continue
+        candidates = [
+            level for level in selection.structure_levels
+            if level.is_active and level.structure.timeframe == source["tf"]
+            and level.side == ("resistance" if long else "support")
+            and round_to_tick(
+                level.low if long else level.high, snapshot.tick_size,
+                "floor" if long else "ceil",
+            ) == getattr(plan, target)
+        ]
+        if candidates:
+            match = min(candidates, key=lambda level: level.low if long else -level.high)
+            target_zones[target] = (match.low, match.high)
+    return {
+        **state.market_context(),
+        **indicator_context(snapshot, plan, zone.structure),
+        "geometry": geometry,
+        "target_zones": target_zones,
+        "liquidity": plan_liquidity(snapshot, plan, state),
+        "funding_8h": (derivatives or {}).get("funding_8h"),
+    }
+
+
+def _build_coin_snapshot_payload(
+    snapshot: Any,
+    state: Any,
+    selection: Any,
+    decisions: list[dict[str, Any]],
+    flows: tuple[Any, ...],
+    chart_flows: tuple[Any, ...],
+    oi_samples: tuple[Any, ...],
+    live_candles: dict[str, dict[str, Any]],
+    trade_minutes: dict[str, Any],
+    books: dict[str, Any],
+    active_signal_rows: tuple[dict[str, Any], ...],
+    anomalies: tuple[Any, ...],
+    derivatives: dict[str, Any] | None,
+    phase_copy: dict[str, Any] | None,
+    in_core: bool,
+) -> CoinAnalysisSnapshot:
+    bid, ask = (snapshot.bids or ((0, 0),))[0][0], (snapshot.asks or ((0, 0),))[0][0]
+    spread = 20_000 * (ask - bid) / (ask + bid) if 0 < bid <= ask else None
+    stop_risks = {}
+    if state.liquidation.bins:
+        for row in active_signal_rows:
+            setup = json.loads(row["setup_json"] or "{}")
+            magnet = stop_liquidation_magnet(
+                row["direction"], row["sl_price"], setup.get("structure_atr"), state.liquidation.bins,
+            )
+            if magnet is not None:
+                stop_risks[row["signal_id"]] = magnet
+
+    context = flow_confirmation(snapshot, flows, oi_qty_samples=oi_samples)
+    impulse = snapshot_post_impulse(snapshot)
+    thin_book = thin_book_metrics(snapshot.candles_1m or (), trade_minutes, books, as_of_ms=snapshot.as_of_ms)
+    orderbook_ok, wide_spread = primary_book_checklist(snapshot.bids, snapshot.asks)
+    has_oi = (
+        (derivatives or {}).get("oi_usd") is not None
+        or bool(oi_samples)
+        or any(f.oi_usd is not None or f.oi_agg_usd is not None for f in flows[-10:])
+    )
+    market: dict[str, Any] = {
+        **thin_book,
+        "orderbook_wide_spread": wide_spread,
+        "risk_tags": ["THIN_BOOK_RISK"] if thin_book["thin_book_risk"] else [],
+        "stop_liquidation_magnets": stop_risks,
+        "spread_bps": spread,
+        "derivatives": derivatives,
+        "live_candles": live_candles,
+        "price_ts_ms": snapshot.price_ts_ms,
+        "flow_anchor_issues": context.anchor_issues,
+        "latest_anomaly": max(anomalies, key=lambda item: item.ts_ms) if anomalies else None,
+        "checklist": {
+            "price": snapshot.price is not None,
+            "atr": snapshot.atr_15m is not None,
+            "atr_by_tf": {
+                "15m": snapshot.atr_15m is not None,
+                "1h": snapshot.atr_1h is not None,
+                "4h": snapshot.atr_4h is not None,
+            },
+            "orderbook": "wide_spread" if wide_spread else orderbook_ok,
+            "oi": has_oi,
+        },
+        "universe": {"symbol_contour": state.universe},
+        "backside_short_plan": (phase_copy or {}).get("backside_short_plan"),
+        "continuation_long_plan": (phase_copy or {}).get("continuation_long_plan"),
+        "pump_trade_plan": (phase_copy or {}).get("pump_trade_plan"),
+    }
+    market["coin_state"] = {
+        **state.market_context(),
+        **({
+            "macro_invalidation": phase_copy.get("macro_invalidation"),
+            "local_invalidation": phase_copy.get("local_invalidation"),
+            "local_hl_5m": phase_copy.get("local_hl_5m"),
+            "backside_short_plan": phase_copy.get("backside_short_plan"),
+            "continuation_long_plan": phase_copy.get("continuation_long_plan"),
+            "pump_trade_plan": phase_copy.get("pump_trade_plan"),
+        } if isinstance(phase_copy, dict) else {}),
+    }
+    if in_core:
+        market["indicator_context"] = {
+            **market_indicator_context(snapshot, "15m", None),
+            "timeframe": "15m",
+            "anchor": "price",
+        }
+    return CoinAnalysisSnapshot.from_analysis(
+        snapshot, state, selection, decisions, chart_flows,
+        rvol=context.rvol, post_impulse=impulse, market=market,
+    )
+
+
+async def analyze_market(
+    snapshot: Any,
+    feed: MarketFeed,
+    external: Any,
+    repo: SQLiteRepo,
+    *,
+    phase_context=None,
+    admit_course=None,
+    retire_pending=None,
+    coin_states=None,
+    level_engine=None,
+    publish_snapshot=None,
+) -> dict[str, Any]:
+    # Copy all mutable deques/lists/dicts on the event loop before handing work to a background thread.
+    snapshot = _freeze_snapshot(snapshot)
+    symbol = snapshot.symbol
+    as_of_ms = snapshot.as_of_ms
+    in_core = symbol in set(feed.symbols)
+    data_gaps = tuple(feed.incomplete_signal_data(symbol, as_of_ms) or ())
+    oi_samples = tuple(feed.pump_dump_oi(symbol) or ())
+    raw_derivs = feed.store.derivatives(symbol, as_of_ms=as_of_ms)
+    derivatives = copy.deepcopy(raw_derivs) if raw_derivs is not None else None
+    btc_dp15, btc_dp30 = _btc_changes(snapshot, feed.store)
+    walls_raw = (coin_states if coin_states is not None else CoinStates()).book_walls(snapshot, feed)
+    walls = tuple(dict(w) for w in (walls_raw or ()))
+
+    tier_fn = getattr(feed, "leverage_tier", None)
+    if callable(tier_fn):
+        leverage, mmr = tier_fn(symbol)
+    else:
+        leverage = getattr(feed, "maximum_leverage", lambda _: None)(symbol)
+        mmr = 0.005
+    ls_ratios = copy.deepcopy(getattr(feed, "long_short_ratios", lambda _: None)(symbol))
+    spot_act = getattr(feed, "spot_activity", lambda *_: None)(symbol, as_of_ms)
+    univ_status = dict(getattr(feed, "universe_status", lambda _: {})(symbol) or {})
+    basis_hist = tuple(getattr(feed, "basis_history", lambda _: ())(symbol) or ())
+    mark_idx_raw = getattr(feed, "breakout_mark_index", lambda *_: None)(symbol, as_of_ms)
+    mark_idx = dict(mark_idx_raw) if isinstance(mark_idx_raw, dict) else None
+    funding_hist = tuple(getattr(feed, "funding_history", lambda _: ())(symbol) or ())
+    pred_fund = dict(getattr(feed, "predicted_fundings", lambda _: {})(symbol) or {})
+    hlp_pos = getattr(feed, "hlp_position_usd", lambda _: None)(symbol)
+
+    raw_positions = getattr(external, "hyperliquid_positions", external)
+    if isinstance(raw_positions, dict):
+        positions: Any = copy.deepcopy(raw_positions)
+    elif isinstance(raw_positions, Iterable) and not isinstance(raw_positions, (str, bytes)):
+        positions = tuple(raw_positions)
+    else:
+        positions = raw_positions
+    raw_hl_cov = getattr(external, "hl_wallet_coverage", None)
+    hl_wallet_coverage = copy.deepcopy(raw_hl_cov) if isinstance(raw_hl_cov, dict) else raw_hl_cov
+    raw_macro = (getattr(external, "macro", {}) or {}).get("macro_calendar") or ()
+    macro_events = tuple(dict(r) if isinstance(r, dict) else r for r in raw_macro)
+    phase_copy = copy.deepcopy(phase_context) if isinstance(phase_context, dict) else None
+
+    detached_feed = _DetachedFeedView(
+        store=_DetachedStoreView(derivatives),
+        leverage=leverage,
+        mmr=mmr,
+        ls_ratios_val=ls_ratios,
+        spot_act_val=spot_act,
+        univ_status_val=univ_status,
+        basis_hist_val=basis_hist,
+        mark_idx_val=mark_idx,
+        funding_hist_val=funding_hist,
+        pred_fund_val=pred_fund,
+        hlp_pos_val=hlp_pos,
+        data_gaps_val=data_gaps,
+    )
+    detached_coin_states = _DetachedCoinStatesView(walls=walls)
+
+    selection, snapshot, anomalies, state = await asyncio.to_thread(
+        _compute_analysis_stage1,
+        snapshot,
+        level_engine,
+        detached_feed,
+        detached_coin_states,
+        oi_samples,
+        positions,
+        phase_copy,
+        data_gaps,
+        hl_wallet_coverage,
+        macro_events,
+        btc_dp15,
+    )
+
     if repo is not None:
-        await repo.replace_active_zones(snapshot.symbol, selection.zones)
-    oi_samples = feed.pump_dump_oi(snapshot.symbol)
-    anomalies = detect_market_anomalies(snapshot, selection.zones, oi_samples)
-    if repo is not None:
+        await repo.replace_active_zones(symbol, selection.zones)
         for anomaly in anomalies:
             if anomaly.nearest_zone_id is not None:
-                nearest_zone = next((zone for zone in selection.zones
-                                     if zone.zone_id == anomaly.nearest_zone_id), None)
+                nearest_zone = next(
+                    (zone for zone in selection.zones if zone.zone_id == anomaly.nearest_zone_id),
+                    None,
+                )
                 if nearest_zone is not None:
                     await repo.upsert_zone(nearest_zone)
             await repo.write_anomaly(AnomalyEvent(
@@ -54,109 +421,52 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
                 anomaly.z_score, anomaly.value_usd, anomaly.nearest_zone_id,
                 anomaly.nearest_zone_label, anomaly.in_zone, anomaly.zone_distance_atr, anomaly.context,
             ))
-    derivatives = feed.store.derivatives(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
-    strategy_results: Counter[str] = Counter()
-    strategy_results_by_strategy: dict[str, Counter[str]] = {}
-    state = build_coin_state(snapshot, feed=feed, samples=oi_samples, positions=positions,
-                             phase=phase_context, trends=selection.structure_trends, zones=selection.zones,
-                             coin_states=coin_states, data_gaps=data_gaps,
-                             hl_wallet_coverage=getattr(external, "hl_wallet_coverage", None))
-    tags = state.context_tags
-    events = (getattr(external, "macro", {}) or {}).get("macro_calendar") or ()
-    macro_window = any(isinstance(row, dict) and isinstance(row.get("ts_ms"), (int, float))
-                       and -15 * 60_000 <= row["ts_ms"] - snapshot.as_of_ms <= 30 * 60_000 for row in events)
-    weekend, cme_closed = cme_weekend(snapshot.as_of_ms)
-    keltner = daily_keltner(snapshot)
-    tags = {
-        **tags, "macro_window": macro_window, "btc_change_15m": _btc_changes(snapshot, feed.store)[0],
-        "weekend_cme_cohort": weekend, "weekend_cme_closed": cme_closed,
-        "session_tag": session_tag_utc(snapshot.as_of_ms),
-        "daily_keltner": keltner,
-        "course_htf": {tf: trend for tf, trend in (selection.structure_trends or {}).items()
-                       if tf in {"1h", "4h", "1d"}},
-    }
-    state = replace(state, context_tags=tags)
+
     if coin_states is not None:
         state = coin_states.publish(state)
-        breadth = coin_states.core_breadth(feed.symbols, snapshot.as_of_ms)
-        state = replace(state, context_tags={**tags, "core_breadth": breadth})
+        breadth = coin_states.core_breadth(feed.symbols, as_of_ms)
+        state = replace(state, context_tags={**state.context_tags, "core_breadth": breadth})
 
-    async def publish(decisions):
+    async def publish(decisions: list[dict[str, Any]]) -> None:
         if publish_snapshot is None:
             return
-        flows = feed.store.flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms, max_items=500)
-        bid, ask = (snapshot.bids or ((0, 0),))[0][0], (snapshot.asks or ((0, 0),))[0][0]
-        spread = 20_000 * (ask - bid) / (ask + bid) if 0 < bid <= ask else None
-        live = {
+        flows = tuple(feed.store.flow_points(symbol, as_of_ms=as_of_ms, max_items=500) or ())
+        chart_flows = tuple(feed.store.chart_flow_points(symbol, as_of_ms=as_of_ms) or ())
+        live_candles = {
             tf: {
                 "ts_ms": bar.ts_ms, "open": bar.open, "high": bar.high, "low": bar.low,
                 "close": bar.close, "volume": bar.volume,
                 "quote_volume": bar.quote_volume, "taker_buy_quote": bar.taker_buy_quote,
             }
             for tf in TIMEFRAME_MS
-            if (bar := feed.live_candle(snapshot.symbol, tf)) is not None
-            and bar.ts_ms <= snapshot.as_of_ms < bar.ts_ms + TIMEFRAME_MS[tf]
+            if (bar := feed.live_candle(symbol, tf)) is not None
+            and bar.ts_ms <= as_of_ms < bar.ts_ms + TIMEFRAME_MS[tf]
         }
-        trade_minutes, books = feed.diagnostic_market_inputs(snapshot.symbol, snapshot.as_of_ms)
-        stop_risks = {}
+        raw_tm, raw_books = feed.diagnostic_market_inputs(symbol, as_of_ms)
+        trade_minutes = {venue: dict(buckets) for venue, buckets in raw_tm.items()}
+        books = copy.deepcopy(raw_books)
+        active_rows: tuple[dict[str, Any], ...] = ()
         if repo is not None and state.liquidation.bins:
-            for row in await repo.active_signals(snapshot.symbol):
-                setup = json.loads(row["setup_json"] or "{}")
-                magnet = stop_liquidation_magnet(
-                    row["direction"], row["sl_price"], setup.get("structure_atr"), state.liquidation.bins,
-                )
-                if magnet is not None:
-                    stop_risks[row["signal_id"]] = magnet
-
-        context = flow_confirmation(snapshot, flows, oi_qty_samples=oi_samples)
-        impulse = snapshot_post_impulse(snapshot)
-        thin_book = thin_book_metrics(snapshot.candles_1m or (), trade_minutes, books, as_of_ms=snapshot.as_of_ms)
-        orderbook_ok, wide_spread = primary_book_checklist(snapshot.bids, snapshot.asks)
-        has_oi = (
-            (derivatives or {}).get("oi_usd") is not None
-            or bool(oi_samples)
-            or any(f.oi_usd is not None or f.oi_agg_usd is not None for f in flows[-10:])
+            active_rows = tuple(dict(r) for r in await repo.active_signals(symbol))
+        coin_snap = await asyncio.to_thread(
+            _build_coin_snapshot_payload,
+            snapshot,
+            state,
+            selection,
+            list(decisions),
+            flows,
+            chart_flows,
+            oi_samples,
+            live_candles,
+            trade_minutes,
+            books,
+            active_rows,
+            anomalies,
+            derivatives,
+            phase_copy,
+            in_core,
         )
-        market = {
-            **thin_book, "orderbook_wide_spread": wide_spread,
-            "risk_tags": ["THIN_BOOK_RISK"] if thin_book["thin_book_risk"] else [],
-            "stop_liquidation_magnets": stop_risks,
-            "spread_bps": spread, "derivatives": derivatives, "live_candles": live,
-            "price_ts_ms": snapshot.price_ts_ms, "flow_anchor_issues": context.anchor_issues,
-            "latest_anomaly": max(anomalies, key=lambda item: item.ts_ms) if anomalies else None,
-            "checklist": {"price": snapshot.price is not None, "atr": snapshot.atr_15m is not None,
-                          "atr_by_tf": {
-                              "15m": snapshot.atr_15m is not None,
-                              "1h": snapshot.atr_1h is not None,
-                              "4h": snapshot.atr_4h is not None,
-                          },
-                          "orderbook": "wide_spread" if wide_spread else orderbook_ok,
-                          "oi": has_oi},
-            "universe": {"symbol_contour": state.universe},
-            "backside_short_plan": (phase_context or {}).get("backside_short_plan"),
-            "continuation_long_plan": (phase_context or {}).get("continuation_long_plan"),
-            "pump_trade_plan": (phase_context or {}).get("pump_trade_plan"),
-        }
-        market["coin_state"] = {
-            **state.market_context(),
-            **({
-                "macro_invalidation": phase_context.get("macro_invalidation"),
-                "local_invalidation": phase_context.get("local_invalidation"),
-                "local_hl_5m": phase_context.get("local_hl_5m"),
-                "backside_short_plan": phase_context.get("backside_short_plan"),
-                "continuation_long_plan": phase_context.get("continuation_long_plan"),
-                "pump_trade_plan": phase_context.get("pump_trade_plan"),
-            } if isinstance(phase_context, dict) else {}),
-        }
-        if snapshot.symbol in feed.symbols:
-            market["indicator_context"] = {
-                **market_indicator_context(snapshot, "15m", None),
-                "timeframe": "15m", "anchor": "price",
-            }
-        chart_flows = feed.store.chart_flow_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
-        await publish_snapshot(CoinAnalysisSnapshot.from_analysis(
-            snapshot, state, selection, decisions, chart_flows, rvol=context.rvol, post_impulse=impulse, market=market,
-        ))
+        await publish_snapshot(coin_snap)
 
     if state.data_gaps:
         await publish([])
@@ -172,49 +482,38 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
             },
         }
 
-    def context(plan, zone):
-        geometry = diagnostics[zone.zone_id]["geometry"]
-        target_zones = {}
-        long = plan.direction == "LONG"
-        for target in ("tp1", "tp2"):
-            source = geometry[f"{target}_source"]
-            if source["kind"] != "zone":
-                continue
-            candidates = [level for level in selection.structure_levels
-                          if level.is_active and level.structure.timeframe == source["tf"]
-                          and level.side == ("resistance" if long else "support")
-                          and round_to_tick(level.low if long else level.high, snapshot.tick_size,
-                                            "floor" if long else "ceil") == getattr(plan, target)]
-            if candidates:
-                match = min(candidates, key=lambda level: level.low if long else -level.high)
-                target_zones[target] = (match.low, match.high)
-        return {
-            **state.market_context(),
-            **indicator_context(snapshot, plan, zone.structure),
-            "geometry": geometry,
-            "target_zones": target_zones,
-            "liquidity": plan_liquidity(snapshot, plan, state),
-            "funding_8h": (derivatives or {}).get("funding_8h"),
+    diagnostics: dict[str, Any] = {}
+    evaluation: list[Any] = []
+    if in_core and snapshot.has_spot_market is True:
+        recent_anom, recent_brk = await repo.recent_course_events(symbol, as_of_ms) if repo else ((), ())
+        admission_context = {
+            "recent_anomalies": tuple(copy.deepcopy(a) for a in (recent_anom or ())),
+            "recent_breakouts": tuple(copy.deepcopy(b) for b in (recent_brk or ())),
+            "spot_cvd_15m": state.spot_cvd_15m,
+            "futures_cvd_15m": state.futures_cvd_15m,
+            "oi_chg_15m": state.oi_chg_15m,
+            "btc_dp15": btc_dp15,
+            "btc_dp30": btc_dp30,
+            "orderbook_walls": state.orderbook_walls,
         }
-
-    diagnostics = {}
-    evaluation = []
-    if snapshot.symbol in feed.symbols and snapshot.has_spot_market is True:
-        admission_context = await course_admission_context(snapshot, feed.store, state, repo)
-        evaluation = course_decisions(
-            snapshot, list(selection.structure_levels),
-            selection.structure_trends or {}, diagnostics=diagnostics, phase_context=phase_context,
-            **admission_context,
+        evaluation, diagnostics = await asyncio.to_thread(
+            _compute_course_stage, snapshot, selection, phase_copy, admission_context,
         )
-        await asyncio.sleep(0)
+
     if retire_pending is not None:
         await retire_pending(snapshot, evaluation, selection.structure_levels)
-    snapshot_decisions = []
+
+    strategy_results: Counter[str] = Counter()
+    strategy_results_by_strategy: dict[str, Counter[str]] = {}
+    snapshot_decisions: list[dict[str, Any]] = []
     for zone, plan, reason in evaluation:
         strategy = COURSE_STRATEGIES[zone.structure.kind]
         if plan is not None and repo is not None:
             admit = admit_course or repo.admit_signal
-            reason = await admit(zone, plan, snapshot.as_of_ms, lambda: context(plan, zone))
+            precomputed_ctx = await asyncio.to_thread(
+                _build_plan_context, snapshot, selection, state, derivatives, diagnostics, plan, zone,
+            )
+            reason = await admit(zone, plan, as_of_ms, lambda ctx=precomputed_ctx: ctx)
         metrics = diagnostics.get(zone.zone_id, {})
         if plan is not None and reason:
             metrics["zone_tier"] = course_zone_tier(reason)
@@ -223,9 +522,12 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
         if reason:
             record_course_rejection(snapshot, zone, strategy, reason, metrics)
         snapshot_decisions.append({
-            "zone_id": zone.zone_id, "direction": zone.structure.direction,
-            "strategy_id": strategy, "reject_reason": reason,
-            "matched": reason is None, "signal_id": plan.signal_id if plan and reason is None else None,
+            "zone_id": zone.zone_id,
+            "direction": zone.structure.direction,
+            "strategy_id": strategy,
+            "reject_reason": reason,
+            "matched": reason is None,
+            "signal_id": plan.signal_id if plan and reason is None else None,
             "freshness": zone.structure.freshness,
             "zone_tier": metrics.get("zone_tier"),
             "geometry": metrics.get("geometry"),
@@ -234,6 +536,7 @@ async def analyze_market(snapshot: Any, feed: MarketFeed, external: Any, repo: S
         code = reason or "MATCHED"
         strategy_results[code] += 1
         strategy_results_by_strategy.setdefault(strategy, Counter())[code] += 1
+
     await publish(snapshot_decisions)
     return {
         "zone_count": len(selection.zones),

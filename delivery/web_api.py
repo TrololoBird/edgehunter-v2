@@ -155,7 +155,6 @@ def create_app(
     reject_diagnostics: Any = None,
     runtime_errors: Optional[dict[str, int]] = None,
     integrations: Optional[dict[str, Any]] = None,
-    screener_write_token: str = "",
     screener_snapshot_max_age_ms: int | None = None,
     pump_dump_engine: Any = None,
     initialize_db: bool = True,
@@ -212,7 +211,6 @@ def create_app(
         app.state.reject_diagnostics = reject_diagnostics
         app.state.runtime_errors = runtime_errors if runtime_errors is not None else {}
         app.state.integrations = integrations if integrations is not None else {}
-        app.state.screener_write_token = screener_write_token
         app.state.pump_dump_engine = pump_dump_engine
         app.state.ws_clients = set()
         app.state.scalp_cache = None
@@ -258,7 +256,6 @@ def create_app(
     app.state.reject_diagnostics = reject_diagnostics
     app.state.runtime_errors = runtime_errors if runtime_errors is not None else {}
     app.state.integrations = integrations if integrations is not None else {}
-    app.state.screener_write_token = screener_write_token
     app.state.pump_dump_engine = pump_dump_engine
     app.state.ws_clients = set()
     app.state.scalp_cache = None

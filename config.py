@@ -59,7 +59,6 @@ class RuntimeConfig:
     grid_dca_max_symbols_per_cycle: int = 100
     grid_dca_http_concurrency: int = 4
     grid_dca_base_order_usdt: float = 10.0
-    screener_write_token: str = field(default="", repr=False)
 
 
 def load_runtime_config(
@@ -163,9 +162,6 @@ def load_runtime_config(
         _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_BASE_ORDER_USDT", "base_order_usdt"),
         10.0, allow_zero=False,
     )
-    screener_write_token = _first(env, "EDGEHUNTER_SCREENER_WRITE_TOKEN")
-    if screener_write_token is None:
-        screener_write_token = _string(grid_dca.get("write_token")) or ""
     return RuntimeConfig(
         telegram_token=token, telegram_chat_id=chat_id, telegram_topic_ids=topic_ids,
         telegram_system_chat_id=system_chat_id, telegram_system_topic_id=system_topic_id,
@@ -207,7 +203,6 @@ def load_runtime_config(
         grid_dca_max_spread_pct=max_spread, grid_dca_history_hours=history_hours,
         grid_dca_max_symbols_per_cycle=max_symbols, grid_dca_http_concurrency=http_concurrency,
         grid_dca_base_order_usdt=base_order,
-        screener_write_token=screener_write_token,
     )
 
 

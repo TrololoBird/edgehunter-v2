@@ -1,6 +1,7 @@
 """Causal, deterministic level discovery, clustering, scoring, and selection."""
 
 import math
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Optional, Sequence
@@ -54,16 +55,28 @@ class LevelEngine:
         self.max_per_side = max_per_side
         self._geometry_cache_size = geometry_cache_size
         self._geometry_cache = OrderedDict()
+        self._geometry_lock = threading.Lock()
 
     def _geometry(self, snapshot):
         if not self._geometry_cache_size:
             return course_levels(snapshot)
         key = (snapshot.symbol, snapshot.source_venue)
-        geometry_cache = self._geometry_cache.setdefault(key, {})
-        self._geometry_cache.move_to_end(key)
-        if len(self._geometry_cache) > self._geometry_cache_size:
-            self._geometry_cache.popitem(last=False)
-        return course_levels(snapshot, geometry_cache=geometry_cache)
+        with self._geometry_lock:
+            existing = self._geometry_cache.get(key)
+            local_cache = dict(existing) if existing is not None else {}
+            if existing is not None:
+                self._geometry_cache.move_to_end(key)
+        result = course_levels(snapshot, geometry_cache=local_cache)
+        with self._geometry_lock:
+            merged = self._geometry_cache.get(key)
+            if merged is not None:
+                merged.update(local_cache)
+                self._geometry_cache.move_to_end(key)
+            else:
+                self._geometry_cache[key] = local_cache
+                while len(self._geometry_cache) > self._geometry_cache_size:
+                    self._geometry_cache.popitem(last=False)
+        return result
 
     def build(
         self, snapshot: MarketSnapshot, *, stop_atr: float = 1.0, min_rr: float = 2.0,
