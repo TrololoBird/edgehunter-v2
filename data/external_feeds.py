@@ -53,6 +53,7 @@ MACRO_SOURCES = {
     "ETF_flows": "Farside Investors Bitcoin ETF daily net flows",
     "macro_calendar": "Forex Factory weekly calendar JSON",
 }
+DEFAULT_ETF_FLOWS_PATH = Path(__file__).resolve().parent.parent / "etf_flows.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,7 +209,8 @@ class HyperliquidFeed:
 class MacroFeed(_SessionOwner):
     """Fetch public market/calendar series; failed providers remain None."""
 
-    def __init__(self, endpoints: Optional[Mapping[str, str]] = None, *, timeout_s: float = 8.0) -> None:
+    def __init__(self, endpoints: Optional[Mapping[str, str]] = None, *, timeout_s: float = 8.0,
+                 etf_flows_path: Optional[Path | str] = None) -> None:
         if endpoints is None:
             self.endpoints = {**DEFAULT_MACRO_ENDPOINTS, **_macro_endpoints_from_env()}
         elif endpoints:
@@ -216,6 +218,7 @@ class MacroFeed(_SessionOwner):
         else:
             self.endpoints = dict(endpoints)
         self.timeout_s = timeout_s
+        self.etf_flows_path = Path(etf_flows_path) if etf_flows_path is not None else DEFAULT_ETF_FLOWS_PATH
         self.error_count = 0
         self.errors_by_source: Counter[str] = Counter()
         self.last_error_by_source: dict[str, str] = {}
@@ -240,6 +243,12 @@ class MacroFeed(_SessionOwner):
                 cached = self._cache.get(key)
                 if cached is not None and now - cached[0] < ttl_by_key.get(key, 0.0):
                     return key, cached[1]
+                if key == "ETF_flows":
+                    local_value = _load_local_etf_flows(self.etf_flows_path)
+                    if local_value is not None:
+                        self.fetched_at_ms[key] = time.time_ns() // 1_000_000
+                        self._cache[key] = (now, local_value)
+                        return key, local_value
                 if now < self._cooldown_until.get(key, 0.0):
                     return key, cached[1] if cached is not None else None
                 try:
@@ -457,6 +466,29 @@ def _parse_farside_flows(html: str) -> Optional[dict[str, Any]]:
             _, date_label, value = max(dated_rows, key=lambda item: item[0])
             return {"date": date_label, "net_flow_usd_m": value}
     return None
+
+
+def _load_local_etf_flows(path: Path) -> Optional[dict[str, Any]]:
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict) or not payload:
+        return None
+    dated_rows: list[tuple[datetime, str, float]] = []
+    for raw_date, raw_value in payload.items():
+        if not isinstance(raw_date, str):
+            continue
+        row_date = _parse_farside_date(raw_date)
+        value = _optional_float(raw_value)
+        if row_date is not None and value is not None:
+            dated_rows.append((row_date, raw_date.strip(), value))
+    if not dated_rows:
+        return None
+    _, date_label, value = max(dated_rows, key=lambda item: item[0])
+    return {"date": date_label, "net_flow_usd_m": value}
 
 
 def _parse_farside_date(value: str) -> Optional[datetime]:

@@ -284,3 +284,31 @@ def test_parquet_append_only_staging_read_and_scheduled_compaction(tmp_path, can
             await recorder.close()
 
     asyncio.run(write_and_compact())
+
+
+def test_macro_feed_reads_local_etf_flows_json_before_http(tmp_path):
+    from data.external_feeds import MacroFeed, _load_local_etf_flows
+
+    flows_file = tmp_path / "etf_flows.json"
+    assert _load_local_etf_flows(flows_file) is None
+
+    flows_file.write_text("{broken json", encoding="utf-8")
+    assert _load_local_etf_flows(flows_file) is None
+
+    flows_file.write_text('{"2026-12-07": 214.0, "2026-12-08": 418.2, "bad-date": 1.0}', encoding="utf-8")
+    assert _load_local_etf_flows(flows_file) == {"date": "2026-12-08", "net_flow_usd_m": 418.2}
+
+    async def exercise():
+        feed = MacroFeed(
+            endpoints={"ETF_flows": "http://127.0.0.1:0/should-not-be-called"},
+            etf_flows_path=flows_file,
+        )
+        try:
+            result = await feed.fetch()
+            assert result["ETF_flows"] == {"date": "2026-12-08", "net_flow_usd_m": 418.2}
+            assert feed.error_count == 0
+            assert "ETF_flows" in feed.fetched_at_ms
+        finally:
+            await feed.close()
+
+    asyncio.run(exercise())
