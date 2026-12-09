@@ -13,12 +13,17 @@ from statistics import NormalDist
 
 from core.types import Candle, SignalPlan
 from snapshot.store import TIMEFRAME_MS
-from strategies.course import TARGET_NET_R
+from strategies.course import min_target_net_r
 from strategies.fsm import pending_deadline_ms
 
 MINUTE_MS = TIMEFRAME_MS["1m"]
 PLAN_TIMEFRAME_MS = TIMEFRAME_MS["15m"]
 TRADE_TTL_MS = 12 * PLAN_TIMEFRAME_MS
+TRADE_TTL_BY_TF_V18 = {
+    "15m": 48 * TIMEFRAME_MS["15m"],  # 12 hours
+    "1h": 48 * TIMEFRAME_MS["1h"],    # 48 hours
+    "4h": 42 * TIMEFRAME_MS["4h"],    # 7 days
+}
 
 
 def _activation_ms(row: dict[str, Any]) -> int:
@@ -33,8 +38,27 @@ def _setup(row: dict[str, Any]) -> dict[str, Any]:
 
 
 _PLAN_SETUP_FIELDS = {
-    "setup_kind", "structure_tf", "trigger_tf", "entry_mode", "invalidation_low", "invalidation_high", "structure_atr",
+    "setup_kind", "structure_tf", "trigger_tf", "entry_mode", "invalidation_low", "invalidation_high",
+    "structure_atr", "counter_trend",
 }
+
+
+def _is_v18_or_newer(row: dict[str, Any]) -> bool:
+    version = row.get("logic_version")
+    if version is not None:
+        return int(version) >= 18
+    sid = str(row.get("signal_id") or "")
+    if sid.startswith("v") and ":" in sid:
+        prefix = sid[1:sid.index(":")]
+        if prefix.isdecimal():
+            return int(prefix) >= 18
+    return False
+
+
+def _target_kind(row: dict[str, Any]) -> str | None:
+    setup = _setup(row)
+    tp2_source = ((setup.get("context_snapshot") or {}).get("geometry") or {}).get("tp2_source")
+    return tp2_source.get("kind") if isinstance(tp2_source, dict) else None
 
 
 def _plan_setup(row: dict[str, Any]) -> dict[str, Any]:
@@ -45,6 +69,14 @@ def _plan_setup(row: dict[str, Any]) -> dict[str, Any]:
         atr = (context.get("geometry") or {}).get("structure_atr")
         if isinstance(atr, (int, float)) and math.isfinite(atr) and atr > 0:
             fields["structure_atr"] = atr
+    if _is_v18_or_newer(row):
+        if "counter_trend" not in fields:
+            context = setup.get("context_snapshot") or {}
+            fields["counter_trend"] = bool((context.get("geometry") or {}).get("counter_trend", False))
+        else:
+            fields["counter_trend"] = bool(fields["counter_trend"])
+    else:
+        fields["counter_trend"] = False
     return fields
 
 
@@ -53,12 +85,14 @@ def _replay_limits(row: dict[str, Any]) -> tuple[int, int]:
     if not meta:
         return pending_deadline_ms(_activation_ms(row), timeframe_ms=PLAN_TIMEFRAME_MS), TRADE_TTL_MS
     active_from = (_activation_ms(row) + MINUTE_MS - 1) // MINUTE_MS * MINUTE_MS
-    tf = TIMEFRAME_MS[meta["structure_tf"]]
+    tf_name = meta["structure_tf"]
+    tf = TIMEFRAME_MS[tf_name]
     if meta["entry_mode"] == "next_open":
         expiry = active_from + MINUTE_MS
     else:
         expiry = active_from + min(4 * tf, 12 * TIMEFRAME_MS["1h"])
-    return expiry, min(12 * tf, TIMEFRAME_MS["1d"])
+    ttl = TRADE_TTL_BY_TF_V18.get(tf_name, 48 * tf) if _is_v18_or_newer(row) else min(12 * tf, TIMEFRAME_MS["1d"])
+    return expiry, ttl
 
 
 
@@ -113,6 +147,7 @@ class _Track:
     track_type: str
     remaining: float = 1.0
     tp1_seen: bool = False
+    be_armed: bool = False
     ambiguous: bool = False
     realized_pnl_pct: float = 0.0
     realized_r: float = 0.0
@@ -231,7 +266,12 @@ class SignalBook:
                             return
                         risk = sign * (candle.open - plan.sl) / candle.open + plan.cost_pct
                         reward = sign * (plan.tp2 - candle.open) / candle.open - plan.cost_pct
-                        if risk <= 0 or reward / risk < TARGET_NET_R:
+                        required_rr = min_target_net_r(
+                            counter_trend=plan.counter_trend,
+                            setup_kind=plan.setup_kind,
+                            target_kind=_target_kind(row),
+                        )
+                        if risk <= 0 or reward / risk < required_rr:
                             reason = "MISSED_OPEN_RR_BELOW_3"
                         else:
                             hit_entry, fill = True, candle.open
@@ -487,6 +527,51 @@ class SignalBook:
         stop_touched = candle.low <= sl if sign > 0 else candle.high >= sl
         tp1_touched = candle.high >= tp1 if sign > 0 else candle.low <= tp1
         tp2_touched = candle.high >= tp2 if sign > 0 else candle.low <= tp2
+
+        if plan.counter_trend and plan.setup_kind:
+            one_r_price = trade.entry + sign * trade.risk_pct * trade.entry
+            one_r_touched = candle.high >= one_r_price if sign > 0 else candle.low <= one_r_price
+            uses_be = track.track_type in {"TRACK_A_BE", "TRACK_C_BE_1R"}
+            active_stop = trade.be_price if uses_be and track.be_armed else sl
+            if sign * (candle.open - active_stop) <= 0:
+                reason = "BE" if active_stop == trade.be_price else "SL"
+                self._finish_leg(trade, track, track.remaining, candle.open, reason, ts_ms)
+                return
+            if sign * (candle.open - tp1) >= 0:
+                self._finish_leg(trade, track, track.remaining, tp1, "TP1", ts_ms)
+                return
+            if sign * ((candle.low if sign > 0 else candle.high) - active_stop) <= 0 and tp1_touched:
+                track.ambiguous = True
+            if uses_be and not track.be_armed:
+                if stop_touched:
+                    self._finish_leg(trade, track, track.remaining, sl, "SL", ts_ms)
+                    return
+                if one_r_touched:
+                    track.be_armed = True
+                    if tp1_touched:
+                        self._finish_leg(trade, track, track.remaining, tp1, "TP1", ts_ms)
+                        return
+                elif tp1_touched:
+                    self._finish_leg(trade, track, track.remaining, tp1, "TP1", ts_ms)
+                    return
+            elif uses_be and track.be_armed:
+                be_touched = candle.low <= trade.be_price if sign > 0 else candle.high >= trade.be_price
+                if be_touched:
+                    self._finish_leg(trade, track, track.remaining, trade.be_price, "BE", ts_ms)
+                    return
+                if tp1_touched:
+                    self._finish_leg(trade, track, track.remaining, tp1, "TP1", ts_ms)
+                    return
+            else:
+                if stop_touched:
+                    self._finish_leg(trade, track, track.remaining, sl, "SL", ts_ms)
+                    return
+                if tp1_touched:
+                    self._finish_leg(trade, track, track.remaining, tp1, "TP1", ts_ms)
+                    return
+            if ts_ms >= trade.deadline_ms:
+                self._finish_leg(trade, track, track.remaining, candle.close, "TIME_STOP", ts_ms)
+            return
 
         if plan.setup_kind:
             active_stop = trade.be_price if track.track_type in {"TRACK_A_BE", "TRACK_C_BE_1R"} and track.tp1_seen else sl
