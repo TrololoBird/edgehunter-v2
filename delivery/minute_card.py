@@ -289,8 +289,8 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
             if squeeze_active else "Есть признаки истощения."
         ) + " Бот продолжает наблюдение и проверяет слом на закрытии 15m."
     elif sig_type == "DUMP_START":
-        header = f"🔻 <b>{symbol} · Старт дампа (5m) · Backside Short</b>"
-        action_line = "Слом локальной структуры 5m · лимитный сценарий по откату"
+        header = f"🔻 <b>{symbol} · Старт дампа (5m) · Контекст разворота</b>"
+        action_line = "Слом локальной структуры 5m · контекст разворота (без авто-лимитника)"
     elif sig_type == "LOCAL_IMPULSE_INVALIDATION":
         header = f"⚠️ <b>{symbol} · Локальная отмена импульса · Раннее предупреждение</b>"
         action_line = "Закрытие 15m ниже локального свинга отмены при сохранённой старшей базе"
@@ -359,10 +359,13 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
         )
 
     plan = (
-        _valid_plan(getattr(pd_sig, "pump_trade_plan", None))
-        or _valid_plan(getattr(pd_sig, "backside_short_plan", None))
-        or _valid_plan(getattr(state, "pump_trade_plan", None) if state is not None else None)
-        or _valid_plan(getattr(state, "backside_short_plan", None) if state is not None else None)
+        None if sig_type == "DUMP_START"
+        else (
+            _valid_plan(getattr(pd_sig, "pump_trade_plan", None))
+            or _valid_plan(getattr(pd_sig, "backside_short_plan", None))
+            or _valid_plan(getattr(state, "pump_trade_plan", None) if state is not None else None)
+            or _valid_plan(getattr(state, "backside_short_plan", None) if state is not None else None)
+        )
     )
     if sig_type == "IGNITION":
         base_lvl = getattr(state, "base_price", None) if state is not None else mss_lvl

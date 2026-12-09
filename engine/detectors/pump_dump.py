@@ -18,6 +18,16 @@ logger = logging.getLogger(__name__)
 
 OUTCOME_HORIZONS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "24h": 86_400_000}
 
+# Noisy / negative-expectancy phase signals: persist to SQLite for telemetry only, do not send to Telegram.
+_TG_MUTED_SIGNAL_TYPES = frozenset({
+    "IGNITION",
+    "PUMP_EXPANSION",
+    "SHAKEOUT_CONTINUATION",
+    "PUMP_EXHAUSTION",
+    "PRE_PUMP_COMPRESSION",
+    "CONTINUATION_LONG",
+})
+
 
 @dataclass(frozen=True, slots=True)
 class PumpDumpConfig:
@@ -69,7 +79,6 @@ class PumpDumpConfig:
     cooldown_squeeze_ms: int = 1800_000
     cooldown_exhaustion_ms: int = 1800_000
     cooldown_dump_ms: int = 2 * 3600_000
-    standalone_dump_pct: float = 8.0
     late_overextended_pct: float = 30.0
     tg_send_late_overextended_pump: bool = False
     market_dump_15m_pct: float = 3.5
@@ -230,16 +239,12 @@ class SymbolPumpDumpState:
     poc_bars: list[tuple[float, float, float]] = field(default_factory=list)
     last_bar_ts_ms: int = 0
     last_close: Optional[float] = None
-    dump_low_price: Optional[float] = None
-    dump_last_low_ts_ms: Optional[int] = None
-    dump_peak_natr: Optional[float] = None
     peak_oi_coin: Optional[float] = None
     fuel_state: Optional[str] = None
     pump_character: Optional[str] = None
     tags: list[str] = field(default_factory=list)
     recent_signal_ts: list[int] = field(default_factory=list)
     had_expansion_or_dump_ts: Optional[int] = None
-    climax_watch_high: Optional[float] = None
     last_basis: Optional[float] = None
     ignition_bars: int = 0
     ignition_vwap_streak: int = 0
@@ -1410,12 +1415,6 @@ class PumpDumpEngine:
                     )
             elif st.phase in {"DUMP", "DUMP_START"}:
                 st.dump_bars += 1
-                if st.dump_low_price is None or bar.low <= st.dump_low_price:
-                    st.dump_low_price = bar.low
-                    st.dump_last_low_ts_ms = bar.ts_ms
-                bar_natr = (bar.high - bar.low) / bar.close * 100.0 if bar.close > 0 else 0.0
-                if st.dump_peak_natr is None or bar_natr > st.dump_peak_natr:
-                    st.dump_peak_natr = bar_natr
 
         if not is_new_bar:
             return None
@@ -1995,13 +1994,17 @@ class PumpDumpEngine:
         if signal_type == "CONTINUATION_LONG":
             active_plan = st.continuation_long_plan if isinstance(st.continuation_long_plan, dict) else None
         elif signal_type == "DUMP_START":
-            active_plan = st.backside_short_plan if isinstance(st.backside_short_plan, dict) else None
+            # Blind OTE limit plan disabled (high adverse selection); emit DUMP_START as context-only alert.
+            active_plan = None
         else:
             active_plan = st.pump_trade_plan if isinstance(st.pump_trade_plan, dict) else None
         plan = st.backside_short_plan if isinstance(st.backside_short_plan, dict) else None
         plan_valid = isinstance(active_plan, dict) and bool(active_plan.get("valid", True)) and not str(active_plan.get("status") or "").startswith("INFO")
-        has_plan = signal_type in {"DUMP_START", "CONTINUATION_LONG"} and plan_valid
-        published_backside = dict(plan) if (isinstance(plan, dict) and bool(plan.get("valid", True)) and not str(plan.get("status") or "").startswith("INFO")) else None
+        has_plan = signal_type == "CONTINUATION_LONG" and plan_valid
+        published_backside = (
+            None if signal_type == "DUMP_START"
+            else (dict(plan) if (isinstance(plan, dict) and bool(plan.get("valid", True)) and not str(plan.get("status") or "").startswith("INFO")) else None)
+        )
         published_active = dict(active_plan) if (isinstance(active_plan, dict) and plan_valid) else None
         entry_px = (
             float(active_plan["entry_price"])
@@ -2083,7 +2086,11 @@ class PumpDumpEngine:
             oi_adv_available=feat.oi_to_adv_24h is not None,
             observation_kind=obs_kind,
             is_trade_entry=bool(has_plan and active_plan.get("actionable")),
-            send_to_telegram=(self.config.tg_send_late_overextended_pump if signal_type == "LATE_OVEREXTENDED_PUMP" else True),
+            send_to_telegram=(
+                self.config.tg_send_late_overextended_pump
+                if signal_type == "LATE_OVEREXTENDED_PUMP"
+                else signal_type not in _TG_MUTED_SIGNAL_TYPES
+            ),
         )
 
 

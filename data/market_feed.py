@@ -37,7 +37,6 @@ from data.feed_values import (
 )
 from data.universe_manager import UniverseManager
 from data.gap_recovery import GapRecovery
-from engine.detectors.radar_shadow import WIDTH as RADAR_SHADOW_WIDTH, shadow_impulse_5m
 from engine.microstructure import (
     MinuteAlertConfig,
     MinuteBaseline,
@@ -1338,15 +1337,6 @@ class MarketFeed(UniverseManager, GapRecovery):
                 self._minute_baselines[symbol] = baseline
             else:
                 self._minute_baselines.pop(symbol, None)
-            if self.minute_alert_config.shadow_5m_enabled and stamp % RADAR_SHADOW_WIDTH == 0:
-                ticker_ms, quote_24h, _ = self._minute_ticker_24h.get(symbol, (0, None, None))
-                if 0 <= received - ticker_ms <= 120_000 and (quote_24h or 0) >= self.minute_alert_config.min_quote_vol_24h_usdt:
-                    shadow = shadow_impulse_5m(tuple(history), min_turnover=self.minute_alert_config.min_quote_vol_1m_spike_usdt)
-                    if shadow:
-                        self.minute_counts[f"radar_shadow_5m:{shadow.direction}"] += 1
-                        logger.info("RADAR_SHADOW_5M symbol=%s ts_ms=%d direction=%s price=%g level=%g rvol=%.2f delta=%.4f",
-                                    symbol, shadow.ts_ms, shadow.direction, shadow.price, shadow.level,
-                                    shadow.rvol, shadow.delta)
             self.minute_counts["closed"] += 1
 
     def _install_warmed_minute_history(self, symbol, rows, *, cutoff):
