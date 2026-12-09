@@ -10,10 +10,9 @@ fastapi>=0.115,<1        # isolated EdgeHunter v2 Web API
 uvicorn[standard]>=0.30,<1  # v2 ASGI server with WebSocket support
 orjson>=3.11,<4          # JSON of every stream message (ccxt pins the exact version)
 uvloop>=0.22,<1          # the event loop on Linux (ccxt pins the exact version)
-certifi                  # CA bundle of the shared client SSL context (venues.ssl_context, executor)
-psutil>=7.2,<8           # CPU / memory in the Health line
 matplotlib>=3.10,<4      # briefing cards (briefing_chart.py, Agg backend)
-rich>=15,<16             # stats.py tables
+Pillow>=13.0,<14         # card rendering (PIL)
+yarl>=1.25,<2            # URL construction (delivery/bingx_vst)
 tomli>=2.0; python_version < '3.11'  # stdlib tomllib backport for the supported Python 3.10 runtime
 curl_cffi>=0.13,<0.17    # (0.17 needs cffi>=2.1.1, ccxt 4.5.90 pins cffi==2.0.0) tools/farside_flows.py only (Chrome TLS fingerprint for Farside's Cloudflare); not imported by the bot
 exchange_calendars>=4.13,<5   # tools/farside_flows.py only (NYSE holidays -> us_calendar.json); pulls pandas, never imported by the bot
