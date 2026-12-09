@@ -105,6 +105,7 @@ class SignalPlan:
     invalidation_low: Optional[float] = None
     invalidation_high: Optional[float] = None
     structure_atr: Optional[float] = None
+    counter_trend: bool = False
 
 
 @dataclass(frozen=True, slots=True)

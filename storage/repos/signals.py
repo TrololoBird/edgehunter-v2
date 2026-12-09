@@ -213,7 +213,7 @@ class SignalsRepository:
             setup = json.dumps({
                 **{field: getattr(plan, field) for field in (
                     "setup_kind", "structure_tf", "trigger_tf", "entry_mode", "invalidation_low", "invalidation_high",
-                    "structure_atr",
+                    "structure_atr", "counter_trend",
                 )},
                 "profile_method": structure.profile_method if structure else None,
                 "minute_coverage_pct": structure.minute_coverage_pct if structure else None,
