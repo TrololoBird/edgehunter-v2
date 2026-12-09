@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import json
 import logging
 import math
@@ -1546,19 +1547,20 @@ class EdgeHunterApp:
             return
         previous_phase = state.phase
         previous_state = asdict(state)
+        working_state = SymbolPumpDumpState.from_dict(copy.deepcopy(previous_state))
         breakout_px = snapshot.price if trigger_kind == "breakout_short" else None
-        samples = self.feed.pump_dump_oi(symbol)
-        liqs = self.feed.store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms)
-        derivs = self.feed.phase_derivatives(symbol, now_ms)
-        try:
-            pd_sig = self.pump_dump_engine.evaluate_5m(
-                snapshot, self.feed.pump_dump_spot_flow(symbol), liqs,
-                derivatives=derivs, oi_samples=samples, oi_as_of_ms=now_ms,
-                breakout_price=breakout_px,
-            )
-        except Exception:
-            self.pump_dump_engine.states[symbol] = SymbolPumpDumpState(**previous_state)
-            raise
+        samples = tuple(self.feed.pump_dump_oi(symbol))
+        liqs = tuple(self.feed.store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms))
+        derivs = copy.deepcopy(self.feed.phase_derivatives(symbol, now_ms))
+        spot_flow = tuple(self.feed.pump_dump_spot_flow(symbol))
+        pd_sig = await asyncio.to_thread(
+            self.pump_dump_engine.evaluate_5m_state,
+            working_state, snapshot, spot_flow, liqs,
+            derivatives=derivs, oi_samples=samples, oi_as_of_ms=now_ms,
+            breakout_price=breakout_px,
+        )
+        self.pump_dump_engine.states[symbol] = working_state
+        state = working_state
         if (pd_sig is not None or state.phase != previous_phase
                 or state.local_hl_5m != previous_state.get("local_hl_5m")
                 or state.last_5m_bar_ts_ms != previous_state.get("last_5m_bar_ts_ms")
@@ -1662,13 +1664,19 @@ class EdgeHunterApp:
                             )
                     continue
                 rollback = previous if not is_oi_retry else None
-                liqs = self.feed.store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms)
-                derivs = self.feed.phase_derivatives(symbol, now_ms)
+                liqs = tuple(self.feed.store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms))
+                derivs = copy.deepcopy(self.feed.phase_derivatives(symbol, now_ms))
+                spot_flow = tuple(self.feed.pump_dump_spot_flow(symbol))
+                samples_t = tuple(samples)
+                working_state = SymbolPumpDumpState.from_dict(copy.deepcopy(asdict(state)))
                 try:
-                    pd_sig = self.pump_dump_engine.evaluate(
-                        snapshot, self.feed.pump_dump_spot_flow(symbol), liqs, derivatives=derivs, oi_samples=samples,
+                    pd_sig = await asyncio.to_thread(
+                        self.pump_dump_engine.evaluate_state,
+                        working_state, snapshot, spot_flow, liqs, derivatives=derivs, oi_samples=samples_t,
                         oi_as_of_ms=oi_as_of,
                     )
+                    self.pump_dump_engine.states[symbol] = working_state
+                    state = working_state
                     if is_oi_retry and pd_sig is not None:
                         signal_id = f"{symbol}:{pd_sig.signal_type}:{now_ms}"
                         if state.last_dump_signal_id == pd_sig.signal_id:

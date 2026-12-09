@@ -33,7 +33,6 @@ from strategies.course_context import (
 )
 from strategies.diagnostics import record_course_rejection
 from strategies.market_context import flow_confirmation
-from strategies.post_impulse import snapshot_post_impulse
 
 _SNAPSHOT_SEQ_FIELDS = (
     "candles_1m", "candles_5m", "candles_15m", "candles_1h", "candles_4h",
@@ -262,7 +261,6 @@ def _build_coin_snapshot_payload(
                 stop_risks[row["signal_id"]] = magnet
 
     context = flow_confirmation(snapshot, flows, oi_qty_samples=oi_samples)
-    impulse = snapshot_post_impulse(snapshot)
     thin_book = thin_book_metrics(snapshot.candles_1m or (), trade_minutes, books, as_of_ms=snapshot.as_of_ms)
     orderbook_ok, wide_spread = primary_book_checklist(snapshot.bids, snapshot.asks)
     has_oi = (
@@ -316,7 +314,7 @@ def _build_coin_snapshot_payload(
         }
     return CoinAnalysisSnapshot.from_analysis(
         snapshot, state, selection, decisions, chart_flows,
-        rvol=context.rvol, post_impulse=impulse, market=market,
+        rvol=context.rvol, post_impulse=None, market=market,
     )
 
 

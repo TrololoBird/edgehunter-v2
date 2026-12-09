@@ -791,10 +791,14 @@ def compute_pump_dump_features(
     cfg: PumpDumpConfig = PumpDumpConfig(),
     compression_stats: Optional[tuple[int, Optional[float], Optional[float], Optional[float]]] = None,
     oi_as_of_ms: int | None = None,
+    light_5m: bool = False,
 ) -> Optional[PumpDumpFeatures]:
     as_of_ms = snapshot.as_of_ms
     bars_15m = _closed_bars(snapshot.candles_15m, TIMEFRAME_MS["15m"], as_of_ms)
-    bars_1h = _closed_bars(snapshot.candles_1h, TIMEFRAME_MS["1h"], as_of_ms)
+    bars_1h = (
+        () if light_5m and (state is None or state.phase not in {"NEUTRAL", "COMPRESSION", "IGNITION", "EXPANSION"})
+        else _closed_bars(snapshot.candles_1h, TIMEFRAME_MS["1h"], as_of_ms)
+    )
     if len(bars_15m) < 15 or snapshot.price is None or snapshot.price <= 0:
         return None
 
@@ -802,9 +806,12 @@ def compute_pump_dump_features(
     if as_of_ms - last_15m.ts_ms >= 2 * TIMEFRAME_MS["15m"]:
         return None
     comp_source = bars_1h
-    comp_count, r_high, r_low, r_mid = (
-        compression_stats if compression_stats is not None else _compression_stats(comp_source, cfg)
-    )
+    if light_5m:
+        comp_count, r_high, r_low, r_mid = 0, None, None, None
+    else:
+        comp_count, r_high, r_low, r_mid = (
+            compression_stats if compression_stats is not None else _compression_stats(comp_source, cfg)
+        )
     rvol_15m, vol_z_15m = _rvol_and_z(bars_15m, cfg.vol_len)
 
     span = max(last_15m.high - last_15m.low, 1e-12)
@@ -820,7 +827,8 @@ def compute_pump_dump_features(
     mark_px, index_px = venue.get("mark_price"), venue.get("index_price")
     basis = ((float(mark_px) - float(index_px)) / float(index_px)
              if isinstance(mark_px, (int, float)) and isinstance(index_px, (int, float)) and index_px > 0 else None)
-    bars_4h = tuple(_closed_bars(snapshot.candles_4h, TIMEFRAME_MS["4h"], as_of_ms))
+    need_overhead = (not light_5m) or (state is not None and state.phase in {"NEUTRAL", "COMPRESSION", "IGNITION", "EXPANSION"})
+    bars_4h = tuple(_closed_bars(snapshot.candles_4h, TIMEFRAME_MS["4h"], as_of_ms)) if need_overhead else ()
     bars_96 = bars_15m[-96:]
     change_24h = ((bars_96[-1].close - bars_96[0].open) / bars_96[0].open * 100.0
                   if bars_96 and bars_96[0].open > 0 else None)
@@ -882,7 +890,7 @@ def compute_pump_dump_features(
             if len(state.bid_depth_history) > 60:
                 del state.bid_depth_history[:-60]
 
-    piv_low, piv_high = _confirmed_pivots(bars_15m, cfg.swing_left, cfg.swing_right)
+    piv_low, piv_high = (None, None) if light_5m else _confirmed_pivots(bars_15m, cfg.swing_left, cfg.swing_right)
     oi_usd = venue.get("oi_usd")
     if oi_usd is None and oi_coin is not None:
         ref_px = float(mark_px) if isinstance(mark_px, (int, float)) and mark_px > 0 else snapshot.price
@@ -953,7 +961,7 @@ def compute_pump_dump_features(
         ema9_5m=_ema_bars(bars_5m[-30:], 9),
         rvol_5m=_rvol_and_z(bars_5m, min(48, len(bars_5m)))[0] if bars_5m else 1.0,
         oi_chg_5m=oi_5m,
-        near_overhead_res=_has_overhead_resistance(snapshot, snapshot.price, bars_1h, bars_4h),
+        near_overhead_res=_has_overhead_resistance(snapshot, snapshot.price, bars_1h, bars_4h) if need_overhead else False,
         tick_size=snapshot.tick_size,
         oi_to_adv_24h=oi_to_adv,
     )
@@ -986,6 +994,24 @@ class PumpDumpEngine:
             st.local_invalidation = max(st.local_invalidation or 0.0, cand_low)
             st.local_invalidation_ts_ms = bar.ts_ms + TIMEFRAME_MS["15m"]
 
+    def evaluate_state(
+        self,
+        st: SymbolPumpDumpState,
+        snapshot: MarketSnapshot,
+        spot_flow: Sequence[tuple[int, float, float]],
+        liquidations: Sequence[LiquidationPoint],
+        *,
+        derivatives: Optional[dict[str, Any]] = None,
+        oi_samples: Sequence[tuple[int, float]] = (),
+        oi_as_of_ms: int | None = None,
+    ) -> Optional[PumpDumpSignal]:
+        """Thread-safe evaluation on an isolated SymbolPumpDumpState copy."""
+        feat = compute_pump_dump_features(
+            snapshot, spot_flow, liquidations, derivatives=derivatives, oi_samples=oi_samples, state=st, cfg=self.config,
+            oi_as_of_ms=oi_as_of_ms,
+        )
+        return self._evaluate_features_on_state(st, snapshot.symbol, snapshot.as_of_ms, feat)
+
     def evaluate(
         self,
         snapshot: MarketSnapshot,
@@ -997,11 +1023,33 @@ class PumpDumpEngine:
         oi_as_of_ms: int | None = None,
     ) -> Optional[PumpDumpSignal]:
         st = self.get_state(snapshot.symbol)
+        return self.evaluate_state(
+            st, snapshot, spot_flow, liquidations,
+            derivatives=derivatives, oi_samples=oi_samples, oi_as_of_ms=oi_as_of_ms,
+        )
+
+    def evaluate_5m_state(
+        self,
+        st: SymbolPumpDumpState,
+        snapshot: MarketSnapshot,
+        spot_flow: Sequence[tuple[int, float, float]],
+        liquidations: Sequence[LiquidationPoint],
+        *,
+        derivatives: Optional[dict[str, Any]] = None,
+        oi_samples: Sequence[tuple[int, float]] = (),
+        oi_as_of_ms: int | None = None,
+        breakout_price: Optional[float] = None,
+    ) -> Optional[PumpDumpSignal]:
+        """Thread-safe lightweight 5m evaluation on an isolated SymbolPumpDumpState copy."""
+        if st.phase not in {"NEUTRAL", "COMPRESSION", "IGNITION", "EXPANSION", "PREP", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP"}:
+            return None
         feat = compute_pump_dump_features(
             snapshot, spot_flow, liquidations, derivatives=derivatives, oi_samples=oi_samples, state=st, cfg=self.config,
-            oi_as_of_ms=oi_as_of_ms,
+            oi_as_of_ms=oi_as_of_ms, light_5m=True,
         )
-        return self.evaluate_features(snapshot.symbol, snapshot.as_of_ms, feat)
+        if feat is None:
+            return None
+        return self._step_5m_features(st, feat, breakout_price=breakout_price, allow_trigger=True)
 
     def evaluate_5m(
         self,
@@ -1016,15 +1064,11 @@ class PumpDumpEngine:
     ) -> Optional[PumpDumpSignal]:
         """Evaluate closed 5m bars (and 1m BREAKOUT DOWN) for IGNITION -> CONTINUATION_LONG -> PREP -> DUMP_START."""
         st = self.get_state(snapshot.symbol)
-        if st.phase not in {"NEUTRAL", "COMPRESSION", "IGNITION", "EXPANSION", "PREP", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP"}:
-            return None
-        feat = compute_pump_dump_features(
-            snapshot, spot_flow, liquidations, derivatives=derivatives, oi_samples=oi_samples, state=st, cfg=self.config,
-            oi_as_of_ms=oi_as_of_ms,
+        return self.evaluate_5m_state(
+            st, snapshot, spot_flow, liquidations,
+            derivatives=derivatives, oi_samples=oi_samples, oi_as_of_ms=oi_as_of_ms,
+            breakout_price=breakout_price,
         )
-        if feat is None:
-            return None
-        return self._step_5m_features(st, feat, breakout_price=breakout_price, allow_trigger=True)
 
     def _step_5m_features(
         self,
@@ -1061,7 +1105,6 @@ class PumpDumpEngine:
                 st.poc_bars.append((bar_5m.low, bar_5m.high, vol_5m))
                 if len(st.poc_bars) > 360:
                     del st.poc_bars[:-360]
-                st.imp_poc = _impulse_poc(st.poc_bars)
             short_plan = st.backside_short_plan
             if isinstance(short_plan, dict) and short_plan.get("status") not in {"INVALIDATED_SL", "MISSED_TP1"}:
                 if short_plan.get("entry_zone_low") and short_plan.get("entry_zone_high"):
@@ -1183,6 +1226,8 @@ class PumpDumpEngine:
 
         hl_broken = prev_hl is not None and ref_px < prev_hl
         if hl_broken and (delta_neg or oi_drop):
+            if st.poc_bars:
+                st.imp_poc = _impulse_poc(st.poc_bars)
             plan = compute_backside_short_plan(
                 impulse_high=st.impulse_high or bar_5m.high,
                 bars_5m=bars_5m,
@@ -1225,6 +1270,8 @@ class PumpDumpEngine:
 
         if drawdown >= 0.25 and st.phase in {"IGNITION", "EXPANSION", "PREP"}:
             if st.impulse_high:
+                if st.poc_bars:
+                    st.imp_poc = _impulse_poc(st.poc_bars)
                 plan = compute_backside_short_plan(
                     impulse_high=st.impulse_high,
                     bars_5m=bars_5m,
@@ -1298,8 +1345,12 @@ class PumpDumpEngine:
         self, symbol: str, as_of_ms: int, feat: Optional[PumpDumpFeatures],
     ) -> Optional[PumpDumpSignal]:
         """Advance one symbol using features observed at the given decision time."""
+        return self._evaluate_features_on_state(self.get_state(symbol), symbol, as_of_ms, feat)
+
+    def _evaluate_features_on_state(
+        self, st: SymbolPumpDumpState, symbol: str, as_of_ms: int, feat: Optional[PumpDumpFeatures],
+    ) -> Optional[PumpDumpSignal]:
         cfg = self.config
-        st = self.get_state(symbol)
         if feat is None:
             if as_of_ms - st.last_bar_ts_ms >= 2 * TIMEFRAME_MS["15m"]:
                 self.reset_phase(st)
@@ -1936,6 +1987,8 @@ class PumpDumpEngine:
         st.recent_signal_ts.append(feat.as_of_ms)
         extra_notice = ("REGIME_NOTICE",) if signal_type in {"ORGANIC_OR_RESTART_EXPANSION", "LATE_OVEREXTENDED_PUMP"} else ()
         merged_rules = tuple(dict.fromkeys([*rules, *extra_notice, *st.tags]))
+        if st.poc_bars:
+            st.imp_poc = _impulse_poc(st.poc_bars)
         pump_pct = st.move_pct or 0.0
         vwap_dist = ((feat.price_last - st.imp_vwap) / st.imp_vwap * 100.0) if st.imp_vwap else None
         poc_dist = ((feat.price_last - st.imp_poc) / st.imp_poc * 100.0) if st.imp_poc else None
