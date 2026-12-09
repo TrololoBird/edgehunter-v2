@@ -122,6 +122,7 @@ def _compute_episodes(
 async def grid_dca_episodes(
     request: Request,
     hours: int = Query(24, ge=1, le=72),
+    limit: int = Query(50, ge=1, le=200),
 ) -> dict[str, Any]:
     now_ms = time.time_ns() // 1_000_000
     since_ms = now_ms - hours * 3_600_000
@@ -134,9 +135,11 @@ async def grid_dca_episodes(
     )
     max_gap = request.app.state.screener_snapshot_max_age_ms or 40 * 60_000
     episodes = await asyncio.to_thread(_compute_episodes, rows, now_ms=now_ms, since_ms=since_ms, max_gap=max_gap)
-    return {"hours": hours, "observation": "screener_snapshot_close", "count": len(episodes),
-            "observed_range_exits": sum(item["first_observed_range_exit_ms"] is not None for item in episodes),
-            "items": episodes}
+    limited = episodes[:limit]
+    return {"hours": hours, "limit": limit, "observation": "screener_snapshot_close",
+            "count": len(limited), "total_count": len(episodes),
+            "observed_range_exits": sum(item["first_observed_range_exit_ms"] is not None for item in limited),
+            "items": limited}
 
 
 def _screener_item(row: dict[str, Any], *, age_ms: int = 0,
