@@ -18,6 +18,7 @@ import aiohttp
 from yarl import URL
 
 from config import VST_BASE_URL
+from engine.course_structure import TF_RANK
 from execution.signal_book import _activation_ms, _replay_limits
 from core.instruments import canonical_asset_key, symbol_multiplier
 from strategies.course import SIGNAL_LOGIC_VERSION, TARGET_NET_R, beyond_tp1_progress_limit
@@ -103,7 +104,7 @@ def records(data, *keys) -> list[dict]:
     return data
 
 
-def trade_fill(row, orders) -> dict | None:
+def trade_fill(row, orders, *, seen_hashes: dict[str, int] | None = None) -> dict | None:
     fill_id = identifier(row, "tradeID", "tradeId", "fillId", "id")
     oid = order_id(row)
     parent = orders.get(oid, {})
@@ -114,7 +115,13 @@ def trade_fill(row, orders) -> dict | None:
     if not (oid and symbol and stamp and price and price > 0 and qty and qty > 0):
         return None
     if fill_id is None:
-        fill_id = "legacy-" + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+        if seen_hashes is not None:
+            count = seen_hashes.get(digest, 0) + 1
+            seen_hashes[digest] = count
+            fill_id = f"legacy-{digest}" if count == 1 else f"legacy-{digest}-{count}"
+        else:
+            fill_id = f"legacy-{digest}"
     fee = numeric(row.get("fee", row.get("commission")))
     if fee is not None and fee > 0:
         logger.warning("BingX VST returned a positive fee; treating it as a debit")
@@ -297,7 +304,29 @@ class BingXVSTClient:
         middle = (start_ms + end_ms) // 2
         return await self._order_history(start_ms, middle) + await self._order_history(middle + 1, end_ms)
 
-    async def reconcile(self, repo, *, fill_floor_ms=0, oldest_intent_ms=None):
+    async def _fill_history(self, start_ms: int, end_ms: int, orders_by_id: dict[str, dict], fill_floor_ms: int) -> list[dict]:
+        data = await self.request("GET", SWAP + "trade/allFillOrders", {
+            "startTs": start_ms, "endTs": end_ms, "tradingUnit": "COIN",
+        })
+        if data is None:
+            return []
+        rows = records(data, "fills", "fill_orders", "fillOrders", "orders", "list")
+        if len(rows) >= 100 and end_ms - start_ms >= 1_000:
+            start_sec = start_ms // 1_000
+            end_sec = end_ms // 1_000
+            if start_sec < end_sec:
+                mid_end = ((start_sec + end_sec) // 2) * 1_000 + 999
+                if start_ms <= mid_end < end_ms:
+                    left = await self._fill_history(start_ms, mid_end, orders_by_id, fill_floor_ms)
+                    right = await self._fill_history(mid_end + 1, end_ms, orders_by_id, fill_floor_ms)
+                    return left + right
+        seen_hashes: dict[str, int] = {}
+        return [
+            fill for row in rows
+            if (fill := trade_fill(row, orders_by_id, seen_hashes=seen_hashes)) and fill["ts_ms"] >= fill_floor_ms
+        ]
+
+    async def reconcile(self, repo, *, fill_floor_ms=0, oldest_intent_ms=None, unmatched_fill_ms=None):
         stamp = now_ms()
         mode = await self.request("GET", "/openApi/swap/v1/positionSide/dual")
         if not isinstance(mode, dict) or str(mode.get("dualSidePosition")).lower() not in {"true", "false"}:
@@ -310,20 +339,21 @@ class BingXVSTClient:
         orders_by_id = {oid: row for row in orders if (oid := order_id(row)) is not None}
         open_orders = records(await self.request("GET", SWAP + "trade/openOrders"), "orders")
         orders_by_id.update({oid: row for row in open_orders if (oid := order_id(row)) is not None})
-        fills = []
-        # Resume from the last successfully persisted cursor with overlap for late fills.
-        begin = max(fill_floor_ms, stamp - 7 * 86_400_000 + 60_000, self._fills_through - 60_000)
+        fills_by_id: dict[str, dict] = {}
+        # Resume from the last successfully persisted cursor with a 30m overlap (or older unmatched trade) for late fills.
+        cursor_back = self._fills_through - 1_800_000
+        if unmatched_fill_ms is not None:
+            cursor_back = min(cursor_back, unmatched_fill_ms - 300_000)
+        begin = max(fill_floor_ms, stamp - 7 * 86_400_000 + 60_000, cursor_back)
+        begin = (begin // 1_000) * 1_000
         while begin < stamp:
-            end = min(stamp, begin + 86_400_000 - 1)
-            data = await self.request("GET", SWAP + "trade/allFillOrders", {
-                "startTs": begin, "endTs": end, "tradingUnit": "COIN",
-            })
-            if data is not None:
-                fills.extend(
-                    fill for row in records(data, "fills", "fill_orders", "fillOrders", "orders", "list")
-                    if (fill := trade_fill(row, orders_by_id)) and fill["ts_ms"] >= fill_floor_ms
-                )
+            end = min(stamp, ((begin + 86_400_000) // 1_000) * 1_000 - 1)
+            if end < begin:
+                end = stamp
+            for fill in await self._fill_history(begin, end, orders_by_id, fill_floor_ms):
+                fills_by_id[fill["fill_id"]] = fill
             begin = end + 1
+        fills = list(fills_by_id.values())
         positions = [row for row in records(await self.request("GET", SWAP + "user/positions"), "positions")
                      if decimal(row.get("positionAmt"))]
         observed = now_ms()
@@ -352,10 +382,10 @@ def resolve_contract(symbol, contracts) -> Contract | None:
     return options[0] if len(options) == 1 else None
 
 
-def leg_client_id(entry_id, label):
+def leg_client_id(entry_id, label, attempts: int = 1):
     if not entry_id:
         return None
-    suffix = "_" + label.lower()
+    suffix = f"_{label.lower()}" if attempts <= 1 else f"_{label.lower()}{attempts}"
     return entry_id[:40 - len(suffix)] + suffix
 
 
@@ -451,8 +481,14 @@ class BingXVSTAdapter:
         active = await self.repo.active_vst_trades()
         oldest = min((int(json.loads(row["execution_json"]).get("submit_started_ms") or row["formed_at_ms"])
                       for row in active), default=None)
+        unmatched = min(
+            (int(row["entered_at_ms"] or json.loads(row["execution_json"]).get("submit_started_ms") or row["formed_at_ms"])
+             for row in active
+             if row["state"] in {"EXIT_CLEANUP", "VERIFY_EXIT"} and row.get("realized_pnl_usdt") is None),
+            default=None,
+        )
         view, fills_count = await self.client.reconcile(
-            self.repo, fill_floor_ms=self._fill_floor_ms, oldest_intent_ms=oldest,
+            self.repo, fill_floor_ms=self._fill_floor_ms, oldest_intent_ms=oldest, unmatched_fill_ms=unmatched,
         )
         self.status.update(authenticated=True, last_reconcile_ms=view.observed_ms,
                            open_positions=len(view.positions), open_orders=len(view.open_orders),
@@ -478,11 +514,15 @@ class BingXVSTAdapter:
         self.status["submission_enabled"] = contracts is not None and not self.settings.bingx_vst_readonly_only
         if contracts is None or self.settings.bingx_vst_readonly_only:
             return
-        busy = {row["exchange_symbol"] for row in active}
-        busy.update(row.get("symbol") for row in view.open_orders + view.positions)
+        active_after = await self.repo.active_vst_trades()
+        active_by_symbol: dict[str, list[dict]] = defaultdict(list)
+        for item in active_after:
+            active_by_symbol[item["exchange_symbol"]].append(item)
+        busy = {item["exchange_symbol"] for item in active_after}
+        busy.update(item.get("symbol") for item in view.open_orders + view.positions if item.get("symbol"))
         for row in await self.repo.vst_candidates(watermark_ms):
             try:
-                await self._submit_candidate(row, view, contracts, busy)
+                await self._submit_candidate(row, view, contracts, busy, active_by_symbol)
             except (VSTRejected, VSTUnavailable) as exc:
                 issues.append({"symbol": row["symbol"], "code": str(exc)})
 
@@ -494,7 +534,105 @@ class BingXVSTAdapter:
         )
         logger.info("BingX VST entry skipped: symbol=%s reason=%s", row["symbol"], reason)
 
-    async def _submit_candidate(self, row, view, contracts, busy):
+    async def _try_replace_junior_limit(self, candidate_row, candidate_tf_rank: int, contract, view, active_by_symbol) -> bool:
+        if candidate_tf_rank < 0:
+            return False
+        if any(p.get("symbol") == contract.symbol and self._position_qty(p) > 0 for p in view.positions):
+            return False
+        jr_trades = active_by_symbol.get(contract.symbol)
+        if not jr_trades:
+            return False
+        known_ids = {jr.get("entry_order_id") for jr in jr_trades if jr.get("entry_order_id")}
+        known_cids = {jr.get("client_order_id") for jr in jr_trades if jr.get("client_order_id")}
+        for oo in view.open_orders:
+            if oo.get("symbol") != contract.symbol:
+                continue
+            if order_id(oo) not in known_ids and identifier(oo, "clientOrderId", "clientOrderID") not in known_cids:
+                return False
+        for jr in jr_trades:
+            if (jr.get("filled_qty") or 0) > 0 or jr.get("position_status") == "OPEN" or jr.get("entered_at_ms") is not None:
+                return False
+            jr_setup = json.loads(jr.get("setup_json") or "{}")
+            jr_exec = json.loads(jr.get("execution_json") or "{}")
+            jr_rank = TF_RANK.get(jr_setup.get("structure_tf"), 999)
+            if jr_rank >= candidate_tf_rank:
+                return False
+            if jr_exec.get("request", {}).get("type") != "LIMIT" or jr_setup.get("entry_mode", "limit") != "limit":
+                return False
+            if jr_exec.get("legs"):
+                return False
+
+        for jr in list(jr_trades):
+            oid = jr.get("entry_order_id")
+            cid = jr.get("client_order_id")
+            jr_exec = json.loads(jr.get("execution_json") or "{}")
+            existing = (view.orders.get(oid) if oid else None) or (view.match_entry(cid) if cid else None)
+            if existing is None and (oid or cid):
+                try:
+                    existing = await self.client.lookup(contract.symbol, oid=oid, client_id=cid)
+                except (VSTUnavailable, VSTRejected):
+                    return False
+            if existing is not None:
+                if (numeric(existing.get("executedQty")) or 0) > 0 or order_status(existing) == "FILLED":
+                    return False
+                target_oid = order_id(existing) or oid
+                if order_status(existing) in ORDER_ACTIVE:
+                    confirmed, after = await self._cancel_order_confirmed(contract.symbol, target_oid, client_id=cid)
+                    if not confirmed or after is None:
+                        return False
+                else:
+                    after = existing
+                    if order_status(after) not in {"CANCELLED", "EXPIRED", "FAILED", "REJECTED"}:
+                        return False
+                if (numeric(after.get("executedQty")) or 0) > 0:
+                    return False
+                aid = order_id(after) or target_oid
+                if aid and await self.repo.vst_fills_for_orders((aid,)):
+                    return False
+                final_status = order_status(after) or "CANCELLED"
+                closed_ts = int(after.get("updateTime") or now_ms())
+                if aid:
+                    view.orders[aid] = after
+                    view.open_orders[:] = [o for o in view.open_orders if order_id(o) != aid]
+            else:
+                if jr_exec.get("entry_attempts", 0) > 0:
+                    return False
+                aid = oid
+                final_status = "CANCELLED"
+                closed_ts = now_ms()
+            try:
+                fresh_positions = [
+                    r for r in records(await self.client.request("GET", SWAP + "user/positions"), "positions")
+                    if decimal(r.get("positionAmt"))
+                ]
+            except (VSTUnavailable, VSTRejected):
+                return False
+            if any(p.get("symbol") == contract.symbol and self._position_qty(p) > 0 for p in fresh_positions):
+                return False
+            events = (
+                _price_event("ORDER_CANCELLED", closed_ts, reason="VST_REPLACED_BY_SENIOR_TF"),
+                _price_event("NO_FILL_CLOSED", closed_ts, reason="VST_REPLACED_BY_SENIOR_TF"),
+            )
+            await self.repo.save_vst_trade(
+                jr["signal_id"], now_ms(),
+                {
+                    "entry_order_id": aid,
+                    "entry_order_status": final_status,
+                    "state": "NO_FILL_CLOSED",
+                    "closed_at_ms": closed_ts,
+                    "reason": "VST_REPLACED_BY_SENIOR_TF",
+                },
+                events,
+                (aid,) if aid else (),
+            )
+            logger.info(
+                "BingX VST junior limit replaced by senior TF: symbol=%s junior=%s senior=%s",
+                contract.symbol, jr["signal_id"], candidate_row["signal_id"],
+            )
+        active_by_symbol.pop(contract.symbol, None)
+        return True
+
+    async def _submit_candidate(self, row, view, contracts, busy, active_by_symbol=None):
         stamp = now_ms()
         if not self.signal_data_complete(row["symbol"]):
             return
@@ -514,9 +652,6 @@ class BingXVSTAdapter:
         if contract is None:
             await self._skip_candidate(row, stamp, "VST_CONTRACT_UNAVAILABLE")
             return
-        if contract.symbol in busy:
-            await self._skip_candidate(row, stamp, "VST_SYMBOL_BUSY", contract)
-            return
         mark = await self.client.market_price(contract.symbol)
         execution, reason = make_entry(
             row, contract, view.dual_side, mark,
@@ -526,6 +661,16 @@ class BingXVSTAdapter:
         if execution is None:
             await self._skip_candidate(row, stamp, reason, contract, mark=mark)
             return
+        if contract.symbol in busy:
+            cand_rank = TF_RANK.get(setup.get("structure_tf"), -1)
+            replaced = (
+                active_by_symbol is not None
+                and await self._try_replace_junior_limit(row, cand_rank, contract, view, active_by_symbol)
+            )
+            if not replaced:
+                await self._skip_candidate(row, stamp, "VST_SYMBOL_BUSY", contract, mark=mark)
+                return
+            busy.discard(contract.symbol)
         request = execution["request"]
         try:
             result = await self.client.request("POST", SWAP + "trade/leverage", {
@@ -546,6 +691,13 @@ class BingXVSTAdapter:
                                                  symbol=contract.symbol, execution=execution):
             return
         busy.add(contract.symbol)
+        if active_by_symbol is not None:
+            active_by_symbol[contract.symbol] = [{
+                "signal_id": row["signal_id"], "exchange_symbol": contract.symbol,
+                "client_order_id": request["clientOrderId"], "entry_order_id": None,
+                "filled_qty": 0.0, "position_status": "FLAT", "entered_at_ms": None,
+                "setup_json": row["setup_json"], "execution_json": json.dumps(execution),
+            }]
         await self._post_entry(row["signal_id"], row["symbol"], execution, view, mark=mark)
 
     async def _post_entry(self, signal_id, symbol, execution, view, *, mark):
@@ -620,14 +772,16 @@ class BingXVSTAdapter:
         active = [candidate for candidate in compatible if order_status(candidate) in ORDER_ACTIVE]
         return (active[0] if active else None), False
 
-    async def _submit_leg(self, row, execution, label, quantity, position):
+    async def _submit_leg(self, row, execution, label, quantity, position, *, resize: bool = False):
         stamp = now_ms()
         legs = execution["legs"]
         qty = decimal_str(quantity)
         previous = legs.get(label, {})
-        client_id = leg_client_id(execution["request"]["clientOrderId"], label)
+        seq = previous.get("seq", previous.get("attempts", 0)) + 1
+        attempts = 1 if (resize or previous.get("needs_replace")) else previous.get("attempts", 0) + 1
+        client_id = leg_client_id(execution["request"]["clientOrderId"], label, seq)
         legs[label] = {"attempted_at_ms": stamp, "qty": qty, "client_id": client_id,
-                       "attempts": previous.get("attempts", 0) + 1,
+                       "attempts": attempts, "seq": seq,
                        "prior_ids": [*previous.get("prior_ids", ()), *([previous["order_id"]]
                                      if previous.get("order_id") else [])]}
         await self.repo.save_vst_trade(row["signal_id"], stamp, {"execution_json": execution})
@@ -662,6 +816,26 @@ class BingXVSTAdapter:
         except (VSTUnavailable, VSTRejected):
             # Observe the order again on the next reconciliation.
             return
+
+    async def _cancel_order_confirmed(self, symbol: str, oid: str | None, *, client_id: str | None = None) -> tuple[bool, dict | None]:
+        params = {"symbol": symbol}
+        if oid:
+            params["orderId"] = oid
+        elif client_id:
+            params["clientOrderId"] = client_id
+        else:
+            return False, None
+        try:
+            await self.client.request("DELETE", ORDER, params)
+        except (VSTUnavailable, VSTRejected):
+            pass
+        try:
+            after = await self.client.lookup(symbol, oid=oid, client_id=client_id)
+        except (VSTUnavailable, VSTRejected):
+            return False, None
+        if after is None:
+            return (oid is None), None
+        return (order_status(after) in {"CANCELLED", "EXPIRED", "FAILED", "REJECTED"}), after
 
     async def _reconcile_trade(self, row, view, contracts):
         stamp = view.observed_ms
@@ -799,6 +973,15 @@ class BingXVSTAdapter:
                                            track=label, price=fill_px, qty=aggregate_qty))
 
         exited_qty = sum(fill["quantity"] for fill in exit_fills)
+        fill_pnls: dict[str, float] = {}
+        if average and average > 0 and exit_fills:
+            sign_pnl = 1 if row["direction"] == "LONG" else -1
+            avg_dec = Decimal(str(average))
+            for fill in exit_fills:
+                if fill["realized_pnl_usdt"] is None and fill.get("price") and fill.get("quantity"):
+                    calc_pnl = float(sign_pnl * (Decimal(str(fill["price"])) - avg_dec) * Decimal(str(fill["quantity"])))
+                    fill["realized_pnl_usdt"] = calc_pnl
+                    fill_pnls[fill["fill_id"]] = calc_pnl
         paid_fees = [fill["fee_usdt"] for fill in entry_fills + exit_fills if fill["fee_usdt"] is not None]
         if paid_fees:
             updates["vst_fee_usdt"] = sum(paid_fees)
@@ -811,7 +994,7 @@ class BingXVSTAdapter:
         waiting_for_fills = False
         if closed:
             last_fill = max(exit_fills, key=lambda item: item["fill_ts_ms"], default=None)
-            reason = "VST_EXIT_EXECUTED" if fully_matched else "VST_POSITION_FLAT_UNATTRIBUTED"
+            reason = "VST_EXIT_EXECUTED" if fully_matched else (row.get("reason") or "VST_POSITION_FLAT_UNATTRIBUTED")
             exit_role = None
             if fully_matched and last_fill:
                 terminal_roles = {
@@ -829,28 +1012,100 @@ class BingXVSTAdapter:
                                       market_exit.get("reason"), reason,
                                   )
             stamp_closed = last_fill["fill_ts_ms"] if fully_matched and last_fill else row["closed_at_ms"] or stamp
-            realized = None
+            realized = row.get("realized_pnl_usdt")
             entry_fully_matched = abs(entry_fill_qty - executed) <= max(1e-12, executed * 1e-8)
+            sign_dir = 1 if row["direction"] == "LONG" else -1
             if fully_matched and entry_fully_matched and len(paid_fees) == len(entry_fills) + len(exit_fills):
-                if all(fill["realized_pnl_usdt"] is not None for fill in exit_fills):
-                    gross = sum(fill["realized_pnl_usdt"] for fill in exit_fills)
-                else:
-                    # Legacy VST fill rows report COIN volume, price and commission but omit profit.
-                    sign = 1 if row["direction"] == "LONG" else -1
-                    gross = sign * (sum(fill["price"] * fill["quantity"] for fill in exit_fills)
-                                    - sum(fill["price"] * fill["quantity"] for fill in entry_fills))
+                gross = sum(fill["realized_pnl_usdt"] for fill in exit_fills)
                 realized = gross + sum(paid_fees)
+            elif realized is None and average and average > 0:
+                # Fallback calculation from avgPrice / executedQty of entry and closing orders (+ available fills/fees)
+                exit_qty_total = 0.0
+                exit_notional_total = 0.0
+                extra_fees = 0.0
+                latest_ord_ts = 0
+                latest_ord_role: str | None = None
+                latest_ord_px: float | None = None
+                latest_ord_id: str | None = None
+                seen_exit_oids: set[str] = set()
+                for leg_label, ids in ids_by_leg.items():
+                    for oid in ids:
+                        if not oid or oid in seen_exit_oids:
+                            continue
+                        seen_exit_oids.add(oid)
+                        ord_obj = view.orders.get(oid)
+                        if ord_obj is None:
+                            try:
+                                ord_obj = await self.client.lookup(symbol, oid=oid)
+                            except (VSTUnavailable, VSTRejected):
+                                ord_obj = None
+                            if ord_obj is not None:
+                                view.orders[oid] = ord_obj
+                        oid_fills = fills_by_order[oid]
+                        f_qty = sum(f["quantity"] for f in oid_fills)
+                        f_notional = sum(f["price"] * f["quantity"] for f in oid_fills)
+                        o_qty = (numeric(ord_obj.get("executedQty")) or 0.0) if ord_obj else 0.0
+                        o_px = (numeric(ord_obj.get("avgPrice")) or 0.0) if ord_obj else 0.0
+                        if f_qty > 0 and (o_qty <= 0 or abs(f_qty - o_qty) <= max(1e-9, o_qty * 1e-4)):
+                            exit_qty_total += f_qty
+                            exit_notional_total += f_notional
+                        elif o_qty > 0 and o_px > 0:
+                            exit_qty_total += o_qty
+                            exit_notional_total += o_px * o_qty
+                            if ord_obj and not any(f["fee_usdt"] is not None for f in oid_fills):
+                                o_fee = numeric(ord_obj.get("commission", ord_obj.get("fee")))
+                                if o_fee is not None:
+                                    extra_fees += -abs(o_fee)
+                        if ord_obj and (o_qty > 0 or f_qty > 0):
+                            ord_ts = int(ord_obj.get("updateTime") or stamp_closed)
+                            if ord_ts >= latest_ord_ts:
+                                latest_ord_ts = ord_ts
+                                latest_ord_role = leg_label
+                                latest_ord_px = o_px or (f_notional / f_qty if f_qty > 0 else None)
+                                latest_ord_id = oid
+                entry_px_eff = (
+                    sum(f["price"] * f["quantity"] for f in entry_fills) / entry_fill_qty
+                    if entry_fully_matched and entry_fill_qty > 0 else average
+                )
+                if not any(f["fee_usdt"] is not None for f in entry_fills):
+                    e_fee = numeric(entry.get("commission", entry.get("fee")))
+                    if e_fee is not None:
+                        extra_fees += -abs(e_fee)
+                exit_orders_matched = exit_qty_total > 0 and abs(exit_qty_total - executed) <= max(1e-9, executed * 1e-3)
+                # Give allFillOrders 15s after close to deliver closing fill rows if exit_fills aren't complete yet
+                if exit_orders_matched and (fully_matched or stamp >= stamp_closed + 15_000):
+                    total_fees = sum(paid_fees) + extra_fees
+                    if total_fees != 0.0 or paid_fees:
+                        updates["vst_fee_usdt"] = total_fees
+                    realized = sign_dir * (exit_notional_total - entry_px_eff * exit_qty_total) + total_fees
+                    if exit_role is None and latest_ord_role:
+                        exit_role = latest_ord_role
+                        if reason == "VST_POSITION_FLAT_UNATTRIBUTED":
+                            if exit_role in {"SL", "TP1", "TP2"}:
+                                reason = f"VST_EXIT_{exit_role}"
+                            elif exit_role == "MARKET_EXIT":
+                                reason = {"TIME_STOP": "VST_EXIT_TIME_STOP",
+                                          "VST_STOP_CROSSED": "VST_STOP_CROSSED",
+                                          "VST_STOP_NOT_CONFIRMED": "VST_STOP_NOT_CONFIRMED"}.get(
+                                              (market_exit or {}).get("reason"), "VST_EXIT_EXECUTED",
+                                          )
             updates.update(state="EXIT_CLEANUP", position_status="CLOSED", closed_at_ms=stamp_closed,
                            reason=reason, realized_pnl_usdt=realized)
             waiting_for_fills = realized is None and stamp < stamp_closed + 3_600_000
             if not waiting_for_fills:
+                close_px = (last_fill["price"] if last_fill else None)
+                close_oid = (last_fill["matched_order_id"] if last_fill else None)
+                close_fid = (last_fill["fill_id"] if last_fill else None)
+                if close_px is None and locals().get("latest_ord_px"):
+                    close_px = locals()["latest_ord_px"]
+                    close_oid = locals().get("latest_ord_id")
                 events.append(_price_event("POSITION_CLOSED", stamp_closed,
-                                           price=last_fill["price"] if fully_matched and last_fill else None,
+                                           price=close_px,
                                            qty=executed, reason=reason, details={
                                                "vst_pnl_usdt": realized,
                                                "exit_role": exit_role,
-                                               "exit_order_id": last_fill["matched_order_id"] if fully_matched and last_fill else None,
-                                               "exit_fill_id": last_fill["fill_id"] if fully_matched and last_fill else None,
+                                               "exit_order_id": close_oid,
+                                               "exit_fill_id": close_fid,
                                                "vst_fee_usdt": updates.get("vst_fee_usdt"),
                                            }))
         elif row["position_status"] == "CLOSED" and not position_qty:
@@ -870,7 +1125,10 @@ class BingXVSTAdapter:
                 updates["state"] = "CLOSED"
         if json.dumps(execution) != original_execution:
             updates["execution_json"] = execution
-        await self.repo.save_vst_trade(signal_id, stamp, updates, events, order_ids, response_ms=entry_response_ms)
+        await self.repo.save_vst_trade(
+            signal_id, stamp, updates, events, order_ids,
+            response_ms=entry_response_ms, fill_pnls=fill_pnls or None,
+        )
         if self.settings.bingx_vst_readonly_only:
             return None
         if status in ORDER_ACTIVE:
@@ -912,6 +1170,7 @@ class BingXVSTAdapter:
         stop_qty = ((decimal(active_stop.get("origQty")) or Decimal(0))
                     if active_stop is not None and order_status(active_stop) in ORDER_ACTIVE else Decimal(0))
         stop_live = stop_qty >= max(Decimal(0), qty_remaining - tolerance)
+        was_stop_live = bool(execution.get("owned_stop_live"))
         foreign_stop_detected = "SL" in unverified
         if foreign_stop_detected and not execution.get("foreign_stop_detected"):
             logger.warning("FOREIGN_STOP_DETECTED: symbol=%s", row["symbol"])
@@ -922,8 +1181,48 @@ class BingXVSTAdapter:
         stop_inadequate = Decimal(0) < stop_qty and not stop_live
         stop_passed = mark is not None and sign * (mark - Decimal(execution["targets"]["SL"])) <= 0
         time_expired = stamp >= entered_ms + execution["trade_ttl_ms"]
-        stop_stalled = stamp >= entered_ms + 45_000
-        if time_expired or stop_inadequate or not stop_live and (stop_passed or stop_stalled):
+        sl_leg = legs.get("SL")
+        if not time_expired and not stop_passed and market_exit is None and contract is not None:
+            if stop_inadequate and active_stop is not None:
+                target_sl_qty = quantize(position_qty, contract.qty_step)
+                min_sl_qty = max(contract.min_qty, contract.qty_step)
+                leg_qty = decimal((sl_leg or {}).get("qty")) or Decimal(0)
+                cur_attempt_ms = (sl_leg or {}).get("attempted_at_ms")
+                if target_sl_qty >= min_sl_qty:
+                    if leg_qty < target_sl_qty - tolerance:
+                        # First time seeing grown partial fill: reset attempted_at_ms so 45s emergency clock starts now
+                        sl_dict = legs.setdefault("SL", {})
+                        sl_dict["attempted_at_ms"] = stamp
+                        sl_dict["qty"] = decimal_str(target_sl_qty)
+                        cur_attempt_ms = stamp
+                        await self.repo.save_vst_trade(signal_id, stamp, {"execution_json": execution})
+                    can_resize_now = (
+                        leg_qty < target_sl_qty - tolerance
+                        or cur_attempt_ms == stamp
+                        or (cur_attempt_ms is not None and 10_000 <= stamp - cur_attempt_ms < 45_000)
+                    )
+                    if can_resize_now:
+                        cancelled, _ = await self._cancel_order_confirmed(symbol, order_id(active_stop))
+                        if cancelled:
+                            matched.pop("SL", None)
+                            sl_price = Decimal(execution["targets"]["SL"])
+                            if mark is None or sign * (mark - sl_price) >= 0:
+                                await self._submit_leg(row, execution, "SL", target_sl_qty, position, resize=True)
+            elif not stop_live and was_stop_live and isinstance(sl_leg, dict):
+                # Previously confirmed SL disappeared (e.g. after TP1 fill); attempt immediate replacement before stalling
+                old_oid = sl_leg.pop("order_id", None)
+                if old_oid:
+                    sl_leg["prior_ids"] = [*sl_leg.get("prior_ids", ()), old_oid]
+                sl_leg.pop("attempted_at_ms", None)
+                sl_leg["needs_replace"] = True
+                matched.pop("SL", None)
+                await self.repo.save_vst_trade(signal_id, stamp, {"execution_json": execution})
+        sl_leg = legs.get("SL")
+        sl_attempted_ms = sl_leg.get("attempted_at_ms") if isinstance(sl_leg, dict) else None
+        # Never emergency-close with sl=None before the first attempt to place a stop; measure 45s strictly from attempted_at_ms
+        stop_stalled = bool(not stop_live and sl_leg is not None and sl_attempted_ms is not None
+                            and stamp >= sl_attempted_ms + 45_000)
+        if time_expired or (not stop_live and (stop_passed or stop_stalled)):
             if status in ORDER_ACTIVE:
                 await self._cancel_owned(symbol, eid)
                 return "VST_ENTRY_CANCELLING_FOR_EXIT"
@@ -964,7 +1263,7 @@ class BingXVSTAdapter:
 
     @staticmethod
     def _can_retry_leg(leg, order, stamp):
-        if not leg:
+        if not leg or leg.get("needs_replace") or not leg.get("attempted_at_ms"):
             return True
         definite_failure = ((order is not None and order_status(order) in {"CANCELLED", "FAILED", "EXPIRED", "REJECTED"})
                             or leg.get("rejected") or order is not None and order_status(order) == "FILLED"

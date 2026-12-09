@@ -245,6 +245,7 @@ class VstRepository:
                     )
                 """, (stamp - 72 * 3_600_000,))
                 entries = set()
+                closing_without_pnl: list[tuple[str, str, float, float]] = []
                 for fill in fills:
                     owner = self._vst_fill_owner(db, fill)
                     signal_id = owner["signal_id"] if owner else None
@@ -259,13 +260,39 @@ class VstRepository:
                           fill["price"], fill["qty"], fill["pnl"], fill["fee"], json.dumps(fill["raw"])))
                     if owner and owner["is_entry"]:
                         entries.add((signal_id, fill["order_id"]))
+                    elif owner and signal_id and fill["pnl"] is None:
+                        closing_without_pnl.append((fill["fill_id"], signal_id, float(fill["price"]), float(fill["qty"])))
                 for signal_id, order_id in sorted(entries):
                     self._record_vst_entry_fill(db, signal_id, order_id, stamp)
+                for fill_id, signal_id, exit_px, exit_qty in closing_without_pnl:
+                    trade_row = db.execute("""
+                        SELECT w.vst_fill_px, w.entry_order_id, s.direction
+                        FROM working_trades w JOIN signals s USING(signal_id)
+                        WHERE w.signal_id=? AND w.source='bingx_vst'
+                    """, (signal_id,)).fetchone()
+                    if trade_row is None:
+                        continue
+                    entry_px = _positive_number(trade_row["vst_fill_px"])
+                    if entry_px is None and trade_row["entry_order_id"]:
+                        avg_row = db.execute("""
+                            SELECT SUM(price*quantity)/SUM(quantity)
+                            FROM vst_fills WHERE signal_id=? AND order_id=? AND quantity>0
+                        """, (signal_id, trade_row["entry_order_id"])).fetchone()
+                        if avg_row is not None:
+                            entry_px = _positive_number(avg_row[0])
+                    if entry_px is not None and exit_px > 0 and exit_qty > 0:
+                        sign = 1.0 if trade_row["direction"] == "LONG" else -1.0
+                        calc_pnl = sign * (exit_px - entry_px) * exit_qty
+                        db.execute(
+                            "UPDATE vst_fills SET realized_pnl_usdt=COALESCE(realized_pnl_usdt,?) WHERE fill_id=?",
+                            (calc_pnl, fill_id),
+                        )
         await self._run_write(write)
 
     async def save_vst_trade(self, signal_id: str, stamp: int, changes: dict, events=(), order_ids=(), *,
                              entry_attempt: tuple[int, float, int | None] | None = None,
-                             response_ms: int | None = None) -> None:
+                             response_ms: int | None = None,
+                             fill_pnls: dict[str, float] | None = None) -> None:
         fields = ("state", "entered_at_ms", "closed_at_ms", "reason", "vst_fill_px", "entry_order_id",
                   "entry_order_status", "position_status", "filled_qty", "realized_pnl_usdt", "execution_json",
                   "vst_fee_usdt", "vst_slippage_bps")
@@ -305,6 +332,13 @@ class VstRepository:
                           AND exchange_symbol=(SELECT exchange_symbol FROM working_trades
                                                WHERE signal_id=? AND source='bingx_vst')
                     """, (signal_id, order_id, order_id, signal_id))
+                if fill_pnls:
+                    for fid, fpnl in fill_pnls.items():
+                        if fpnl is not None and math.isfinite(fpnl):
+                            db.execute(
+                                "UPDATE vst_fills SET realized_pnl_usdt=COALESCE(realized_pnl_usdt,?) WHERE fill_id=?",
+                                (float(fpnl), fid),
+                            )
                 trade_journal.write_events(db, signal_id, trade_journal.VST, events)
                 if "entry_order_status" in updates:
                     state = {"FILLED": "FILLED", "CANCELLED": "CANCELLED",
