@@ -892,6 +892,21 @@ def create_app(
         direction = direction.upper()
         if direction not in {"LONG", "SHORT"}:
             raise HTTPException(422, detail="direction должен быть LONG или SHORT")
+        if signal_id:
+            rows = await app.state.read_pool.fetch_all(
+                """SELECT signal_id, ts_ms, signal_type, observation_kind, entry_price, sl_price,
+                          tp1_price, tp2_price, rr_net, context_json
+                   FROM microstructure_events WHERE family='phase' AND signal_id=? AND symbol=?""",
+                (signal_id, symbol.upper()),
+            )
+            if rows:
+                event = dict(rows[0])
+                context = json.loads(event.pop("context_json") or "{}") or {}
+                event["plan"] = context.get("plan")
+                event["local_hl_5m"] = context.get("local_hl_5m")
+                payload = await make_coin(symbol, tf, direction, None)
+                payload["selected_pump_event"] = event
+                return payload
         return await make_coin(symbol, tf, direction, signal_id)
 
     @app.get("/api/funnel")
@@ -1025,7 +1040,7 @@ def create_app(
             if rows and len({row["config_hash"] for row in rows}) == 1:
                 config_hash = rows[0]["config_hash"]
         signals = await app.state.read_pool.fetch_all(
-            "SELECT * FROM pump_dump_signals ORDER BY ts_ms DESC, signal_id DESC LIMIT 100"
+            "SELECT s.*, m.context_json AS saved_context FROM pump_dump_signals s                JOIN microstructure_events m ON m.family='phase' AND m.signal_id=s.signal_id                ORDER BY s.ts_ms DESC, s.signal_id DESC LIMIT 100"
         )
         totals = await app.state.read_pool.fetch_all("SELECT COUNT(*) AS total FROM pump_dump_signals")
         signal_ids = [sig["signal_id"] for sig in signals]
@@ -1041,7 +1056,15 @@ def create_app(
                 "ret_close_pct": row["ret_close_pct"], "failure_tag": row["failure_tag"],
             }
         for sig in signals:
+            context = json.loads(sig.pop("saved_context") or "{}") or {}
+            sig["saved_plan"] = context.get("plan")
+            sig["outcome_method"] = context.get("outcome_method", "publication_v1")
             sig["outcomes"] = by_sig.get(sig["signal_id"], {})
+            for outcome in sig["outcomes"].values():
+                if outcome["failure_tag"] in {
+                    "NO_ENTRY_IN_WINDOW", "MISSED_TP1_BEFORE_ENTRY", "MISSED_SL_BEFORE_ENTRY", "AMBIGUOUS_ENTRY_EXIT",
+                }:
+                    outcome.update(mfe_pct=None, mae_pct=None, ret_close_pct=None)
             sig["legacy"] = config_hash is not None and sig["config_hash"] != config_hash
             sig["observation_only"] = (not sig["is_trade_entry"] if sig["is_trade_entry"] is not None
                                        else sig["sl_price"] is None)
@@ -1051,7 +1074,7 @@ def create_app(
             except ValueError:
                 sig["rules_matched"] = []
             sig["outcome_end_ms"] = {
-                label: outcome_window(sig["ts_ms"], duration, legacy=sig["legacy"])[1]
+                label: outcome_window(sig["ts_ms"], duration, legacy=sig["legacy"] and sig["outcome_method"] == "publication_v1")[1]
                 for label, duration in OUTCOME_HORIZONS.items()
             }
         event_stats = await pool.fetch_all("""
@@ -1059,18 +1082,28 @@ def create_app(
                 VALUES ('15m', 900000), ('1h', 3600000), ('4h', 14400000), ('24h', 86400000)
             )
             SELECT s.signal_type, h.horizon,
-                   COUNT(o.signal_id) AS samples,
+                   COALESCE(json_extract(m.context_json, '$.outcome_method'), 'publication_v1') AS outcome_method,
+                   COUNT(CASE WHEN o.failure_tag NOT IN ('NO_ENTRY_IN_WINDOW', 'MISSED_TP1_BEFORE_ENTRY',
+                       'MISSED_SL_BEFORE_ENTRY', 'AMBIGUOUS_ENTRY_EXIT') THEN 1 END) AS samples,
+                   COUNT(CASE WHEN o.failure_tag IN ('NO_ENTRY_IN_WINDOW', 'MISSED_TP1_BEFORE_ENTRY',
+                       'MISSED_SL_BEFORE_ENTRY') THEN 1 END) AS without_entry,
+                   COUNT(CASE WHEN o.failure_tag IN ('AMBIGUOUS_ENTRY_EXIT', 'AMBIGUOUS_SL_TP1')
+                       THEN 1 END) AS ambiguous,
                    COUNT(DISTINCT s.signal_id) AS total_signals,
                    COUNT(o.signal_id) AS evaluated,
                    SUM(CASE WHEN o.signal_id IS NULL AND s.direction IN ('LONG','SHORT')
                                  AND s.ts_ms + h.h_ms <= ? THEN 1 ELSE 0 END) AS missing_history,
-                   AVG(o.mfe_pct) AS mfe_pct,
-                   AVG(o.mae_pct) AS mae_pct,
-                   AVG(o.ret_close_pct) AS ret_close_pct
+                   AVG(CASE WHEN o.failure_tag NOT IN ('NO_ENTRY_IN_WINDOW', 'MISSED_TP1_BEFORE_ENTRY',
+                       'MISSED_SL_BEFORE_ENTRY', 'AMBIGUOUS_ENTRY_EXIT') THEN o.mfe_pct END) AS mfe_pct,
+                   AVG(CASE WHEN o.failure_tag NOT IN ('NO_ENTRY_IN_WINDOW', 'MISSED_TP1_BEFORE_ENTRY',
+                       'MISSED_SL_BEFORE_ENTRY', 'AMBIGUOUS_ENTRY_EXIT') THEN o.mae_pct END) AS mae_pct,
+                   AVG(CASE WHEN o.failure_tag NOT IN ('NO_ENTRY_IN_WINDOW', 'MISSED_TP1_BEFORE_ENTRY',
+                       'MISSED_SL_BEFORE_ENTRY', 'AMBIGUOUS_ENTRY_EXIT') THEN o.ret_close_pct END) AS ret_close_pct
             FROM pump_dump_signals s
+            JOIN microstructure_events m ON m.family='phase' AND m.signal_id=s.signal_id
             CROSS JOIN horizons h
             LEFT JOIN pump_dump_outcomes o ON o.signal_id = s.signal_id AND o.horizon = h.horizon
-            GROUP BY s.signal_type, h.horizon
+            GROUP BY s.signal_type, h.horizon, outcome_method
             ORDER BY s.signal_type, h.h_ms
         """, (now_ms,))
         cov_rows = await pool.fetch_all("""

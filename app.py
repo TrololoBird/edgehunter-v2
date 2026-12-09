@@ -2273,7 +2273,8 @@ class EdgeHunterApp:
                 continue
             done = set((row.get("done_horizons") or "").split(","))
             ts_ms = row["ts_ms"]
-            legacy = row["config_hash"] != self.pump_dump_engine.config.config_hash
+            require_entry = row["outcome_method"] == "entry_touch_v2"
+            legacy = not require_entry and row["config_hash"] != self.pump_dump_engine.config.config_hash
             for label, h_ms in OUTCOME_HORIZONS.items():
                 start, end = outcome_window(ts_ms, h_ms, legacy=legacy)
                 if label in done or now_ms < end:
@@ -2296,6 +2297,7 @@ class EdgeHunterApp:
                     direction=row["direction"], entry_price=row["entry_price"],
                     candles_1m=candles, ts_ms=ts_ms, horizon_ms=h_ms,
                     sl_price=row["sl_price"], tp1_price=row["tp1_price"], legacy_window=legacy,
+                    require_entry=require_entry,
                 )
                 if outcome is not None:
                     await self.repo.record_pump_dump_outcome(

@@ -395,15 +395,18 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
                 action_line = None
             elif plan.get("status") == "INFO_LOW_RR":
                 lines.append("Инфо-план: RR ниже порога, без триггера входа")
+                action_line = None
         if (f8_raw is not None and f8_raw <= -0.003) or squeeze_active:
             lines.append("Риск сквиза: высокий (отрицательный фандинг / топливо сквиза)")
     if action_line:
         lines.append(action_line)
     if meta_parts:
         lines.append(" · ".join(meta_parts))
-    if link := terminal_link(str(getattr(pd_sig, "symbol", "")), tf="15m", direction=getattr(pd_sig, "direction", None)):
-        lines.append(link)
-    return TelegramBot.trim_caption("\n".join(lines), limit=750)
+    link = terminal_link(str(getattr(pd_sig, "symbol", "")), tf="15m",
+                         direction=getattr(pd_sig, "direction", None),
+                         signal_id=getattr(pd_sig, "signal_id", None))
+    body = TelegramBot.trim_caption("\n".join(lines), limit=750 - len(link) - 1 if link else 750)
+    return f"{body}\n{link}" if link else body
 
 
 def render_market_dump_batch(signals, *, btc_dp15: float | None = None) -> str:

@@ -897,11 +897,12 @@
         }
       }
     }
-    const plan = activeScenario?.plan;
+    const plan = data.selected_pump_event ? null : activeScenario?.plan;
     if (plan) {
       const geometry = planGeometry(plan);
       const levels = [
-        [plan.entry_fill_px ?? plan.entry, C.blue, 'Entry', 0],
+        [plan.entry, C.blue, 'Entry · план', 0],
+        [plan.entry_fill_px !== plan.entry ? plan.entry_fill_px : null, C.purple, 'Entry · fill', 2],
         [plan.sl, C.red, 'SL', 0],
         [plan.tp1, C.green, plan.tp1 === plan.tp2 ? 'TP' : 'TP1', 2],
         ...(plan.tp1 === plan.tp2 ? [] : [[plan.tp2, C.green, 'TP2', 2]]),
@@ -913,6 +914,22 @@
         if (Number.isFinite(price)) ch.priorityPrices.push(price);
         addLine(price, color, title, style, true, true);
       });
+    }
+    const event = data.selected_pump_event;
+    if (event) {
+      const saved = event.plan || {};
+      for (const [price, color, title, style] of [
+        [event.entry_price, C.blue, 'Pump/Dump Entry', 0],
+        [event.sl_price, C.red, 'Pump/Dump SL', 0],
+        [event.tp1_price, C.green, 'Pump/Dump TP1', 2],
+        [event.tp2_price, C.green, 'Pump/Dump TP2', 2],
+        [saved.entry_zone_low, C.blue, 'Entry zone low', 2],
+        [saved.entry_zone_high, C.blue, 'Entry zone high', 2],
+        [event.local_hl_5m, C.amber, '5m HL', 2],
+      ]) {
+        if (Number.isFinite(price)) ch.priorityPrices.push(price);
+        addLine(price, color, title, style, true, true);
+      }
     }
     ch.main.applyOptions({ autoscaleInfoProvider: (original) => {
       const info = original();
@@ -952,6 +969,16 @@
 
   function drawScenarioStrip(scenario, direction, timeframe, tickSize, coinData = null) {
     const strip = $('scenario-strip');
+    const event = coinData?.selected_pump_event;
+    if (event) {
+      const price = value => fmtTickPrice(value, tickSize);
+      const status = event.plan?.status ?? event.observation_kind ?? 'Наблюдение';
+      const levels = event.sl_price == null ? '' : `<span>Entry <b>${price(event.entry_price)}</b> · SL <b>${price(event.sl_price)}</b> · TP1 <b>${price(event.tp1_price)}</b> · TP2 <b>${price(event.tp2_price)}</b> · ${fmt(event.rr_net, 2)}R net</span>`;
+      updateHtml(strip, `<span class="dir-badge ${direction === 'LONG' ? 'long' : 'short'}">${esc(direction)}</span>
+        <strong>${esc(event.signal_type)} · ${esc(status)}</strong>
+        <span>${esc(dateTime(event.ts_ms))} UTC</span>${levels}`);
+      return;
+    }
     const plan = scenario?.plan;
     if (!plan) {
       if (coinPending && !scenario) {
@@ -966,13 +993,14 @@
     }
     const side = scenario.direction || direction;
     const geometry = planGeometry(plan);
-    const entry = plan.entry_fill_px ?? plan.entry;
+    const entry = plan.entry;
+    const fill = plan.entry_fill_px;
     const risk = geometry.risk_pct ?? (entry > 0 && Number.isFinite(plan.sl) ? Math.abs(entry - plan.sl) / entry * 100 : null);
     const rr = plan.rr_net ?? geometry.rr ?? priceRR(plan.entry, plan.sl, plan.tp2);
     const price = value => fmtTickPrice(value, tickSize);
     const content = `<span class="dir-badge ${side === 'LONG' ? 'long' : 'short'}">${esc(side)}</span>
       <strong>${esc(setupLabel(plan.setup_kind, plan.strategy_id || scenario.strategy_id))} · ${esc(plan.structure_tf || scenario.structure?.timeframe || timeframe)}${geometry.freshness ? ` · ${esc(freshnessLabel(geometry.freshness))}` : ''}</strong>
-      <span>Вход <b>${price(entry)}</b> · SL <b>${price(plan.sl)}</b> (${percent(risk)}) · TP2 <b>${price(plan.tp2)}</b> (${fmt(rr, 2)} R:R)</span>
+      <span>Entry <b>${price(entry)}</b>${fill != null && fill !== entry ? ` · Fill <b>${price(fill)}</b>` : ''} · SL <b>${price(plan.sl)}</b> (${percent(risk)}) · TP2 <b>${price(plan.tp2)}</b> (${fmt(rr, 2)} R:R)</span>
       <button type="button" id="scenario-more" class="sym-link">Подробнее ↓</button>`;
     updateHtml(strip, content);
   }
@@ -1287,6 +1315,10 @@
           ['RVOL 1м','rvol'],['Дельта','delta'],['До расчёта, с','calculation'],['До Telegram, с','delivery']],fast,new Set(['symbol'])) + '</div>';
       const rows = (data.signals || []).map(x => {
         const tags = {
+          NO_ENTRY_IN_WINDOW: 'Касания Entry нет',
+          MISSED_TP1_BEFORE_ENTRY: 'TP1 до Entry',
+          MISSED_SL_BEFORE_ENTRY: 'SL до Entry',
+          AMBIGUOUS_ENTRY_EXIT: 'Порядок входа и выхода неизвестен',
           TP1_FIRST: 'TP1 первым', SL_FIRST: 'SL первым', AMBIGUOUS_SL_TP1: 'SL и TP1 в одной свече',
           NO_EXIT_IN_WINDOW: 'Цели и стоп не достигнуты', NO_LEVELS: 'Движение от цены наблюдения',
           CLEAN_WIN: 'Порог роста пройден', NO_FOLLOW_THROUGH: 'Порог роста не пройден',
@@ -1323,10 +1355,10 @@
             : (x.tg_delivery_status || '—');
         return {
           ts: new Date(x.ts_ms).toLocaleString('ru-RU'),
-          symbol: symBtn(x.symbol),
+          symbol: x.direction === "NEUTRAL" ? symBtn(x.symbol) : planLink({symbol: x.symbol, signal_id: x.signal_id, direction: x.direction, tf: "15m"}),
           type: `${esc(classLabel)} (${esc(x.direction)})${x.legacy ? ' · прежняя методика' : ''}`,
           price: fmtPrice(x.price_last),
-          plan: (x.observation_only || x.signal_type === 'PRE_PUMP_COMPRESSION') ? 'Наблюдение' : x.sl_price ? `${fmtPrice(x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP1 ${fmtPrice(x.tp1_price)} / TP2 ${fmtPrice(x.tp2_price)} (${fmt(priceRR(x.entry_price, x.sl_price, x.tp2_price), 2)}R)` : '—',
+          plan: (x.observation_only || x.signal_type === 'PRE_PUMP_COMPRESSION') ? 'Наблюдение' : x.sl_price ? `${fmtPrice(x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP1 ${fmtPrice(x.tp1_price)} / TP2 ${fmtPrice(x.tp2_price)} (${fmt(x.rr_net, 2)}R net)` : '—',
           pump: percent(x.pump_pct_from_base, 1),
           rvol: fmt(x.rvol_15m, 2),
           oi15: x.oi_chg_15m !== null && x.oi_chg_15m !== undefined ? `${fmt(x.oi_chg_15m, 2)}%` : '—',
@@ -1340,7 +1372,7 @@
       const cohorts = (data.event_stats || []).map(x => ({
         ...x, mfe: percent(x.mfe_pct, 2), mae: percent(x.mae_pct, 2), ret: percent(x.ret_close_pct, 2),
       }));
-      const byType = table([['Тип события','signal_type'],['Горизонт','horizon'],['События','samples'],
+      const byType = table([['Тип события','signal_type'],['Горизонт','horizon'],['Методика','outcome_method'],['Рассчитано','evaluated'],['В средних','samples'],['Без входа','without_entry'],['Неоднозначно','ambiguous'],
         ['MFE','mfe'],['MAE','mae'],['К закрытию','ret']], cohorts);
       $('pump-dump-content').innerHTML = '<h2>Движение по типам событий</h2>' + byType + table([['Время','ts'],['Символ','symbol'],['Сигнал','type'],['Цена','price'],['План','plan'],['Движение от базы','pump'],['RVOL','rvol'],['ΔOI 15m¹','oi15'],['OI/ADV','oi_adv'],['Funding 8h','f8h'],['Правила','score'],['Telegram','telegram'],['MFE / MAE / закрытие','outcome']], rows, new Set(['symbol','outcome'])) + '<p class="muted">¹ Binance для сигналов новой методики.</p>';
       const [epRes, vrRes] = await Promise.all([

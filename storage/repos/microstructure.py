@@ -356,7 +356,7 @@ class MicrostructureRepository:
                 )
             if signal is None:
                 return
-            connection.execute(
+            inserted = connection.execute(
                 """INSERT OR IGNORE INTO microstructure_events (
                     family,signal_id,ts_ms,symbol,signal_type,direction,prev_state,phase,config_hash,
                     soft_score,price_last,bid1,ask1,is_perp_only,pump_pct_from_base,vwap_dist_pct,
@@ -388,10 +388,16 @@ class MicrostructureRepository:
             connection.execute("""
                 UPDATE microstructure_events
                 SET bar_close_ms=?,lag_move_pct=?,oi_adv_available=?,observation_kind=?,is_trade_entry=?,
-                    tg_delivery_status=COALESCE(tg_delivery_status,?)
+                    tg_delivery_status=COALESCE(tg_delivery_status,?),
+                    context_json=COALESCE(context_json,?)
                 WHERE family='phase' AND signal_id=?
             """, (signal.bar_close_ms, signal.lag_move_pct, signal.oi_adv_available,
-                  signal.observation_kind, signal.is_trade_entry, delivery_status, signal.signal_id))
+                  signal.observation_kind, signal.is_trade_entry, delivery_status,
+                  _json_value({
+                      "outcome_method": "entry_touch_v2",
+                      "plan": signal.pump_trade_plan if signal.sl_price is not None else None,
+                      "local_hl_5m": signal.local_hl_5m,
+                  }, None) if inserted.rowcount else None, signal.signal_id))
 
     async def pending_pump_dump_signals(self, *, since_ms: int) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._pending_pump_dump_signals_sync, since_ms)
@@ -400,8 +406,10 @@ class MicrostructureRepository:
         with self._connection() as connection:
             rows = connection.execute(
                 """SELECT s.signal_id,s.ts_ms,s.symbol,s.direction,s.entry_price,s.sl_price,s.tp1_price,s.config_hash,
+                          json_extract(m.context_json, '$.outcome_method') AS outcome_method,
                           GROUP_CONCAT(o.horizon) AS done_horizons
                    FROM pump_dump_signals s
+                   JOIN microstructure_events m ON m.family='phase' AND m.signal_id=s.signal_id
                    LEFT JOIN pump_dump_outcomes o ON o.signal_id = s.signal_id
                    WHERE s.ts_ms >= ? AND s.direction IN ('LONG','SHORT')
                    GROUP BY s.signal_id HAVING COUNT(o.horizon) < 4""",

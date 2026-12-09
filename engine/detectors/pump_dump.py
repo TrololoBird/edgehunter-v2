@@ -2013,6 +2013,7 @@ def evaluate_outcome_horizon(
     sl_price: Optional[float] = None,
     tp1_price: Optional[float] = None,
     legacy_window: bool = False,
+    require_entry: bool = False,
 ) -> Optional[tuple[float, float, float, str]]:
     """Use all complete one-minute bars strictly inside the evaluation window."""
     minute = TIMEFRAME_MS["1m"]
@@ -2023,13 +2024,41 @@ def evaluate_outcome_horizon(
     if any(ts not in bars for ts in range(start, end, minute)):
         return None
     window = [bars[ts] for ts in range(start, end, minute)]
-    hi = max(entry_price, max(c.high for c in window))
-    lo = min(entry_price, min(c.low for c in window))
-    close = window[-1].close
     long = direction == "LONG"
+    entry_status = None
+    entry_bar = None
+    if require_entry and sl_price is not None and tp1_price is not None:
+        for index, bar in enumerate(window):
+            touched = bar.low <= entry_price <= bar.high
+            stop = bar.low <= sl_price if long else bar.high >= sl_price
+            target = bar.high >= tp1_price if long else bar.low <= tp1_price
+            if touched:
+                entry_bar = bar
+                window = window[index:]
+                if (stop or target) and bar.open != entry_price:
+                    entry_status = "AMBIGUOUS_ENTRY_EXIT"
+                break
+            if target:
+                entry_status = "MISSED_TP1_BEFORE_ENTRY"
+                break
+            if stop:
+                entry_status = "MISSED_SL_BEFORE_ENTRY"
+                break
+        else:
+            entry_status = "NO_ENTRY_IN_WINDOW"
+    metric_bars = window
+    if entry_bar is not None and entry_bar.open != entry_price:
+        metric_bars = window[1:]
+    closes = [entry_bar.close] if entry_bar is not None and entry_bar.open != entry_price else []
+    hi = max([entry_price, *closes, *(c.high for c in metric_bars)])
+    lo = min([entry_price, *closes, *(c.low for c in metric_bars)])
+    close = window[-1].close
     mfe = ((hi - entry_price) if long else (entry_price - lo)) / entry_price * 100
     mae = ((lo - entry_price) if long else (entry_price - hi)) / entry_price * 100
     ret = (close - entry_price) / entry_price * (100 if long else -100)
+
+    if entry_status is not None:
+        return mfe, mae, ret, entry_status
 
     tag = "NO_LEVELS" if sl_price is None or tp1_price is None else "NO_EXIT_IN_WINDOW"
     if sl_price is not None and tp1_price is not None:
