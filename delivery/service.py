@@ -3,7 +3,6 @@
 import asyncio
 import json
 import logging
-import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from html import escape

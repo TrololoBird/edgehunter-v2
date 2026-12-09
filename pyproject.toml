@@ -1,9 +1,16 @@
 [tool.ruff]
 line-length = 120
-target-version = "py313"
+target-version = "py314"
+extend-exclude = [".claude", ".venv", "venv"]
 
 [tool.ruff.lint]
-select = ["E", "F"]
+select = ["E", "F", "B"]
+# E501/E741 are style-only; B905 (zip strict) is applied where lengths must match;
+# B023 false-positives on closures awaited in the same iteration.
+ignore = ["E501", "E741", "B905", "B023", "B007", "B008", "B006", "B904", "B017", "B018", "B020", "B027", "B028", "B039"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["B"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

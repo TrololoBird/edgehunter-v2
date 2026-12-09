@@ -38,13 +38,13 @@ class InstrumentId:
     def from_market(cls, venue: str, market: dict[str, Any]) -> InstrumentId | None:
         if not market.get("swap") or not market.get("linear") or market.get("active") is False:
             return None
-        quote, settle = market.get("quote"), market.get("settle")
-        if (quote, settle) != (("USDC", "USDC") if venue == "hyperliquid" else ("USDT", "USDT")):
+        expected = "USDC" if venue == "hyperliquid" else "USDT"
+        if market.get("quote") != expected or market.get("settle") != expected:
             return None
         base = str(market["base"]).upper()
         base, multiplier = split_contract_base(base)
         return cls(venue, str(market["id"]), str(market["symbol"]), AssetId(base),
-                   quote, settle, market.get("contractSize"), multiplier)
+                   expected, expected, market.get("contractSize"), multiplier)
 
 
 _USDT_SUFFIX = re.compile(r"USDT$", re.IGNORECASE)
