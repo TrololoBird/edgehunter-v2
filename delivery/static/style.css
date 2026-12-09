@@ -28,16 +28,23 @@
 .event-feed{max-height:420px;overflow:auto}
 .event-feed th{position:sticky;top:0;background:var(--card)}
 #anomaly-content td:nth-child(5),#pump-dump-content td:nth-child(5),#pump-dump-content td:last-child{white-space:normal}
-#screener-content td:nth-child(11){white-space:normal}
-#screener-content td:nth-child(12){min-width:94px}
+#screener-content,#pump-dump-content{max-height:68vh;overflow:auto}
+#screener-content th,#pump-dump-content th,.scalp-desktop th{position:sticky;top:0;background:var(--card);z-index:1}
+#screener-content td:nth-child(12){white-space:normal;max-width:30ch}
+#screener-content td:nth-child(13){min-width:94px}
+.scalp-desktop{max-height:72vh;overflow:auto}
+.scalp-desktop td:nth-child(5){white-space:normal;max-width:30ch}
+#scenario-state.badge{border-radius:8px;line-height:1.4;white-space:normal}
 .stage,.metric-card{min-width:0;overflow-wrap:anywhere}
 @media(min-width:701px){#anomaly-content td:nth-child(5){max-width:42ch}}
 @media(max-width:700px){
   .chart-panel .panel-head{display:grid;gap:8px}
   .chart-panel .toolbar{justify-content:flex-start}
   .chart-grid,.bottom-grid{grid-template-columns:minmax(0,1fr)}
-  #screener-content td:nth-child(11){overflow-wrap:anywhere}
+  #screener-content td:nth-child(12){overflow-wrap:anywhere}
   #screener-content details{text-align:right}
+  .tabs{gap:2px;padding:7px 6px}
+  .tabs button{padding:7px 6px;font-size:11px}
 }
 .sub-label-row{flex-wrap:wrap;row-gap:4px}
 

@@ -116,6 +116,10 @@
     SUBMITTING: 'Отправляется', VERIFY: 'На проверке',
   };
   const tradeState = value => stateLabels[value] ?? value;
+  const extraRejectLabels = {
+    COURSE_PP_EARLY_REQUIRES_CONFIRMATION: 'Ранний ПП требует подтверждения',
+  };
+  const humanRejectReason = value => extraRejectLabels[value] ?? value;
   const feedScope = 'Точка показывает общее здоровье фида: зелёная при покрытии от 90% рынка и живом потоке.';
   const zoneVisible = (zone, price) => {
     if (!zone.is_active) return false;
@@ -1040,7 +1044,7 @@
       const retestTooFar = scenario?.reject_reason === 'COURSE_WATCH_CONFIRMATION'
         && scenario.watch_confirmation?.state === 'retest_too_far';
       const reject = retestTooFar ? 'Защищённый ретест есть · закрытие дальше 0,35 ATR от POC'
-        : scenario?.reject_reason_ru || 'Нет подтверждённого сценария';
+        : humanRejectReason(scenario?.reject_reason_ru) || 'Нет подтверждённого сценария';
       const missing = (scenario?.missing_fields || []).length ? ` · нет: ${(scenario.missing_fields || []).join(', ')}` : '';
       const preview = scenario?.geometry?.preview ? ' · геометрия предварительная' : '';
       const issues = anchorIssues?.length
@@ -1466,7 +1470,7 @@
       }) : symBtn(item.symbol),
       setup_label: item.setup ? [item.setup.direction, setupLabel(item.setup.plan.setup_kind, item.setup.strategy_id),
         freshnessLabel(planGeometry(item.setup.plan).freshness), planGeometry(item.setup.plan).sniper_confluence ? 'SNIPER' : '']
-        .filter(Boolean).join(' · ') : item.watch ? [item.watch.direction, 'WATCH', item.watch.reject_reason_ru].filter(Boolean).join(' · ') : '—',
+        .filter(Boolean).join(' · ') : item.watch ? [item.watch.direction, 'WATCH', humanRejectReason(item.watch.reject_reason_ru)].filter(Boolean).join(' · ') : '—',
       zone: (item.setup || item.watch) ? formatZoneLabel((item.setup || item.watch).zone) : '—',
       anomaly: item.latest_anomaly ? `${item.latest_anomaly.kind} · z ${fmt(item.latest_anomaly.z_score, 1)}` : '—',
       next: ({WATCH:'Ждёт закрытия с подтверждением', FORMING:'Условия ещё формируются',
@@ -1576,8 +1580,8 @@
     }));
     const cohorts = data.publication_cohorts || {};
     const hasCompleted = rows.some(r => (r.n || 0) > 0);
-    $('stats-content').innerHTML = metricsGrid([['PUBLISHED', cohorts.PUBLISHED ?? 0],
-      ['UNPUBLISHED_15M', cohorts.UNPUBLISHED_15M ?? 0], ['N_eff', m.n_eff ?? 0]]) + (hasCompleted
+    $('stats-content').innerHTML = `<div class="stats-grid">${metricsGrid([['PUBLISHED', cohorts.PUBLISHED ?? 0],
+      ['UNPUBLISHED_15M', cohorts.UNPUBLISHED_15M ?? 0], ['N_eff', m.n_eff ?? 0]])}</div>` + (hasCompleted
       ? table([['Стратегия','strategy'],['N','n'],['N_eff','n_eff'],['Ожидание, R','bounds'],
           ['AMBIGUOUS, %','ambiguous'],['A, R','a'],['B, R','b']], rows) +
         table([['Стратегия','strategy'],['MAE p85 победителей, R','mae'],['MFE медиана, R','mfe'],
