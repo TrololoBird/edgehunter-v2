@@ -196,13 +196,21 @@ class JournalRepository:
     ) -> None:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            historical_timeout = close_signal and track_c is not None and connection.execute("""
+                SELECT COUNT(DISTINCT track) = 2 FROM trade_events
+                WHERE signal_id=? AND source=? AND kind='TRACK_CLOSED'
+                  AND reason='TIME_STOP' AND track IN ('TRACK_A_BE','TRACK_B_HOLD')
+            """, (signal_id, trade_journal.MODEL)).fetchone()[0]
             trade_journal.sync_model(connection, signal_id, state_event=False)
             trade_journal.write_events(connection, signal_id, trade_journal.MODEL, events)
             if close_signal:
+                exits = [track_a["exit_ts_ms"], track_b["exit_ts_ms"]]
+                if track_c is not None:
+                    exits.append(track_c["exit_ts_ms"])
                 changed = connection.execute(
                     "UPDATE signals SET state='OUTCOME', closed_at_ms=? "
                     "WHERE signal_id=? AND state IN ('IN_TRADE','OUTCOME')",
-                    (max(track_a["exit_ts_ms"], track_b["exit_ts_ms"]), signal_id),
+                    (max(exits), signal_id),
                 )
                 if changed.rowcount != 1:
                     raise ValueError(f"Сигнал не находится в IN_TRADE/OUTCOME: {signal_id}")
@@ -235,6 +243,13 @@ class JournalRepository:
                     "details": {"pnl_r": outcome.get("pnl_r_net"), "mfe_r": outcome.get("mfe_r"),
                                 "mae_r": outcome.get("mae_r")},
                 },), correct_track_close=True)
+
+            if historical_timeout:
+                connection.execute("""
+                    UPDATE trade_events SET tg_state='SKIPPED_INFO', tg_retry_at_ms=NULL
+                    WHERE signal_id=? AND source=? AND tg_state='PENDING'
+                      AND (kind='POSITION_CLOSED' OR (kind='TRACK_CLOSED' AND track='TRACK_C_BE_1R'))
+                """, (signal_id, trade_journal.MODEL))
 
     async def pending_outcome_diagnostics(self, now_ms):
         rows = await asyncio.to_thread(self._read_rows, """

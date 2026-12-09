@@ -670,7 +670,10 @@ class EdgeHunterApp:
                 return False
             if needs_live_gate and self._core_data_gaps(row["symbol"]):
                 return False
-            await self._signal_book.replay_active(current, window.candles, as_of_ms=now_ms, trade_paths=paths)
+            await self._signal_book.replay_active(
+                current, window.candles, as_of_ms=now_ms, trade_paths=paths,
+                entry_flow=self.feed.store.course_entry_flow,
+            )
             complete = tuple(bar.ts_ms for bar in window.candles) == tuple(range(start, end, MINUTE))
             if complete and invalidate_reason is not None:
                 await self.repo.invalidate_pending_course(

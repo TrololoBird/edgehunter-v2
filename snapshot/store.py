@@ -796,6 +796,28 @@ class SnapshotStore:
             return snapshot
         return None
 
+    def course_entry_flow(self, symbol: str, *, as_of_ms: int) -> dict:
+        """Reconstruct event-time context from retained samples, not feed arrival times."""
+        ring = self._flows.get(symbol)
+        window = TIMEFRAME_MS["15m"]
+        context = {"source": "event_time_flow_buffer", "as_of_ms": as_of_ms}
+        for field in ("spot_cvd", "futures_cvd", "oi_usd"):
+            sample = ring._at_or_before(field, as_of_ms, window) if ring is not None else None
+            age = as_of_ms - sample[0] if sample else None
+            max_age = 300_000 if field == "oi_usd" else FLOW_FRESH_MAX_AGE_MS
+            fresh = age is not None and age <= max_age
+            baseline = (
+                ring._at_or_before(field, as_of_ms - window, max_age)
+                if fresh and ring is not None else None
+            )
+            context[field] = {
+                "value": sample[1] if fresh else None,
+                "sample_age_ms": age,
+                "sample_status": "fresh" if fresh else "stale" if sample else "missing",
+                "delta_15m": sample[1] - baseline[1] if baseline and sample[0] > baseline[0] else None,
+            }
+        return context
+
     def latest_cvd(self, symbol: str, field: str, *, as_of_ms: int) -> float | None:
         ring = self._flows.get(symbol)
         return ring.latest_value(field, as_of_ms) if ring is not None else None

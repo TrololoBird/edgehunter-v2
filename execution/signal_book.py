@@ -158,7 +158,7 @@ class SignalBook:
         self._trades: dict[str, _Trade] = {}
 
     async def replay_active(
-        self, row: dict[str, Any], candles: Sequence[Candle], *, as_of_ms: int, trade_paths=None
+        self, row: dict[str, Any], candles: Sequence[Candle], *, as_of_ms: int, trade_paths=None, entry_flow=None
     ) -> None:
         """Reconstruct an active signal from a contiguous, causal sequence of closed bars."""
         plan = SignalPlan(
@@ -266,7 +266,14 @@ class SignalBook:
                                    entry_touch if entry_touch is not None and cursor < entry_touch < close else close)
                         self._open_replayed_trade(plan, entered, fill, ttl)
                         kwargs = {"entry_fill_px": fill} if plan.setup_kind else {}
-                        details = {}
+                        details = {
+                            "entry_reference": "minute_open" if at_open else
+                            "agg_trade" if entry_touch is not None else "minute_range",
+                            "entry_plan_age_ms": entered - _activation_ms(row),
+                            "entry_context": "price_only",
+                        }
+                        if entry_flow is not None:
+                            details["entry_context"] = entry_flow(plan.symbol, as_of_ms=entered)
                         if entry_touch is not None and entry_touch != entered:
                             details["entry_touch_ms"] = entry_touch
                         if plan.entry_mode == "limit":
@@ -524,6 +531,8 @@ class SignalBook:
                 if tp2_touched:
                     self._finish_leg(trade, track, 1.0, tp2, "TP2", ts_ms)
                     return
+            if ts_ms >= trade.deadline_ms:
+                self._finish_leg(trade, track, track.remaining, candle.close, "TIME_STOP", ts_ms)
             return
 
         if not track.tp1_seen:
