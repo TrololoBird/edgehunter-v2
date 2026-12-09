@@ -761,9 +761,12 @@ class BingXVSTAdapter:
                 if sign * (mark - price) >= 0:
                     events.append(_price_event("TP_TOUCHED", stamp, track=label, price=float(price)))
         exit_fills = []
+        exit_roles = {}
         for label, ids in ids_by_leg.items():
             leg_fills = [fill for oid in ids for fill in fills_by_order[oid]]
             exit_fills.extend(leg_fills)
+            for fill in leg_fills:
+                exit_roles.setdefault(fill["fill_id"], set()).add(label)
             child = matched.get(label)
             if not label.startswith("TP") or child is None or order_status(child) != "FILLED":
                 continue
@@ -792,6 +795,22 @@ class BingXVSTAdapter:
         if closed:
             last_fill = max(exit_fills, key=lambda item: item["fill_ts_ms"], default=None)
             reason = "VST_EXIT_EXECUTED" if fully_matched else "VST_POSITION_FLAT_UNATTRIBUTED"
+            exit_role = None
+            if fully_matched and last_fill:
+                terminal_roles = {
+                    role for fill in exit_fills if fill["fill_ts_ms"] == last_fill["fill_ts_ms"]
+                    for role in exit_roles[fill["fill_id"]]
+                }
+                if len(terminal_roles) == 1:
+                    exit_role = next(iter(terminal_roles))
+                    if exit_role in {"SL", "TP1", "TP2"}:
+                        reason = f"VST_EXIT_{exit_role}"
+                    elif exit_role == "MARKET_EXIT" and last_fill["matched_order_id"] == (market_exit or {}).get("order_id"):
+                        reason = {"TIME_STOP": "VST_EXIT_TIME_STOP",
+                                  "VST_STOP_CROSSED": "VST_STOP_CROSSED",
+                                  "VST_STOP_NOT_CONFIRMED": "VST_STOP_NOT_CONFIRMED"}.get(
+                                      market_exit.get("reason"), reason,
+                                  )
             stamp_closed = last_fill["fill_ts_ms"] if fully_matched and last_fill else row["closed_at_ms"] or stamp
             realized = None
             entry_fully_matched = abs(entry_fill_qty - executed) <= max(1e-12, executed * 1e-8)
@@ -812,6 +831,9 @@ class BingXVSTAdapter:
                                            price=last_fill["price"] if fully_matched and last_fill else None,
                                            qty=executed, reason=reason, details={
                                                "vst_pnl_usdt": realized,
+                                               "exit_role": exit_role,
+                                               "exit_order_id": last_fill["matched_order_id"] if fully_matched and last_fill else None,
+                                               "exit_fill_id": last_fill["fill_id"] if fully_matched and last_fill else None,
                                                "vst_fee_usdt": updates.get("vst_fee_usdt"),
                                            }))
         elif row["position_status"] == "CLOSED" and not position_qty:

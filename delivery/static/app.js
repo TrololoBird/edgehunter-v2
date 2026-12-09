@@ -503,7 +503,7 @@
       const barTimes = new Set(bars.map(bar => bar.time));
       ch.barTimes = [...barTimes];
       const tradeMarkers = (events, source, color) => events
-        .filter(e => ['ENTRY_FILLED', 'PLAN_ENTERED', 'IN_TRADE', 'TP_FILLED', 'POSITION_CLOSED', 'TRACK_CLOSED'].includes(e.kind))
+        .filter(e => ['ENTRY_FILLED', 'PLAN_ENTERED', 'IN_TRADE', 'TP_FILLED', 'TP1_PARTIAL', 'TP_TOUCHED', 'POSITION_CLOSED', 'TRACK_CLOSED'].includes(e.kind))
         .map(e => {
           const stamp = Math.floor(e.event_ts_ms / 1000);
           const entry = ['ENTRY_FILLED', 'PLAN_ENTERED', 'IN_TRADE'].includes(e.kind);
@@ -512,7 +512,7 @@
           const short = data.scenario_direction === 'SHORT';
           return {time, position: entry && !short ? 'belowBar' : 'aboveBar',
             shape: entry ? short ? 'arrowDown' : 'arrowUp' : 'circle',
-            color, text: `${source} ${entry ? 'Вход' : e.track || 'Выход'} ${fmtPrice(e.price)}`};
+            color, text: `${source} ${entry ? 'Вход' : e.reason || (e.kind === 'TP1_PARTIAL' ? 'TP1 · 50%' : e.track || 'Выход')} ${fmtTickPrice(e.price, data.tick_size)}`};
         })
         .filter(marker => marker && barTimes.has(marker.time));
       const markers = width ? [
