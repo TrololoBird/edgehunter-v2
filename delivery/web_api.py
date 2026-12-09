@@ -72,6 +72,62 @@ TIMEFRAME_NAMES = {"1m": "candles_1m", "5m": "candles_5m", "15m": "candles_15m",
                    "1h": "candles_1h", "4h": "candles_4h", "1d": "candles_1d", "1w": "candles_1w"}
 
 
+def _extract_v18_and_vst(
+    setup: dict[str, Any] | None,
+    row: dict[str, Any],
+) -> tuple[dict[str, bool], float | None, dict[str, Any] | None]:
+    geometry = ((setup or {}).get("context_snapshot") or {}).get("geometry") or {}
+    refined = geometry.get("mtf_refined_entry")
+    bob = geometry.get("base_on_base")
+    v18_flags = {
+        "counter_trend": bool(geometry.get("counter_trend")),
+        "mtf_refined": bool(isinstance(refined, dict) and (refined.get("applied") or refined.get("entry") is not None)),
+        "base_on_base": bool(isinstance(bob, dict) and (bob.get("applied") or bob.get("sl") is not None or bob.get("short_stop_warning"))),
+    }
+    raw_exec = row.pop("vst_execution_json", None)
+    vst_state = row.pop("vst_state", None)
+    vst_pos_status = row.pop("vst_position_status", None)
+    vst_entry_status = row.pop("vst_entry_order_status", None)
+    vst_reason = row.pop("vst_reason", None)
+    vst_pnl = row.pop("vst_pnl_usdt", None)
+    vst_fill_px = row.pop("vst_fill_px", None)
+    vst_filled_qty = row.pop("vst_filled_qty", None)
+
+    ex = json.loads(raw_exec) if isinstance(raw_exec, str) and raw_exec else (raw_exec if isinstance(raw_exec, dict) else {})
+    risk_usdt: float | None = None
+    if isinstance(ex.get("risk_usdt"), (int, float)) and ex["risk_usdt"] > 0:
+        risk_usdt = float(ex["risk_usdt"])
+    else:
+        try:
+            req = ex.get("request") or {}
+            targets = ex.get("targets") or {}
+            qty = float(vst_filled_qty if vst_filled_qty is not None else req.get("quantity") or 0)
+            entry_px = float(vst_fill_px if vst_fill_px is not None else req.get("price") or row.get("entry_fill_px") or row.get("entry_price") or 0)
+            sl_px = float(targets.get("SL") or row.get("sl_price") or 0)
+            if qty > 0 and entry_px > 0 and sl_px > 0:
+                risk_usdt = abs(entry_px - sl_px) * qty
+        except (TypeError, ValueError):
+            risk_usdt = None
+
+    vst: dict[str, Any] | None = None
+    if vst_state is not None or vst_pos_status is not None or vst_entry_status is not None:
+        legs_raw = ex.get("legs") or {}
+        legs = [
+            name for name in ("SL", "TP1", "TP2", "MARKET_EXIT")
+            if isinstance(legs_raw.get(name), dict) and (legs_raw[name].get("order_id") or legs_raw[name].get("client_id"))
+        ]
+        vst = {
+            "state": vst_state,
+            "position_status": vst_pos_status,
+            "entry_order_status": vst_entry_status,
+            "reason": vst_reason,
+            "realized_pnl_usdt": vst_pnl,
+            "owned_stop_live": ex.get("owned_stop_live"),
+            "legs": legs,
+        }
+    return v18_flags, risk_usdt, vst
+
+
 class ReadOnlySQLitePool:
     """Two persistent read-only SQLite connections, independent of repository writes."""
 
@@ -917,8 +973,13 @@ def create_app(
         rows = await app.state.read_pool.fetch_all(f"""
             SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.formed_at_ms,s.triggered_at_ms,
                    s.entered_at_ms,s.closed_at_ms,s.entry_price,s.sl_price,s.tp1_price,s.tp2_price,s.cost_pct,
-                   s.rr_net,s.zone_id,s.reject_reason,s.logic_version,s.setup_json,s.entry_fill_px,{LIFECYCLE_FIELDS}
-            FROM signals s WHERE {where} ORDER BY s.formed_at_ms DESC LIMIT 1000
+                   s.rr_net,s.zone_id,s.reject_reason,s.logic_version,s.setup_json,s.entry_fill_px,{LIFECYCLE_FIELDS},
+                   w.state AS vst_state,w.position_status AS vst_position_status,w.entry_order_status AS vst_entry_order_status,
+                   w.reason AS vst_reason,w.realized_pnl_usdt AS vst_pnl_usdt,w.vst_fill_px AS vst_fill_px,
+                   w.filled_qty AS vst_filled_qty,w.execution_json AS vst_execution_json
+            FROM signals s
+            LEFT JOIN working_trades w ON w.signal_id=s.signal_id AND w.source='bingx_vst'
+            WHERE {where} ORDER BY s.formed_at_ms DESC LIMIT 1000
         """, params)
         for row in rows:
             row["setup"] = json.loads(row.pop("setup_json") or "null")
@@ -926,6 +987,10 @@ def create_app(
                 geometry = ((row["setup"] or {}).get("context_snapshot") or {}).get("geometry") or {}
                 row["price_rr"] = geometry.get("rr_gross")
             row["reject_reason_ru"] = REJECT_REASONS_RU.get(row.get("reject_reason"), row.get("reject_reason"))
+            v18_flags, risk_usdt, vst = _extract_v18_and_vst(row["setup"], row)
+            row["v18_flags"] = v18_flags
+            row["risk_usdt"] = risk_usdt
+            row["vst"] = vst
         grouped = {state: [row for row in rows if row["state"] == state] for state in STAGES}
         counts = await pool.fetch_all(f"SELECT state, COUNT(DISTINCT signal_id) AS n FROM signals s WHERE {where} GROUP BY state", params)
         stage_counts = {row["state"]: row["n"] for row in counts}
@@ -1424,15 +1489,55 @@ def create_app(
                 "strategy_id": row["strategy_id"], "reason": row["reason"], "n": row["n"], "trades": [],
             })
             item["trades"].append({key: row[key] for key in ("signal_id", "symbol", "direction", "tf")})
+        recent_rows = await pool.fetch_all(f"""
+            SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.logic_version,s.formed_at_ms,
+                   s.entered_at_ms,s.closed_at_ms,s.entry_price,s.entry_fill_px,s.sl_price,s.tp1_price,s.tp2_price,
+                   s.rr_net,s.setup_json,s.terminal_reason,
+                   w.state AS vst_state,w.position_status AS vst_position_status,w.entry_order_status AS vst_entry_order_status,
+                   w.reason AS vst_reason,w.realized_pnl_usdt AS vst_pnl_usdt,w.vst_fill_px AS vst_fill_px,
+                   w.filled_qty AS vst_filled_qty,w.execution_json AS vst_execution_json
+            FROM signals s
+            LEFT JOIN working_trades w ON w.signal_id=s.signal_id AND w.source='bingx_vst'
+            WHERE {where}
+            ORDER BY s.formed_at_ms DESC
+            LIMIT 40
+        """, params)
+        recent_trades: list[dict[str, Any]] = []
+        for row in recent_rows:
+            setup = json.loads(row.pop("setup_json") or "null") or {}
+            v18_flags, risk_usdt, vst_item = _extract_v18_and_vst(setup, row)
+            recent_trades.append({
+                "signal_id": row["signal_id"],
+                "symbol": row["symbol"],
+                "strategy_id": row["strategy_id"],
+                "direction": row["direction"],
+                "state": row["state"],
+                "logic_version": row["logic_version"],
+                "tf": setup.get("structure_tf"),
+                "setup_kind": setup.get("setup_kind"),
+                "formed_at_ms": row["formed_at_ms"],
+                "entered_at_ms": row["entered_at_ms"],
+                "closed_at_ms": row["closed_at_ms"],
+                "entry_price": row["entry_fill_px"] if row["entry_fill_px"] is not None else row["entry_price"],
+                "sl_price": row["sl_price"],
+                "tp1_price": row["tp1_price"],
+                "tp2_price": row["tp2_price"],
+                "rr_net": row["rr_net"],
+                "terminal_reason": row["terminal_reason"],
+                "v18_flags": v18_flags,
+                "risk_usdt": risk_usdt,
+                "vst": vst_item,
+            })
         return _safe({"strategies": strategy_stats, "strategy_cohorts": cohorts, "equity_curve": equity,
-                      "logic_version": version, "excluded_ambiguous": 0, "publication_cohorts": publication,
+                      "logic_version": version, "signal_logic_version": SIGNAL_LOGIC_VERSION,
+                      "excluded_ambiguous": 0, "publication_cohorts": publication,
                       "calendar_cohorts": calendar_cohorts, "session_cohorts": session_cohorts,
                       "cohort_summary": summary, "since_ms": cutoff, "source": "candle_simulation",
                       "outcomes_source": "candle_simulation",
                       "paired_tracks": {"count": len(outcomes), "methods": "overlap episodes and deterministic bounds",
                                         "be_whipsaw_rate": sum(int(row.get("be_whipsaw_flag") or 0) for row in outcomes) / len(outcomes) if outcomes else None},
                       "track_c_be_1r": track_c_rows[0] if track_c_rows else {"n": 0, "mean_r": None, "be_exits": 0, "tp2_exits": 0, "sl_exits": 0},
-                      "bingx_vst": vst, "failure_matrix": list(failure_matrix.values()),
+                      "bingx_vst": vst, "recent_trades": recent_trades, "failure_matrix": list(failure_matrix.values()),
                       "reject_summary": diagnostics, **lifecycle})
 
     @app.websocket("/ws/live")

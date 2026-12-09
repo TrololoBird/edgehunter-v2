@@ -170,3 +170,74 @@ summary { cursor: pointer; }
 .chart-panel .toolbar .toggle { align-items: center; }
 .chart-panel .toolbar .toggle input { margin: 0; accent-color: var(--blue); }
 #flow-legend[hidden] { display: none; }
+
+.live-status-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  flex: none;
+}
+.live-status-bar:hover { border-color: var(--blue); }
+.live-status-bar .health-dot { width: 8px; height: 8px; box-shadow: none; margin-left: 2px; }
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .04em;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  background: var(--bg);
+}
+.status-pill.ok { color: var(--green); border-color: rgba(16,185,129,.45); background: rgba(16,185,129,.1); }
+.status-pill.warn { color: var(--amber); border-color: rgba(245,158,11,.45); background: rgba(245,158,11,.1); }
+.status-pill.err { color: var(--red); border-color: rgba(239,68,68,.45); background: rgba(239,68,68,.1); }
+.status-meta { color: var(--muted); font-size: 11px; }
+
+.version-switch { flex: none; }
+.version-switch button { padding: 4px 10px; font-size: 12px; font-weight: 600; }
+.version-switch button.selected { background: var(--blue); color: #fff; border-radius: 6px; }
+.funnel-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 10px 0; }
+
+.v18-badges { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
+.v18-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: .02em;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.v18-badge.ct { color: var(--amber); border-color: rgba(245,158,11,.45); background: rgba(245,158,11,.1); }
+.v18-badge.mtf { color: var(--blue); border-color: rgba(59,130,246,.45); background: rgba(59,130,246,.12); }
+.v18-badge.bob { color: var(--purple); border-color: rgba(139,92,246,.45); background: rgba(139,92,246,.12); }
+.v18-badge.risk { color: var(--text); border-color: rgba(148,163,184,.35); }
+.v18-badge.vst-ok { color: var(--green); border-color: rgba(16,185,129,.45); background: rgba(16,185,129,.1); }
+.v18-badge.vst-warn { color: var(--amber); border-color: rgba(245,158,11,.45); background: rgba(245,158,11,.1); }
+.v18-badge.vst-err { color: var(--red); border-color: rgba(239,68,68,.45); background: rgba(239,68,68,.1); }
+.v18-badge.ver { color: var(--blue); border-color: rgba(59,130,246,.35); }
+
+#recent-trades { max-height: 62vh; overflow: auto; margin-top: 8px; }
+#recent-trades th { position: sticky; top: 0; background: var(--card); z-index: 1; }
+#recent-trades td:nth-child(5), #recent-trades td:nth-child(7) { white-space: normal; }
+
+@media (max-width: 700px) {
+  .live-status-bar { margin-left: auto; padding: 4px 8px; gap: 4px; }
+  .live-status-bar .status-meta { display: none; }
+  .stats-filters label { flex: 1 1 135px; }
+  .stats-filters select, .stats-filters input { width: 100%; min-width: 0; }
+}

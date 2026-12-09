@@ -5,16 +5,21 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>EdgeHunter v2.0</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261207-1">
+  <link rel="stylesheet" href="/static/style.css?v=20261209-1">
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script defer src="/static/app.js?v=20261207-1"></script>
+  <script defer src="/static/app.js?v=20261209-1"></script>
 </head>
 <body>
   <header class="topbar">
     <a class="brand" href="/">EDGE<span>HUNTER</span><small>v2.0</small></a>
     <div class="market-select"><select id="symbol-list" aria-label="Ликвидные пары"></select><input id="symbol-input" value="BTCUSDT" placeholder="Монета (BTC, SOL, PEPE…)" aria-label="Символ Binance Futures"><button id="load-symbol">Открыть</button></div>
     <div id="macro-line" class="macro-line">Макро: загрузка…</div>
-    <button type="button" id="health-dot" class="health-dot" aria-label="Система" title="Система"></button>
+    <button type="button" id="live-status-bar" class="live-status-bar" aria-label="Статус системы" title="Открыть вкладку Система">
+      <span id="ws-status" class="status-pill warn">RECONNECTING</span>
+      <span id="engine-status" class="status-pill">ENGINE</span>
+      <span id="lag-status" class="status-meta">lag —</span>
+      <span id="health-dot" class="health-dot" aria-hidden="true"></span>
+    </button>
   </header>
   <nav class="tabs" id="tabs">
     <button data-tab="terminal" class="active">Терминал</button>
@@ -68,7 +73,7 @@
       <button type="button" data-setup-chip="SNIPER" aria-pressed="false">SNIPER</button>
       <button type="button" data-setup-chip="NEAR" aria-pressed="false">≤1 ATR</button>
     </div><div id="scalp-content"></div></div>
-      <details class="panel"><summary>Воронка</summary><div id="funnel-diagnostics" class="panel"></div><div id="funnel-content" class="stage-grid"></div></details>
+      <details class="panel"><summary>Воронка</summary><div class="funnel-toolbar"><span class="muted">Версия логики</span><div id="funnel-version-switch" class="segmented version-switch" role="group" aria-label="Версия воронки"><button type="button" data-funnel-version="18" class="selected">v18</button><button type="button" data-funnel-version="17">v17</button><button type="button" data-funnel-version="all">All</button></div></div><div id="funnel-diagnostics" class="panel"></div><div id="funnel-content" class="stage-grid"></div></details>
       <details class="panel" id="scanner-anomalies"><summary>Аномалии</summary><div class="panel"><div class="panel-head"><h1>Потоковые аномалии</h1><select id="anomaly-filter"><option value="AT_ZONE">У зоны</option><option value="ALL">Все</option><option value="VACUUM">В пустоте</option></select></div><div id="anomaly-content" class="table-wrap"></div></div></details>
     </section>
     <section id="view-bots" class="view">
@@ -84,10 +89,17 @@
     <div class="panel"><div class="panel-head"><h1>Детектор пампов / дампов</h1><span id="pump-dump-meta" class="muted">Микроструктура перпетуалов</span></div><div id="pump-dump-phases" class="stats-grid" style="margin-bottom:14px"></div><div id="pump-dump-content" class="table-wrap"></div></div>
     </section>
     <section id="view-diagnostics" class="view"><div class="panel">
-      <h1>Статистика сделок</h1>
+      <div class="panel-head">
+        <h1>Статистика сделок</h1>
+        <div id="stats-version-switch" class="segmented version-switch" role="group" aria-label="Версия логики">
+          <button type="button" data-stats-version="18" class="selected">v18</button>
+          <button type="button" data-stats-version="17">v17</button>
+          <button type="button" data-stats-version="all">All</button>
+        </div>
+      </div>
       <form id="stats-filters" class="stats-filters">
-        <label>Период <select name="period"><option value="start">Текущий запуск</option><option value="24">24ч</option><option value="168">7д</option><option value="all">Все</option></select></label>
-        <label>Логика <select name="logic_version"><option value="">Текущая</option><option value="16">v16</option><option value="15">v15</option><option value="14">v14</option><option value="13">v13</option><option value="12">v12</option><option value="11">v11</option><option value="10">v10</option><option value="9">v9</option><option value="all">Все версии</option></select></label>
+        <label>Период <select name="period"><option value="all">Все</option><option value="start">Текущий запуск</option><option value="24">24ч</option><option value="168">7д</option></select></label>
+        <label>Логика <select name="logic_version"><option value="18">v18 (текущая)</option><option value="17">v17</option><option value="16">v16</option><option value="15">v15</option><option value="14">v14</option><option value="13">v13</option><option value="12">v12</option><option value="11">v11</option><option value="10">v10</option><option value="9">v9</option><option value="all">Все версии</option></select></label>
         <label>Стратегия <select name="strategy_id"><option value="">Все</option><option value="SFP_REVERSAL">Разворот после ложного пробоя</option><option value="TREND_BREAKOUT">Структурный пробой</option><option value="ABSORPTION_BOUNCE">Структурный отбой от границы диапазона</option><option>PATTERN_EXPANSION</option></select></label>
         <label>ТФ <select name="tf"><option value="">Все</option><option>15m</option><option>1h</option><option>4h</option></select></label>
         <label>Профиль <select name="profile_method"><option value="">Все</option><option value="typical_price_1m_quote_volume">Минутный профиль</option><option value="body70_wicks30">Профиль по свечам</option><option value="range_boundary">Граница диапазона</option><option value="pivot_wick">Экстремум свинга</option></select></label>
@@ -99,7 +111,7 @@
       <h3>Жизненный цикл планов</h3><div id="stats-lifecycle" class="stats-grid"></div><div id="stats-lifecycle-cohorts" class="table-wrap"></div>
       <h3>Модель · 1m Binance</h3><div id="cohort-stats" class="stats-grid"></div><div id="cohort-tracks" class="table-wrap"></div>
       <h3>Результаты по стратегиям</h3><div id="stats-content" class="table-wrap"></div><h3>Будни и выходные · CME</h3><div id="calendar-cohorts" class="table-wrap"></div><h3>Торговые сессии (UTC)</h3><div id="session-cohorts" class="table-wrap"></div><details><summary>Причины отклонений (Course)</summary><div id="diagnostics-rejects" class="panel"></div></details><details><summary>Причины поломок</summary><div id="failure-matrix" class="table-wrap"></div></details><h3>Накопленный результат B, R</h3><div id="equity-empty" class="empty" hidden>Пока нет завершённых исходов B</div><div id="equity-chart" hidden></div></div>
-      <div class="panel"><h2>BingX VST (демо)</h2><div id="vst-stats" class="stats-grid"></div></div>
+      <div class="panel"><h2>BingX VST (демо)</h2><div id="vst-stats" class="stats-grid"></div><h3>Последние сигналы и демо-сделки</h3><div id="recent-trades" class="table-wrap"></div></div>
     </section>
     <section id="view-system" class="view"><div class="panel"><h1>Система</h1><div id="health-content" class="health-grid"></div><h3>Биржи</h3><div id="venues-content" class="table-wrap"></div><h3>Интеграции</h3><div id="integration-health" class="table-wrap"></div></div></section>
   </main>

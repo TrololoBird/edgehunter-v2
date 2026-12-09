@@ -120,6 +120,56 @@
     COURSE_PP_EARLY_REQUIRES_CONFIRMATION: 'Ранний ПП требует подтверждения',
   };
   const humanRejectReason = value => extraRejectLabels[value] ?? value;
+  const vstReasonLabels = {
+    VST_EXIT_SL: 'Выход по SL',
+    VST_EXIT_TP1: 'TP1 исполнен',
+    VST_EXIT_TP2: 'Выход по TP2',
+    VST_EXIT_BE: 'Выход в безубыток',
+    VST_EXIT_TIME_STOP: 'Time-stop',
+    VST_STOP_NOT_CONFIRMED: 'Стоп не подтверждён',
+    VST_ENTRY_EXPIRED: 'Вход истёк',
+    VST_ENTRY_CANCELLED: 'Ордер отменён',
+  };
+  const vstReasonText = reason => vstReasonLabels[reason] ?? reason;
+  function v18BadgesHtml(flags, riskUsdt, vst, options = {}) {
+    const pills = [];
+    if (options.version != null) pills.push(`<span class="v18-badge ver">v${esc(options.version)}</span>`);
+    if (flags?.counter_trend) pills.push('<span class="v18-badge ct" title="Сделка против старшего тренда (v18)">COUNTER_TREND</span>');
+    if (flags?.mtf_refined) pills.push('<span class="v18-badge mtf" title="Уточнённый вход по младшему ТФ (v18)">MTF_REFINED</span>');
+    if (flags?.base_on_base) pills.push('<span class="v18-badge bob" title="Защитный стоп за вторую базу (v18)">BASE_ON_BASE</span>');
+    if (riskUsdt != null && Number.isFinite(Number(riskUsdt)) && Number(riskUsdt) > 0) {
+      pills.push(`<span class="v18-badge risk" title="Расчётный риск позиции в USDT">Риск $${fmt(Number(riskUsdt), Number(riskUsdt) >= 10 ? 0 : 1)}</span>`);
+    }
+    if (vst && !options.hideVst) {
+      if (vst.owned_stop_live === true) {
+        pills.push('<span class="v18-badge vst-ok" title="Защитный SL-ордер активен на BingX VST">SL LIVE</span>');
+      } else if (vst.position_status === 'OPEN' && vst.owned_stop_live === false) {
+        pills.push('<span class="v18-badge vst-err" title="Нет подтверждённого защитного SL на BingX VST">NO SL</span>');
+      }
+      if (Array.isArray(vst.legs) && vst.legs.length) {
+        pills.push(`<span class="v18-badge" title="Защитные и целевые ордера BingX VST">${esc(vst.legs.join('·'))}</span>`);
+      }
+      if (vst.reason) {
+        const cls = /TP/.test(vst.reason) ? 'vst-ok' : /SL|NOT_CONFIRMED|FAIL|REJECT/.test(vst.reason) ? 'vst-err' : 'vst-warn';
+        pills.push(`<span class="v18-badge ${cls}" title="${esc(vst.reason)}">${esc(vstReasonText(vst.reason))}</span>`);
+      }
+    }
+    return pills.length ? `<div class="v18-badges">${pills.join('')}</div>` : '';
+  }
+  function setWsStatus(live) {
+    const el = $('ws-status');
+    if (!el) return;
+    el.textContent = live ? 'LIVE' : 'RECONNECTING';
+    el.className = `status-pill ${live ? 'ok' : 'warn'}`;
+  }
+  function syncVersionSwitch(containerId, attr, value) {
+    const box = $(containerId);
+    if (!box) return;
+    const norm = value === '' ? '18' : String(value);
+    for (const btn of box.querySelectorAll(`[${attr}]`)) {
+      btn.classList.toggle('selected', btn.getAttribute(attr) === norm);
+    }
+  }
   const feedScope = 'Точка показывает общее здоровье фида: зелёная при покрытии от 90% рынка и живом потоке.';
   const zoneVisible = (zone, price) => {
     if (!zone.is_active) return false;
@@ -162,7 +212,7 @@
         const mapping = { period: 'period', logic_version: 'logic_version', strategy_id: 'strategy_id', tf: 'stats_tf', symbol: 'stats_symbol', direction: 'stats_direction', profile_method: 'profile_method', entry_mode: 'entry_mode' };
         for (const [field, param] of Object.entries(mapping)) {
           const val = String(filters.get(field) || '').trim();
-          if (val && !(field === 'period' && val === 'start')) {
+          if (val && !(field === 'period' && val === 'all')) {
             url.searchParams.set(param, field === 'symbol' ? normalizeSymbolInput(val) : val);
           }
         }
@@ -215,8 +265,9 @@
         el.value = val;
       }
     };
-    setField('period', params.get('period') ?? params.get('scope') ?? 'start');
-    setField('logic_version', params.get('logic_version') ?? params.get('version') ?? '');
+    setField('period', params.get('period') ?? params.get('scope') ?? 'all');
+    setField('logic_version', params.get('logic_version') ?? params.get('version') ?? '18');
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', form.elements.logic_version?.value || '18');
     setField('strategy_id', params.get('strategy_id') ?? '');
     setField('tf', params.get('stats_tf') ?? '');
     setField('symbol', params.get('stats_symbol') ?? '');
@@ -1101,7 +1152,13 @@
         ? `Магниты ${fmtPrice(observed.bottom_magnet?.price)} / ${fmtPrice(observed.top_magnet?.price)}` : null,
       ...(observed.minute_impulses || []).slice(0, 3).map(item => item.kind),
     ].filter(Boolean).map(esc).join(' · ') : '';
-    updateHtml($('scenario-body'), `${linkedZone}${observedLabel ? `<div class="muted">${observedLabel}</div>` : ''}<div class="scenario-grid">${fields.map(([n,v,color]) => `<div class="scenario-item"><small>${esc(n)}</small><button type="button" class="copy-level ${color}" data-copy-level="${esc(priceText(v))}" aria-label="Копировать ${esc(n)}"><b>${priceText(v)}</b></button></div>`).join('')}</div><div>${riskText}${rrLabel} <b class="blue">${fmt(tp2r, 2)}</b></div>${cancelText}${liquidityText ? `<div class="muted">${liquidityText}</div>` : ''}<div class="muted">${Object.entries(checks || {}).map(([k,v]) => `${esc(k)} ${v ? '✓' : '—'}`).join(' · ')}</div>`);
+    const v18Flags = {
+      counter_trend: Boolean(geometry.counter_trend),
+      mtf_refined: Boolean(refined && (refined.applied || refined.entry != null)),
+      base_on_base: Boolean(geometry.base_on_base && (geometry.base_on_base.applied || geometry.base_on_base.sl != null || geometry.base_on_base.short_stop_warning)),
+    };
+    const scenarioBadges = v18BadgesHtml(v18Flags, null, null);
+    updateHtml($('scenario-body'), `${scenarioBadges}${linkedZone}${observedLabel ? `<div class="muted">${observedLabel}</div>` : ''}<div class="scenario-grid">${fields.map(([n,v,color]) => `<div class="scenario-item"><small>${esc(n)}</small><button type="button" class="copy-level ${color}" data-copy-level="${esc(priceText(v))}" aria-label="Копировать ${esc(n)}"><b>${priceText(v)}</b></button></div>`).join('')}</div><div>${riskText}${rrLabel} <b class="blue">${fmt(tp2r, 2)}</b></div>${cancelText}${liquidityText ? `<div class="muted">${liquidityText}</div>` : ''}<div class="muted">${Object.entries(checks || {}).map(([k,v]) => `${esc(k)} ${v ? '✓' : '—'}`).join(' · ')}</div>`);
     showCourseIndicators(indicators);
   }
 
@@ -1223,7 +1280,9 @@
 
   async function loadFunnel() {
     try {
-      const data = await api('funnel');
+      const fVer = state.funnelVersion ?? '18';
+      const fQuery = fVer && fVer !== 'all' ? `?logic_version=${encodeURIComponent(fVer)}` : '';
+      const data = await api(`funnel${fQuery}`);
       const d = data.diagnostics || {};
       const topRej = (d.top_rejections || []).slice(0, 6).map(r => `<span class="reject-chip"><b>${esc(r.code)}</b>: ${fmt(r.count, 0)} — ${esc(r.reason_ru || '')}</span>`).join('');
       $('funnel-diagnostics').innerHTML = `<div class="panel-head"><h1>Воронка и диагностика сигналов</h1><span class="muted">Окно оценок: ${d.window_ms ? `${Math.round(d.window_ms/60000)} мин` : '—'}</span></div><div class="stats-grid"><div class="metric-card"><small>Оценок с повторами</small><strong>${fmt(d.evaluations, 0)}</strong></div><div class="metric-card"><small>Уникальных зон</small><strong>${fmt(d.unique_zones?.evaluated, 0)}</strong></div><div class="metric-card"><small>Совпадений</small><strong>${fmt(d.matched, 0)}</strong></div><div class="metric-card"><small>Отклонено</small><strong>${fmt(d.rejected, 0)}</strong></div><div class="metric-card"><small>Активных в БД за всё время</small><strong>${fmt(['FORMING', 'PENDING', 'IN_TRADE'].reduce((count, stage) => count + (data.stage_counts?.[stage] || 0), 0), 0)}</strong></div></div>${topRej ? `<div class="reject-chips">${topRej}</div>` : ''}`;
@@ -1234,7 +1293,7 @@
       const openDetails = new Map([...stages.querySelectorAll('details[open]')].map(item => [item.dataset.tradeId, item]));
       const nextStages = Object.entries(data.stages || {}).map(([stage, rows]) => {
         const section = document.createElement('article'); section.className = 'stage';
-        section.innerHTML = `<h2>${esc(stage)} <span class="badge">${fmt(totals[stage] || 0, 0)}</span></h2>${rows.length ? rows.slice(0, 20).map(x => `<div class="signal-card"><strong>${planLink({ symbol: x.symbol, signal_id: x.signal_id, direction: x.direction, tf: x.setup?.structure_tf })} · ${esc([setupLabel(x.setup?.setup_kind, x.strategy_id), x.setup?.structure_tf].filter(Boolean).join(' · '))} <span class="${x.direction === 'LONG' ? 'green' : 'red'}">${esc(x.direction || '')}</span></strong><span class="price-range">${fmtPrice(x.entry_fill_px ?? x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP1 ${fmtPrice(x.tp1_price)} / TP2 ${fmtPrice(x.tp2_price)} (${fmt(priceRR(x.entry_price, x.sl_price, x.tp2_price), 2)}R)</span><span class="muted">${esc(x.reject_reason_ru || new Date(x.formed_at_ms).toLocaleTimeString('ru-RU'))}</span>${timelineLink(x.signal_id)}</div>`).join('') : '<div class="empty">Нет сигналов в выборке</div>'}${(totals[stage] || 0) > Math.min(20,rows.length) ? `<small class="muted">Показано ${Math.min(20,rows.length)} из ${totals[stage]}</small>` : ''}`;
+        section.innerHTML = `<h2>${esc(stage)} <span class="badge">${fmt(totals[stage] || 0, 0)}</span></h2>${rows.length ? rows.slice(0, 20).map(x => `<div class="signal-card"><strong>${planLink({ symbol: x.symbol, signal_id: x.signal_id, direction: x.direction, tf: x.setup?.structure_tf })} · ${esc([setupLabel(x.setup?.setup_kind, x.strategy_id), x.setup?.structure_tf].filter(Boolean).join(' · '))} <span class="${x.direction === 'LONG' ? 'green' : 'red'}">${esc(x.direction || '')}</span></strong>${v18BadgesHtml(x.v18_flags, x.risk_usdt, x.vst, { version: fVer === 'all' ? x.logic_version : null })}<span class="price-range">${fmtPrice(x.entry_fill_px ?? x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP1 ${fmtPrice(x.tp1_price)} / TP2 ${fmtPrice(x.tp2_price)} (${fmt(priceRR(x.entry_price, x.sl_price, x.tp2_price), 2)}R)</span><span class="muted">${esc(x.reject_reason_ru || new Date(x.formed_at_ms).toLocaleTimeString('ru-RU'))}</span>${timelineLink(x.signal_id)}</div>`).join('') : '<div class="empty">Нет сигналов в выборке</div>'}${(totals[stage] || 0) > Math.min(20,rows.length) ? `<small class="muted">Показано ${Math.min(20,rows.length)} из ${totals[stage]}</small>` : ''}`;
         return section;
       });
       const html = nextStages.map(section => section.outerHTML).join('');
@@ -1571,6 +1630,36 @@
       ['Открытые позиции', v.open_positions], ['Закрытые позиции', v.positions_closed],
       ['PnL, VST', fmt(v.realized_pnl_usdt, 2)], ['Доля прибыльных', rate(v.win_rate)],
     ]);
+    if ($('recent-trades')) {
+      const recent = (data.recent_trades || []).map(x => {
+        const vst = x.vst;
+        const vstParts = [];
+        if (vst) {
+          const st = tradeState(vst.position_status || vst.state || vst.entry_order_status || '—');
+          vstParts.push(`<span>${esc(st)}</span>`);
+          if (vst.realized_pnl_usdt != null) {
+            const pnl = Number(vst.realized_pnl_usdt);
+            vstParts.push(`<b class="${pnl >= 0 ? 'green' : 'red'}">${pnl >= 0 ? '+' : ''}${fmt(pnl, 2)} USDT</b>`);
+          }
+        }
+        const vstBadges = v18BadgesHtml(null, null, vst);
+        const rulesHtml = v18BadgesHtml(x.v18_flags, x.risk_usdt, null, { hideVst: true }) || '<span class="muted">—</span>';
+        return {
+          ts: x.formed_at_ms ? new Date(x.formed_at_ms).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—',
+          ver: `<span class="v18-badge ver">v${esc(x.logic_version)}</span>`,
+          symbol: planLink({ symbol: x.symbol, signal_id: x.signal_id, direction: x.direction, tf: x.tf }),
+          side: `<span class="dir-badge ${x.direction === 'LONG' ? 'long' : 'short'}">${esc(x.direction)}</span> ${esc(x.tf || '')}`,
+          rules: rulesHtml,
+          model: `${esc(tradeState(x.state))}${x.rr_net != null ? ` · ${fmt(x.rr_net, 2)}R` : ''}`,
+          vst: (vstParts.length || vstBadges) ? `${vstParts.join(' · ')}${vstBadges}` : '<span class="muted">—</span>',
+        };
+      });
+      $('recent-trades').innerHTML = table(
+        [['Время','ts'],['Версия','ver'],['Монета','symbol'],['Сторона / ТФ','side'],['Правила v18 / Риск','rules'],['Модель','model'],['BingX VST · защита / выход','vst']],
+        recent,
+        new Set(['ver', 'symbol', 'side', 'rules', 'vst']),
+      );
+    }
     const rows = Object.entries(data.strategies || {}).map(([strategy, x]) => ({
       strategy: strategyLabel(strategy), n: x.n, n_eff: x.n_eff, bounds: `${fmt(x.expectancy_pess, 2)} … ${fmt(x.expectancy_opt, 2)}`,
       ambiguous: rate(x.ambiguous_rate), a: fmt(x.track_a_mean_r, 2), b: fmt(x.track_b_mean_r, 2),
@@ -1627,7 +1716,19 @@
   async function loadHealth() {
     const [data, exchangeData] = await Promise.all([api('health'), state.tab === 'system' ? api('market-venues') : {}]);
     $('health-dot').style.background = data.ok && data.data_quality_ok ? C.green : data.status === 'degraded' ? C.amber : C.red;
-    $('health-dot').title = data.ok ? 'Система · OK' : 'Система · требуется проверка';
+    $('live-status-bar').title = data.ok ? 'Система · OK (нажмите для деталей)' : 'Система · требуется проверка';
+    const engEl = $('engine-status');
+    if (engEl) {
+      const st = String(data.lifecycle_state || data.status || 'UNKNOWN').toUpperCase();
+      engEl.textContent = st;
+      engEl.className = `status-pill ${st === 'READY' || st === 'OK' ? 'ok' : st === 'WARMING' || st === 'DEGRADED' ? 'warn' : 'err'}`;
+    }
+    const lagEl = $('lag-status');
+    if (lagEl) {
+      const p95 = data.loop_lag_p95_ms != null ? `${fmt(data.loop_lag_p95_ms, 0)}ms` : '—';
+      const age = data.binance_trade_age_ms != null ? `${fmt(data.binance_trade_age_ms / 1000, 1)}s` : '—';
+      lagEl.textContent = `lag ${p95} · ${age}`;
+    }
     const entries = [['Состояние', data.lifecycle_state || data.status], ['API',data.status], ['Engine PID',data.engine_pid], ['Delivery PID',data.delivery_pid],
       ['Engine RSS / PSS MiB', `${data.engine_rss_bytes == null ? '—' : fmt(data.engine_rss_bytes/1048576,1)} / ${data.engine_pss_bytes == null ? '—' : fmt(data.engine_pss_bytes/1048576,1)}`],
       ['Engine CPU / MainThread', `${data.engine_cpu_pct == null ? '—' : fmt(data.engine_cpu_pct,1)}% / ${data.engine_main_thread_cpu_pct == null ? '—' : fmt(data.engine_main_thread_cpu_pct,1)}%`],
@@ -1764,7 +1865,16 @@
     const ws = new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws/live?${subscription}`);
     marketWs = ws;
     marketSubscription = subscription;
+    setWsStatus(false);
     if (previous) previous.close();
+    ws.onopen = () => {
+      if (marketWs !== ws) return;
+      setWsStatus(true);
+    };
+    ws.onerror = () => {
+      if (marketWs !== ws) return;
+      setWsStatus(false);
+    };
     ws.onmessage = event => {
       if (marketWs !== ws || state.tab !== 'terminal') return;
       const data=JSON.parse(event.data);
@@ -1800,10 +1910,11 @@
     ws.onclose = () => {
       if (marketWs !== ws) return;
       marketWs = null;
+      setWsStatus(false);
       setTimeout(connectWs, 3000);
     };
   }
-  $('health-dot').addEventListener('click', () => activateTab('system'));
+  $('live-status-bar').addEventListener('click', () => activateTab('system'));
   $('chart-png').addEventListener('click', () => {
     const canvas = state.charts?.price.takeScreenshot(true, false);
     if (!canvas) return;
@@ -1871,10 +1982,28 @@
   $('anomaly-filter').addEventListener('change',loadAnomalies);
   $('stats-filters').addEventListener('submit', event => {
     event.preventDefault();
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '18');
     loadStats().catch(error => { $('stats-content').textContent = error.message; });
   });
   $('stats-filters').addEventListener('change', () => {
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '18');
     loadStats().catch(error => { $('stats-content').textContent = error.message; });
+  });
+  $('stats-version-switch')?.addEventListener('click', event => {
+    const btn = event.target.closest('[data-stats-version]');
+    if (!btn) return;
+    const ver = btn.getAttribute('data-stats-version') || '18';
+    const sel = $('stats-filters')?.elements.logic_version;
+    if (sel) sel.value = ver;
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', ver);
+    loadStats().catch(error => { $('stats-content').textContent = error.message; });
+  });
+  $('funnel-version-switch')?.addEventListener('click', event => {
+    const btn = event.target.closest('[data-funnel-version]');
+    if (!btn) return;
+    state.funnelVersion = btn.getAttribute('data-funnel-version') || '18';
+    syncVersionSwitch('funnel-version-switch', 'data-funnel-version', state.funnelVersion);
+    loadFunnel();
   });
   $('screener-mode').addEventListener('change', loadGridDca);
   $('screener-content').addEventListener('click', event => {
