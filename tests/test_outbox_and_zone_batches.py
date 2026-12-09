@@ -1,6 +1,7 @@
 import asyncio
 
 from delivery.minute_card import render_zone_breakout_batch, zone_breakout_batches
+from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot
 from storage.sqlite_repo import SQLiteRepo
 
 
@@ -48,3 +49,21 @@ def test_zone_batch_keeps_true_support_and_false_resistance_separate():
     (kind, side), group = groups[1]
     text = render_zone_breakout_batch(kind, side, [key[0] for key, _, _ in group], "+3.83%")
     assert "Синхронный ложный пробой сопротивлений" in text and "A" not in text
+
+
+def test_minute_alerts_enabled_requires_topic_or_explicit_main_flag(monkeypatch):
+    for key in (
+        "EDGEHUNTER_TG_TOPIC_4",
+        "EDGEHUNTER_TG_TOPIC_6",
+        "EDGEHUNTER_TG_RADAR_TOPIC_ID",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    bot_disabled = TelegramBot(chat_id="-100123", topic_ids={}, send_minute_alerts_to_main=False)
+    assert bot_disabled.minute_alerts_enabled() is False
+
+    bot_main = TelegramBot(chat_id="-100123", topic_ids={}, send_minute_alerts_to_main=True)
+    assert bot_main.minute_alerts_enabled() is True
+
+    bot_topic = TelegramBot(chat_id="-100123", topic_ids={MINUTE_ALERT_TOPIC: 42}, send_minute_alerts_to_main=False)
+    assert bot_topic.minute_alerts_enabled() is True

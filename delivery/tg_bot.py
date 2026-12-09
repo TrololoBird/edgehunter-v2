@@ -141,7 +141,6 @@ class TelegramBot:
             self.topic_id(MINUTE_ALERT_TOPIC)
             or self.topic_id("RADAR_CONTEXT")
             or self.send_minute_alerts_to_main
-            or self.chat_id
         )
 
     def zone_alert_topic(self) -> str | None:
