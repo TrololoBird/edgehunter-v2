@@ -48,6 +48,7 @@ class RuntimeConfig:
     bingx_vst_readonly_only: bool = False
     bingx_vst_order_margin_usdt: float = 100.0
     bingx_vst_leverage: int = 5
+    bingx_vst_risk_usdt: float = 0.0
     bingx_vst_symbol_allowlist: tuple[str, ...] = ()
     macro_endpoints: Mapping[str, str] = field(default_factory=dict)
     grid_dca_enabled: bool = False
@@ -86,6 +87,10 @@ def load_runtime_config(
     external = external if isinstance(external, dict) else {}
     grid_dca = v2.get("grid_dca_screener")
     grid_dca = grid_dca if isinstance(grid_dca, dict) else {}
+    bingx_vst = v2.get("bingx_vst")
+    if not isinstance(bingx_vst, dict):
+        raw_vst = config.get("bingx_vst")
+        bingx_vst = raw_vst if isinstance(raw_vst, dict) else {}
 
     token = _first(env, "EDGEHUNTER_V2_TG_TOKEN", "TG_BOT_TOKEN", "TELEGRAM_BOT_TOKEN")
     chat_id = _first(env, "EDGEHUNTER_V2_TG_CHAT_ID", "TG_CHAT_ID")
@@ -177,11 +182,25 @@ def load_runtime_config(
         tg_send_early_watch=_boolean(env.get("EDGEHUNTER_TG_SEND_EARLY_WATCH"), False),
         tg_send_sol_major_moves=_boolean(env.get("EDGEHUNTER_TG_SEND_SOL_MAJOR_MOVES"), False),
         bingx_api_key=key, bingx_api_secret=secret,
-        bingx_vst_enabled=_boolean(env.get("EDGEHUNTER_BINGX_VST_ENABLED"), True),
-        bingx_vst_readonly_only=_boolean(env.get("EDGEHUNTER_BINGX_VST_READONLY_ONLY"), False),
+        bingx_vst_enabled=_boolean(
+            _env_or_toml(env, bingx_vst, "EDGEHUNTER_BINGX_VST_ENABLED", "enabled"), True,
+        ),
+        bingx_vst_readonly_only=_boolean(
+            _env_or_toml(env, bingx_vst, "EDGEHUNTER_BINGX_VST_READONLY_ONLY", "readonly_only"), False,
+        ),
         bingx_vst_order_margin_usdt=_positive_float(
-            env.get("EDGEHUNTER_BINGX_VST_ORDER_MARGIN_USDT"), 100.0, allow_zero=False),
-        bingx_vst_leverage=_positive_integer(env.get("EDGEHUNTER_BINGX_VST_LEVERAGE"), 5),
+            _env_or_toml(env, bingx_vst, "EDGEHUNTER_BINGX_VST_ORDER_MARGIN_USDT", "order_margin_usdt"),
+            100.0, allow_zero=False,
+        ),
+        bingx_vst_leverage=_positive_integer(
+            _env_or_toml(env, bingx_vst, "EDGEHUNTER_BINGX_VST_LEVERAGE", "leverage"), 5,
+        ),
+        bingx_vst_risk_usdt=_positive_float(
+            _env_or_toml(env, bingx_vst, "EDGEHUNTER_BINGX_VST_RISK_USDT", "risk_usdt")
+            if _env_or_toml(env, bingx_vst, "EDGEHUNTER_BINGX_VST_RISK_USDT", "risk_usdt") is not None
+            else v2.get("bingx_vst_risk_usdt"),
+            0.0, allow_zero=True,
+        ),
         bingx_vst_symbol_allowlist=vst_allowlist,
         macro_endpoints=endpoints, grid_dca_enabled=enabled,
         grid_dca_interval_minutes=interval, grid_dca_min_volume_usdt=min_volume,

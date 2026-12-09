@@ -383,7 +383,7 @@ def _entry_rejection(mark, entry, stop, tp1, tp2, cost, *, sign, mode):
     return None
 
 
-def make_entry(row, contract, dual_side, mark, margin, leverage):
+def make_entry(row, contract, dual_side, mark, margin, leverage, *, risk_usdt: float = 0.0):
     scale = symbol_multiplier(contract.symbol) / symbol_multiplier(row["symbol"])
     long = row["direction"] == "LONG"
     sign = 1 if long else -1
@@ -397,9 +397,22 @@ def make_entry(row, contract, dual_side, mark, margin, leverage):
     if reason := _entry_rejection(mark, entry, stop, tp1, tp2, cost, sign=sign, mode=mode):
         return None, reason
     reference = mark if mode == "next_open" else entry
-    qty = quantize(Decimal(str(margin)) * leverage / reference, contract.qty_step)
+    cap_qty = Decimal(str(margin)) * Decimal(str(leverage)) / reference
+    risk_budget = Decimal(str(risk_usdt or 0.0))
+    if risk_budget > 0:
+        stop_dist = abs(reference - stop)
+        if stop_dist <= 0:
+            return None, "VST_GEOMETRY_REJECTED"
+        raw_qty = min(risk_budget / stop_dist, cap_qty)
+    else:
+        raw_qty = cap_qty
+    qty = quantize(raw_qty, contract.qty_step)
+    min_lot = max(contract.min_qty, contract.qty_step)
+    min_px = min(reference, tp1, tp2)
+    if qty <= 0 or qty < min_lot or qty * min_px < contract.min_notional:
+        return None, "VST_SIZE_BELOW_MINIMUM"
     half = quantize(qty / 2, contract.qty_step)
-    if half <= 0 or half < contract.min_qty or half * min(reference, tp1, tp2) < contract.min_notional:
+    if half <= 0 or half < min_lot or half * min_px < contract.min_notional:
         return None, "VST_SIZE_BELOW_MINIMUM"
     position_side = row["direction"] if dual_side else "BOTH"
     request = {
@@ -413,7 +426,8 @@ def make_entry(row, contract, dual_side, mark, margin, leverage):
     return {"request": request, "targets": {name: decimal_str(px) for name, px in
             (("SL", stop), ("TP1", tp1), ("TP2", tp2))}, "entry_expires_ms": expiry,
             "trade_ttl_ms": ttl, "margin_usdt": margin, "leverage": leverage,
-            "reference_price": float(reference), "cost_pct": decimal_str(cost), "legs": {}}, None
+            "risk_usdt": float(risk_budget), "reference_price": float(reference),
+            "cost_pct": decimal_str(cost), "legs": {}}, None
 
 
 def _price_event(kind, stamp, *, track="", price=None, qty=None, reason=None, details=None):
@@ -504,8 +518,11 @@ class BingXVSTAdapter:
             await self._skip_candidate(row, stamp, "VST_SYMBOL_BUSY", contract)
             return
         mark = await self.client.market_price(contract.symbol)
-        execution, reason = make_entry(row, contract, view.dual_side, mark,
-                                       self.settings.bingx_vst_order_margin_usdt, self.settings.bingx_vst_leverage)
+        execution, reason = make_entry(
+            row, contract, view.dual_side, mark,
+            self.settings.bingx_vst_order_margin_usdt, self.settings.bingx_vst_leverage,
+            risk_usdt=getattr(self.settings, "bingx_vst_risk_usdt", 0.0),
+        )
         if execution is None:
             await self._skip_candidate(row, stamp, reason, contract, mark=mark)
             return
