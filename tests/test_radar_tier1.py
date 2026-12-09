@@ -39,7 +39,7 @@ def test_closed_minute_breakout_without_tier2(tmp_path, lag_ms, clock_offset, mi
             if baseline is not None:
                 feed._minute_baselines[symbol] = baseline
             received = stamp + lag_ms
-            feed._minute_quote_24h[symbol] = (received - quote_age, 20_000_000)
+            feed._minute_ticker_24h[symbol] = (received - quote_age, 20_000_000, 1.5)
             closing = dict(s=symbol, t=stamp - MINUTE, x=True, o=1, h=1.03, l=1, c=1.025,
                            v=200_000, q=200_000, Q=150_000, n=1000)
             feed._on_minute_update(closing, stamp, received_ms=received)
@@ -151,7 +151,7 @@ def test_warm_history_overlap_does_not_consume_ws_breakout():
     feed._install_warmed_minute_history(symbol, rows, cutoff=stamp + 500)
     assert feed.minute_events.empty()
     assert feed._minute_history[symbol][-1].ts_ms == stamp - MINUTE
-    feed._minute_quote_24h[symbol] = (stamp - 500, 20_000_000)
+    feed._minute_ticker_24h[symbol] = (stamp - 500, 20_000_000, 1.5)
     row = dict(s=symbol, t=stamp - MINUTE, x=True, o=1, h=1.03, l=1, c=1.025,
                v=200_000, q=200_000, Q=150_000, n=1000)
     feed._on_minute_update(row, stamp, received_ms=stamp + 2500)
@@ -181,7 +181,7 @@ def test_creeping_requires_consecutive_btc_minutes(btc_gap):
     feed._minute_history["BTCUSDT"] = deque(btc_bars, maxlen=60)
     feed._minute_history[symbol] = deque(history, maxlen=60)
     feed._minute_baselines[symbol] = MinuteBaseline.from_bars(history)
-    feed._minute_quote_24h[symbol] = (stamp - 500, 20_000_000)
+    feed._minute_ticker_24h[symbol] = (stamp - 500, 20_000_000, 1.5)
     price = history[-1].close
     row = dict(s=symbol, t=opened, x=True, o=price, h=price * 1.003, l=price,
                c=price * 1.003, v=20_000, q=20_000, Q=15_000, n=100)

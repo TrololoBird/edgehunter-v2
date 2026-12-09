@@ -17,8 +17,8 @@ def test_multivenue_amihud_kyle_and_book_guards():
     book = {"bids": [(99.99, 2.0)] * 20, "asks": [(100.01, 1.0)] * 20}
     crossed = {"bids": book["asks"], "asks": book["bids"]}
     result = thin_book_metrics(bars, secondary, {"binance": book, "bingx": crossed})
-    assert result["amihud_quote_venues"] == ["binanceusdm", "bingx"]
-    assert result["kyle_lambda"] == pytest.approx(15 / 1500)
+    assert result["amihud_quote_venues"] == ["binanceusdm"]
+    assert result["kyle_lambda"] == pytest.approx((15 / 146) / 750)
     assert result["obi_binance"] == pytest.approx((199.98 - 100.01) / (199.98 + 100.01))
     assert result["obi_bingx"] is None
     assert result["book_checks"]["bingx"] == "crossed_book"

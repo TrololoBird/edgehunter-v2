@@ -197,5 +197,5 @@ def test_pump_dump_card_and_market_context_ux_fixes():
     assert "0.038" not in full
     assert "0.043" in full and "Hyperliquid" in full
     assert "z=-5.40" not in full
-    assert "После резкого пролива (30м)" in full
+    assert "Фон 30м: После резкого пролива" in full
     assert caption_units(full) <= 750

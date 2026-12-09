@@ -219,7 +219,10 @@ def test_coin_projection_keeps_hours_of_flow_and_indicators_without_plan(tmp_pat
                 assert data["indicator_context"]["timeframe"] == "15m"
                 flows = data["flows"]
                 assert len(flows) == 96
-                assert flows[0] == {"ts_ms": 2, "spot_cvd": 0, "futures_cvd": 0, "oi_usd": 1000}
+                assert flows[0] == {
+                    "ts_ms": 2, "spot_cvd": 0, "futures_cvd": 0, "oi_usd": 1000,
+                    "oi_agg_usd": None, "oi_venues_mask": 0,
+                }
                 assert flows[-1]["spot_cvd"] == 100
                 assert flows[-1]["futures_cvd"] == -200
                 assert flows[-1]["oi_usd"] == 1095

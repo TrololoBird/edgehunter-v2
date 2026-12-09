@@ -41,6 +41,7 @@ def _bars(tf_ms: int, end_ms: int, count: int = 30, base_price: float = 100.0, s
 def _snapshot(as_of_ms: int, *, price: float = 104.0, tf_price: float = 100.0, candles_1m: tuple[Candle, ...] = ()) -> MarketSnapshot:
     return MarketSnapshot(
         "BTCUSDT", as_of_ms, price=price, price_ts_ms=as_of_ms, tick_size=0.1,
+        bids=((price - 0.01, 10.0),), asks=((price + 0.01, 10.0),),
         candles_1m=candles_1m,
         candles_15m=_bars(900_000, as_of_ms, base_price=tf_price),
         candles_1h=_bars(3_600_000, as_of_ms, base_price=tf_price),
@@ -67,7 +68,7 @@ def test_course_v15_flush_catch22_distance_and_bob_cap():
     tp1_15m = _zone("BTCUSDT", StructureLevel("15m", "POC", "SHORT", as_of - 1_800_000, as_of - 900_000,
                                               112.0, 114.0, 113.0, 112.5, 113.5, 4, 0.7, "fixture"), (), -1)
     tp1_1h = _zone("BTCUSDT", StructureLevel("1h", "POC", "SHORT", as_of - 7_200_000, as_of - 3_600_000,
-                                             112.0, 114.0, 113.0, 112.5, 113.5, 4, 0.7, "fixture"), (), -1)
+                                             113.5, 115.5, 114.5, 114.0, 115.0, 4, 0.7, "fixture"), (), -1)
 
     anomalies = ({"kind": "price_z", "z_score": -3.5, "ts_ms": as_of - 120_000},)
     diag: dict = {}
@@ -186,6 +187,7 @@ def test_feed_oi_retention_pump_oi_adv_grid_kill_switch_and_watchdog():
         volume_24h_usdt=Decimal("80000000"), spread_pct=0.02, bingx_funding_rate=0.0001,
         bingx_funding_as_of_ms=99_000, oi_change_24h_pct=2.0, oi_status="OK",
         bingx_tick_size=Decimal("0.001"), bingx_min_notional_usdt=Decimal("5"),
+        bingx_contract_size=Decimal("1"),
         bingx_max_leverage=Decimal("20"), ema21=4.73,
     )
     assert classify_direction(chop) == "NEUTRAL"
@@ -219,7 +221,7 @@ def test_stats_session_cohorts_and_card_rendering(tmp_path):
     with TestClient(app) as client:
         data = client.get("/api/stats").json()
         assert data["logic_version"] == SIGNAL_LOGIC_VERSION
-        assert set(data["session_cohorts"]) == {"ASIA", "LONDON_OPEN", "NY_OPEN", "OFF_HOURS"}
+        assert set(data["session_cohorts"]) == {"ASIA", "LONDON_OPEN", "NY_OPEN", "OFF_HOURS", "WEEKEND"}
 
     card = render_course_card({
         "signal_id": "v15-card", "symbol": "BTCUSDT", "direction": "LONG", "state": "PENDING",
@@ -350,11 +352,15 @@ def test_course_base_on_base_checks_the_final_limit_entry():
         "1h", "POC", "LONG", stamp - 10_800_000, stamp - 7_200_000,
         95.8, 98.7, 98.4, 98.1, 98.6, 4, .7, "fixture",
     ), (), 1)
+    tp1_mid = _zone("BTCUSDT", StructureLevel(
+        "15m", "POC", "SHORT", stamp - 1_800_000, stamp - 900_000,
+        104, 105, 104.5, 104.2, 104.8, 4, .7, "fixture",
+    ), (), -1)
     target = _zone("BTCUSDT", StructureLevel(
         "4h", "POC", "SHORT", stamp - 28_800_000, stamp - 14_400_000,
         109, 113, 111, 110, 112, 4, .7, "fixture",
     ), (), -1)
-    levels = [primary, nested, target]
+    levels = [primary, nested, tp1_mid, target]
     valid_diag = {}
     valid = next(item for item in course_decisions(
         _snapshot(stamp, price=100.1), levels, {"4h": 1, "1d": 1}, diagnostics=valid_diag,

@@ -9,7 +9,7 @@ from data.binance_ws import (
     BinanceSpotTradesStream,
     binance_ws_url,
 )
-from data.feed_values import BINANCE, now_ms
+from data.feed_values import now_ms
 from data.market_feed import MarketFeed
 from engine.coin_state import CoinStates, build_coin_state
 from engine.levels import LevelEngine
@@ -47,7 +47,7 @@ def test_picows_futures_hot_stream_parses_agg_trade_and_depth20():
 
     raw_bids = [[f"{95000 - i}", f"{1.0 + i}"] for i in range(25)]
     raw_asks = [[f"{95001 + i}", f"{2.0 + i}"] for i in range(25)]
-    depth_stream._dispatch({
+    depth_stream._dispatch_message("binanceusdm:depth:0", {
         "e": "depthUpdate", "s": "BTCUSDT", "T": 1700000000500, "b": raw_bids, "a": raw_asks,
     })
     assert len(books) == 1
@@ -75,7 +75,7 @@ def test_picows_spot_macro_and_global_force_order():
 
     force_orders = []
     global_stream = BinanceGlobalStream(on_force_order=force_orders.append)
-    global_stream._dispatch({
+    global_stream._dispatch_message("binanceusdm:global:0", {
         "e": "forceOrder", "E": 1700000000400,
         "o": {"s": "BTCUSDT", "S": "SELL", "p": "95100", "ap": "95000", "z": "0.5", "T": 1700000000399},
     })
@@ -83,9 +83,9 @@ def test_picows_spot_macro_and_global_force_order():
 
     klines = []
     macro = BinanceMacroKlinesStream(["BTCUSDT"], on_kline=lambda row, ev: klines.append((row["i"], row["x"])))
-    macro._dispatch({"k": {"s": "BTCUSDT", "i": "1d", "t": 1700000000000, "x": False}})
-    macro._dispatch({"k": {"s": "BTCUSDT", "i": "1d", "t": 1700000000000, "x": True}})
-    macro._dispatch({"k": {"s": "BTCUSDT", "i": "1d", "t": 1700000000000, "x": True}})
+    macro._dispatch_message("binanceusdm:macro_klines:0", {"k": {"s": "BTCUSDT", "i": "1d", "t": 1700000000000, "x": False}})
+    macro._dispatch_message("binanceusdm:macro_klines:0", {"k": {"s": "BTCUSDT", "i": "1d", "t": 1700000000000, "x": True}})
+    macro._dispatch_message("binanceusdm:macro_klines:0", {"k": {"s": "BTCUSDT", "i": "1d", "t": 1700000000000, "x": True}})
     assert klines == [("1d", False), ("1d", True)]
 
 
@@ -104,12 +104,12 @@ def test_market_feed_picows_ingestion_and_blue_green_refcounting():
     feed._spot_cvd["BTCUSDT"] = 0.0
 
     # Blue-green overlap: 2 active sockets on same key -> 1st disconnect preserves stream active
-    feed._picows_connected(BINANCE, "binanceusdm:hot:0")
-    feed._picows_connected("binance-spot", "binance-spot:trades:0")
-    feed._picows_connected("binance-spot", "binance-spot:trades:0")
+    feed._picows_connected("binanceusdm:hot:0")
+    feed._picows_connected("binance-spot:trades:0")
+    feed._picows_connected("binance-spot:trades:0")
     feed._picows_disconnected("binance-spot:trades:0")
     assert "binance-spot:trades:0" in feed._stream_keys
-    assert feed.spot_freshness(now_ms())[0] == 0
+    assert feed.spot_feed_live("BTCUSDT", now_ms())
 
     # Ingest picows futures trade, spot trade, depth20, and forceOrder (with dedupe)
     feed._on_picows_futures_trade("binanceusdm:hot:0", "BTCUSDT", stamp, 1001, 95_000.0, 0.5, "buy")
@@ -117,6 +117,7 @@ def test_market_feed_picows_ingestion_and_blue_green_refcounting():
     assert feed._futures_cvd["BTCUSDT"] == 47_500.0
 
     feed._on_picows_spot_trade("binance-spot:trades:0", "BTCUSDT", stamp, 2001, 95_000.0, 0.2, "sell")
+    assert feed.spot_freshness(now_ms())[0] == 0
     assert feed._spot_cvd["BTCUSDT"] == -19_000.0
     assert feed._spot_turnover["BTCUSDT"] == 19_000.0
 

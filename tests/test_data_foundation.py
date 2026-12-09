@@ -21,15 +21,15 @@ def test_spot_heartbeat_can_be_read_at_snapshot_time():
     feed.symbols = ("BTCUSDT",)
     feed.spot_market_symbols = {"BTCUSDT": "BTC/USDT"}
     feed._spot_trade_streams = {"BTCUSDT": "spot-shard"}
-    feed._stream_keys.add("spot-shard")
-    feed._record_stream_update("binance-spot", "spot-shard", 1_000)
-    feed._record_stream_update("binance-spot", "spot-shard", 1_250)
-    feed._record_stream_update("binance-spot", "spot-shard", 2_001)
+    feed._stream_conn_counts["spot-shard"] = 1
+    feed._trade_cursors[("binance-spot", "BTCUSDT")] = (1_000, 1)
+    feed._record_stream_update("spot-shard", 1_000)
     assert feed.spot_feed_live("BTCUSDT", 1_500)
     assert feed.spot_freshness(1_500) == (0, [])
     assert not feed.spot_feed_live("BTCUSDT", 999)
     assert feed.spot_freshness(183_000) == (1, ["BTCUSDT"])
-    feed._stream_keys.clear()
+    feed._record_stream_update("spot-shard", 2_001)
+    feed._stream_conn_counts.clear()
     assert feed.spot_freshness(2_001) == (1, ["BTCUSDT"])
 
 
@@ -67,9 +67,9 @@ def test_parquet_keeps_complete_rows_and_replaces_equal_quality(tmp_path, candle
         try:
             missing = replace(candle, close=102, quote_volume=None, taker_buy_quote=None)
             await recorder.record_candle("BTCUSDT", "1m", missing)
-            assert recorder.watermarks == {}
+            assert recorder.last_write_ms is None
             await recorder.flush()
-            assert recorder.watermarks == {("BTCUSDT", "1m"): candle.ts_ms}
+            assert recorder.pending_records == 0 and recorder.last_write_ms is not None
             assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 120_000) == (candle,)
             await recorder.record_candles("BTCUSDT", "1m", [replace(candle, close=104)])
             await recorder.record_candles("ETHUSDT", "1m", [candle])
@@ -80,7 +80,7 @@ def test_parquet_keeps_complete_rows_and_replaces_equal_quality(tmp_path, candle
     asyncio.run(write())
     assert len(list((tmp_path / "candles").rglob("stage-*.parquet"))) == 3
     assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 120_000) == (replace(candle, close=104),)
-    assert read_flow(tmp_path, "BTCUSDT", 0, 120_000) == (FlowPoint(70_000, 2.0, None, 700.0),)
+    assert read_flow(tmp_path, "BTCUSDT", 0, 120_000) == (FlowPoint(70_000, 2.0, None, 700.0, None, None),)
     compact(tmp_path, before_ms=86_400_000)
     assert len(list((tmp_path / "candles").rglob("*.parquet"))) == 1
     assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 120_000) == (replace(candle, close=104),)

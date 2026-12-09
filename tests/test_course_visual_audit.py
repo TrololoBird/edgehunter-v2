@@ -70,8 +70,9 @@ def test_xrp_1h_fallback_swing_target_skips_anomalous_spike():
     )
     snap = MarketSnapshot(
         symbol="XRPUSDT", as_of_ms=base_ts + 20 * tf_ms,
-        price=0.795, price_ts_ms=base_ts + 20 * tf_ms,
-        tick_size=0.0001, candles_1h=bars,
+        price=0.800, price_ts_ms=base_ts + 20 * tf_ms,
+        tick_size=0.0001, bids=((0.7999, 1000.0),), asks=((0.8001, 1000.0),),
+        candles_1h=bars,
     )
     diag = {}
     _, plan, reason = course_decisions(snap, [zone], {"4h": -1}, diagnostics=diag)[0]
@@ -108,7 +109,8 @@ def test_tao_4h_fallback_base_low_target():
     snap = MarketSnapshot(
         symbol="TAOUSDT", as_of_ms=base_ts + 30 * tf_ms,
         price=184.0, price_ts_ms=base_ts + 30 * tf_ms,
-        tick_size=0.01, candles_4h=bars,
+        tick_size=0.01, bids=((183.99, 10.0),), asks=((184.01, 10.0),),
+        candles_4h=bars,
     )
     diag = {}
     _, plan, reason = course_decisions(snap, [zone], {"4h": -1, "1d": 0}, diagnostics=diag)[0]
@@ -149,8 +151,9 @@ def test_render_passes_65_pct_stop_while_jup_105_pct_rejects():
     )
     snap_r = MarketSnapshot(
         symbol="RENDERUSDT", as_of_ms=base_ts + 20 * tf_ms,
-        price=1.15, price_ts_ms=base_ts + 20 * tf_ms,
-        tick_size=0.001, candles_1h=bars_r,
+        price=1.165, price_ts_ms=base_ts + 20 * tf_ms,
+        tick_size=0.001, bids=((1.164, 500.0),), asks=((1.166, 500.0),),
+        candles_1h=bars_r,
     )
     diag_r = {}
     res_r = dict((z.zone_id, (p, r)) for z, p, r in course_decisions(snap_r, [zone_r, tgt_r], {"4h": -1}, diagnostics=diag_r))
@@ -176,7 +179,8 @@ def test_render_passes_65_pct_stop_while_jup_105_pct_rejects():
     snap_j = MarketSnapshot(
         symbol="JUPUSDT", as_of_ms=base_ts + 20 * tf_ms,
         price=0.20, price_ts_ms=base_ts + 20 * tf_ms,
-        tick_size=0.0001, candles_1h=bars_j,
+        tick_size=0.0001, bids=((0.1999, 1000.0),), asks=((0.2001, 1000.0),),
+        candles_1h=bars_j,
     )
     diag_j = {}
     _, plan_j, reason_j = course_decisions(snap_j, [zone_j], {"4h": -1}, diagnostics=diag_j)[0]

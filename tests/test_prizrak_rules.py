@@ -42,7 +42,7 @@ def test_base_stop_and_refined_entry_respect_structure_and_net_rr():
     assert geometry["sniper_confluence"]["zone_id"] == sniper.zone_id
     assert geometry["mtf_refined_entry"]["entry"] == 98
     assert geometry["mtf_refined_entry"]["sl"] < primary.structure.base_low
-    assert _stop_buffer(primary.structure, 2, .15, (), 100) == pytest.approx(1.05)
+    assert _stop_buffer(primary.structure, .15, (), 100) == pytest.approx(1.05)
 
 
 def test_range_stop_buffer_uses_base_height_without_atr():
@@ -50,10 +50,10 @@ def test_range_stop_buffer_uses_base_height_without_atr():
                          "range_boundary", wick_low=95, wick_high=105)
     intact_bar = (Candle(3_600_000, 98, 101, 96, 100, 100),)
     swept_bar = (Candle(3_600_000, 98, 101, 94, 100, 100),)
-    assert _stop_buffer(rng, 10, .15, intact_bar, 100) == pytest.approx(1.2)
-    assert _stop_buffer(rng, 10, .15, swept_bar, 100) == pytest.approx(2.0)
+    assert _stop_buffer(rng, .15, intact_bar, 100) == pytest.approx(1.2)
+    assert _stop_buffer(rng, .15, swept_bar, 100) == pytest.approx(2.0)
     wide = replace(rng, base_low=50, base_high=150, wick_low=50, wick_high=150)
-    assert _stop_buffer(wide, 10, .15, swept_bar, 100) == pytest.approx(5.0)
+    assert _stop_buffer(wide, .15, swept_bar, 100) == pytest.approx(5.0)
 
 
 def test_weekend_cme_warning_flags_intraday_and_weekend_bases_only():
@@ -75,6 +75,7 @@ def test_weekend_cme_warning_flags_intraday_and_weekend_bases_only():
         return tuple(Candle(start + i * step, 100, 102, 99, 101, 100) for i in range(count))
 
     snap = MarketSnapshot("BTCUSDT", weekend_ms, price=105.0, price_ts_ms=weekend_ms, tick_size=0.1,
+                          bids=((104.9, 10.0),), asks=((105.0, 10.0),),
                           candles_15m=make_bars("1h", 30), candles_1h=make_bars("1h", 30),
                           candles_4h=make_bars("4h", 30))
 

@@ -13,11 +13,11 @@ from execution.bingx_vst_adapter import _entry_rejection
 from strategies.course import course_decisions, price_admission
 
 
-@pytest.mark.parametrize(("direction", "target", "boundary", "over", "sign"), [
-    ("LONG", "100.2", "100.09", "100.091", 1),
-    ("SHORT", "99.8", "99.91", "99.909", -1),
+@pytest.mark.parametrize(("direction", "target", "course_ok", "course_over", "vst_ok", "vst_over", "sign"), [
+    ("LONG", "100.2", "100.07", "100.071", "100.13", "100.131", 1),
+    ("SHORT", "99.8", "99.93", "99.929", "99.87", "99.869", -1),
 ])
-def test_course_and_vst_allow_exactly_45_percent(plan, direction, target, boundary, over, sign):
+def test_course_and_vst_allow_exactly_45_percent(plan, direction, target, course_ok, course_over, vst_ok, vst_over, sign):
     stop, tp2 = 100 - sign, 100 + 6 * sign
     plan = replace(plan, direction=direction, entry=100, sl=stop, tp1=float(target), tp2=tp2, entry_mode="limit")
 
@@ -30,9 +30,11 @@ def test_course_and_vst_allow_exactly_45_percent(plan, direction, target, bounda
             Decimal(".0001"), sign=sign, mode="limit",
         )
 
-    assert course(boundary) == vst(boundary) is None
-    assert course(over) == "COURSE_TOO_CLOSE_TO_TP1"
-    assert vst(over) == "VST_TOO_CLOSE_TO_TP1"
+    assert course(course_ok) == vst(course_ok) is None
+    assert course(course_over) == "COURSE_TOO_CLOSE_TO_TP1"
+    assert vst(course_over) is None
+    assert vst(vst_ok) is None
+    assert vst(vst_over) == "VST_TOO_CLOSE_TO_TP1"
     assert course(target) == "TP1_ALREADY_REACHED"
 
 
@@ -41,7 +43,8 @@ def test_course_threshold_rejection_keeps_decision_price():
     now = 1796306400000
     candle = Candle(0, 100, 100.5, 99.5, 100.1, 100, 10_000)
     bars = tuple(replace(candle, ts_ms=now - i * hour) for i in range(30, 0, -1))
-    snap = MarketSnapshot("BTCUSDT", now, price=102, price_ts_ms=now, tick_size=.1, candles_1h=bars)
+    snap = MarketSnapshot("BTCUSDT", now, price=102, price_ts_ms=now, tick_size=.1,
+                          bids=((101.95, 10.0),), asks=((102.05, 10.0),), candles_1h=bars)
     candidate = StructureLevel("1h", "POC", "LONG", now - 2 * hour, now - hour,
                                98, 102, 100, 99, 101, 4, .7, "fixture")
     target = StructureLevel("4h", "POC", "SHORT", now - 8 * hour, now - 4 * hour,

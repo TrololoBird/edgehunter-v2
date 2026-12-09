@@ -28,6 +28,7 @@ def _metrics(**overrides):
         oi_change_24h_pct=2.0,
         bingx_tick_size=Decimal("0.01"),
         bingx_min_notional_usdt=Decimal("5"),
+        bingx_contract_size=Decimal("1"),
         bingx_max_leverage=Decimal("10"),
         ema21=100.0,
     )
@@ -38,6 +39,7 @@ def test_grid_preset_enforces_min_step_and_level_bounds():
     narrow, reasons = evaluate_grid_preset(
         close=100.0, atr=1.0, natr=2.5, range_low=98.0, range_high=102.0,
         tick_size=Decimal("0.01"), min_notional_usdt=Decimal("5"),
+        contract_size=Decimal("1"),
         bingx_max_leverage=Decimal("5"), spread_pct=0.02, maker_fee_pct=0.02,
     )
     assert narrow is None
@@ -46,6 +48,7 @@ def test_grid_preset_enforces_min_step_and_level_bounds():
     wide, reasons = evaluate_grid_preset(
         close=100.0, atr=2.0, natr=3.0, range_low=80.0, range_high=120.0,
         tick_size=Decimal("0.01"), min_notional_usdt=Decimal("5"),
+        contract_size=Decimal("1"),
         bingx_max_leverage=Decimal("5"), spread_pct=0.08, maker_fee_pct=0.02,
     )
     assert reasons == ()
@@ -59,6 +62,7 @@ def test_grid_preset_padding_and_structural_sl_invariants():
     preset, reasons = evaluate_grid_preset(
         close=100.0, atr=1.5, natr=3.0, range_low=80.0, range_high=120.0,
         tick_size=Decimal("0.01"), min_notional_usdt=Decimal("5"),
+        contract_size=Decimal("1"),
         bingx_max_leverage=Decimal("5"), range_pad_ratio=0.03,
     )
     assert reasons == ()
@@ -73,6 +77,7 @@ def test_grid_preset_padding_and_structural_sl_invariants():
     bad_sl, bad_reasons = evaluate_grid_preset(
         close=10.0, atr=7.0, natr=3.0, range_low=10.0, range_high=20.0,
         tick_size=Decimal("0.01"), min_notional_usdt=Decimal("5"),
+        contract_size=Decimal("1"),
         bingx_max_leverage=Decimal("5"),
     )
     assert bad_sl is None

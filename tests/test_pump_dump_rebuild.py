@@ -182,7 +182,7 @@ def test_mixed_exhaustion_and_confirmed_break_have_distinct_cards():
     ))
     assert "Признаки истощения смешанные" in watch
     assert "Бот продолжает наблюдение" in watch
-    assert "Уровень наблюдения: 0.0008465" in watch
+    assert "Слом старшей структуры: 0.0008465" in watch
     assert "искать слом" not in watch
     for rules, caption in ((("MSS_BEAR",), "Подтверждённый слом пампа"),
                            (("STANDALONE_SELLOFF",), "Самостоятельный слив 15m")):
@@ -193,14 +193,15 @@ def test_mixed_exhaustion_and_confirmed_break_have_distinct_cards():
 
 
 def test_neutral_phase_keeps_hot_until_actual_transition(tmp_path):
-    import time
-
     from app import EdgeHunterApp
+    from data.feed_values import now_ms
     from data.market_feed import MarketFeed
 
     app = EdgeHunterApp(db_path=tmp_path / "test.db", parquet_path=tmp_path / "parquet")
     app.feed = MarketFeed()
-    app.feed.hot_symbols["UAIUSDT"] = time.monotonic() + 60
+    app.feed.minute_symbols["UAIUSDT"] = "UAIUSDT"
+    app.feed._minute_ticker_24h["UAIUSDT"] = (now_ms(), 10_000_000.0, 5.0)
+    assert app.feed.pin_symbol("UAIUSDT") == "PINNED"
     app._update_hot_phase("UAIUSDT", "NEUTRAL", "NEUTRAL")
     assert "UAIUSDT" in app.feed.hot_symbols
     app._update_hot_phase("UAIUSDT", "EXPANSION", "NEUTRAL")
