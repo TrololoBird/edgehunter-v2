@@ -258,6 +258,11 @@ class EdgeHunterApp:
         if closed_artifacts:
             logger.info("QNTUSDT COURSE data-degraded unpublished plans closed without fill: %d", closed_artifacts)
         self._followup_watermark_ms = await self.repo.get_or_init_followup_watermark(_exchange_now_ms())
+        pruned_db_states = await self.repo.prune_stale_pump_dump_states(
+            self.pump_dump_engine.config.config_hash, _exchange_now_ms() - 12 * 3_600_000,
+        )
+        if pruned_db_states:
+            logger.info("Pruned %d stale/mismatched pump_dump_state rows from SQLite on startup", pruned_db_states)
         states, cooldowns = await self.repo.load_pump_dump_state(
             self.pump_dump_engine.config.config_hash, _exchange_now_ms() - 4 * 3_600_000,
         )
@@ -279,6 +284,14 @@ class EdgeHunterApp:
         await self.external_feeds.__aenter__()
         await self._persist_asset_metadata()
         now_start_ms = _exchange_now_ms()
+        stale_reset = self.pump_dump_engine.prune_stale_states(now_start_ms)
+        for sym in stale_reset:
+            await self.repo.save_pump_dump_state(
+                None, asdict(self.pump_dump_engine.states[sym]),
+                self.pump_dump_engine.config.config_hash, delivery_status="NOT_QUEUED",
+            )
+        if stale_reset:
+            logger.info("Reset %d stale pump_dump states (>12h) to NEUTRAL on startup", len(stale_reset))
         for symbol, st in self.pump_dump_engine.states.items():
             if st.phase in {"EXPANSION", "PREP"} and now_start_ms - st.last_bar_ts_ms < 60 * 60_000:
                 self.promote_to_core_hot(symbol, reason=f"phase:{st.phase}")
@@ -1247,6 +1260,11 @@ class EdgeHunterApp:
     async def _pump_radar(self) -> None:
         while not self._stop.is_set():
             self.feed.prune_hot()
+            for sym in self.pump_dump_engine.prune_stale_states(_exchange_now_ms()):
+                await self.repo.save_pump_dump_state(
+                    None, asdict(self.pump_dump_engine.states[sym]),
+                    self.pump_dump_engine.config.config_hash, delivery_status="NOT_QUEUED",
+                )
             scored = await self.feed.scan_pump_radar_scored()
             for symbol in self.feed.select_radar_top_k(scored):
                 put_drop_oldest(self._hot_warm_queue, symbol)
@@ -1515,8 +1533,9 @@ class EdgeHunterApp:
             if cur_5m.close <= cur_5m.open:
                 return
             lo_6 = min(b.low for b in recent_5m)
-            span_5m = max(cur_5m.high - cur_5m.low, 1e-12)
-            if lo_6 <= 0 or ((cur_5m.close - lo_6) / lo_6 < 0.08 and (cur_5m.close - cur_5m.open) < 2.5 * span_5m):
+            prev_5m = recent_5m[:-1]
+            avg_range = sum(b.high - b.low for b in prev_5m) / len(prev_5m) if prev_5m else 0.0
+            if lo_6 <= 0 or ((cur_5m.close - lo_6) / lo_6 < 0.08 and avg_range > 0 and (cur_5m.close - cur_5m.open) < 2.5 * avg_range):
                 return
         elif state.phase not in {"IGNITION", "EXPANSION", "PREP", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP"}:
             return

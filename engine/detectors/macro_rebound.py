@@ -417,10 +417,15 @@ class MacroReboundEngine:
         pending = self._pending_coalesce
         if pending is None or now_ms <= pending["expires_at_ms"]:
             return []
-        self._pending_coalesce = None
         conf = pending["confirm"]
         other = _other_symbol(conf["symbol"])
         other_state = self.get_state(other)
+        # Keep event-clock (bar_close_ms) and wall-clock (now_ms) aligned:
+        # give the paired symbol a 15s grace window if its expires_at_ms 1m bar has not closed/arrived yet.
+        if (other_state.last_bar_ts_ms + MINUTE_MS < pending["expires_at_ms"]
+                and now_ms <= pending["expires_at_ms"] + 15_000):
+            return []
+        self._pending_coalesce = None
         other_live = self._live_metrics.get(other) or {}
         other_reclaim = other_live.get("reclaim_ratio")
         other_spot = other_live.get("delta_cvd_spot")

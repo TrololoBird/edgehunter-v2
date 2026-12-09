@@ -430,7 +430,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if adverse_flush_flags and not soft_flush_allowed:
             return None, "COURSE_ADVERSE_FLUSH"
         move_24h, funding_8h = regime.get("move_24h_pct"), regime.get("funding_8h")
-        if (regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP"}
+        if (regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP"}
                 or (move_24h is not None and abs(move_24h) >= 30)
                 or regime.get("funding_hours") == 1
                 or (funding_8h is not None and abs(funding_8h) >= 0.0008)):

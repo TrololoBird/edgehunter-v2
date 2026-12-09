@@ -349,11 +349,20 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
     mss_lvl = getattr(pd_sig, "macro_invalidation", None) or getattr(pd_sig, "mss_level", None)
     local_lvl = getattr(pd_sig, "local_invalidation", None)
     hl_5m = getattr(pd_sig, "local_hl_5m", None) or (getattr(state, "local_hl_5m", None) if state is not None else None)
+    def _valid_plan(candidate):
+        return (
+            candidate
+            if isinstance(candidate, dict)
+            and bool(candidate.get("valid", True))
+            and not str(candidate.get("status") or "").startswith("INFO")
+            else None
+        )
+
     plan = (
-        getattr(pd_sig, "pump_trade_plan", None)
-        or getattr(pd_sig, "backside_short_plan", None)
-        or (getattr(state, "pump_trade_plan", None) if state is not None else None)
-        or (getattr(state, "backside_short_plan", None) if state is not None else None)
+        _valid_plan(getattr(pd_sig, "pump_trade_plan", None))
+        or _valid_plan(getattr(pd_sig, "backside_short_plan", None))
+        or _valid_plan(getattr(state, "pump_trade_plan", None) if state is not None else None)
+        or _valid_plan(getattr(state, "backside_short_plan", None) if state is not None else None)
     )
     if sig_type == "IGNITION":
         base_lvl = getattr(state, "base_price", None) if state is not None else mss_lvl

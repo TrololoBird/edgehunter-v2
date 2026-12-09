@@ -1270,7 +1270,7 @@ class PumpDumpEngine:
                     tick_size=feat.tick_size,
                     as_of_ms=feat.as_of_ms,
                 )
-                if cont is not None:
+                if cont is not None and cont.get("actionable") and not str(cont.get("status") or "").startswith("INFO"):
                     ote_turn = True
                     if cont["model_kind"] == "TC_FIBS_OTE":
                         cvd_pos = (perp_5m_delta is not None and perp_5m_delta > 0.0) or (feat.perp_norm_delta_15m is not None and feat.perp_norm_delta_15m > 0.0)
@@ -1357,7 +1357,7 @@ class PumpDumpEngine:
                     st.ignition_vwap_streak = (
                         st.ignition_vwap_streak + 1 if st.imp_vwap is not None and bar.close > st.imp_vwap else 0
                     )
-            elif st.phase == "DUMP":
+            elif st.phase in {"DUMP", "DUMP_START"}:
                 st.dump_bars += 1
                 if st.dump_low_price is None or bar.low <= st.dump_low_price:
                     st.dump_low_price = bar.low
@@ -1853,10 +1853,23 @@ class PumpDumpEngine:
         if st.phase in {"DUMP", "DUMP_START"}:
             retrace = ((st.impulse_high - bar.close) / (st.impulse_high - base)
                        if st.impulse_high and st.impulse_high > base > 0 else 0)
-            if retrace >= 0.75 or st.dump_bars > 100 or (not st.impulse_high and bar.close >= base):
+            max_dump_bars = 100 if st.impulse_high else 16
+            if retrace >= 0.75 or st.dump_bars > max_dump_bars or (not st.impulse_high and bar.close >= base):
                 self.reset_phase(st)
 
         return None
+
+    def prune_stale_states(self, now_ms: int, ttl_ms: int = 12 * 3_600_000) -> list[str]:
+        """Reset non-NEUTRAL states that have not been updated within ttl_ms."""
+        reset_symbols: list[str] = []
+        for sym, st in self.states.items():
+            if st.phase == "NEUTRAL":
+                continue
+            last_ts = max(st.last_bar_ts_ms, st.last_5m_bar_ts_ms)
+            if last_ts <= 0 or now_ms - last_ts > ttl_ms:
+                self.reset_phase(st)
+                reset_symbols.append(sym)
+        return reset_symbols
 
     @staticmethod
     def seed_local_invalidation(st: SymbolPumpDumpState, closed_bars: Sequence[Candle], cfg: PumpDumpConfig) -> bool:

@@ -330,6 +330,24 @@ class MicrostructureRepository:
                 result[row["symbol"]] = tuple(str(item) for item in parsed)
         return result
 
+    async def prune_stale_pump_dump_states(self, config_hash: str, cutoff_ms: int) -> int:
+        def write() -> int:
+            with self._connection() as connection:
+                cur = connection.execute(
+                    """DELETE FROM pump_dump_state
+                       WHERE config_hash != ?
+                          OR (
+                              COALESCE(json_extract(state_json, '$.phase'), 'NEUTRAL') != 'NEUTRAL'
+                              AND MAX(
+                                  COALESCE(json_extract(state_json, '$.last_bar_ts_ms'), 0),
+                                  COALESCE(json_extract(state_json, '$.last_5m_bar_ts_ms'), 0)
+                              ) < ?
+                          )""",
+                    (config_hash, int(cutoff_ms)),
+                )
+                return cur.rowcount
+        return await self._run_write(write)
+
     async def load_pump_dump_state(self, config_hash: str, since_ms: int) -> tuple[list, list]:
         return await asyncio.to_thread(self._load_pump_dump_state_sync, config_hash, since_ms)
 
