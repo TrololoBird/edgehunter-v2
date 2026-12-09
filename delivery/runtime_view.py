@@ -58,18 +58,26 @@ def _load_coin_candles(
 ) -> list[dict]:
     width = TIMEFRAME_MS[timeframe]
     candles = history.candles(symbol, timeframe, as_of_ms=end_ms, max_items=500)
+    effective_end = end_ms
+    if not candles and isinstance(snapshot_ms, int) and 0 < snapshot_ms < end_ms:
+        fallback = history.candles(symbol, timeframe, as_of_ms=snapshot_ms, max_items=500)
+        if fallback:
+            candles = fallback
+            effective_end = snapshot_ms
     rows = [_candle_dict(bar) for bar in candles]
     snapshot_fresh = snapshot_ms >= recent_snapshot_cutoff(end_ms)
     need_rollup = (
         timeframe in {"5m", "15m", "1h", "4h"}
-        and (not rows or end_ms - rows[-1]["ts_ms"] > width)
+        and (not rows or effective_end - rows[-1]["ts_ms"] > width)
         and (live is None or not snapshot_fresh or live["ts_ms"] <= (rows[-1]["ts_ms"] if rows else -1))
     )
     if need_rollup:
-        rollup_start = (rows[-1]["ts_ms"] + width) if rows else (end_ms - 500 * width)
-        for rolled in _rollup_from_1m(history, symbol, timeframe, rollup_start, end_ms):
+        rollup_start = (rows[-1]["ts_ms"] + width) if rows else (effective_end - 500 * width)
+        for rolled in _rollup_from_1m(history, symbol, timeframe, rollup_start, effective_end):
             if not rows or rolled["ts_ms"] > rows[-1]["ts_ms"]:
                 rows.append(rolled)
+        if not rows and effective_end != snapshot_ms and isinstance(snapshot_ms, int) and 0 < snapshot_ms < end_ms:
+            rows = _rollup_from_1m(history, symbol, timeframe, snapshot_ms - 500 * width, snapshot_ms)
     if live is not None:
         if not rows or live["ts_ms"] > rows[-1]["ts_ms"]:
             rows.append(live)

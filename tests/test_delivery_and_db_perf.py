@@ -60,12 +60,68 @@ def test_delivery_non_core_fallback_uses_singleflight(tmp_path, repo, monkeypatc
             # Trigger two concurrent /api/coin requests via ASGI handler directly on same event loop
             route = next(r for r in app.routes if getattr(r, "path", None) == "/api/coin")
             res1, res2 = await asyncio.gather(
-                route.endpoint(symbol="ELSAUSDT", tf="15m", direction="LONG"),
-                route.endpoint(symbol="ELSAUSDT", tf="15m", direction="SHORT"),
+                route.endpoint(symbol="ELSAUSDT", tf="15m", direction="LONG", signal_id=None),
+                route.endpoint(symbol="ELSAUSDT", tf="15m", direction="SHORT", signal_id=None),
             )
             assert res1["symbol"] == "ELSAUSDT"
             assert res2["scenario_direction"] == "SHORT"
             assert calls == 1
+
+    asyncio.run(exercise())
+
+
+def test_coin_pump_event_selection_does_not_poison_coin_cache(tmp_path, repo):
+    import json
+    import time
+
+    import httpx
+
+    now_ms = int(time.time() * 1000)
+
+    async def exercise():
+        await repo.publish_runtime_snapshot(
+            "coin",
+            "BTCUSDT",
+            now_ms,
+            json.dumps({
+                "symbol": "BTCUSDT",
+                "as_of_ms": now_ms,
+                "price": 100_000.0,
+                "tick_size": 0.1,
+                "zones": [],
+                "structure_decisions": [],
+            }),
+        )
+        with repo._connection() as db:
+            db.execute(
+                """INSERT INTO microstructure_events (
+                    family, signal_id, ts_ms, symbol, signal_type, direction, phase,
+                    entry_price, sl_price, tp1_price, tp2_price, rr_net, context_json
+                ) VALUES ('phase', ?, ?, 'BTCUSDT', 'DUMP_START', 'SHORT', 'DUMP_START',
+                          100000.0, 102000.0, 97000.0, 94000.0, 3.0, ?)""",
+                ("pd_cache_test", now_ms, json.dumps({"plan": {"status": "WAIT_PULLBACK_OTE"}, "local_hl_5m": 99500.0})),
+            )
+        app = web_api.create_app(
+            db_path=repo.db_path, parquet_dir=tmp_path,
+            initialize_db=False, projections_only=True,
+        )
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                with_sig = await client.get(
+                    "/api/coin",
+                    params={"symbol": "BTC-USDT", "tf": "15m", "direction": "SHORT", "signal_id": "pd_cache_test"},
+                )
+                assert with_sig.status_code == 200, with_sig.text
+                selected = with_sig.json().get("selected_pump_event")
+                assert selected is not None and selected["signal_id"] == "pd_cache_test"
+                assert selected["local_hl_5m"] == 99500.0
+
+                without_sig = await client.get(
+                    "/api/coin",
+                    params={"symbol": "BTCUSDT", "tf": "15m", "direction": "SHORT"},
+                )
+                assert without_sig.status_code == 200, without_sig.text
+                assert "selected_pump_event" not in without_sig.json()
 
     asyncio.run(exercise())
 

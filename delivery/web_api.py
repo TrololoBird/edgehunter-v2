@@ -651,7 +651,7 @@ def create_app(
                 symbol = feed_obj.resolve_symbol(symbol)
                 cached = coin_cache.get((symbol, timeframe, direction, signal_id))
                 if cached is not None and time.monotonic() - cached[0] < 2.0:
-                    return cached[1]
+                    return dict(cached[1])
                 if feed_obj.needs_on_demand_refresh(symbol, as_of_ms=_now_ms()):
                     snapshot = await feed_obj.on_demand_rest(symbol)
                 else:
@@ -892,22 +892,22 @@ def create_app(
         direction = direction.upper()
         if direction not in {"LONG", "SHORT"}:
             raise HTTPException(422, detail="direction должен быть LONG или SHORT")
+        norm_symbol = _normalize_symbol(symbol)
         if signal_id:
             rows = await app.state.read_pool.fetch_all(
                 """SELECT signal_id, ts_ms, signal_type, observation_kind, entry_price, sl_price,
                           tp1_price, tp2_price, rr_net, context_json
                    FROM microstructure_events WHERE family='phase' AND signal_id=? AND symbol=?""",
-                (signal_id, symbol.upper()),
+                (signal_id, norm_symbol),
             )
             if rows:
                 event = dict(rows[0])
                 context = json.loads(event.pop("context_json") or "{}") or {}
                 event["plan"] = context.get("plan")
                 event["local_hl_5m"] = context.get("local_hl_5m")
-                payload = await make_coin(symbol, tf, direction, None)
-                payload["selected_pump_event"] = event
-                return payload
-        return await make_coin(symbol, tf, direction, signal_id)
+                payload = await make_coin(norm_symbol, tf, direction, None)
+                return {**payload, "selected_pump_event": event}
+        return await make_coin(norm_symbol, tf, direction, signal_id)
 
     @app.get("/api/funnel")
     async def funnel(
