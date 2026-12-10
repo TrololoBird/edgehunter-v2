@@ -2535,6 +2535,7 @@ async def _run(mode: str) -> None:
             min_dp5=float(os.getenv("EDGEHUNTER_MINUTE_MIN_DP5", "1.2")),
             send_raw_volume_spike_to_telegram=os.getenv("SEND_RAW_VOLUME_SPIKE_TO_TELEGRAM", "").lower()
             in {"1", "true", "yes"},
+            max_ingest_lag_ms=int(os.getenv("EDGEHUNTER_MINUTE_MAX_INGEST_LAG_MS", "5000")),
         ),
     )
     loop = asyncio.get_running_loop()

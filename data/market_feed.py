@@ -1215,7 +1215,7 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     def server_now_ms(self) -> int | None:
         offset = self.clock_offset_ms
-        return now_ms() + offset if offset is not None else None
+        return time.time_ns() // 1_000_000 + offset if offset is not None else None
 
     async def _sync_binance_clock(self) -> None:
         local_start_ms = time.time_ns() // 1_000_000
@@ -1584,7 +1584,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 ), **self.minute_counts}
 
     def _on_firehose_kline(self, row: dict, event_ms: int | None, received_ms: int | None = None) -> None:
-        received_ms = now_ms() if received_ms is None else received_ms
+        received_ms = (time.time_ns() // 1_000_000) if received_ms is None else received_ms
         self._messages += 1
         if row.get("x") is True:
             stamp = int(row["t"])

@@ -7,11 +7,18 @@ from decimal import Decimal
 
 from core.math_utils import round_to_tick
 from core.types import MarketSnapshot, SignalPlan, Zone
-from engine.course_structure import TF_RANK, atr14, closed_series, range_wick_intact, structure_bounds
+from engine.course_structure import (
+    TF_RANK,
+    atr14,
+    closed_series,
+    is_level_sawed,
+    range_wick_intact,
+    structure_bounds,
+)
 from snapshot.store import TIMEFRAME_MS
 from strategies.course_context import cme_weekend, session_tag_utc
 
-SIGNAL_LOGIC_VERSION = 19
+SIGNAL_LOGIC_VERSION = 20
 TRADE_TFS = ("15m", "1h", "4h")
 ENTRY_DIST_ATR_LIMIT = {"15m": 2.0, "1h": 4.0, "4h": 5.0}
 TP2_MAX_FRACTION = {"15m": .15, "1h": .25, "4h": .30}
@@ -432,6 +439,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             session_tag=session_tag,
             freshness=freshness,
         )
+        sawed, poc_flips = is_level_sawed(zone, bars)
+        metrics.update(poc_flips=poc_flips, zone_touches=zone.touches)
+        if sawed:
+            return None, "COURSE_LEVEL_SAWED"
         soft_flush_allowed = mode == "limit" and meta.direction != "LONG" and (
             tf == "4h" or (tf == "1h" and freshness in {"FRESH", "DOUBLE_TRAP"})
         )

@@ -175,6 +175,40 @@ def range_wick_intact(meta: StructureLevel, bars: tuple[Candle, ...]) -> bool:
     return meta.wick_high is not None and all(bar.high <= meta.wick_high for bar in subsequent)
 
 
+def poc_close_flips(meta: StructureLevel, bars: tuple[Candle, ...], *, window: int = 16) -> int:
+    """Count closed-bar side alternations across meta.poc after breakout_at_ms."""
+    post = [bar for bar in bars if bar.ts_ms >= meta.breakout_at_ms][-window:]
+    flips = 0
+    prev_side = 0
+    for bar in post:
+        if bar.close > meta.poc:
+            side = 1
+        elif bar.close < meta.poc:
+            side = -1
+        else:
+            continue
+        if prev_side and side != prev_side:
+            flips += 1
+        prev_side = side
+    return flips
+
+
+def is_level_sawed(
+    zone: Zone,
+    bars: tuple[Candle, ...],
+    *,
+    window: int = 16,
+    min_touches: int = 3,
+    min_flips: int = 3,
+) -> tuple[bool, int]:
+    """Detect a sawed/chopped level (PrizrakTrade Variant 7) for non-RANGE zones."""
+    meta = zone.structure
+    if meta is None or not (meta.kind in {"POC", "FLIP_POC", "STOP_VOLUME"} or meta.kind.startswith("PP_")):
+        return False, 0
+    flips = poc_close_flips(meta, bars, window=window)
+    return (zone.touches >= min_touches or flips >= min_flips), flips
+
+
 def on_active_side(zone: Zone, price: float | None) -> bool:
     if not zone.is_active:
         return False
