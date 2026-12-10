@@ -146,6 +146,12 @@ class ParquetRecord:
     oi_usd: Optional[float] = None
     oi_agg_usd: Optional[float] = None
     oi_venues_mask: Optional[int] = None
+    funding_rate: Optional[float] = None
+    funding_interval_h: Optional[int] = None
+    basis_pct: Optional[float] = None
+    spot_quote_volume: Optional[float] = None
+    obi_top5: Optional[float] = None
+    mark_price: Optional[float] = None
 
 
 class ParquetRecorder:
@@ -191,11 +197,19 @@ class ParquetRecorder:
                                         candle.quote_volume, candle.taker_buy_quote))
 
     async def record_flow(self, symbol: str, point: FlowPoint) -> None:
-        await self.record(ParquetRecord(symbol, "flow", point.ts_ms,
-                                        spot_cvd=point.spot_cvd,
-                                        futures_cvd=point.futures_cvd,
-                                        oi_usd=point.oi_usd, oi_agg_usd=point.oi_agg_usd,
-                                        oi_venues_mask=point.oi_venues_mask or None))
+        await self.record(ParquetRecord(
+            symbol, "flow", point.ts_ms,
+            spot_cvd=point.spot_cvd,
+            futures_cvd=point.futures_cvd,
+            oi_usd=point.oi_usd, oi_agg_usd=point.oi_agg_usd,
+            oi_venues_mask=point.oi_venues_mask or None,
+            funding_rate=point.funding_rate,
+            funding_interval_h=point.funding_interval_h,
+            basis_pct=point.basis_pct,
+            spot_quote_volume=point.spot_quote_volume,
+            obi_top5=point.obi_top5,
+            mark_price=point.mark_price,
+        ))
 
     async def record_candles(self, symbol: str, timeframe: str, candles: Sequence[Candle]) -> None:
         records = [
@@ -207,9 +221,17 @@ class ParquetRecorder:
 
     async def record_flow_points(self, symbol: str, points: Sequence[FlowPoint]) -> None:
         await self.record_batch([
-            ParquetRecord(symbol, "flow", point.ts_ms, spot_cvd=point.spot_cvd,
-                          futures_cvd=point.futures_cvd, oi_usd=point.oi_usd,
-                          oi_agg_usd=point.oi_agg_usd, oi_venues_mask=point.oi_venues_mask or None)
+            ParquetRecord(
+                symbol, "flow", point.ts_ms, spot_cvd=point.spot_cvd,
+                futures_cvd=point.futures_cvd, oi_usd=point.oi_usd,
+                oi_agg_usd=point.oi_agg_usd, oi_venues_mask=point.oi_venues_mask or None,
+                funding_rate=point.funding_rate,
+                funding_interval_h=point.funding_interval_h,
+                basis_pct=point.basis_pct,
+                spot_quote_volume=point.spot_quote_volume,
+                obi_top5=point.obi_top5,
+                mark_price=point.mark_price,
+            )
             for point in points
         ])
 
@@ -393,6 +415,12 @@ class ParquetRecorder:
                     "oi_usd": [r.oi_usd for r in recs],
                     "oi_agg_usd": [r.oi_agg_usd for r in recs],
                     "oi_venues_mask": [r.oi_venues_mask for r in recs],
+                    "funding_rate": [r.funding_rate for r in recs],
+                    "funding_interval_h": [r.funding_interval_h for r in recs],
+                    "basis_pct": [r.basis_pct for r in recs],
+                    "spot_quote_volume": [r.spot_quote_volume for r in recs],
+                    "obi_top5": [r.obi_top5 for r in recs],
+                    "mark_price": [r.mark_price for r in recs],
                     "ingested_ns": [ingested_ns] * len(recs),
                 }
             incoming = pl.DataFrame(cols, schema=schema)

@@ -3,14 +3,34 @@
 import polars as pl
 
 CANDLE_FIELDS = ("open", "high", "low", "close", "volume", "quote_volume", "taker_buy_quote")
-FLOW_FIELDS = ("spot_cvd", "perp_cvd", "oi_usd", "oi_agg_usd", "oi_venues_mask")
+FLOW_FIELDS = (
+    "spot_cvd",
+    "perp_cvd",
+    "oi_usd",
+    "oi_agg_usd",
+    "oi_venues_mask",
+    "funding_rate",
+    "funding_interval_h",
+    "basis_pct",
+    "spot_quote_volume",
+    "obi_top5",
+    "mark_price",
+)
 CANDLES = {
     "symbol": pl.String, "timeframe": pl.String, "ts_ms": pl.Int64,
     **dict.fromkeys(CANDLE_FIELDS, pl.Float64), "ingested_ns": pl.Int64,
 }
 FLOW = {
     "symbol": pl.String, "ts_ms": pl.Int64,
-    **dict.fromkeys(FLOW_FIELDS[:-1], pl.Float64), "oi_venues_mask": pl.UInt16,
+    "spot_cvd": pl.Float64, "perp_cvd": pl.Float64,
+    "oi_usd": pl.Float64, "oi_agg_usd": pl.Float64,
+    "oi_venues_mask": pl.UInt16,
+    "funding_rate": pl.Float64,
+    "funding_interval_h": pl.Int16,
+    "basis_pct": pl.Float64,
+    "spot_quote_volume": pl.Float64,
+    "obi_top5": pl.Float64,
+    "mark_price": pl.Float64,
     "ingested_ns": pl.Int64,
 }
 
@@ -34,7 +54,8 @@ def merge_rows(frames, *, candles):
         return frame.sort("ingested_ns", maintain_order=True).group_by(key).agg(
             *(pl.col(field).drop_nulls().last() for field in FLOW_FIELDS[:3]),
             *(pl.col(field).filter(pl.col("oi_agg_usd").is_not_null()).last()
-              for field in FLOW_FIELDS[3:]),
+              for field in FLOW_FIELDS[3:5]),
+            *(pl.col(field).drop_nulls().last() for field in FLOW_FIELDS[5:]),
             pl.col("ingested_ns").last(),
         ).sort(key)
     key = ["symbol", "timeframe", "ts_ms"]

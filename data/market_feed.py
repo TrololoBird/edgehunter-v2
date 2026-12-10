@@ -2191,6 +2191,9 @@ class MarketFeed(UniverseManager, GapRecovery):
             mark, index = number(row.get("p")), number(row.get("i"))
             if mark is not None and index is not None and mark > 0 and index > 0:
                 self._mark_index[name] = (stamp, mark, index)
+                self.store.set_flow_aux(
+                    name, ts_ms=stamp, mark_price=mark, basis_pct=(mark - index) / index * 100.0,
+                )
             if funding is not None:
                 old = self.store.latest_market(name) or (0, None, None, None, None)
                 self.store.set_market_values(
@@ -2390,6 +2393,8 @@ class MarketFeed(UniverseManager, GapRecovery):
             for idx, symbol in enumerate(self.symbols, start=1):
                 futures_cvd = self._futures_cvd.get(symbol) if symbol in self._cvd_seed_cutoffs else None
                 stamp = now_ms()
+                if stamp % 60_000 == 0:
+                    stamp += 1
                 spot_cvd = self._spot_cvd.get(symbol)
                 futures_live = self._trade_stream_live(BINANCE, symbol, stamp)
                 spot_live = self.spot_feed_live(symbol, stamp)
@@ -2398,6 +2403,10 @@ class MarketFeed(UniverseManager, GapRecovery):
                     futures_cvd = None
                 if not spot_live:
                     spot_cvd = None
+                else:
+                    self.store.set_flow_aux(
+                        symbol, ts_ms=stamp, spot_quote_volume=self._spot_turnover.get(symbol, 0.0),
+                    )
                 self.store.append_flow(symbol, stamp, spot_cvd=spot_cvd,
                                        futures_cvd=futures_cvd, oi_usd=None)
                 if spot_cvd is not None:

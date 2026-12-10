@@ -553,7 +553,10 @@ class EdgeHunterApp:
                 rows = self.feed.store.candles(symbol, timeframe, as_of_ms=seed_as_of)
                 if rows:
                     await self.recorder.record_candles(symbol, timeframe, rows)
-            flows = self.feed.store.flow_points(symbol, as_of_ms=seed_as_of)
+            flows = [
+                point for point in self.feed.store.flow_points(symbol, as_of_ms=seed_as_of)
+                if point.ts_ms % 60_000 != 0
+            ]
             if flows:
                 await self.recorder.record_flow_points(symbol, flows)
 
