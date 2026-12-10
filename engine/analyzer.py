@@ -159,8 +159,11 @@ def _compute_analysis_stage1(
         data_gaps=data_gaps,
         hl_wallet_coverage=hl_wallet_coverage,
     )
+    # The limit-entry embargo applies only to market-moving USD calendar events.
     macro_window = any(
         isinstance(row, dict)
+        and row.get("currency") == "USD"
+        and row.get("impact") in ("High", "Medium")
         and isinstance(row.get("ts_ms"), (int, float))
         and -30 * 60_000 <= row["ts_ms"] - snapshot_with_zones.as_of_ms <= 30 * 60_000
         for row in macro_events
