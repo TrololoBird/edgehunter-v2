@@ -367,7 +367,10 @@
     layers.addEventListener('click', showTip);
     layers.addEventListener('pointerleave', event => { if (event.pointerType !== 'touch') tooltip.hidden = true; });
     layers.addEventListener('focusout', () => { tooltip.hidden = true; });
-    node.addEventListener('pointerdown', () => { tooltip.hidden = true; });
+    node.addEventListener('pointerdown', event => {
+      tooltip.hidden = true;
+      if (event.offsetX >= price.timeScale().width()) state.charts.fitPlan = false;
+    });
   }
 
   function drawFlowPane(ch, data, oi, useAggOi, spot, futures) {
@@ -447,44 +450,47 @@
       const scale = this.chart.timeScale();
       target.useMediaCoordinateSpace(({ context, mediaSize }) => {
         context.save();
+        const occupied = [];
         for (const zone of this.zones) {
           const meta = zone.structure || {};
           const start = this.barTimes.find(time => time >= (meta.started_at_ms ?? 0) / 1000);
           const x = start == null ? null : scale.timeToCoordinate(start);
-          const isSelected = Boolean(this.selectedZoneId && zone.zone_id === this.selectedZoneId);
-          const rangeCollapsed = meta.kind === 'RANGE' && zone.low === zone.high
-            && Number.isFinite(meta.base_low) && Number.isFinite(meta.base_high) && meta.base_high > meta.base_low;
-          const areaHigh = rangeCollapsed ? meta.base_high : zone.high;
-          const areaLow = rangeCollapsed ? meta.base_low : zone.low;
-          const top = this.series.priceToCoordinate(areaHigh);
-          const bottom = this.series.priceToCoordinate(areaLow);
-          if (x == null || top == null || bottom == null) continue;
-          const left = Math.max(0, x);
-          if (left >= mediaSize.width) continue;
-          const length = mediaSize.width - left;
-          const isWeakened = meta.freshness === 'WEAKENED';
+          if (x == null || x >= mediaSize.width) continue;
+          const selected = this.selectedZoneId === zone.zone_id;
           const color = zoneColor(zone);
-          const rectTop = Math.min(top, bottom);
-          const rectHeight = Math.max(1, Math.abs(bottom - top));
-          context.fillStyle = color + (isSelected ? '3d' : zone.legacy ? '12' : isWeakened ? '18' : rangeCollapsed ? '1a' : '26');
-          context.fillRect(left, rectTop, length, rectHeight);
-          if (isSelected || isWeakened) {
-            context.strokeStyle = color;
-            context.lineWidth = isSelected ? 2 : 1;
-            context.setLineDash(isSelected ? [] : [4, 4]);
-            context.strokeRect(left, rectTop, length, rectHeight);
+          const left = Math.max(0, x);
+          const length = mediaSize.width - left;
+          if (zone.chartSecondary) {
+            const y = this.series.priceToCoordinate(zoneLinePrice(zone));
+            if (y == null || y < 0 || y > mediaSize.height || occupied.some(other => Math.abs(y - other) < 5)) continue;
+            occupied.push(y);
+            context.fillStyle = color + '80';
+            context.fillRect(left, y, length, 1);
+            continue;
           }
-          context.strokeStyle = color;
-          context.lineWidth = isSelected ? 1.5 : 1;
-          for (const [level, dashed] of [[meta.poc, false], [meta.wick_low, true], [meta.wick_high, true]]) {
-            if (!Number.isFinite(level)) continue;
-            const y = this.series.priceToCoordinate(level);
-            if (y == null) continue;
-            context.setLineDash(dashed ? [4, 4] : []);
-            context.beginPath();
-            context.moveTo(left, y);
-            context.lineTo(mediaSize.width, y);
-            context.stroke();
+          const collapsedRange = meta.kind === 'RANGE' && zone.low === zone.high
+            && Number.isFinite(meta.base_low) && Number.isFinite(meta.base_high) && meta.base_high > meta.base_low;
+          const hi = this.series.priceToCoordinate(collapsedRange ? meta.base_high : zone.high);
+          const lo = this.series.priceToCoordinate(collapsedRange ? meta.base_low : zone.low);
+          if (hi == null || lo == null) continue;
+          const top = Math.min(hi, lo);
+          const height = Math.max(1, Math.abs(hi - lo));
+          occupied.push((hi + lo) / 2);
+          context.fillStyle = color + (selected ? '33' : '1c');
+          context.fillRect(left, top, length, height);
+          context.strokeStyle = color + (selected ? 'ff' : 'b0');
+          context.lineWidth = 1;
+          context.setLineDash(meta.freshness === 'WEAKENED' ? [4, 4] : []);
+          context.strokeRect(left, top, length, height);
+          if (selected && Number.isFinite(meta.poc)) {
+            const y = this.series.priceToCoordinate(meta.poc);
+            if (y != null && y > top + 3 && y < top + height - 3) {
+              context.setLineDash([3, 3]);
+              context.beginPath();
+              context.moveTo(left, y);
+              context.lineTo(mediaSize.width, y);
+              context.stroke();
+            }
           }
         }
         context.restore();
@@ -540,6 +546,17 @@
     $('quote-meta').textContent = `${priceText} · ${label} ${timeWithSeconds.format(stamp)} UTC · ${state.tf}`;
   }
 
+  const initialBars = { '1m': 120, '5m': 100, '15m': 96, '1h': 84, '4h': 72, '1d': 62, '1w': 52 };
+  function resetChartRange(ch, tf) {
+    const scale = ch.price.timeScale();
+    scale.fitContent();
+    const range = scale.getVisibleLogicalRange();
+    if (!range) return;
+    const count = (initialBars[tf] || 96) * (matchMedia('(max-width: 700px)').matches ? 0.65 : 1);
+    const right = range.to + 6;
+    scale.setVisibleLogicalRange({ from: Math.max(range.from, right - count), to: right });
+  }
+
   function drawCoin(data, { preserveViewport = false } = {}) {
     initializeCharts();
     const ch = state.charts;
@@ -562,7 +579,10 @@
       const [mantissa, exponent = '0'] = String(minMove).split('e');
       const precision = Math.max(0, (mantissa.split('.')[1]?.length || 0) - Number(exponent));
       ch.main.applyOptions({ priceFormat: { type: 'price', minMove, precision }, lastValueVisible: false, priceLineVisible: false });
-      ch.price.priceScale('right').applyOptions({ autoScale: true });
+      if (!sameChart && data.symbol) {
+        ch.fitPlan = false;
+        ch.main.priceScale('right').applyOptions({ autoScale: true });
+      }
       const bars = (data.candles || []).map(b => ({ time: Math.floor(b.ts_ms / 1000), open: b.open, high: b.high, low: b.low, close: b.close }));
       ch.main.setData(bars);
       ch.lastBarTime = bars.at(-1)?.time ?? -Infinity;
@@ -614,12 +634,7 @@
       drawZoneLines(data);
       if (range) scale.setVisibleLogicalRange(range);
       else if (data.symbol && !sameChart && bars.length) {
-        scale.fitContent();
-        const full = scale.getVisibleLogicalRange();
-        const visibleBars = matchMedia('(max-width: 700px)').matches ? 80 : 150;
-        if (full && full.to - full.from > visibleBars) {
-          scale.setVisibleLogicalRange({ from: full.to - visibleBars, to: full.to });
-        }
+        resetChartRange(ch, data.timeframe);
       }
       ch.symbol = data.symbol;
       ch.timeframe = data.timeframe;
@@ -804,7 +819,7 @@
 
   function defaultZoneForTimeframe(data) {
     const tf = data.timeframe;
-    const zones = (data.zones || []).filter(z => z.structure?.timeframe === tf && z.is_active);
+    const zones = (data.zones || []).filter(z => z.structure?.timeframe === tf && zoneVisible(z, data.price));
     if (!zones.length) return null;
     const dir = data.scenario_direction || state.direction;
     const targetSide = dir === 'SHORT' ? 'resistance' : 'support';
@@ -933,6 +948,7 @@
   function setChartMode(mode) {
     state.chartMode = mode;
     $('chart-mode').value = mode;
+    if (state.charts) state.charts.fitPlan = false;
     $('chart-tooltip').hidden = true;
     if (state.coin) drawZoneLines(state.coin);
   }
@@ -947,23 +963,27 @@
     setChartQuote(ch, data.price ?? data.candles?.at(-1)?.close);
     const mode = state.chartMode;
     const scenario = selectedZoneScenario(data);
-    const linked = scenario?.zone;
-    const linkedId = scenario?.zone_id || linked?.zone_id;
+    const plan = data.selected_pump_event || scenario?.plan || data.scenario?.plan;
+    const linked = state.selectedZoneId || scenario?.plan ? scenario?.zone : data.scenario?.plan ? data.scenario.zone : null;
+    const linkedId = linked?.zone_id;
     const distance = zone => Math.max(zone.low - data.price, data.price - zone.high, 0);
-    const zones = (data.zones || []).filter(zone => zoneVisible(zone, data.price)).sort((a, b) => distance(a) - distance(b));
+    const zones = (data.zones || []).filter(zone => zoneVisible(zone, data.price))
+      .sort((a, b) => distance(a) - distance(b) || (b.score || 0) - (a.score || 0));
+    const suitable = zones.filter(z => (widths[z.structure?.timeframe] || 0) >= widths[data.timeframe]);
     const shown = new Map();
     if (mode === 'structure') {
       for (const side of ['support', 'resistance']) {
-        const zone = zones.find(candidate => candidate.side === side);
-        if (zone) shown.set(zone.zone_id, zone);
-      }
-      if (state.allZones) {
-        for (const zone of [...zones, ...(data.zones || []).filter(z => z.legacy)]) shown.set(zone.zone_id, zone);
+        const nearest = suitable.find(zone => zone.side === side);
+        if (nearest) shown.set(nearest.zone_id, nearest);
       }
     }
-    if (linked && (mode === 'structure' || scenario.plan)) shown.set(linked.zone_id, linked);
+    if (linked && (mode === 'structure' || plan)) shown.set(linked.zone_id, linked);
     if (data.scenario?.plan && data.scenario.zone) shown.set(data.scenario.zone.zone_id, data.scenario.zone);
-    ch.zonePrimitive.setZones([...shown.values()], ch.barTimes, linkedId);
+    const additional = mode === 'structure' && state.allZones
+      ? [...zones, ...(data.zones || []).filter(zone => zone.legacy)]
+        .filter(zone => !shown.has(zone.zone_id)).map(zone => ({ ...zone, chartSecondary: true }))
+      : [];
+    ch.zonePrimitive.setZones([...shown.values(), ...additional], ch.barTimes, linkedId);
     const add = (price, title, color, priority, details, style = 0, line = true) => {
       if (!Number.isFinite(price) || price <= 0) return;
       ch.levels.push({ price, title, color, priority, ...details });
@@ -978,7 +998,6 @@
         source, stamp: data.as_of_ms,
       }, 0, false);
     }
-    const plan = data.selected_pump_event || scenario?.plan || data.scenario?.plan;
     const geometry = planGeometry(plan || {});
     const planLevels = plan ? [
       [plan.entry ?? plan.entry_price, 'Entry', C.blue], [plan.sl ?? plan.sl_price, 'SL', C.red],
@@ -1027,7 +1046,7 @@
     const prices = planLevels.map(row => row[0]).filter(price => Number.isFinite(price) && price > 0);
     ch.main.applyOptions({ autoscaleInfoProvider: original => {
       const info = original();
-      if (!info?.priceRange || !prices.length) return info;
+      if (!ch.fitPlan || !info?.priceRange || !prices.length) return info;
       return { ...info, priceRange: {
         minValue: Math.min(info.priceRange.minValue, ...prices),
         maxValue: Math.max(info.priceRange.maxValue, ...prices),
@@ -1057,14 +1076,15 @@
         stamp: data.price_ts_ms ?? data.as_of_ms,
       };
       const levels = [spot, ...ch.levels].sort((a, b) => a.priority - b.priority);
-      const labels = [], bars = [], occupied = [];
+      const labels = [], bars = [], occupied = [], occupiedBars = [];
       const spacing = 24;
       for (const level of levels) {
         if (!Number.isFinite(level.price)) continue;
         const y = ch.main.priceToCoordinate(level.price);
         if (y == null || y < 0 || y > height) continue;
         const tip = esc(levelDescription(level, data));
-        if (level.profile) {
+        if (level.profile && occupiedBars.every(other => Math.abs(y - other) >= 11)) {
+          occupiedBars.push(y);
           const maximum = Math.min(98, width * .25);
           bars.push(`<button type="button" class="profile-bar" style="left:${width - maximum}px;top:${y - 5}px;width:${maximum}px;--level:${level.color}" data-level-tip="${tip}" aria-label="${tip}">${level.profile.fact ? `<i class="fact" style="width:${level.profile.fact * 100}%"></i>` : ''}${level.profile.estimate ? `<i class="estimate" style="width:${level.profile.estimate * 100}%"></i>` : ''}</button>`);
         }
@@ -1079,7 +1099,10 @@
         if (occupied.some(p => Math.abs(position - p) < spacing)) continue;
         occupied.push(position);
         const name = esc(level.title), price = esc(fmtTickPrice(level.price, data.tick_size));
-        labels.push(`<button type="button" class="price-tag priority-${level.priority}" style="right:${Math.max(0, $('price-chart').clientWidth - width - 67)}px;top:${position}px;--level:${level.color}" data-level-tip="${tip}" aria-label="${tip}"><span>${name}</span> ${price}</button>`);
+        const off = Math.round(y - position);
+        const leader = Math.abs(off) > 2
+          ? `<i class="price-tag-leader" aria-hidden="true" style="top:calc(50% + ${Math.min(0, off)}px);height:${Math.abs(off)}px"></i>` : '';
+        labels.push(`<button type="button" class="price-tag priority-${level.priority}" style="right:${Math.max(0, $('price-chart').clientWidth - width + 7)}px;top:${position}px;--level:${level.color}" data-level-tip="${tip}" aria-label="${tip}"><span>${name}</span> ${price}${leader}</button>`);
       }
       updateHtml($('chart-levels'), bars.join('') + labels.join(''));
       const start = $('history-start');
@@ -2065,6 +2088,19 @@
     if (state.coin) drawCoin(state.coin, { preserveViewport: true });
   });
   $('all-zones').addEventListener('change',event=>{state.allZones=event.target.checked;if(state.coin)drawZoneLines(state.coin);});
+  $('reset-chart-scale').addEventListener('click', () => {
+    if (!state.charts || !state.coin) return;
+    state.charts.fitPlan = false;
+    state.charts.main.priceScale('right').applyOptions({ autoScale: true });
+    resetChartRange(state.charts, state.tf);
+    drawZoneLines(state.coin);
+  });
+  $('fit-chart-plan').addEventListener('click', () => {
+    if (!state.charts || !state.coin) return;
+    state.charts.fitPlan = true;
+    state.charts.main.priceScale('right').applyOptions({ autoScale: true });
+    drawZoneLines(state.coin);
+  });
   $('scale-mode-btn')?.addEventListener('click', () => {
     state.logScale = !state.logScale;
     const btn = $('scale-mode-btn');
