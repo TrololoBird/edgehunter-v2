@@ -920,8 +920,8 @@ def run_bse_short(
             )
             tr_b = simulate_trade(
                 s, i, "SHORT", sl_px,
-                model="BSE-SHORT", variant="ExitB(50%@1R+90m_noBE)",
-                tp_r=None, hard_ts_min=90, partial_tp_r=1.0, partial_frac=0.5,
+                model="BSE-SHORT", variant="ExitB(50%@1R+TP2.5R/90m_noBE)",
+                tp_r=2.5, hard_ts_min=90, partial_tp_r=1.0, partial_frac=0.5,
             )
             if tr_a is not None and tr_b is not None:
                 trades.append(tr_a)
@@ -1123,7 +1123,7 @@ def main() -> None:
     t_m1 = run_ss_ign_long(series_map, require_flow=True)
     t_m2 = run_bse_short(series_map, require_spot_cvd_div=True, require_oi_confirm=True)
     t_m3 = run_pf_wash_long(series_map, require_flow=True)
-    print_table("BASE RUNS (Observable Flow + Price/OI Constraints, 2026-12-06..10 flow window)", summarize(t_m1 + t_m2 + t_m3))
+    print_table("BASE RUNS (Observable Flow + Price/OI Constraints, loaded Parquet flow window)", summarize(t_m1 + t_m2 + t_m3))
 
     # 2. Structural/Price-Only Ablation across full 9.3-day 5m archive (281 symbols)
     t_m1_nf = run_ss_ign_long(series_map, require_flow=False)

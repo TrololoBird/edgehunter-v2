@@ -70,8 +70,8 @@ async def dispatch_outbox(bot, repo):
                 send_kwargs["deadline_monotonic"] = deadline_m
             result = await asyncio.wait_for(bot.send(**send_kwargs), timeout_s)
         except asyncio.TimeoutError:
-            await repo.finish_delivery(row["id"], "TRANSPORT_EXPIRED")
-            logger.warning("Telegram outbox transport expired for row %s", row["id"])
+            await repo.finish_delivery(row["id"], "AMBIGUOUS")
+            logger.warning("Telegram outbox send timed out (result ambiguous) for row %s", row["id"])
         except (Exception, asyncio.CancelledError) as exc:
             await repo.finish_delivery(row["id"], "AMBIGUOUS")
             if isinstance(exc, asyncio.CancelledError):

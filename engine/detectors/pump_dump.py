@@ -767,6 +767,11 @@ class PumpDumpEngine:
         lh_bar = max(after_l1, key=lambda b: b.high)
         if lh_bar.high >= st.impulse_high:
             return None
+        # Require declining volume on the failed bounce LH relative to the pump peak leg
+        peak_leg_bars = [b for b in feat.closed_5m if st.pump_start_ms <= b.ts_ms <= (st.impulse_high_ts_ms or bar.ts_ms)]
+        peak_max_vol = max((_bar_notional(b) for b in peak_leg_bars), default=0.0)
+        if peak_max_vol > 0 and _bar_notional(lh_bar) >= peak_max_vol:
+            return None
         st.bse_lh = lh_bar.high
         st.bse_lh_ts_ms = lh_bar.ts_ms
 
@@ -831,7 +836,10 @@ class PumpDumpEngine:
         if raw_tp <= 0 or raw_tp >= entry_px:
             return None
         tp1_px = round_to_tick(raw_tp, tick, "floor") if tick > 0 else raw_tp
-        rr_net = (entry_px - tp1_px) / risk
+        est_cost = 0.001 + (feat.spread_bps / 10_000.0 if feat.spread_bps is not None else 0.0005)
+        net_risk = risk / entry_px + est_cost
+        net_reward = (entry_px - tp1_px) / entry_px - est_cost
+        rr_net = net_reward / net_risk if net_risk > 0 else 0.0
 
         if not self._cooldown_ok(st, "BSE_SHORT", feat.as_of_ms, cfg.cooldown_bse_short_ms):
             return None
@@ -1124,29 +1132,39 @@ def evaluate_outcome_horizon(
             entry_status = "NO_ENTRY_IN_WINDOW"
     if entry_status is not None:
         return None, None, None, entry_status
-    metric_bars = window
-    if entry_bar is not None and entry_bar.open != entry_price:
-        metric_bars = window[1:]
-    closes = [entry_bar.close] if entry_bar is not None and entry_bar.open != entry_price else []
-    hi = max([entry_price, *closes, *(c.high for c in metric_bars)])
-    lo = min([entry_price, *closes, *(c.low for c in metric_bars)])
-    close = window[-1].close
-    mfe = ((hi - entry_price) if long else (entry_price - lo)) / entry_price * 100
-    mae = ((lo - entry_price) if long else (entry_price - hi)) / entry_price * 100
-    ret = (close - entry_price) / entry_price * (100 if long else -100)
-
     tag = "NO_LEVELS" if sl_price is None or tp1_price is None else "NO_EXIT_IN_WINDOW"
+    exit_idx = len(window) - 1
+    exit_px = window[-1].close
     if sl_price is not None and tp1_price is not None:
-        for bar in window:
+        for idx, bar in enumerate(window):
             stop = bar.low <= sl_price if long else bar.high >= sl_price
             target = bar.high >= tp1_price if long else bar.low <= tp1_price
             if stop and target:
                 tag = "AMBIGUOUS_SL_TP1"
+                exit_idx = idx
+                exit_px = sl_price
             elif stop:
                 tag = "SL_FIRST"
+                exit_idx = idx
+                exit_px = sl_price
             elif target:
                 tag = "TP1_FIRST"
+                exit_idx = idx
+                exit_px = tp1_price
             else:
                 continue
             break
+    eval_bars = window[:exit_idx + 1]
+    metric_bars = eval_bars[1:] if (entry_bar is not None and entry_bar.open != entry_price) else eval_bars
+    closes = [entry_bar.close] if entry_bar is not None and entry_bar.open != entry_price else []
+    hi = max([entry_price, *closes, *(c.high for c in metric_bars)])
+    lo = min([entry_price, *closes, *(c.low for c in metric_bars)])
+    if tag in {"SL_FIRST", "AMBIGUOUS_SL_TP1"} and sl_price is not None:
+        if long:
+            lo = min(lo, sl_price)
+        else:
+            hi = max(hi, sl_price)
+    mfe = ((hi - entry_price) if long else (entry_price - lo)) / entry_price * 100
+    mae = ((lo - entry_price) if long else (entry_price - hi)) / entry_price * 100
+    ret = (exit_px - entry_price) / entry_price * (100 if long else -100)
     return mfe, mae, ret, tag

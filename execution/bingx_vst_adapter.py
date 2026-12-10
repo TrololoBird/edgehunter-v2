@@ -312,15 +312,17 @@ class BingXVSTClient:
         if data is None:
             return []
         rows = records(data, "fills", "fill_orders", "fillOrders", "orders", "list")
-        if len(rows) >= 100 and end_ms - start_ms >= 1_000:
-            start_sec = start_ms // 1_000
-            end_sec = end_ms // 1_000
-            if start_sec < end_sec:
-                mid_end = ((start_sec + end_sec) // 2) * 1_000 + 999
-                if start_ms <= mid_end < end_ms:
-                    left = await self._fill_history(start_ms, mid_end, orders_by_id, fill_floor_ms)
-                    right = await self._fill_history(mid_end + 1, end_ms, orders_by_id, fill_floor_ms)
-                    return left + right
+        if len(rows) >= 100:
+            if end_ms - start_ms >= 1_000:
+                start_sec = start_ms // 1_000
+                end_sec = end_ms // 1_000
+                if start_sec < end_sec:
+                    mid_end = ((start_sec + end_sec) // 2) * 1_000 + 999
+                    if start_ms <= mid_end < end_ms:
+                        left = await self._fill_history(start_ms, mid_end, orders_by_id, fill_floor_ms)
+                        right = await self._fill_history(mid_end + 1, end_ms, orders_by_id, fill_floor_ms)
+                        return left + right
+            raise VSTUnavailable(f"allFillOrders reached page limit (>=100) inside indivisible window {start_ms}..{end_ms}")
         seen_hashes: dict[str, int] = {}
         return [
             fill for row in rows
@@ -865,6 +867,7 @@ class BingXVSTAdapter:
             request["positionId"] = position_id
         if entry["positionSide"] == "BOTH":
             request["reduceOnly"] = "true"
+        placed = False
         try:
             data = await self.client.request("POST", ORDER, request)
         except VSTRejected as exc:
@@ -876,7 +879,9 @@ class BingXVSTAdapter:
             order = (data.get("order") or data) if isinstance(data, dict) else {}
             if oid := order_id(order):
                 legs[label]["order_id"] = oid
+                placed = True
         await self.repo.save_vst_trade(row["signal_id"], now_ms(), {"execution_json": execution})
+        return placed
 
     async def _cancel_owned(self, symbol, oid):
         try:
@@ -1321,12 +1326,17 @@ class BingXVSTAdapter:
                         or (cur_attempt_ms is not None and 10_000 <= stamp - cur_attempt_ms < 45_000)
                     )
                     if can_resize_now:
-                        cancelled, _ = await self._cancel_order_confirmed(symbol, order_id(active_stop))
-                        if cancelled:
-                            matched.pop("SL", None)
-                            sl_price = Decimal(execution["targets"]["SL"])
-                            if mark is None or sign * (mark - sl_price) >= 0:
-                                await self._submit_leg(row, execution, "SL", target_sl_qty, position, resize=True)
+                        sl_price = Decimal(execution["targets"]["SL"])
+                        old_oid = order_id(active_stop)
+                        if mark is None or sign * (mark - sl_price) >= 0:
+                            # Place the resized SL BEFORE cancelling the old SL to avoid any unprotected gap.
+                            placed = await self._submit_leg(row, execution, "SL", target_sl_qty, position, resize=True)
+                            if placed and old_oid:
+                                await self._cancel_order_confirmed(symbol, old_oid)
+                            elif not placed and old_oid:
+                                # Keep old SL tracked as live until a replacement succeeds.
+                                legs.setdefault("SL", {})["order_id"] = old_oid
+                                await self.repo.save_vst_trade(signal_id, stamp, {"execution_json": execution})
             elif not stop_live and was_stop_live and isinstance(sl_leg, dict):
                 # Previously confirmed SL disappeared (e.g. after TP1 fill); attempt immediate replacement before stalling
                 old_oid = sl_leg.pop("order_id", None)
@@ -1371,7 +1381,7 @@ class BingXVSTAdapter:
                     )
                     protected = float(raw_protected) if raw_protected is not None else float(average)
                 else:
-                    protected = float(execution["request"].get("price") or row.get("entry_price") or average)
+                    protected = float(average)
                 consec_adverse = 0
                 trap_triggered = False
                 for bar in tf_bars:
@@ -1386,9 +1396,10 @@ class BingXVSTAdapter:
                         consec_adverse = 0
                 if trap_triggered:
                     entry_px = Decimal(str(average))
+                    be_cost = decimal(execution.get("cost_pct")) or Decimal("0.001")
                     be_rounding = ROUND_CEILING if sign > 0 else ROUND_FLOOR
                     trap_tp_px = quantize(
-                        entry_px + sign * Decimal("0.001") * entry_px, contract.price_step, be_rounding,
+                        entry_px + sign * be_cost * entry_px, contract.price_step, be_rounding,
                     )
                     if trap_tp_px > 0:
                         for tp_label in ("TP1", "TP2"):
@@ -1474,7 +1485,10 @@ class BingXVSTAdapter:
             cost = decimal(execution.get("cost_pct", 0))
             sign = 1 if row["direction"] == "LONG" else -1
             required_rr = float(execution.get("min_target_r") or TARGET_NET_R)
-            if reason := _entry_rejection(mark, entry, stop, tp1, tp2, cost, sign=sign, mode=mode, min_rr=required_rr):
+            if reason := _entry_rejection(
+                mark, entry, stop, tp1, tp2, cost, sign=sign, mode=mode,
+                min_rr=required_rr, counter_trend=bool(execution.get("counter_trend")),
+            ):
                 if (execution.get("retry_rejection") or {}).get("reason") != reason:
                     execution["retry_rejection"] = {
                         "mark_price": float(mark), "reason": reason, "observed_at_ms": now_ms(),

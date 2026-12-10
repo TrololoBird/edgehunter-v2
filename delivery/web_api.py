@@ -1011,8 +1011,17 @@ def create_app(
         grouped = {state: [row for row in rows if row["state"] == state] for state in STAGES}
         counts = await pool.fetch_all(f"SELECT state, COUNT(DISTINCT signal_id) AS n FROM signals s WHERE {where} GROUP BY state", params)
         stage_counts = {row["state"]: row["n"] for row in counts}
-        diagnostics = (app.state.reject_diagnostics.snapshot(as_of_ms=_now_ms())
-                       if app.state.reject_diagnostics is not None else await read_snapshot(pool, "system", "rejects"))
+        if logic_version is not None and logic_version != SIGNAL_LOGIC_VERSION:
+            diagnostics = {
+                "window_ms": 3_600_000, "last_run_ms": None, "evaluations": 0, "matched": 0, "rejected": 0,
+                "by_strategy": {}, "unique_zones": {"evaluated": 0, "matched": 0, "top_rejections": []},
+                "degraded_fields": {"total": 0, "by_field": {}, "by_strategy": {}}, "top_rejections": [],
+                "diagnostics_logic_version": SIGNAL_LOGIC_VERSION,
+                "filtered_out_by_version": True,
+            }
+        else:
+            diagnostics = (app.state.reject_diagnostics.snapshot(as_of_ms=_now_ms())
+                           if app.state.reject_diagnostics is not None else await read_snapshot(pool, "system", "rejects"))
         return _safe({"items": rows, "stages": grouped, "stage_counts": stage_counts,
                       "diagnostics": diagnostics, "reject_summary": diagnostics,
                       **await lifecycle_summary(pool, where, params)})
@@ -1580,14 +1589,26 @@ def create_app(
                                            "market_data_ok": market_ok,
                                            "ws_messages": count, "ws_lag_ms": stats.get("latest_ws_delay_ms")}
                 if projections_only:
-                    rows = await pool.fetch_all("""
-                        SELECT as_of_ms,json_extract(payload_json,'$.price') AS price,
-                               json_extract(payload_json,'$.price_ts_ms') AS price_ts_ms,
-                               json_extract(payload_json,'$.live_candles.' || ?) AS candle
-                        FROM runtime_snapshots WHERE kind='coin' AND snapshot_key=? AND as_of_ms>?
-                    """, (timeframe, symbol, previous_context_ms))
-                    if rows:
-                        coin = rows[0]
+                    cache = getattr(app.state, "ws_proj_cache", None)
+                    if cache is None:
+                        cache = {}
+                        app.state.ws_proj_cache = cache
+                    cache_key = (symbol, timeframe)
+                    cached = cache.get(cache_key)
+                    if cached is not None and now_ms - cached[0] < 900:
+                        coin = cached[1]
+                    else:
+                        rows = await pool.fetch_all("""
+                            SELECT as_of_ms,json_extract(payload_json,'$.price') AS price,
+                                   json_extract(payload_json,'$.price_ts_ms') AS price_ts_ms,
+                                   json_extract(payload_json,'$.live_candles.' || ?) AS candle
+                            FROM runtime_snapshots WHERE kind='coin' AND snapshot_key=?
+                        """, (timeframe, symbol))
+                        coin = rows[0] if rows else None
+                        cache[cache_key] = (now_ms, coin)
+                        if len(cache) > 512:
+                            cache.clear()
+                    if coin is not None and coin["as_of_ms"] > previous_context_ms:
                         previous_context_ms = coin["as_of_ms"]
                         payload.update(type="market_update", prices=[{
                             "symbol": symbol, "price": coin["price"], "price_ts_ms": coin["price_ts_ms"],
@@ -1620,9 +1641,9 @@ def create_app(
                             "price_ts_ms": feed_obj.ticker_updated_at(symbol)
                             if hasattr(feed_obj, "ticker_updated_at") else None}]
                     previous_messages = count
-                await websocket.send_json(_safe(payload))
+                await asyncio.wait_for(websocket.send_json(_safe(payload)), timeout=5.0)
                 await asyncio.sleep(1)
-        except WebSocketDisconnect:
+        except (WebSocketDisconnect, asyncio.TimeoutError):
             pass
         finally:
             app.state.ws_clients.discard(websocket)

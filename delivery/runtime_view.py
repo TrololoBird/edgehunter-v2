@@ -2,8 +2,11 @@
 
 import asyncio
 import json
+import logging
 
 from snapshot.store import TIMEFRAME_MS
+
+logger = logging.getLogger(__name__)
 
 
 def _candle_dict(bar) -> dict:
@@ -86,12 +89,12 @@ def _load_coin_candles(
     return rows[-500:]
 
 
-def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, live_flows) -> list[dict]:
+def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, live_flows) -> tuple[list[dict], str | None]:
     width = TIMEFRAME_MS[timeframe]
     origin = 4 * 86_400_000 if width == 7 * 86_400_000 else 0
     buckets: dict[int, dict] = {}
 
-    def _merge(ts_ms: int, oi_usd, oi_agg_usd, spot_cvd, futures_cvd) -> None:
+    def _merge(ts_ms: int, oi_usd, oi_agg_usd, spot_cvd, futures_cvd, oi_venues_mask=None) -> None:
         if ts_ms < start_ms or ts_ms > end_ms:
             return
         bucket = ((ts_ms - origin) // width) * width + origin
@@ -102,6 +105,7 @@ def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, 
                 "oi_usd": oi_usd,
                 "oi_binance_usd": oi_usd,
                 "oi_agg_usd": oi_agg_usd,
+                "oi_venues_mask": oi_venues_mask,
                 "spot_cvd": spot_cvd,
                 "futures_cvd": futures_cvd,
             }
@@ -114,17 +118,24 @@ def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, 
             row["oi_binance_usd"] = oi_usd
         if oi_agg_usd is not None:
             row["oi_agg_usd"] = oi_agg_usd
+            if oi_venues_mask is not None:
+                row["oi_venues_mask"] = oi_venues_mask
         if spot_cvd is not None:
             row["spot_cvd"] = spot_cvd
         if futures_cvd is not None:
             row["futures_cvd"] = futures_cvd
 
+    archive_error: str | None = None
     if history is not None and hasattr(history, "flow_bars"):
         try:
             for pt in history.flow_bars(symbol, timeframe, start_ms=start_ms, end_ms=end_ms):
-                _merge(pt.ts_ms, pt.oi_usd, pt.oi_agg_usd, pt.spot_cvd, pt.futures_cvd)
-        except Exception:
-            pass
+                _merge(
+                    pt.ts_ms, pt.oi_usd, pt.oi_agg_usd, pt.spot_cvd, pt.futures_cvd,
+                    getattr(pt, "oi_venues_mask", None),
+                )
+        except Exception as exc:
+            archive_error = f"{type(exc).__name__}: {exc}"
+            logger.warning("Flow archive read degraded for %s %s: %s", symbol, timeframe, archive_error)
     for item in live_flows or ():
         ts = item.get("ts_ms")
         if isinstance(ts, int):
@@ -134,8 +145,9 @@ def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, 
                 item.get("oi_agg_usd"),
                 item.get("spot_cvd"),
                 item.get("futures_cvd"),
+                item.get("oi_venues_mask"),
             )
-    return [buckets[k] for k in sorted(buckets)[-600:]]
+    return [buckets[k] for k in sorted(buckets)[-600:]], archive_error
 
 
 async def coin_view(pool, history, symbol, timeframe, *, now_ms: int | None = None):
@@ -151,8 +163,9 @@ async def coin_view(pool, history, symbol, timeframe, *, now_ms: int | None = No
     )
     width = TIMEFRAME_MS[timeframe]
     live_flows = payload.get("flows", ())
+    flow_archive_error: str | None = None
     if rows:
-        flows = await asyncio.to_thread(
+        flows, flow_archive_error = await asyncio.to_thread(
             _load_coin_flows, history, symbol, timeframe,
             start_ms=rows[0]["ts_ms"], end_ms=rows[-1]["ts_ms"] + width, live_flows=live_flows,
         )
@@ -166,6 +179,8 @@ async def coin_view(pool, history, symbol, timeframe, *, now_ms: int | None = No
         timeframe=timeframe,
         candles=rows,
         flows=flows,
+        flow_archive_degraded=flow_archive_error is not None,
+        flow_archive_error=flow_archive_error,
         checklist=checklist,
     )
     return payload

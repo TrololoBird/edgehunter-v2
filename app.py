@@ -1542,7 +1542,7 @@ class EdgeHunterApp:
             avg_range = sum(b.high - b.low for b in prev_5m) / len(prev_5m) if prev_5m else 0.0
             if lo_6 <= 0 or ((cur_5m.close - lo_6) / lo_6 < 0.08 and avg_range > 0 and (cur_5m.close - cur_5m.open) < 2.5 * avg_range):
                 return
-        elif state.phase not in {"IGNITION", "EXPANSION", "PREP", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP"}:
+        elif state.phase not in {"PUMP_QUALIFIED", "DUMP"}:
             return
         if self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True):
             return

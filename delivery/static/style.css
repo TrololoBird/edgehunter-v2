@@ -98,6 +98,7 @@
 .scenario-strip span { overflow-wrap: anywhere; }
 .scenario-strip button { margin-left: auto; }
 #scenario-detail { scroll-margin-top: 155px; }
+@media (max-width: 700px) { #scenario-detail { scroll-margin-top: 225px; } }
 #cvd-window { letter-spacing: normal; }
 .chart-error {
   display: grid;

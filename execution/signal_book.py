@@ -447,7 +447,19 @@ class SignalBook:
             raise ValueError("Свечи должны поступать строго по времени после входа")
         trade.last_bar_end_ms = close_ts
         if not trade_path:
-            self._update_excursions(trade, candle)
+            sl = trade.plan.sl
+            sign = trade.direction_sign
+            stop_hit = sl is not None and (candle.low <= sl if sign > 0 else candle.high >= sl)
+            open_past_tp1 = sign * (candle.open - trade.plan.tp1) >= 0 if trade.plan.tp1 is not None else False
+            if stop_hit and not open_past_tp1:
+                capped = replace(
+                    candle,
+                    high=min(candle.high, max(candle.open, trade.entry)) if sign > 0 else candle.high,
+                    low=max(candle.low, min(candle.open, trade.entry)) if sign < 0 else candle.low,
+                )
+                self._update_excursions(trade, capped)
+            else:
+                self._update_excursions(trade, candle)
         if trade.plan.setup_kind:
             self._update_structure(trade, candle, close_ts)
         events = []
@@ -513,9 +525,16 @@ class SignalBook:
                                    "price": outcome.exit_price, "reason": outcome.exit_reason,
                                    "details": {"pnl_r": outcome.pnl_r_net, "mfe_r": outcome.mfe_r, "mae_r": outcome.mae_r}})
         closed = all(track.outcome is not None for track in trade.tracks.values())
+        stopped_all_on_bar = (
+            not trade_path and closed
+            and all(
+                t.outcome is not None and t.outcome.exit_ts_ms == close_ts and "SL" in t.outcome.exit_reason
+                for t in trade.tracks.values()
+            )
+        )
         active_end = (max(track.outcome.exit_ts_ms for track in trade.tracks.values()) if closed else close_ts)
         for target, price in (("TP1", trade.plan.tp1), ("TP2", trade.plan.tp2)):
-            if target in trade.touched_targets:
+            if target in trade.touched_targets or stopped_all_on_bar:
                 continue
             first = (next((instant for instant, touch in trade_path
                            if instant <= active_end and sign * (touch - price) >= 0), None)

@@ -97,9 +97,9 @@
       const origin = width === widths['1w'] ? 4 * 86400 : 0;
       const stamp = origin + Math.floor((x.ts_ms / 1000 - origin) / width) * width;
       const old = byTime.get(stamp);
-      if (!old || x.ts_ms > old.stamp) byTime.set(stamp, {stamp: x.ts_ms, value: Number(v)});
+      if (!old || x.ts_ms > old.stamp) byTime.set(stamp, {stamp: x.ts_ms, value: Number(v), mask: x.oi_venues_mask ?? null});
     }
-    return Array.from(byTime.entries()).sort((a, b) => a[0] - b[0]).map(([time, {value}]) => ({ time, value }));
+    return Array.from(byTime.entries()).sort((a, b) => a[0] - b[0]).map(([time, {value, mask}]) => ({ time, value, mask }));
   };
   const fmtTickPrice = (value, tickSize) => {
     if (value == null || !Number.isFinite(value) || !Number.isFinite(tickSize) || tickSize <= 0) return fmtPrice(value);
@@ -579,9 +579,11 @@
             if (seen.has(dedupKey)) return null;
             seen.add(dedupKey);
             const short = data.scenario_direction === 'SHORT';
+            const planTf = data.selected_plan?.structure_tf || data.active_plan?.structure_tf || null;
+            const tfTag = planTf && planTf !== data.timeframe ? ` (${planTf})` : '';
             return {time, position: entry && !short ? 'belowBar' : 'aboveBar',
               shape: entry ? short ? 'arrowDown' : 'arrowUp' : 'circle',
-              color, text: `${source} ${label} ${priceStr}`};
+              color, text: `${source} ${label}${tfTag} ${priceStr}`};
           })
           .filter(marker => marker && barTimes.has(marker.time));
       };
@@ -595,19 +597,29 @@
       const aggOi = dedupSeries(flows, 'oi_agg_usd', width);
       const binOi = dedupSeries(hasOiHist && data.oi_history.length > flows.length ? data.oi_history : flows, 'oi_usd', width);
       const venuesN = (data.derivatives?.oi_venues || []).length;
-      const useAggOi = hasSpread(aggOi) && (!hasSpread(binOi) || (venuesN > 1 && aggOi.length >= binOi.length * 0.5));
+      const aggMasks = new Set(aggOi.map(p => p.mask).filter(m => m != null && m > 0));
+      const aggMaskConsistent = aggMasks.size <= 1;
+      const useAggOi = hasSpread(aggOi) && (!hasSpread(binOi) || (venuesN > 1 && aggMaskConsistent && aggOi.length >= binOi.length * 0.5));
       const oi = useAggOi ? aggOi : binOi;
       const oiLeg = $('oi-legend');
       if (oiLeg) {
-        oiLeg.textContent = useAggOi ? `OI (${venuesN || 'agg'} бирж)` : 'OI Binance';
+        const degTag = data.flow_archive_degraded ? ' · архив недоступен' : '';
+        oiLeg.textContent = (useAggOi
+          ? `OI (${venuesN || 'agg'} бирж)`
+          : (!aggMaskConsistent && hasSpread(aggOi) ? 'OI Binance (охват agg менялся)' : 'OI Binance')) + degTag;
       }
       const oiUseful = hasSpread(oi);
       syncFlowPanes(oiUseful, cvdUseful);
       $('oi-empty').hidden = oiUseful || !cvdUseful;
-      const coloredOi = oiUseful ? oi.map((point, idx) => ({
-        ...point,
-        color: idx === 0 ? C.blue : (point.value >= oi[idx - 1].value ? C.green : C.red),
-      })) : [];
+      const coloredOi = oiUseful ? oi.map((point, idx) => {
+        const prev = idx > 0 ? oi[idx - 1] : null;
+        const maskChanged = useAggOi && prev && point.mask != null && prev.mask != null && point.mask !== prev.mask;
+        return {
+          time: point.time,
+          value: point.value,
+          color: (idx === 0 || maskChanged) ? C.muted : (point.value >= prev.value ? C.green : C.red),
+        };
+      }) : [];
       ch.oiLine?.setData(coloredOi);
       for (const [series, points, ok] of [[ch.spot, visibleSpot, spotHasSpread], [ch.futures, visibleFutures, futuresHasSpread]]) {
         series?.setData(cvdUseful && ok ? points.map(point => ({ ...point, value: point.value - points[0].value })) : []);
@@ -743,7 +755,7 @@
         'ATR', data.checklist_reasons.atr.join(' · '), 'amber-text',
       ]] : []),
       ...(data.thin_book_risk ? [['THIN_BOOK_RISK', 'Разреженная ликвидность', 'amber-text']] : []),
-      ...(data.sl_before_liq_magnet ? [['SL_BEFORE_LIQ_MAGNET', fmtPrice(data.sl_before_liq_magnet.price), 'amber-text']] : []),
+      ...(data.sl_before_liq_magnet ? [['Стоп перед магнитом', fmtPrice(data.sl_before_liq_magnet.price), 'amber-text']] : []),
       ...(tags.daily_keltner?.touched && data.scenario_direction === 'LONG' ? [['1D Keltner', 'Нижняя граница', 'green']] : []),
       ...(geometry.sniper_confluence ? [['SNIPER_CONFLUENCE', geometry.sniper_confluence.tf, 'blue']] : []),
       ...[
@@ -955,7 +967,8 @@
       const refPrice = Number.isFinite(Number(data.price)) ? Number(data.price) : ch.currentPrice;
       const volume = bin => higherTf ? bin.hyperliquid_usd : bin.notional_usd;
       const candidates = (data.liquidation?.bins || []).filter(bin =>
-        Number.isFinite(bin.price) && ['long', 'short'].includes(bin.side) && volume(bin) > 0);
+        Number.isFinite(bin.price) && ['long', 'short'].includes(bin.side) && volume(bin) > 0
+        && (refPrice == null || refPrice <= 0 || Math.abs(bin.price - refPrice) / refPrice <= 0.20));
       const byVolume = (a, b) => volume(b) - volume(a);
       const top = candidates.filter(bin => refPrice == null || bin.price > refPrice).sort(byVolume).slice(0, 3);
       const bottom = candidates.filter(bin => refPrice != null && bin.price <= refPrice).sort(byVolume).slice(0, 3);
@@ -968,12 +981,12 @@
         const { Dashed, Solid } = LightweightCharts.LineStyle;
         if (hasEstimate) {
           const estTitle = hasFact ? '' : `${fmtMagnetUsd(bin.cex_est_usd)} ${side}`;
-          const line = addLine(bin.price, short ? '#67e8f9' : '#fbbf24', '', Dashed, false, true);
+          const line = addLine(bin.price, short ? '#67e8f9' : '#fbbf24', '', Dashed, false, false);
           if (!hasFact && line) ch.magnetLabels.push({ price: bin.price, line, title: estTitle, visible: false });
         }
         if (hasFact) {
           const factTitle = `${fmtMagnetUsd(bin.hyperliquid_usd)} ${side}`;
-          const line = addLine(bin.price, short ? '#34d399' : '#fb7185', '', Solid, false, true);
+          const line = addLine(bin.price, short ? '#34d399' : '#fb7185', '', Solid, false, false);
           if (line) ch.magnetLabels.push({ price: bin.price, line, title: factTitle, visible: false });
         }
       }
