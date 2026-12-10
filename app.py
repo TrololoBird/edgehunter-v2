@@ -295,6 +295,8 @@ class EdgeHunterApp:
             state.cooldowns[key] = max(row["ts_ms"], state.cooldowns.get(key, 0))
         await self.recorder.start()
         self.feed = MarketFeed(top_n=self.top_n, minute_alert_config=self.minute_alert_config)
+        active = await self.repo.active_signals()
+        self.feed.trade_touches.set_active_signals((row["symbol"], row["signal_id"]) for row in active)
         self.history = CandleHistoryProvider(self.parquet_path, self.feed.store)
         self.feed.on_recovered_candles = self._archive_recovered_candles
         self.feed.on_binance_oi_update = self._phase_oi_updated
@@ -648,8 +650,11 @@ class EdgeHunterApp:
         while not self._stop.is_set():
             try:
                 now_ms = _exchange_now_ms()
+                touch_scan = self.feed.trade_touches.active_signal_scan()
                 active = await self.repo.active_signals()
-                self.feed.trade_touches.set_active(row["symbol"] for row in active)
+                self.feed.trade_touches.set_active_signals(
+                    ((row["symbol"], row["signal_id"]) for row in active), scan=touch_scan,
+                )
                 for row in active:
                     try:
                         self._watch_course_entry(row)

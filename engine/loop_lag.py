@@ -6,6 +6,7 @@ from collections import deque
 
 
 WINDOW_SECONDS = 60
+SAMPLE_SECONDS = 0.25
 
 
 class LoopLag:
@@ -33,6 +34,6 @@ class LoopLag:
         loop = asyncio.get_running_loop()
         self.started_at = loop.time()
         while True:
-            expected = loop.time() + 1.0
-            await asyncio.sleep(1.0)
+            expected = loop.time() + SAMPLE_SECONDS
+            await asyncio.sleep(SAMPLE_SECONDS)
             self.observe(expected, loop.time())

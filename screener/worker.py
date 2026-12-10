@@ -27,12 +27,12 @@ async def run(args):
     async with MultiExchangeTransport(("binanceusdm", "bingx"), include_spot=False) as transport:
         feed = SimpleNamespace(transport=transport, store=CandleHistoryProvider(args.parquet), symbols=tuple(args.symbols))
         repo = SQLiteRepo(args.db)
-        worker = GridDcaScreener(config=config, interval_minutes=settings.grid_dca_interval_minutes,
-                                 feed=feed, repository=repo)
-        loop = asyncio.get_running_loop()
-        loop.add_signal_handler(signal.SIGTERM, worker.stop)
-        loop.add_signal_handler(signal.SIGINT, worker.stop)
         try:
+            worker = GridDcaScreener(config=config, interval_minutes=settings.grid_dca_interval_minutes,
+                                     feed=feed, repository=repo)
+            loop = asyncio.get_running_loop()
+            loop.add_signal_handler(signal.SIGTERM, worker.stop)
+            loop.add_signal_handler(signal.SIGINT, worker.stop)
             await worker.run()
         finally:
             await repo.close()

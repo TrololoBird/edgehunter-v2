@@ -6,11 +6,11 @@ import math
 
 MINUTE_MS = 60_000
 _PATH_LIMIT = 32_000
+_PATH_MINUTES = 3
 
 
 @dataclass(slots=True)
 class _EntryWatch:
-    signal_id: str
     sign: int
     price: float
     admitted_at_ms: int
@@ -33,7 +33,11 @@ def validated_path(candle, trades):
 class ActiveTradeTouchTracker:
     def __init__(self):
         self._by_symbol = {}
-        self._entry_watches = {}
+        self._entry_watches: dict[tuple[str, str], _EntryWatch] = {}
+
+    @property
+    def active_symbols(self) -> frozenset[str]:
+        return frozenset(self._by_symbol)
 
     def activate(self, symbol):
         self._by_symbol.setdefault(symbol, OrderedDict())
@@ -41,45 +45,60 @@ class ActiveTradeTouchTracker:
     def set_active(self, symbols):
         active = set(symbols)
         self._by_symbol = {symbol: self._by_symbol.get(symbol, OrderedDict()) for symbol in active}
-        self._entry_watches = {symbol: watch for symbol, watch in self._entry_watches.items() if symbol in active}
+        self._entry_watches = {key: watch for key, watch in self._entry_watches.items() if key[0] in active}
+
+    def active_signal_scan(self):
+        return self.active_symbols, frozenset(self._entry_watches)
+
+    def set_active_signals(self, signals, *, scan=None):
+        active = set(signals)
+        symbols = {symbol for symbol, _ in active}
+        if scan is not None:
+            prior_symbols, prior_watches = scan
+            # Admissions can install a watch while the DB read is in flight.
+            active.update(self._entry_watches.keys() - prior_watches)
+            symbols.update(self._by_symbol.keys() - prior_symbols)
+            symbols.update(symbol for symbol, _ in active)
+        self.set_active(symbols)
+        self._entry_watches = {key: watch for key, watch in self._entry_watches.items() if key in active}
 
     def watch_entry(self, signal_id: str, symbol: str, direction: str, entry: float, admitted_at_ms: int) -> None:
         self.activate(symbol)
-        current = self._entry_watches.get(symbol)
-        if current is None or current.signal_id != signal_id:
-            self._entry_watches[symbol] = _EntryWatch(
-                signal_id, 1 if direction == "LONG" else -1, entry, admitted_at_ms,
-            )
+        key = symbol, signal_id
+        if key not in self._entry_watches:
+            self._entry_watches[key] = _EntryWatch(1 if direction == "LONG" else -1, entry, admitted_at_ms)
 
     def entry_touch(self, signal_id: str, symbol: str) -> int | None:
-        watch = self._entry_watches.get(symbol)
-        return watch.first_touch_ms if watch is not None and watch.signal_id == signal_id else None
+        watch = self._entry_watches.get((symbol, signal_id))
+        return watch.first_touch_ms if watch is not None else None
 
     def observe(self, symbol, stamp, trade_id, price):
         minutes = self._by_symbol.get(symbol)
-        if minutes is None or price is None or price <= 0:
+        if minutes is None or price is None or not math.isfinite(price) or price <= 0:
             return
         try:
             trade_id = int(trade_id)
         except (TypeError, ValueError):
             return
-        watch = self._entry_watches.get(symbol)
-        if (watch is not None and stamp >= watch.admitted_at_ms
-                and watch.sign * (price - watch.price) <= 0
-                and (watch.first_touch_ms is None or stamp < watch.first_touch_ms)):
-            watch.first_touch_ms = stamp
+        for (watched_symbol, _), watch in self._entry_watches.items():
+            if (watched_symbol == symbol and stamp >= watch.admitted_at_ms
+                    and watch.sign * (price - watch.price) <= 0
+                    and (watch.first_touch_ms is None or stamp < watch.first_touch_ms)):
+                watch.first_touch_ms = stamp
         minute = stamp // MINUTE_MS * MINUTE_MS
-        if minutes and minute < next(reversed(minutes)):
+        latest = next(reversed(minutes)) if minutes else minute
+        if minute < latest and (minute not in minutes or latest - minute >= _PATH_MINUTES * MINUTE_MS):
             return
-        trades = minutes.setdefault(minute, [])
+        trades = minutes.setdefault(minute, {})
         if len(trades) <= _PATH_LIMIT:
-            trades.append((stamp, trade_id, price))
-        if len(minutes) > 3:
+            trades.setdefault(trade_id, (stamp, trade_id, price))
+        cutoff = minute - (_PATH_MINUTES - 1) * MINUTE_MS
+        while next(iter(minutes)) < cutoff:
             minutes.popitem(last=False)
 
     def path(self, symbol, candle):
-        trades = self._by_symbol.get(symbol, {}).get(candle.ts_ms, ())
-        return validated_path(candle, trades) if len(trades) <= _PATH_LIMIT else ()
+        trades = self._by_symbol.get(symbol, {}).get(candle.ts_ms, {})
+        return validated_path(candle, trades.values()) if len(trades) <= _PATH_LIMIT else ()
 
 
 def may_touch_plan(row, candle):

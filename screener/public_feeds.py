@@ -75,21 +75,20 @@ class BinancePublicFeed:
     def __init__(self, transport) -> None:
         self.transport = transport
 
-    async def active_perpetuals(self) -> dict[str, BinancePerpetual]:
+    def _active_usdt_rows(self):
         client = self.transport.clients["binanceusdm"]
-        payload = {"symbols": [client.market(row.symbol)["info"]
-                               for row in self.transport.instruments["binanceusdm"].values()]}
-        if not isinstance(payload, dict) or not isinstance(payload.get("symbols"), list):
-            raise PublicFeedError("Binance exchangeInfo: ожидался объект symbols[]")
+        for instrument in self.transport.instruments["binanceusdm"].values():
+            row = client.market(instrument.symbol)["info"]
+            if (isinstance(row, dict) and row.get("status") == "TRADING"
+                    and row.get("contractType") == "PERPETUAL" and row.get("quoteAsset") == "USDT"
+                    and isinstance(row.get("symbol"), str)):
+                yield row
+
+    async def active_perpetuals(self) -> dict[str, BinancePerpetual]:
         result: dict[str, BinancePerpetual] = {}
         ambiguous: set[str] = set()
-        for row in payload["symbols"]:
-            if not isinstance(row, dict):
-                continue
-            if (row.get("status") != "TRADING" or row.get("contractType") != "PERPETUAL"
-                    or row.get("quoteAsset") != "USDT"):
-                continue
-            symbol = row.get("symbol")
+        for row in self._active_usdt_rows():
+            symbol = row["symbol"]
             try:
                 asset_key = canonical_asset_key(str(symbol))
             except ValueError:
@@ -116,8 +115,9 @@ class BinancePublicFeed:
             raise PublicFeedError("Binance ticker/24hr: ожидался список")
         result: dict[str, BinanceTicker24h] = {}
         ambiguous: set[str] = set()
+        active = {row["symbol"] for row in self._active_usdt_rows()}
         for row in payload:
-            if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
+            if not isinstance(row, dict) or not isinstance(row.get("symbol"), str) or row["symbol"] not in active:
                 continue
             try:
                 key = canonical_asset_key(row["symbol"])
@@ -135,17 +135,18 @@ class BinancePublicFeed:
             raise PublicFeedError("Binance bookTicker: ожидался список")
         result: dict[str, BinanceBookTicker] = {}
         ambiguous: set[str] = set()
+        active = {row["symbol"] for row in self._active_usdt_rows()}
         for row in payload:
-            if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
+            if not isinstance(row, dict) or not isinstance(row.get("symbol"), str) or row["symbol"] not in active:
                 continue
             try:
                 key = canonical_asset_key(row["symbol"])
             except ValueError:
                 continue
             bid, ask = _decimal(row.get("bidPrice")), _decimal(row.get("askPrice"))
-            spread = None
-            if bid is not None and ask is not None and bid > 0 and ask >= bid:
-                spread = (ask - bid) * Decimal(100) / ((ask + bid) / Decimal(2))
+            if bid is None or ask is None or not 0 < bid < ask:
+                continue
+            spread = (ask - bid) * Decimal(100) / ((ask + bid) / Decimal(2))
             _store_unique(result, ambiguous, key, BinanceBookTicker(
                 row["symbol"], bid, ask, spread, _int(row.get("time")),
             ))
@@ -199,10 +200,11 @@ class BingXPublicFeed:
         markets = await self.transport.rest("bingx", "load_markets", True)
         fetched_at_ms = _now_ms()
         expires_at = time.monotonic() + 6 * 3600
-        swap_markets = [market for market in markets.values() if market.get("swap")]
         result: dict[str, BingXContractSpec] = {}
         ambiguous: set[str] = set()
-        for market in swap_markets:
+        for market in markets.values():
+            if not market.get("swap") or market.get("quote") != "USDT" or market.get("settle") != "USDT":
+                continue
             row = market.get("info")
             if not isinstance(row, dict) or row.get("status") not in (1, "1"):
                 continue
@@ -242,7 +244,8 @@ class BingXPublicFeed:
         result: dict[str, BingXFundingRate] = {}
         ambiguous: set[str] = set()
         for row in rows:
-            if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
+            if (not isinstance(row, dict) or not isinstance(row.get("symbol"), str)
+                    or row["symbol"].partition("-")[2] != "USDT"):
                 continue
             try:
                 asset_key = canonical_asset_key(row["symbol"])
