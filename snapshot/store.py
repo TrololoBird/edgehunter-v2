@@ -1044,6 +1044,21 @@ class SnapshotStore:
     def set_live_minute(self, symbol: str, candle: Candle, *, observed_ms: int) -> None:
         self._live_minutes[symbol] = observed_ms, candle
 
+    def live_daily(self, symbol: str, *, as_of_ms: int) -> Candle | None:
+        minute, hour, day = (TIMEFRAME_MS[tf] for tf in ("1m", "1h", "1d"))
+        start = as_of_ms // day * day
+        hours = self.candles(
+            symbol, "1h", as_of_ms=as_of_ms, max_items=(as_of_ms - start) // hour,
+            require_taker_buy_quote=False,
+        )
+        closed_hours = sum(bar.ts_ms >= start for bar in hours)
+        minutes = self.candles(
+            symbol, "1m", as_of_ms=as_of_ms, max_items=(as_of_ms - start - closed_hours * hour) // minute,
+            require_taker_buy_quote=False,
+        )
+        bars = {"1h": hours, "1m": minutes}
+        return self._live_daily(symbol, bars, as_of_ms)
+
     def _live_daily(self, symbol, bars, as_of_ms):
         minute, hour, day = (TIMEFRAME_MS[tf] for tf in ("1m", "1h", "1d"))
         start = as_of_ms // day * day

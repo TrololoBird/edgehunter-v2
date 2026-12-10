@@ -30,6 +30,7 @@ class CoinAnalysisSnapshot:
             "tick_size": snapshot.tick_size,
             "atr_15m": snapshot.atr_15m,
             "has_spot_market": snapshot.has_spot_market,
+            "top_ratio": snapshot.top_ratio,
             "spot_cvd_15m": snapshot.spot_cvd_15m,
             "futures_cvd_15m": snapshot.futures_cvd_15m,
             "live_candle_1d": snapshot.live_candle_1d,
