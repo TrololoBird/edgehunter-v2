@@ -8,6 +8,7 @@ from dataclasses import asdict
 from typing import Any, Optional
 from core.types import AnomalyEvent
 from engine.detectors.minute_impulse import TIER1_MINUTE_KINDS
+from engine.detectors.pump_dump import OUTCOME_HORIZONS
 from storage.repos.json_values import _json_value
 
 
@@ -443,9 +444,10 @@ class MicrostructureRepository:
                    FROM pump_dump_signals s
                    JOIN microstructure_events m ON m.family='phase' AND m.signal_id=s.signal_id
                    LEFT JOIN pump_dump_outcomes o ON o.signal_id = s.signal_id
+                       AND o.horizon IN (SELECT value FROM json_each(?))
                    WHERE s.ts_ms >= ? AND s.direction IN ('LONG','SHORT')
-                   GROUP BY s.signal_id HAVING COUNT(o.horizon) < 4""",
-                (since_ms,),
+                   GROUP BY s.signal_id HAVING COUNT(o.horizon) < ?""",
+                (json.dumps(list(OUTCOME_HORIZONS)), since_ms, len(OUTCOME_HORIZONS)),
             ).fetchall()
             return [dict(row) for row in rows]
 
