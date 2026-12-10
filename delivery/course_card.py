@@ -12,6 +12,7 @@ from urllib.parse import urlencode, urlsplit
 from core.math_utils import round_to_tick
 from delivery.tg_bot import TelegramBot, caption_units
 from execution.signal_book import _replay_limits
+from strategies.course import SIGNAL_LOGIC_VERSION
 from strategies.fsm import REJECT_REASONS_RU
 
 
@@ -239,7 +240,15 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_o
     return "\n".join(lines)
 
 
-def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, stop_magnet=None):
+def render_course_card(
+    row,
+    *,
+    anomalies=(),
+    tick_size=None,
+    market_price=None,
+    stop_magnet=None,
+    vst_risk_usdt: float | None = None,
+):
     setup = row.get("setup") or {}
     context = setup.get("context_snapshot") or {}
     geometry = context.get("geometry") or {}
@@ -299,7 +308,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
     f24 = tags.get("funding_cum_24h")
     context_line = (
         f"Course HTF {htf or '—'} · OI15 {_percent(context.get('oi_chg_15m'), signed=True)}"
-        f" · CVD S/P {_money(context.get('spot_cvd_15m'), signed=True)}/{_money(context.get('futures_cvd_15m'), signed=True)}"
+        f" · CVD S/P {_money(context.get('spot_cvd_15m'), signed=True)} / {_money(context.get('futures_cvd_15m'), signed=True)}"
         f" · Basis {_percent(100 * basis if basis is not None else None)}"
         f" · F8 {_percent(100 * funding if funding is not None else None)}"
     )
@@ -340,8 +349,31 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
     breadth = tags.get("core_breadth") or {}
     if breadth.get("covered"):
         context_line += (
-            f" · CORE S/R {_percent(breadth.get('support_pct'))}/{_percent(breadth.get('resistance_pct'))}"
+            f" · CORE S/R {_percent(breadth.get('support_pct'))} / {_percent(breadth.get('resistance_pct'))}"
         )
+    logic_ver = row.get("logic_version")
+    if logic_ver is None:
+        sig_id = str(row.get("signal_id") or "")
+        if sig_id.startswith("v") and ":" in sig_id:
+            prefix = sig_id[1:].split(":", 1)[0]
+            logic_ver = int(prefix) if prefix.isdigit() else SIGNAL_LOGIC_VERSION
+        else:
+            logic_ver = SIGNAL_LOGIC_VERSION
+    meta_parts = [f"v{logic_ver}"]
+    if geometry.get("counter_trend"):
+        meta_parts.append("COUNTER_TREND")
+    if refined.get("applied"):
+        meta_parts.append("MTF_REFINED")
+    if backup.get("applied"):
+        meta_parts.append("BASE_ON_BASE")
+    if vst_risk_usdt is not None and isfinite(vst_risk_usdt) and vst_risk_usdt > 0:
+        risk_num = (
+            f"{vst_risk_usdt:.0f}"
+            if vst_risk_usdt == int(vst_risk_usdt)
+            else f"{vst_risk_usdt:.2f}".rstrip("0").rstrip(".")
+        )
+        meta_parts.append(f"Риск VST ${risk_num}")
+    meta_line = " · ".join(meta_parts)
     risks = [label for label, active in (
         ("Контртренд", geometry.get("counter_trend")),
         ("1D Wick Trap", geometry.get("wick_trap_1d")),
@@ -357,10 +389,11 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
     lines = [
         f"<b>{escape(symbol)} · {escape(tf)} · {escape(direction)} · {name}</b>",
         f"<b>{verdict}</b>" + ("" if in_trade else f" · до {until}{distance}"),
-        levels, risk_line, *alternative, escape(context_line),
+        levels, risk_line, escape(meta_line), *alternative, escape(context_line),
     ]
+    context_idx = len(lines) - 1
     if caption_units("\n".join(lines)) > 668:
-        lines[-1] = escape(" · ".join(context_line.split(" · ")[:6]))
+        lines[context_idx] = escape(" · ".join(context_line.split(" · ")[:6]))
     if stop_magnet is not None:
         risks.insert(0, f"SL_BEFORE_LIQ_MAGNET {_pool_price(stop_magnet['price'], tick_size)}")
     if risks:
@@ -369,8 +402,7 @@ def render_course_card(row, *, anomalies=(), tick_size=None, market_price=None, 
         lines.append(link)
     caption = "\n".join(lines)
     if caption_units(caption) > 750:
-        index = 4 + len(alternative)
-        lines.pop(index)
+        lines.pop(context_idx)
         caption = "\n".join(lines)
     return TelegramBot.trim_caption(caption, limit=750)
 

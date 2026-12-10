@@ -46,7 +46,8 @@ def render_zone_breakout_batch(kind, side, symbols, btc_change):
 def render_zone_breakout_card(symbol, item, tick_size):
     side = "поддержки" if item["side"] == "support" else "сопротивления"
     kind = item["kind"]
-    level_tf = escape(item["level_tf"])
+    raw_tf = item["level_tf"]
+    level_tf = escape(raw_tf)
     level_px = _tick_price(item["support"], tick_size)
     close_px = _tick_price(item["price"], tick_size)
     extreme = item.get("sweep_extreme")
@@ -57,21 +58,26 @@ def render_zone_breakout_card(symbol, item, tick_size):
         )
         if extreme is not None and _tick_price(extreme, tick_size) != close_px:
             body += f" · Экстремум {_tick_price(extreme, tick_size)}"
-        return body
-    if kind == "RECLAIMED":
+        direction = "SHORT" if item["side"] == "support" else "LONG"
+    elif kind == "RECLAIMED":
         body = (
             f"<b>{escape(symbol)} · Ложный пробой {level_tf} уровня (SFP {side})</b>\n"
             f"Уровень {level_tf}: {level_px} · Закрытие 1m: {close_px}"
         )
         if extreme is not None:
             body += f" · Сквиз до {_tick_price(extreme, tick_size)}"
-        return body
-    body = (
-        f"<b>{escape(symbol)} · Наблюдение у {level_tf} уровня ({side})</b>\n"
-        f"Уровень {level_tf}: {level_px} · Закрытие 1m: {close_px}"
-    )
-    if extreme is not None:
-        body += f" · Экстремум {_tick_price(extreme, tick_size)}"
+        direction = "LONG" if item["side"] == "support" else "SHORT"
+    else:
+        body = (
+            f"<b>{escape(symbol)} · Наблюдение у {level_tf} уровня ({side})</b>\n"
+            f"Уровень {level_tf}: {level_px} · Закрытие 1m: {close_px}"
+        )
+        if extreme is not None:
+            body += f" · Экстремум {_tick_price(extreme, tick_size)}"
+        direction = "LONG" if item["side"] == "support" else "SHORT"
+    link_tf = raw_tf if raw_tf in {"1m", "5m", "15m", "1h", "4h", "1d"} else "15m"
+    if link := terminal_link(symbol, tf=link_tf, direction=direction):
+        body += f"\n{link}"
     return body
 
 

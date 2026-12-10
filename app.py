@@ -960,6 +960,7 @@ class EdgeHunterApp:
                         render_course_card(
                             row, anomalies=anomalies, tick_size=metadata.tick_size if metadata else None,
                             market_price=snapshot.price if snapshot is not None else None,
+                            vst_risk_usdt=self.runtime_config.bingx_vst_risk_usdt,
                         ),
                         first=True, photo=photo,
                     )

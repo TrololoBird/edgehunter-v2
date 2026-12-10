@@ -28,9 +28,10 @@ logger = logging.getLogger(__name__)
 
 
 class TelegramDelivery:
-    def __init__(self, repo, pool, history, bot, renderer):
+    def __init__(self, repo, pool, history, bot, renderer, *, runtime_config=None):
         self.repo, self.pool, self.history = repo, pool, history
         self.bot, self.renderer = bot, renderer
+        self.runtime_config = runtime_config
         self.render_slots = asyncio.Semaphore(4)
         bot.command_handlers.update({"coin4h": self.coin4h, "liq": self.liquidations})
 
@@ -155,8 +156,10 @@ class TelegramDelivery:
             magnet = stop_liquidation_magnet(latest["direction"], latest["sl_price"],
                                              latest["setup"].get("structure_atr"),
                                              (coin.get("liquidation") or {}).get("bins", ()))
+        vst_risk = self.runtime_config.bingx_vst_risk_usdt if self.runtime_config is not None else None
         text = render_course_card(latest, anomalies=anomalies, tick_size=coin["tick_size"],
-                                  market_price=coin["price"], stop_magnet=magnet)
+                                  market_price=coin["price"], stop_magnet=magnet,
+                                  vst_risk_usdt=vst_risk)
         await self.bot.publish_trade_event(latest["signal_id"], text, first=True, photo=photo)
 
     async def macro_reminders(self):
@@ -216,7 +219,10 @@ async def serve_delivery(db_path, parquet_path, port):
         if settings.telegram_token and settings.telegram_chat_id:
             bot = TelegramBot(token=settings.telegram_token, chat_id=settings.telegram_chat_id,
                               topic_ids=settings.telegram_topic_ids, repository=repo)
-            delivery = TelegramDelivery(repo, pool, CandleHistoryProvider(parquet_path), bot, renderer)
+            delivery = TelegramDelivery(
+                repo, pool, CandleHistoryProvider(parquet_path), bot, renderer,
+                runtime_config=settings,
+            )
             workers = [bot.run, delivery.publish_signals, delivery.macro_reminders,
                        lambda: dispatch_outbox(bot, repo)]
             if settings.telegram_trade_followup_enabled:
