@@ -26,6 +26,8 @@ from core.instruments import PerpetualSymbolPair, canonical_asset_key, intersect
 
 logger = logging.getLogger(__name__)
 
+POST_DUMP_LOOKBACK_4H = 42
+
 
 def _scaled_price(value: object, scale: Decimal) -> Optional[float]:
     if value is None:
@@ -131,7 +133,7 @@ def _post_dump_stabilized(metrics: ScreenerMetrics, natr: float, config: Screene
 def detect_post_dump_state(
     bars_4h: Sequence[dict[str, object]],
     *,
-    lookback_bars: int = 42,
+    lookback_bars: int = POST_DUMP_LOOKBACK_4H,
     atr_period: int = 14,
 ) -> tuple[Optional[float], Optional[float], Optional[int]]:
     """Detect recent 4h selloffs and return (peak_natr_4h, dump_low, bars_since_low)."""
@@ -483,8 +485,8 @@ def classify_metrics(
         stale.append("BINGX_FUNDING")
     if metrics.oi_status != "OK":
         stale.append(f"OI_{metrics.oi_status}")
-    if metrics.candle_count < 60:
-        missing.append("closed_4h_candles_lt_60")
+    if metrics.candle_count < POST_DUMP_LOOKBACK_4H:
+        missing.append(f"closed_4h_candles_lt_{POST_DUMP_LOOKBACK_4H}")
     if missing or stale:
         reasons = tuple([*(f"MISSING:{field}" for field in missing),
                          *(f"STALE:{field}" for field in stale)])
@@ -856,10 +858,18 @@ class GridDcaScreener:
 
         def latest_window(rows):
             ordered = sorted(rows, key=lambda row: row["ts_ms"])[-60:]
-            if (len(ordered) == 60 and ordered[-1]["ts_ms"] == expected_open
-                    and all(b["ts_ms"] - a["ts_ms"] == width for a, b in zip(ordered, ordered[1:]))):
-                return ordered
-            return None
+            suffix = []
+            for i, row in enumerate(reversed(ordered)):
+                if row["ts_ms"] != expected_open - i * width:
+                    break
+                o, h, low, close = (row[key] for key in ("open", "high", "low", "close"))
+                if not (all(math.isfinite(v) and v > 0 for v in (o, h, low, close))
+                        and low <= min(o, close) <= max(o, close) <= h):
+                    break
+                suffix.append(row)
+            if len(suffix) < POST_DUMP_LOOKBACK_4H:
+                return None
+            return suffix[::-1]
 
         async def fetch(asset):
             symbol = pairs[asset].binance_symbol
@@ -880,9 +890,6 @@ class GridDcaScreener:
                     if stamp > expected_open:
                         continue
                     o, h, low, close = map(float, bar[1:5])
-                    if not (all(math.isfinite(v) and v > 0 for v in (o, h, low, close))
-                            and low <= min(o, close) <= max(o, close) <= h):
-                        raise ValueError(f"Invalid closed 4h candle: {symbol} at {stamp}")
                     rows.append({"symbol": symbol, "ts_ms": stamp, "open": o,
                                  "high": h, "low": low, "close": close})
                 window = latest_window(rows)

@@ -21,8 +21,8 @@ def calculate_indicators(
 
     Input columns: ``symbol, ts_ms, open, high, low, close``. ``ts_ms`` is
     the candle open timestamp. The function keeps at most the latest 60 bars
-    per symbol, requires closed timestamps no later than ``as_of_ms``, and
-    computes Wilder RMA with an SMA seed.
+    per symbol after the latest gap, requires closed timestamps no later than
+    ``as_of_ms``, and computes Wilder RMA with an SMA seed.
     """
     if min(period, er_period, range_period, wick_period, candle_limit) < 1:
         raise ValueError("periods and candle_limit must be positive")
@@ -51,14 +51,17 @@ def calculate_indicators(
                 & (pl.col("ts_ms") % FOUR_HOURS_MS == 0)
                 & pl.col("open").is_finite() & pl.col("high").is_finite()
                 & pl.col("low").is_finite() & pl.col("close").is_finite()
-                & (pl.col("close") > 0) & (pl.col("high") >= pl.col("low")))
+                & (pl.col("open") > 0) & (pl.col("close") > 0)
+                & (pl.col("low") <= pl.min_horizontal("open", "close"))
+                & (pl.col("high") >= pl.max_horizontal("open", "close")))
         .unique(subset=["symbol", "ts_ms"], keep="last")
         .sort(["symbol", "ts_ms"])
         .group_by("symbol", maintain_order=True)
         .tail(candle_limit)
         .sort(["symbol", "ts_ms"])
         .with_columns(pl.col("ts_ms").diff().over("symbol").alias("_step"))
-        .filter((pl.col("_step").is_null() | (pl.col("_step") == FOUR_HOURS_MS)).all().over("symbol"))
+        .filter(pl.col("ts_ms") >= pl.col("ts_ms")
+                .filter(pl.col("_step") != FOUR_HOURS_MS).max().over("symbol").fill_null(pl.col("ts_ms")))
         .drop("_step")
         .with_columns((pl.col("ts_ms") + FOUR_HOURS_MS).alias("candle_close_ms"))
         .with_columns((pl.col("close").cum_count().over("symbol") - 1).alias("_idx"))
@@ -79,23 +82,25 @@ def calculate_indicators(
         (pl.col("high") - pl.col("_prev_high")).alias("_up_move"),
         (pl.col("_prev_low") - pl.col("low")).alias("_down_move"),
         (pl.col("close") - pl.col("close").shift(er_period).over("symbol")).abs().alias("_er_net"),
-        pl.col("close").diff().abs().alias("_er_step"),
+        pl.col("close").diff().abs().over("symbol").alias("_er_step"),
         pl.max_horizontal(
             pl.col("high") - pl.max_horizontal(pl.col("open"), pl.col("close")),
             pl.min_horizontal(pl.col("open"), pl.col("close")) - pl.col("low"),
         ).clip(lower_bound=0.0).alias("_wick_pct_raw"),
     )
     frame = frame.with_columns(
-        pl.when((pl.col("_up_move") > pl.col("_down_move")) & (pl.col("_up_move") > 0))
+        pl.when(pl.col("_idx") == 0).then(None)
+        .when((pl.col("_up_move") > pl.col("_down_move")) & (pl.col("_up_move") > 0))
         .then(pl.col("_up_move")).otherwise(0.0).alias("_plus_dm"),
-        pl.when((pl.col("_down_move") > pl.col("_up_move")) & (pl.col("_down_move") > 0))
+        pl.when(pl.col("_idx") == 0).then(None)
+        .when((pl.col("_down_move") > pl.col("_up_move")) & (pl.col("_down_move") > 0))
         .then(pl.col("_down_move")).otherwise(0.0).alias("_minus_dm"),
         (pl.col("_wick_pct_raw") / pl.col("close") * 100).alias("_wick_pct"),
     )
     frame = frame.with_columns(
         _wilder_rma("_tr", period, period - 1).alias("atr"),
-        _wilder_rma("_plus_dm", period, period - 1).alias("_plus_dm_rma"),
-        _wilder_rma("_minus_dm", period, period - 1).alias("_minus_dm_rma"),
+        _wilder_rma("_plus_dm", period, period).alias("_plus_dm_rma"),
+        _wilder_rma("_minus_dm", period, period).alias("_minus_dm_rma"),
         pl.col("low").rolling_quantile(
             0.05, interpolation="nearest", window_size=range_period,
             min_samples=range_period,
@@ -122,20 +127,16 @@ def calculate_indicators(
         pl.when(pl.col("atr") > 0)
         .then(pl.col("atr") / pl.col("close") * 100)
         .otherwise(None).alias("natr"),
-        pl.when((pl.col("atr") > 0) & (pl.col("_plus_dm_rma") + pl.col("_minus_dm_rma") > 0))
-        .then((pl.col("_plus_dm_rma") / pl.col("atr") * 100))
-        .otherwise(None).alias("_plus_di"),
-        pl.when((pl.col("atr") > 0) & (pl.col("_plus_dm_rma") + pl.col("_minus_dm_rma") > 0))
-        .then((pl.col("_minus_dm_rma") / pl.col("atr") * 100))
-        .otherwise(None).alias("_minus_di"),
     )
+    # True range cancels from the ratio of the two directional indices.
+    dm_sum = pl.col("_plus_dm_rma") + pl.col("_minus_dm_rma")
     frame = frame.with_columns(
-        pl.when((pl.col("_plus_di") + pl.col("_minus_di")) > 0)
-        .then((pl.col("_plus_di") - pl.col("_minus_di")).abs()
-              / (pl.col("_plus_di") + pl.col("_minus_di")) * 100)
+        pl.when(dm_sum == 0).then(0.0)
+        .when(dm_sum > 0)
+        .then((pl.col("_plus_dm_rma") - pl.col("_minus_dm_rma")).abs() / dm_sum * 100)
         .otherwise(None).alias("_dx"),
     )
-    adx_seed_index = 2 * period - 2
+    adx_seed_index = 2 * period - 1
     adx_expr = _wilder_rma("_dx", period, adx_seed_index)
     ema21_expr = pl.col("close").ewm_mean(span=21, adjust=False, min_samples=21).over("symbol")
     frame = frame.with_columns(adx_expr.alias("adx"), ema21_expr.alias("ema21"))

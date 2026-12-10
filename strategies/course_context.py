@@ -17,7 +17,8 @@ CME_CRYPTO_24_7_START = datetime(2026, 5, 29, 16, tzinfo=CME_TZ)
 def cme_weekend(as_of_ms):
     """Return the five-day weekend cohort and the actual crypto closure flag."""
     local = datetime.fromtimestamp(as_of_ms / 1000, CME_TZ)
-    weekend = local.weekday() == 5 or (local.weekday() == 6 and local.hour < 17)
+    weekday = local.weekday()
+    weekend = (weekday == 4 and local.hour >= 16) or weekday == 5 or (weekday == 6 and local.hour < 17)
     closed = weekend and (local < CME_CRYPTO_24_7_START or (local.weekday() == 5 and 2 <= local.hour < 4))
     return weekend, closed
 
@@ -52,7 +53,7 @@ def daily_keltner(snapshot):
     for value in ranges[20:]:
         atr += (value - atr) / 20
     lower = _ema(closes, 20)[-1] - 2 * atr
-    return {"lower": lower, "touched": live.low <= lower <= live.high}
+    return {"lower": lower, "touched": live.low <= lower}
 
 
 
@@ -65,11 +66,19 @@ def _btc_changes(snapshot, store):
         stamp, price = snapshot.price_ts_ms, snapshot.price
     else:
         stamp, price, *_ = store.latest_market("BTCUSDT") or (None, None)
-    if (stamp is None or price is None or not isfinite(price) or price <= 0
-            or not 0 <= as_of_ms - stamp <= minute):
-        return None, None
-    boundary = stamp // minute * minute
+    live_price = stamp is not None and price is not None and isfinite(price) and price > 0 and 0 <= as_of_ms - stamp <= minute
+    boundary = (stamp if live_price else as_of_ms) // minute * minute
     bars = store.candles("BTCUSDT", "1m", as_of_ms=boundary, max_items=30, require_taker_buy_quote=False)
+    if not live_price or not bars or bars[-1].ts_ms + minute != boundary:
+        if not bars:
+            return None, None
+        boundary = bars[-1].ts_ms + minute
+        # The BTC kline can arrive after the ticker at a minute boundary.
+        if not 0 <= as_of_ms - boundary < minute + 3_000:
+            return None, None
+        price = bars[-1].close
+        if not isfinite(price) or price <= 0:
+            return None, None
 
     def move(window):
         selected = bars[-window:]
@@ -151,6 +160,46 @@ def market_indicator_context(snapshot: MarketSnapshot, timeframe: str, direction
     return _indicator_context(snapshot, timeframe, direction, snapshot.price)
 
 
+def structure_telemetry(
+    snapshot: MarketSnapshot, structure: StructureLevel, flipped_from: StructureLevel | None = None,
+) -> dict:
+    tf = structure.timeframe
+    width = TIMEFRAME_MS[tf]
+    # Structure timestamps mark the breakout candle's close.
+    anchor = structure.breakout_at_ms - width
+    bars = closed_series(snapshot, tf, lookback=512)
+    base_level = flipped_from if structure.kind == "FLIP_POC" else structure
+    base = []
+    expected = 0
+    if base_level is not None:
+        base_end = base_level.breakout_at_ms - width
+        if base_level.kind in {"POC", "STOP_VOLUME"}:
+            base_end -= width  # The profile excludes both breakout confirmation candles.
+        elif base_level.kind == "RANGE":
+            base_end += width  # The range confirmation candle is still part of its base.
+        base = [bar for bar in bars if base_level.started_at_ms <= bar.ts_ms < base_end]
+        expected = (base_end - base_level.started_at_ms) // width
+    weekend_share = None
+    if base and len(base) == expected:
+        weekend_share = sum(datetime.fromtimestamp(bar.ts_ms / 1000, timezone.utc).weekday() >= 5
+                            for bar in base) / len(base)
+
+    avwap_pct = None
+    post = [bar for bar in bars if bar.ts_ms >= anchor]
+    price = snapshot.price
+    if (structure.kind != "RANGE" and post and post[0].ts_ms == anchor
+            and price is not None and isfinite(price) and price > 0
+            and all(bar.ts_ms == anchor + i * width and isfinite(bar.volume) and bar.volume >= 0
+                    for i, bar in enumerate(post))):
+        volume = sum(bar.volume for bar in post)
+        if volume > 0:
+            avwap = sum((bar.high + bar.low + bar.close) / 3 * bar.volume for bar in post) / volume
+            if isfinite(avwap) and avwap > 0:
+                distance = 100 * (price / avwap - 1)
+                avwap_pct = distance if isfinite(distance) else None
+    return {"is_weekend_base": weekend_share, "price_vs_breakout_avwap_pct": avwap_pct}
+
+
 def _indicator_context(snapshot, tf, direction, entry, tp1=None, tp2=None, structure=None):
     bars = closed_series(snapshot, tf, lookback=512)
     prices = [bar.close for bar in bars]
@@ -158,6 +207,9 @@ def _indicator_context(snapshot, tf, direction, entry, tp1=None, tp2=None, struc
     macd, histogram = _macd(prices)
     side = 0 if direction is None else -1 if direction == "LONG" else 1
     width = TIMEFRAME_MS[tf]
+    # A pivot must precede the base and its full right confirmation window
+    # must have closed by the breakout. Two pivots inside the 15m base band
+    # cannot independently confirm the setup.
     pivots = [p for p in confirmed_pivots(bars) if p.side == side and
               (structure is None or (p.bar.ts_ms < structure.started_at_ms
                and p.bar.ts_ms + (PIVOT_RIGHT + 1) * width <= structure.breakout_at_ms))]
@@ -171,7 +223,7 @@ def _indicator_context(snapshot, tf, direction, entry, tp1=None, tp2=None, struc
                   for i in range(len(prices) - 100, len(prices))]
         ranked = sorted(widths)
         threshold = ranked[24] + .75 * (ranked[25] - ranked[24])
-        squeezes = widths[-1] <= threshold
+        squeezes = ranked[-1] > ranked[0] and widths[-1] <= threshold
         percentile = sum(value <= widths[-1] for value in widths)
     anchors = (("entry", entry), ("tp1", tp1), ("tp2", tp2))
     distances = {f"{name}200_{anchor}_atr": None for name in ("ema", "sma") for anchor, _ in anchors}
@@ -201,6 +253,8 @@ def telegram_course_eligible(setup, *, direction, strategy_id, include_scalp=Tru
         return False
     if timeframe != "15m":
         return True
+    # The 15m trend-following setup requires hidden divergence; squeeze alone
+    # can qualify the other 15m setups.
     expected = "bullish" if direction == "LONG" else "bearish"
     for field in ("rsi_divergence", "macd_line_divergence", "macd_hist_divergence"):
         divergence = context.get(field)

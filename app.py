@@ -1183,8 +1183,8 @@ class EdgeHunterApp:
                     data_gaps = self.feed.incomplete_signal_data(symbol, now_ms)
                     if "last_price" in data_gaps and now_ms - latest.ts_ms <= 2 * MINUTE and latest.close > 0:
                         data_gaps = tuple(gap for gap in data_gaps if gap != "last_price")
-                    trade_minutes, books = self.feed.diagnostic_market_inputs(symbol, bar_close_ms)
-                    diag = thin_book_metrics(bars, trade_minutes, books, as_of_ms=bar_close_ms)
+                    _, books = self.feed.diagnostic_market_inputs(symbol, bar_close_ms, include_trades=False)
+                    diag = thin_book_metrics(bars, None, books, as_of_ms=bar_close_ms)
                     checks = diag.get("book_checks") or {}
                     crossed = any(checks.get(venue) in {"crossed_book", "invalid_book"} for venue in ("binance", "bingx"))
                     spread = diag.get("spread_bps_binance")
@@ -1949,8 +1949,7 @@ class EdgeHunterApp:
             if (bar := self.feed.live_candle(symbol, tf)) is not None
             and bar.ts_ms <= now_ms < bar.ts_ms + TIMEFRAME_MS[tf]
         }
-        raw_tm, raw_books = self.feed.diagnostic_market_inputs(symbol, now_ms)
-        trade_minutes = {venue: dict(buckets) for venue, buckets in raw_tm.items()}
+        _, raw_books = self.feed.diagnostic_market_inputs(symbol, now_ms, include_trades=False)
         books = {venue: dict(frame) if isinstance(frame, dict) else frame for venue, frame in raw_books.items()}
         pd_st = self.pump_dump_engine.states.get(symbol)
         pd_meta = (
@@ -2022,7 +2021,7 @@ class EdgeHunterApp:
                 tags["pump_dump_tags"] = pd_meta["tags"]
             tags["core_breadth"] = breadth
             built_state = replace(built_state, context_tags=tags)
-            return snap_local, built_state, hot_flows, thin_book_metrics(bars_1m, trade_minutes, books, as_of_ms=now_ms)
+            return snap_local, built_state, hot_flows, thin_book_metrics(bars_1m, None, books, as_of_ms=now_ms)
 
         snap_local, state_raw, hot_flows, thin_book = await asyncio.to_thread(_compute_hot_payload)
         state = self.coin_states.publish(state_raw)

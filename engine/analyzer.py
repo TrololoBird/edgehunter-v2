@@ -29,6 +29,7 @@ from strategies.course_context import (
     indicator_context,
     market_indicator_context,
     session_tag_utc,
+    structure_telemetry,
 )
 from strategies.diagnostics import record_course_rejection
 from strategies.market_context import flow_confirmation
@@ -142,6 +143,7 @@ def _compute_analysis_stage1(
     hl_wallet_coverage: dict[str, Any] | None,
     macro_events: tuple[Any, ...],
     btc_dp15: float | None,
+    btc_dp30: float | None,
 ) -> tuple[Any, Any, tuple[Any, ...], Any]:
     engine = level_engine if level_engine is not None else LevelEngine()
     selection = engine.build(snapshot)
@@ -174,6 +176,8 @@ def _compute_analysis_stage1(
         **state.context_tags,
         "macro_window": macro_window,
         "btc_change_15m": btc_dp15,
+        "btc_dp15": btc_dp15,
+        "btc_dp30": btc_dp30,
         "weekend_cme_cohort": weekend,
         "weekend_cme_closed": cme_closed,
         "session_tag": session_tag_utc(snapshot_with_zones.as_of_ms),
@@ -215,6 +219,8 @@ def _build_plan_context(
     zone: Any,
 ) -> dict[str, Any]:
     geometry = diagnostics[zone.zone_id]["geometry"]
+    flipped_from = next((level.structure for level in selection.structure_levels
+                         if level.zone_id == zone.structure.flipped_from), None)
     target_zones = {}
     long = plan.direction == "LONG"
     for target in ("tp1", "tp2"):
@@ -236,6 +242,7 @@ def _build_plan_context(
     return {
         **state.market_context(),
         **indicator_context(snapshot, plan, zone.structure),
+        **structure_telemetry(snapshot, zone.structure, flipped_from),
         "geometry": geometry,
         "target_zones": target_zones,
         "liquidity": plan_liquidity(snapshot, plan, state),
@@ -252,7 +259,6 @@ def _build_coin_snapshot_payload(
     chart_flows: tuple[Any, ...],
     oi_samples: tuple[Any, ...],
     live_candles: dict[str, dict[str, Any]],
-    trade_minutes: dict[str, Any],
     books: dict[str, Any],
     active_signal_rows: tuple[dict[str, Any], ...],
     anomalies: tuple[Any, ...],
@@ -273,7 +279,7 @@ def _build_coin_snapshot_payload(
                 stop_risks[row["signal_id"]] = magnet
 
     context = flow_confirmation(snapshot, flows, oi_qty_samples=oi_samples)
-    thin_book = thin_book_metrics(snapshot.candles_1m or (), trade_minutes, books, as_of_ms=snapshot.as_of_ms)
+    thin_book = thin_book_metrics(snapshot.candles_1m or (), None, books, as_of_ms=snapshot.as_of_ms)
     orderbook_ok, wide_spread = primary_book_checklist(snapshot.bids, snapshot.asks)
     has_oi = (
         (derivatives or {}).get("oi_usd") is not None
@@ -417,6 +423,7 @@ async def analyze_market(
         hl_wallet_coverage,
         macro_events,
         btc_dp15,
+        btc_dp30,
     )
 
     if repo is not None:
@@ -455,8 +462,7 @@ async def analyze_market(
             if (bar := feed.live_candle(symbol, tf)) is not None
             and bar.ts_ms <= as_of_ms < bar.ts_ms + TIMEFRAME_MS[tf]
         }
-        raw_tm, raw_books = feed.diagnostic_market_inputs(symbol, as_of_ms)
-        trade_minutes = {venue: dict(buckets) for venue, buckets in raw_tm.items()}
+        _, raw_books = feed.diagnostic_market_inputs(symbol, as_of_ms, include_trades=False)
         books = {venue: dict(frame) if isinstance(frame, dict) else frame for venue, frame in raw_books.items()}
         active_rows: tuple[dict[str, Any], ...] = ()
         if repo is not None and state.liquidation.bins:
@@ -471,7 +477,6 @@ async def analyze_market(
             chart_flows,
             oi_samples,
             live_candles,
-            trade_minutes,
             books,
             active_rows,
             anomalies,

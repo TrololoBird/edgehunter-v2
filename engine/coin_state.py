@@ -202,14 +202,14 @@ def _context_tags(snapshot, feed, zones, walls):
     basis = (mark["mark"] - mark["index"]) / mark["index"] if mark and mark["index"] > 0 else None
     if basis is None and basis_hist and 0 <= stamp - basis_hist[-1][0] <= 1_200_000:
         basis = basis_hist[-1][1]
-    funding_hist = getattr(feed, "funding_history", lambda _: ())(symbol)
-    funding_stats = funding_history_metrics(funding_hist, as_of_ms=stamp)
     basis_stats = basis_history_metrics(basis_hist, current_basis=basis, as_of_ms=stamp)
     store = getattr(feed, "store", None)
     derivatives = store.derivatives(symbol, as_of_ms=stamp) if store is not None else None
     binance = ((derivatives or {}).get("venues") or {}).get("binanceusdm", {})
     funding = (derivatives or {}).get("funding_8h")
     next_funding, interval = binance.get("next_funding_ms"), binance.get("funding_hours")
+    funding_hist = getattr(feed, "funding_history", lambda _: ())(symbol)
+    funding_stats = funding_history_metrics(funding_hist, as_of_ms=stamp, funding_hours=interval)
     funding_window = None
     if funding is not None and abs(funding) >= 0.0003 and next_funding and interval:
         previous = next_funding - interval * 3_600_000

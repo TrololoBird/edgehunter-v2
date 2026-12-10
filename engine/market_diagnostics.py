@@ -4,6 +4,7 @@ from math import isfinite, log
 from statistics import median
 
 MINUTE_MS = 60_000
+HOUR_MS = 60 * MINUTE_MS
 
 
 def percentile(values, fraction):
@@ -51,6 +52,7 @@ def book_imbalance(bids, asks):
 
 
 def thin_book_metrics(bars, trade_minutes, books, *, as_of_ms=None):
+    """Compute book and closed-candle diagnostics. trade_minutes is kept for older callers."""
     if as_of_ms is not None:
         bars = tuple(bar for bar in bars if bar.ts_ms + MINUTE_MS <= as_of_ms)
     expected = (as_of_ms // MINUTE_MS * MINUTE_MS - MINUTE_MS
@@ -114,7 +116,7 @@ def thin_book_metrics(bars, trade_minutes, books, *, as_of_ms=None):
              for venue in ("binance", "bingx") if (frame := books.get(venue)) is not None}
     binance = views.get("binance", (None, None, "missing_book"))
     bingx = views.get("bingx", (None, None, "missing_book"))
-    risk = (illiq is not None and illiq >= 3) or breach or bingx[2] == "wide_spread"
+    risk = (illiq is not None and illiq >= 3) or breach or "wide_spread" in (binance[2], bingx[2])
     return {
         "thin_book_risk": risk,
         "illiq_ratio": illiq,
@@ -151,8 +153,11 @@ def trajectory_metrics(rows, entry_flags, *, n_eff):
     }
 
 
-def funding_history_metrics(samples, *, as_of_ms: int | None = None, extreme_threshold: float = 0.0005) -> dict:
-    """Compute cumulative 24h funding rate and consecutive extreme funding streaks."""
+def funding_history_metrics(
+    samples, *, as_of_ms: int | None = None, extreme_threshold: float = 0.0005,
+    funding_hours: float | None = None,
+) -> dict:
+    """Sum settled rates over 24h and classify streaks at a 0.05% per 8h default threshold."""
     points = sorted(
         (int(ts), float(rate))
         for ts, rate in (samples or ())
@@ -161,12 +166,22 @@ def funding_history_metrics(samples, *, as_of_ms: int | None = None, extreme_thr
     if not points:
         return {"funding_cum_24h": None, "funding_extreme_streak": None, "funding_crowded_tag": None}
     ref_ms = as_of_ms if as_of_ms is not None else points[-1][0]
-    window_24h = [rate for ts, rate in points if ts >= ref_ms - 86_400_000]
+    window_24h = [rate for ts, rate in points if ts > ref_ms - 24 * HOUR_MS]
     cum_24h = sum(window_24h) if window_24h else None
     streak = 0
     last_sign = 0
-    for _, rate in reversed(points):
-        if abs(rate) < extreme_threshold:
+    fallback_hours = funding_hours if funding_hours is not None and 0 < funding_hours <= 8 else 8.0
+    for i in range(len(points) - 1, -1, -1):
+        stamp, rate = points[i]
+        elapsed = stamp - points[i - 1][0] if i else points[1][0] - stamp if len(points) > 1 else 0
+        hours = round(elapsed / HOUR_MS)
+        # Settlement timestamps can drift by a few milliseconds. Unknown or
+        # missing intervals break the streak instead of joining distant samples.
+        if len(points) == 1:
+            hours = fallback_hours
+        elif not (1 <= hours <= 8 and abs(elapsed - hours * HOUR_MS) <= MINUTE_MS):
+            break
+        if abs(rate) * 8 / hours < extreme_threshold:
             break
         sign = 1 if rate > 0 else -1
         if last_sign == 0:
@@ -187,7 +202,7 @@ def funding_history_metrics(samples, *, as_of_ms: int | None = None, extreme_thr
 def basis_history_metrics(
     samples, *, current_basis: float | None = None, as_of_ms: int | None = None,
 ) -> dict:
-    """Compute 24h basis median, deviation and extreme discount/premium context tags."""
+    """Use fractional rates throughout: 0.0015 is a basis of 0.15%."""
     points = sorted(
         (int(ts), float(val))
         for ts, val in (samples or ())
