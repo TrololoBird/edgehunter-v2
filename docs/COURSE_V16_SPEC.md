@@ -1,5 +1,6 @@
-> **STATUS: HISTORICAL ARCHIVE (устарело, актуальная спецификация — SPEC_V2.md и COURSE_V21_SPEC.md)**
+> **STATUS: HISTORICAL ARCHIVE — устарело; актуальные спецификации: docs/SPEC_V2.md и docs/COURSE_V21_SPEC.md**
 > Все ограничения, настройки и планы ниже относятся к описанному периоду. Действующие документы — [SPEC_V2.md](./SPEC_V2.md) и [COURSE_V21_SPEC.md](./COURSE_V21_SPEC.md).
+> Ограничения и предложения для Course v15/v16 и read-only dry-run относятся к тому аудиту.
 
 # Course v16 Engineering Specification & Overnight Dry-Run
 

@@ -1,5 +1,6 @@
-> **STATUS: HISTORICAL ARCHIVE (устарело, актуальная спецификация — SPEC_V2.md и COURSE_V21_SPEC.md)**
+> **STATUS: HISTORICAL ARCHIVE — устарело; актуальные спецификации: docs/SPEC_V2.md и docs/COURSE_V21_SPEC.md**
 > Все ограничения, настройки и планы ниже относятся к описанному периоду. Действующие документы — [SPEC_V2.md](./SPEC_V2.md) и [COURSE_V21_SPEC.md](./COURSE_V21_SPEC.md).
+> Запреты на изменение Course v17 и упоминание SQLite v13 относятся к состоянию до внедрения.
 
 # Контракт радара EdgeHunter
 

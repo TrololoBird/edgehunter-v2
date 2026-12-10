@@ -1,5 +1,6 @@
-> **STATUS: HISTORICAL ARCHIVE (устарело, актуальная спецификация — SPEC_V2.md и COURSE_V21_SPEC.md)**
+> **STATUS: HISTORICAL ARCHIVE — устарело; актуальные спецификации: docs/SPEC_V2.md и docs/COURSE_V21_SPEC.md**
 > Все ограничения, настройки и планы ниже относятся к описанному периоду. Действующие документы — [SPEC_V2.md](./SPEC_V2.md) и [COURSE_V21_SPEC.md](./COURSE_V21_SPEC.md).
+> Когорта Course v9, состояние `dry_run=true` и описанный монолит относятся к тому аудиту.
 
 # EdgeHunter v2 — аудит сигналов, геометрии, исходов и план внедрения
 

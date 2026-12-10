@@ -7,34 +7,15 @@
 ```bash
 live=/opt/edgehunter-v2-live
 cd "$live"
-git status --short --untracked-files=no
+git status --short --branch
 git log -1 --oneline
-.venv/bin/python3 -m compileall -q .
-.venv/bin/ruff check .
-.venv/bin/pytest -q
-bash deploy/precheck.sh
 ```
 
-Если checkout отстаёт от проверенной ветки, выполните `git merge --ff-only refactor/edgehunter-v2-overhaul`. Проверьте, что отслеживаемые файлы чисты и HEAD указывает на согласованный коммит. Существующие планы прежней версии сохраняют цены и продолжают replay. Диагностика по умолчанию выбирает новую версию. Параметр `logic_version=all` включает предыдущие.
+Убедитесь, что HEAD совпадает с согласованной ревизией и рабочее дерево чистое. Перед отправкой ветки и рестартом запустите полный гейт и проверьте git bundle. [Порядок работы](../docs/BRANCH_WORKFLOW.md)
 
-## 2. Настроить Caddy
+## 2. Проверить Caddy
 
-Если у сайта ещё нет `basic_auth`, сгенерируйте хеш по запросу пароля и добавьте его в существующий блок сайта перед `reverse_proxy`.
-
-```bash
-sudo caddy hash-password
-sudoedit /etc/caddy/Caddyfile
-sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-sudo systemctl reload caddy
-```
-
-```caddyfile
-basic_auth {
-    edgehunter BCRYPT_HASH
-}
-```
-
-Замените `BCRYPT_HASH` результатом команды. Оставьте upstream `localhost:8765`. Для кнопки перехода из Telegram укажите HTTPS origin сайта в `EDGEHUNTER_PUBLIC_WEB_URL` через `sudoedit /etc/edgehunter.env`. Файл окружения и хеш хранятся на VPS.
+Публичный Caddy обслуживает интерфейс и API без `basic_auth`, с upstream `127.0.0.1:8765`. Публичный API ограничен GET и WebSocket `/ws/live`. Браузер использует HTTPS; адрес для ссылок Telegram задаётся через `EDGEHUNTER_PUBLIC_WEB_URL`. При обычном обновлении приложения конфигурация прокси остаётся прежней.
 
 ## 3. Переключить или обновить процессы
 
@@ -45,21 +26,14 @@ sudo systemctl stop edgehunter-v2.service
 sudo systemctl disable edgehunter-v2.service
 ```
 
-Затем установите пару и последовательно запустите новую версию.
+Для уже установленной пары перед рестартом сравните оба юнита с версиями в `deploy/`. Если файл изменился, установите соответствующую версию и выполните `systemctl daemon-reload`. Для первой установки включите оба юнита через `systemctl enable`.
 
 ```bash
-sudo systemctl stop edgehunter-delivery.service
-sudo systemctl stop edgehunter-engine.service
-sudo install -m 0644 "$live/deploy/edgehunter-engine.service" /etc/systemd/system/edgehunter-engine.service
-sudo install -m 0644 "$live/deploy/edgehunter-delivery.service" /etc/systemd/system/edgehunter-delivery.service
-sudo systemctl daemon-reload
-sudo systemctl enable edgehunter-engine.service edgehunter-delivery.service
-sudo systemctl start edgehunter-engine.service
-sudo systemctl start edgehunter-delivery.service
+sudo systemctl restart edgehunter-engine.service edgehunter-delivery.service
 systemctl is-active edgehunter-engine.service edgehunter-delivery.service
 ```
 
-На первой установке пропустите две команды остановки split-юнитов. Существующие таймеры Farside и компакции остаются на своих местах. Текущий статус бэкапов сохраняется. При необходимости перед выкладкой задайте `EDGEHUNTER_COURSE_STOP_BUFFER_FRACTION` в диапазоне `0.10–0.20`. По умолчанию используется `0.15`.
+Дождитесь `READY`, затем возьмите второй замер после прогрева. Таймеры Farside, компакции и штатного резервирования продолжают работу.
 
 ## 4. Пять проверок после прогрева
 
