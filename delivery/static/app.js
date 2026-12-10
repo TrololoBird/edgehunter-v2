@@ -373,11 +373,69 @@
     });
   }
 
+  const heatSymbols = new Set(['BTCUSDT', 'ETHUSDT']);
+  const heatTimeframes = new Set(['5m', '15m', '1h']);
+  const liquidationArchive = new Map();
+  let liquidationHistoryAvailable = false;
+
+  function heatSupported() {
+    return liquidationHistoryAvailable && state.chartMode === 'liquidations'
+      && heatSymbols.has(state.symbol) && heatTimeframes.has(state.tf);
+  }
+
+  function heatEnabled() {
+    return heatSupported() && $('liquidation-history').checked;
+  }
+
+  function refreshLiquidationHistory() {
+    $('liquidation-history-controls').hidden = !heatSupported();
+    const status = $('liquidation-history-status');
+    if (!heatEnabled()) {
+      status.textContent = '';
+      return;
+    }
+    const symbol = state.symbol;
+    const cached = liquidationArchive.get(symbol);
+    if (cached?.data) {
+      const frames = cached.data.frames;
+      status.textContent = frames.length
+        ? `Срезов: ${frames.length} · начало ${dateTime(frames[0].ts_ms, {
+          timeZone: 'UTC', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+        })} UTC · незаписанные интервалы пустые`
+        : 'История ещё не накоплена';
+    } else if (cached?.failed) {
+      status.textContent = 'Не удалось прочитать архив';
+    } else {
+      status.textContent = 'Загрузка архива…';
+    }
+    if (cached && Date.now() - cached.requested < 60_000) return;
+    const request = { requested: Date.now(), data: cached?.data };
+    liquidationArchive.set(symbol, request);
+    api(`liquidations/history?symbol=${encodeURIComponent(symbol)}`).then(data => {
+      request.data = data;
+      if (state.symbol === symbol && heatEnabled() && state.coin) {
+        drawCoin(state.coin, { preserveViewport: true });
+      }
+    }).catch(() => {
+      request.failed = true;
+      if (state.symbol === symbol && heatEnabled()) refreshLiquidationHistory();
+    });
+  }
+
+  function showHistoryWindow(ch) {
+    const scale = ch.price.timeScale();
+    scale.fitContent();
+    const to = scale.getVisibleLogicalRange()?.to;
+    if (to != null) scale.setVisibleLogicalRange({ from: to - 86400 / widths[state.tf] - 5, to });
+  }
+
   function drawFlowPane(ch, data, oi, useAggOi, spot, futures) {
     const width = widths[data.timeframe];
     const liquidations = new Map();
     const venues = new Set();
-    for (const event of data.liquidation?.observed_events || []) {
+    const archive = liquidationArchive.get(data.symbol)?.data;
+    const events = heatEnabled() ? archive?.executions : data.liquidation?.observed_events;
+    for (const event of events || []) {
       if (!width || !Number.isFinite(event.ts_ms) || !(event.notional_usd > 0)
           || !['long', 'short'].includes(event.side)) continue;
       const time = Math.floor(event.ts_ms / (width * 1000)) * width;
@@ -446,10 +504,59 @@
       this.selectedZoneId = selectedZoneId;
       this.requestUpdate?.();
     }
+    drawHistory(ctx, size) {
+      const history = this.history;
+      if (!history?.frames.length || !this.barTimes.length) return;
+      const scale = this.chart.timeScale();
+      const tf = this.historyTfSeconds;
+      const timeOrigin = this.barTimes[0];
+      const previous = this.barTimes.at(-2);
+      const latest = this.barTimes.at(-1);
+      const barGap = previous == null ? null : scale.timeToCoordinate(latest) - scale.timeToCoordinate(previous);
+      const coord = stamp => {
+        const seconds = stamp / 1000;
+        const bar = timeOrigin + Math.floor((seconds - timeOrigin) / tf) * tf;
+        const x = scale.timeToCoordinate(bar);
+        if (x == null) return null;
+        const next = scale.timeToCoordinate(bar + tf);
+        if (next == null && (bar !== latest || !barGap || latest - previous !== tf)) return null;
+        return x + (seconds - bar) / tf * (next == null ? barGap : next - x);
+      };
+      const peaks = [1, 1];
+      for (const frame of history.frames) {
+        for (const bin of frame.bins) {
+          peaks[0] = Math.max(peaks[0], bin[2]);
+          peaks[1] = Math.max(peaks[1], bin[3]);
+        }
+      }
+      const colors = ['55,214,198', '247,188,73'];
+      for (const [index, frame] of history.frames.entries()) {
+        const end = Math.min(frame.ts_ms + history.frame_ms, history.frames[index + 1]?.ts_ms ?? Infinity, history.end_ms);
+        const rawLeft = coord(Math.max(frame.ts_ms, timeOrigin * 1000));
+        const rawRight = coord(end);
+        if (rawLeft == null || rawRight == null) continue;
+        const left = Math.max(0, rawLeft), right = Math.min(size.width, rawRight);
+        if (right <= left) continue;
+        for (const [price, , fact, estimate] of frame.bins) {
+          const y = this.series.priceToCoordinate(price);
+          if (y == null || y < 0 || y > size.height) continue;
+          const boundary = this.series.priceToCoordinate(price * 1.001);
+          const height = Math.max(2, Math.min(8, Math.abs(y - (boundary ?? y))));
+          const both = this.historyLayers[0] && fact > 0 && this.historyLayers[1] && estimate > 0;
+          for (const [layer, amount] of [fact, estimate].entries()) {
+            if (!this.historyLayers[layer] || !(amount > 0)) continue;
+            const alpha = 0.08 + 0.68 * Math.sqrt(amount / peaks[layer]);
+            ctx.fillStyle = `rgba(${colors[layer]},${alpha})`;
+            ctx.fillRect(left, y - height / 2 + (both && layer ? height / 2 : 0), right - left, both ? height / 2 : height);
+          }
+        }
+      }
+    }
     draw(target) {
       const scale = this.chart.timeScale();
       target.useMediaCoordinateSpace(({ context, mediaSize }) => {
         context.save();
+        this.drawHistory(context, mediaSize);
         const occupied = [];
         for (const zone of this.zones) {
           const meta = zone.structure || {};
@@ -559,6 +666,7 @@
 
   function drawCoin(data, { preserveViewport = false } = {}) {
     initializeCharts();
+    refreshLiquidationHistory();
     const ch = state.charts;
     const flows = data.flows || [];
     const width = widths[data.timeframe];
@@ -635,6 +743,7 @@
       if (range) scale.setVisibleLogicalRange(range);
       else if (data.symbol && !sameChart && bars.length) {
         resetChartRange(ch, data.timeframe);
+        if (heatEnabled()) showHistoryWindow(ch);
       }
       ch.symbol = data.symbol;
       ch.timeframe = data.timeframe;
@@ -950,7 +1059,9 @@
     $('chart-mode').value = mode;
     if (state.charts) state.charts.fitPlan = false;
     $('chart-tooltip').hidden = true;
-    if (state.coin) drawZoneLines(state.coin);
+    refreshLiquidationHistory();
+    if (state.coin) drawCoin(state.coin, { preserveViewport: true });
+    if (state.charts && heatEnabled()) showHistoryWindow(state.charts);
   }
 
   function drawZoneLines(data) {
@@ -983,6 +1094,9 @@
       ? [...zones, ...(data.zones || []).filter(zone => zone.legacy)]
         .filter(zone => !shown.has(zone.zone_id)).map(zone => ({ ...zone, chartSecondary: true }))
       : [];
+    ch.zonePrimitive.history = heatEnabled() ? liquidationArchive.get(data.symbol)?.data : null;
+    ch.zonePrimitive.historyTfSeconds = widths[data.timeframe];
+    ch.zonePrimitive.historyLayers = [$('heat-hl').checked, $('heat-cex').checked];
     ch.zonePrimitive.setZones([...shown.values(), ...additional], ch.barTimes, linkedId);
     const add = (price, title, color, priority, details, style = 0, line = true) => {
       if (!Number.isFinite(price) || price <= 0) return;
@@ -1814,6 +1928,8 @@
   }
   async function loadHealth() {
     const [data, exchangeData] = await Promise.all([api('health'), state.tab === 'system' ? api('market-venues') : {}]);
+    liquidationHistoryAvailable = data.liquidation_history === true;
+    refreshLiquidationHistory();
     $('health-dot').style.background = data.ok && data.data_quality_ok ? C.green : data.status === 'degraded' ? C.amber : C.red;
     $('live-status-bar').title = data.ok ? 'Система · OK (нажмите для деталей)' : 'Система · требуется проверка';
     const engEl = $('engine-status');
@@ -2082,6 +2198,18 @@
     loadCoin();
   }));
   $('show-magnets').addEventListener('change', () => { if (state.coin) drawZoneLines(state.coin); });
+  $('liquidation-history').addEventListener('change', () => {
+    if (!state.coin) return;
+    if (heatEnabled()) {
+      state.flowMode = 'liquidations';
+      $('flow-mode').value = state.flowMode;
+    }
+    drawCoin(state.coin, { preserveViewport: true });
+    if (heatEnabled()) showHistoryWindow(state.charts);
+  });
+  for (const id of ['heat-hl', 'heat-cex']) {
+    $(id).addEventListener('change', () => { if (state.coin) drawZoneLines(state.coin); });
+  }
   $('chart-mode').addEventListener('change', event => setChartMode(event.target.value));
   $('flow-mode').addEventListener('change', event => {
     state.flowMode = event.target.value;

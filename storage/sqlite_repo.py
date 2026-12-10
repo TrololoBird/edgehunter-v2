@@ -15,7 +15,8 @@ from storage.microstructure_events import extend_phase_schema
 from storage.microstructure_events import migrate as migrate_microstructure
 from storage import trade_journal
 from storage.db_executor import SQLiteWriter
-from storage.repos import runtime
+from storage.repos import liquidation_history, runtime
+from snapshot.store import LiquidationPoint
 from storage.repos.signals import SignalsRepository
 from storage.repos.journal import JournalRepository
 from storage.repos.vst import VstRepository
@@ -367,10 +368,13 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                 logger.warning("SQLite write contention (%s): %s", self.db_path.name, exc)
             raise
 
-    async def publish_runtime_snapshot(self, kind: str, key: str, as_of_ms: int, payload_json: str) -> None:
+    async def publish_runtime_snapshot(self, kind: str, key: str, as_of_ms: int, payload_json: str,
+                                       *, liquidation_events: tuple[LiquidationPoint, ...] = ()) -> None:
         def write():
             with self._connection() as db:
                 runtime.save(db, kind, key, as_of_ms, payload_json)
+                if kind == "coin" and key in liquidation_history.SYMBOLS:
+                    liquidation_history.save(db, key, as_of_ms, payload_json, liquidation_events)
         await self._run_write(write)
 
     async def enqueue_delivery(
@@ -646,6 +650,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if version > 14:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
+            _execute_schema(connection, liquidation_history.SCHEMA)
             if version == 14:
                 return
             if version:

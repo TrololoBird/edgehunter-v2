@@ -105,6 +105,7 @@ from execution.bingx_vst_adapter import BingXVSTAdapter, BingXVSTClient, VSTReje
 from execution.signal_book import SignalBook, signal_replay_window
 from strategies.course import COURSE_ADMITTED_KINDS, SIGNAL_LOGIC_VERSION
 from snapshot.store import TIMEFRAME_MS, FlowPoint
+from storage.repos.liquidation_history import SYMBOLS as LIQUIDATION_HISTORY_SYMBOLS
 from storage.repos.runtime import CoinAnalysisSnapshot
 from engine.levels import LevelEngine
 from engine.analyzer import (
@@ -2410,7 +2411,12 @@ class EdgeHunterApp:
             await pool.close()
 
     async def _publish_coin_snapshot(self, snapshot) -> None:
-        await self.repo.publish_runtime_snapshot("coin", snapshot.symbol, snapshot.as_of_ms, snapshot.payload_json)
+        events = ()
+        if self.feed is not None and snapshot.symbol in LIQUIDATION_HISTORY_SYMBOLS:
+            events = self.feed.store.liquidation_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
+        await self.repo.publish_runtime_snapshot(
+            "coin", snapshot.symbol, snapshot.as_of_ms, snapshot.payload_json, liquidation_events=events,
+        )
 
     async def _refresh_external(self) -> None:
         try:

@@ -45,6 +45,7 @@ from engine.microstructure import (
 from execution.episode_stats import episode_statistics
 from execution.signal_book import _replay_limits
 from snapshot.store import TIMEFRAME_MS
+from storage.repos import liquidation_history
 from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
 from strategies.course import SIGNAL_LOGIC_VERSION, course_decisions
 from strategies.course_context import session_tag_utc
@@ -357,6 +358,7 @@ def create_app(
             engine_rss = payload.get("engine_rss_bytes")
             return {
                 **payload, "status": "ok" if healthy else "degraded", "ok": healthy,
+                "liquidation_history": True,
                 "lifecycle_state": payload.get("lifecycle_state") or ("READY" if healthy else "BOOTING"),
                 "warmup_elapsed_s": payload.get("warmup_elapsed_s"),
                 "data_quality_ok": healthy,
@@ -1332,6 +1334,35 @@ def create_app(
             "horizons": list(MACRO_REBOUND_HORIZONS),
             "as_of_ms": now_ms,
         })
+
+    @app.get("/api/liquidations/history")
+    async def liquidation_history_view(symbol: str = "BTCUSDT") -> dict[str, Any]:
+        symbol = _normalize_symbol(symbol)
+        if symbol not in liquidation_history.SYMBOLS:
+            raise HTTPException(404, detail="История доступна для BTCUSDT и ETHUSDT")
+        end = _now_ms()
+        start = end - liquidation_history.WINDOW_MS
+        params = (symbol, start, end)
+        # Delivery can be started before Engine creates the additive tables.
+        schema = await pool.fetch_all("""
+            SELECT name FROM sqlite_master
+            WHERE type='table' AND name IN ('liquidation_frames','liquidation_executions')
+        """)
+        frames, executions = [], []
+        if len(schema) == 2:
+            frames, executions = await asyncio.gather(
+                pool.fetch_all("""
+                    SELECT as_of_ms, bins_json FROM liquidation_frames
+                    WHERE symbol=? AND bucket_ms>=? AND as_of_ms<=? ORDER BY bucket_ms
+                """, (symbol, start // liquidation_history.FRAME_MS * liquidation_history.FRAME_MS, end)),
+                pool.fetch_all(liquidation_history.EXECUTIONS_QUERY, params),
+            )
+        return {
+            "symbol": symbol, "start_ms": start, "end_ms": end, "frame_ms": liquidation_history.FRAME_MS,
+            "frames": [{"ts_ms": row["as_of_ms"], "bins": json.loads(row["bins_json"])}
+                       for row in frames if row["as_of_ms"] >= start],
+            "executions": executions,
+        }
 
     @app.get("/api/liquidations")
     async def liquidations(symbol: str = "BTCUSDT") -> dict[str, Any]:

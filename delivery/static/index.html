@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>EdgeHunter v2.0</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261210-3">
+  <link rel="stylesheet" href="/static/style.css?v=20261210-4">
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script defer src="/static/app.js?v=20261210-3"></script>
+  <script defer src="/static/app.js?v=20261210-4"></script>
 </head>
 <body>
   <header class="topbar">
@@ -58,6 +58,12 @@
               <div id="history-start" class="history-start" title="Начало доступного ряда" hidden></div>
             </div>
             <div id="chart-layer-status" class="chart-layer-status" hidden></div>
+            <div id="liquidation-history-controls" class="flow-controls" hidden>
+              <label class="toggle"><input type="checkbox" id="liquidation-history"> Карта за 24 ч</label>
+              <label class="toggle heat-hl"><input type="checkbox" id="heat-hl" checked> HL Fact</label>
+              <label class="toggle heat-cex"><input type="checkbox" id="heat-cex" checked> CEX Est</label>
+              <span id="liquidation-history-status" role="status"></span>
+            </div>
             <div id="flow-legend" class="flow-controls">
               <label for="flow-mode">Индикатор</label>
               <select id="flow-mode"><option value="oi">OI</option><option value="cvd">CVD</option><option value="liquidations">Ликвидации</option></select>

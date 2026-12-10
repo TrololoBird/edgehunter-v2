@@ -329,3 +329,6 @@ summary { cursor: pointer; }
   border-right: 1px solid var(--level); border-top: 1px solid var(--level);
   border-bottom: 1px solid var(--level); pointer-events: none;
 }
+.flow-controls[hidden] { display: none; }
+.heat-hl { color: #37d6c6; }
+.heat-cex { color: #f7bc49; }
