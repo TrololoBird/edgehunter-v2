@@ -709,13 +709,21 @@ class PumpDumpEngine:
         breakout_price: Optional[float] = None,
     ) -> Optional[PumpDumpSignal]:
         bar = feat.last_closed_5m
-        if bar is None or bar.ts_ms <= st.last_5m_bar_ts_ms:
+        is_intrabar_breakout = breakout_price is not None and breakout_price > 0
+        if bar is None:
             return None
+        if is_intrabar_breakout:
+            if bar.ts_ms < st.last_5m_bar_ts_ms:
+                return None
+        elif bar.ts_ms <= st.last_5m_bar_ts_ms:
+            return None
+        is_new_bar = bar.ts_ms > st.last_5m_bar_ts_ms
         st.last_5m_bar_ts_ms = bar.ts_ms
         st.last_close = bar.close
         prev_basis = st.last_basis
         if feat.basis_pct is not None:
-            st.last_basis = feat.basis_pct
+            if is_new_bar:
+                st.last_basis = feat.basis_pct
             if st.phase == "PUMP_QUALIFIED":
                 st.bse_peak_basis = (
                     max(st.bse_peak_basis, feat.basis_pct)
@@ -731,7 +739,7 @@ class PumpDumpEngine:
 
         # Refresh Anchored VWAP from pump start
         st.imp_vwap = _anchored_vwap(feat.closed_5m, st.pump_start_ms)
-        if st.impulse_high is None or bar.high > st.impulse_high:
+        if is_new_bar and (st.impulse_high is None or bar.high > st.impulse_high):
             st.impulse_high = bar.high
             st.impulse_high_ts_ms = bar.ts_ms
             st.bse_l1 = None
@@ -740,12 +748,14 @@ class PumpDumpEngine:
             st.bse_lh_ts_ms = None
             return None
 
-        if st.impulse_high > 0:
-            st.drawdown_from_high_pct = (st.impulse_high - bar.close) / st.impulse_high * 100.0
+        ref_close = float(breakout_price) if is_intrabar_breakout and breakout_price is not None else bar.close
+        if st.impulse_high and st.impulse_high > 0:
+            st.drawdown_from_high_pct = (st.impulse_high - ref_close) / st.impulse_high * 100.0
 
         # Track H_pump -> L_1 (first pullback) -> LH (< H_pump) on post-peak 5m bars
         post_peak = [b for b in feat.closed_5m if st.impulse_high_ts_ms is not None and b.ts_ms > st.impulse_high_ts_ms]
-        if len(post_peak) < 3:
+        min_post_bars = 2 if is_intrabar_breakout else 3
+        if len(post_peak) < min_post_bars:
             return None
 
         # Find first pullback low L_1 followed by a lower high LH < H_pump on declining volume
@@ -754,6 +764,9 @@ class PumpDumpEngine:
             if post_peak[i].low <= post_peak[i - 1].low and post_peak[i].low <= post_peak[i + 1].low:
                 l1_idx = i
                 break
+        if l1_idx is None and is_intrabar_breakout and len(post_peak) >= 2:
+            if post_peak[0].low < post_peak[1].low:
+                l1_idx = 0
         if l1_idx is None:
             return None
         l1_bar = post_peak[l1_idx]
@@ -761,11 +774,11 @@ class PumpDumpEngine:
         st.bse_l1_ts_ms = l1_bar.ts_ms
         st.local_hl_5m = l1_bar.low
 
-        after_l1 = post_peak[l1_idx + 1:-1]
+        after_l1 = post_peak[l1_idx + 1:] if is_intrabar_breakout else post_peak[l1_idx + 1:-1]
         if not after_l1:
             return None
         lh_bar = max(after_l1, key=lambda b: b.high)
-        if lh_bar.high >= st.impulse_high:
+        if st.impulse_high is not None and lh_bar.high >= st.impulse_high:
             return None
         # Require declining volume on the failed bounce LH relative to the pump peak leg
         peak_leg_bars = [b for b in feat.closed_5m if st.pump_start_ms <= b.ts_ms <= (st.impulse_high_ts_ms or bar.ts_ms)]
@@ -783,11 +796,10 @@ class PumpDumpEngine:
             return None
         if int(round(feat.funding_interval_h)) == 1 and (feat.funding_raw or 0.0) < 0.0:
             return None
-        if st.imp_vwap is None or bar.close >= st.imp_vwap:
+        # Deathline breakdown below L_1 and below Anchored VWAP
+        entry_px = ref_close
+        if st.imp_vwap is None or entry_px >= st.imp_vwap:
             return None
-
-        # Deathline breakdown below L_1
-        entry_px = float(breakout_price if breakout_price is not None and breakout_price > 0 else bar.close)
         if bar.close >= st.bse_l1 and entry_px >= st.bse_l1:
             return None
 

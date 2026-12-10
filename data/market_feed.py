@@ -442,11 +442,13 @@ class MarketFeed(UniverseManager, GapRecovery):
     def venue_stats(self) -> dict:
         result = {}
         for name, instruments in self.transport.instruments.items():
+            client = self.transport.clients[name]
+            liq_supported = name == BINANCE or bool(client.has.get("watchLiquidationsForSymbols"))
             result[name] = {
                 "markets": len(instruments),
                 "received": {key: value for (venue, key), value in self.received.items() if venue == name},
-                "liquidations_supported": bool(self.transport.clients[name].has.get("watchLiquidations")),
-                "http_429": self.transport.clients[name].budget.http_429,
+                "liquidations_supported": liq_supported,
+                "http_429": client.budget.http_429,
             }
         return result
 
@@ -1847,10 +1849,36 @@ class MarketFeed(UniverseManager, GapRecovery):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    def _ccxt_venue_ws_connected(self, venue: str) -> bool:
+        if self.transport is None:
+            return False
+        exchange = getattr(self.transport, "clients", {}).get(venue)
+        ws_clients = getattr(exchange, "clients", None)
+        if not isinstance(ws_clients, dict):
+            return False
+        return any(
+            bool(getattr(ws_client, "isConnected", False))
+            and bool(getattr(ws_client, "subscriptions", None))
+            for ws_client in ws_clients.values()
+        )
+
+    async def _mark_stream_when_connected(self, venue: str, key: str) -> None:
+        for _ in range(20):
+            await asyncio.sleep(0.5)
+            if key in self._stream_keys or self._stop.is_set():
+                return
+            if self._ccxt_venue_ws_connected(venue):
+                self._stream_keys.add(key)
+                self._stream_updates.setdefault(key, now_ms())
+                return
+
     async def _watch(self, venue, kind, key, method, args, consume):
         delay = 1.0
         while not self._stop.is_set():
+            probe: asyncio.Task[None] | None = None
             try:
+                if key not in self._stream_keys:
+                    probe = asyncio.create_task(self._mark_stream_when_connected(venue, key))
                 result = await method(*args)
                 self._stream_keys.add(key)
                 stamp = now_ms()
@@ -1872,6 +1900,13 @@ class MarketFeed(UniverseManager, GapRecovery):
                 logger.warning("CCXT %s %s failed (%s): %s", venue, kind, type(exc).__name__, str(exc)[:180])
                 await asyncio.sleep(delay * random.uniform(.85, 1.15))
                 delay = min(30, delay * 2)
+            finally:
+                if probe is not None and not probe.done():
+                    probe.cancel()
+                    try:
+                        await probe
+                    except asyncio.CancelledError:
+                        pass
 
     @property
     def queue_drops_total(self) -> int:
@@ -2567,19 +2602,15 @@ class MarketFeed(UniverseManager, GapRecovery):
                 jobs.append(self._start_task(self._poll_derivatives(venue, instruments, names)))
                 if venue != BINANCE:
                     if client.has.get("watchLiquidationsForSymbols"):
-                        chunks = _symbol_chunks(symbols, 25)
+                        chunks = [symbols] if venue == "okx" else _symbol_chunks(symbols, 25)
                         logger.info("WS batched watch_liquidations_for_symbols venue=%s chunks=%d symbols=%d",
                                     venue, len(chunks), len(symbols))
                         for chunk in chunks:
                             start(venue, "liquidations", client.watch_liquidations_for_symbols, (chunk,),
                                   lambda rows, v=venue, n=names: self._liquidations(v, rows, n))
-                    elif client.has.get("watchLiquidations"):
-                        for symbol in symbols:
-                            start(venue, "liquidations", client.watch_liquidations, (symbol,),
-                                  lambda rows, v=venue, n=names: self._liquidations(v, rows, n))
                     if client.has.get("watchTickers"):
-                        chunk_size = 10 if venue == "bybit" else 25
-                        chunks = _symbol_chunks(symbols, chunk_size)
+                        chunk_size = len(symbols) if venue == "hyperliquid" else (10 if venue == "bybit" else 25)
+                        chunks = _symbol_chunks(symbols, max(1, chunk_size))
                         logger.info("WS batched watch_tickers venue=%s chunks=%d symbols=%d",
                                     venue, len(chunks), len(symbols))
                         def put_tickers(rows, v=venue, n=names):

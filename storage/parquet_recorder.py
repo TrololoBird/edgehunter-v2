@@ -131,7 +131,12 @@ def read_flow_bucketed(
         .group_by("_bucket", maintain_order=True)
         .agg(
             pl.col("ts_ms").last().alias("ts_ms"),
-            *(pl.col(name).drop_nulls().last().alias(name) for name in FLOW_FIELDS),
+            *(
+                pl.col(name).filter(pl.col(name).is_finite()).last().alias(name)
+                if FLOW[name] == pl.Float64
+                else pl.col(name).drop_nulls().last().alias(name)
+                for name in FLOW_FIELDS
+            ),
         )
         .sort("ts_ms")
     )

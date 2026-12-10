@@ -805,8 +805,9 @@ class EdgeHunterApp:
                 del self._signal_archive_until[sym]
         radar_1m = (set(self.feed.hot_symbols) | set(self._signal_archive_until)) - core
         for idx, symbol in enumerate(core, start=1):
+            cur_ms = _exchange_now_ms()
             for timeframe in TIMEFRAME_MS:
-                candle = self.feed.store.latest_candle(symbol, timeframe, as_of_ms=now_ms)
+                candle = self.feed.store.latest_candle(symbol, timeframe, as_of_ms=cur_ms)
                 if candle is None:
                     continue
                 key = (symbol, timeframe)
@@ -814,14 +815,14 @@ class EdgeHunterApp:
                 if candle.ts_ms > last:
                     width = TIMEFRAME_MS[timeframe]
                     if last >= 0 and candle.ts_ms - last > width:
-                        rows = self.feed.store.candles(symbol, timeframe, as_of_ms=now_ms)
+                        rows = self.feed.store.candles(symbol, timeframe, as_of_ms=cur_ms)
                         for missing in rows:
                             if last < missing.ts_ms < candle.ts_ms:
                                 await self.recorder.record_candle(symbol, timeframe, missing)
                                 self._queued_candle[key] = missing.ts_ms
                     await self.recorder.record_candle(symbol, timeframe, candle)
                     self._queued_candle[key] = candle.ts_ms
-            latest = self.feed.store.latest_archival_flow(symbol, as_of_ms=now_ms)
+            latest = self.feed.store.latest_archival_flow(symbol, as_of_ms=_exchange_now_ms())
             if latest is not None and latest.ts_ms > self._queued_flow.get(symbol, -1):
                 await self.recorder.record_flow(symbol, latest)
                 self._queued_flow[symbol] = latest.ts_ms
@@ -918,7 +919,7 @@ class EdgeHunterApp:
                 self.promote_to_core_hot(symbol, reason=f"minute:{event.kind}")
             if closed and observed and event.kind == "BREAKOUT" and event.direction == "SHORT":
                 pd_st = self.pump_dump_engine.states.get(symbol)
-                if (pd_st is not None and pd_st.phase in {"EXPANSION", "PREP", "SHAKEOUT", "CLIMAX"}
+                if (pd_st is not None and pd_st.phase in {"PUMP_QUALIFIED", "EXPANSION", "PREP", "SHAKEOUT", "CLIMAX"}
                         and pd_st.local_hl_5m is not None and bar.close < pd_st.local_hl_5m):
                     put_drop_oldest(self.feed.phase_closes, (symbol, bar.ts_ms + MINUTE, "breakout_short"))
             if symbol in self.feed.symbols:
@@ -1806,7 +1807,7 @@ class EdgeHunterApp:
             await asyncio.sleep(0)
 
     def _update_hot_phase(self, symbol: str, previous_phase: str, phase: str) -> None:
-        if phase in {"EXPANSION", "PREP"}:
+        if phase in {"PUMP_QUALIFIED", "EXPANSION", "PREP"}:
             self.promote_to_core_hot(symbol, reason=f"phase:{phase}")
             self.feed.touch_pin(symbol, confirmed=(phase != previous_phase))
         elif phase in {"COMPRESSION", "SHAKEOUT", "DUMP_START", "DUMP"}:

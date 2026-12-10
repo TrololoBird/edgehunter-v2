@@ -876,10 +876,11 @@ class SnapshotStore:
         point = self.latest_flow_point(symbol, as_of_ms=as_of_ms)
         if point is None or point.ts_ms % 60_000 == 0:
             return None
-        derivatives = self.derivatives(symbol, as_of_ms=point.ts_ms)
+        ref_ms = as_of_ms if as_of_ms >= point.ts_ms else point.ts_ms
+        derivatives = self.derivatives(symbol, as_of_ms=ref_ms)
         aggregated = derivatives.get("oi_usd") if derivatives else None
         ring = self._flows[symbol]
-        binance = ring._at_or_before("oi_usd", point.ts_ms, 300_000)
+        binance = ring._at_or_before("oi_usd", ref_ms, 300_000)
         spot, futures = point.spot_cvd, point.futures_cvd
         for offset in range(1, ring.count + 1):
             if spot is not None and futures is not None:
@@ -916,37 +917,39 @@ class SnapshotStore:
                     funding_interval_h = int(round(raw_h))
         if funding_rate is None:
             market = self._last_market.get(symbol)
-            if market is not None and 0 <= point.ts_ms - market[0] <= 300_000 and market[2] is not None:
+            if market is not None and 0 <= ref_ms - market[0] <= 300_000 and market[2] is not None:
                 if math.isfinite(market[2]):
                     funding_rate = float(market[2])
         if funding_rate is None and derivatives and derivatives.get("funding_8h") is not None:
             raw_f8 = derivatives["funding_8h"]
             if isinstance(raw_f8, (int, float)) and math.isfinite(raw_f8):
                 funding_rate = float(raw_f8)
+                if funding_interval_h is None:
+                    funding_interval_h = 8
 
         aux = self._flow_aux.get(symbol) or {}
         mark_ts = aux.get("mark_ts_ms")
         mark_price = (
             float(aux["mark_price"])
-            if isinstance(mark_ts, int) and 0 <= point.ts_ms - mark_ts <= 60_000 and aux.get("mark_price") is not None
+            if isinstance(mark_ts, int) and 0 <= ref_ms - mark_ts <= 60_000 and aux.get("mark_price") is not None
             else None
         )
         basis_ts = aux.get("basis_ts_ms")
         basis_pct = (
             float(aux["basis_pct"])
-            if isinstance(basis_ts, int) and 0 <= point.ts_ms - basis_ts <= 60_000 and aux.get("basis_pct") is not None
+            if isinstance(basis_ts, int) and 0 <= ref_ms - basis_ts <= 60_000 and aux.get("basis_pct") is not None
             else None
         )
         spot_vol_ts = aux.get("spot_vol_ts_ms")
         spot_quote_volume = (
             float(aux["spot_quote_volume"])
-            if (spot_live and isinstance(spot_vol_ts, int) and 0 <= point.ts_ms - spot_vol_ts <= 60_000
+            if (spot_live and isinstance(spot_vol_ts, int) and 0 <= ref_ms - spot_vol_ts <= 60_000
                 and aux.get("spot_quote_volume") is not None)
             else None
         )
 
         obi_top5: Optional[float] = None
-        book = self.latest_book(symbol, as_of_ms=point.ts_ms, max_age_ms=10_000)
+        book = self.latest_book(symbol, as_of_ms=ref_ms, max_age_ms=10_000)
         if book is not None and book.bids and book.asks:
             bid_vol = sum(q for _, q in book.bids[:5] if math.isfinite(q) and q > 0)
             ask_vol = sum(q for _, q in book.asks[:5] if math.isfinite(q) and q > 0)

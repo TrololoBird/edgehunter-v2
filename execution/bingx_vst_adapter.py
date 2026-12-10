@@ -31,6 +31,8 @@ ORDER = SWAP + "trade/order"
 ORDER_ACTIVE = {"NEW", "PENDING", "PARTIALLYFILLED"}
 ORDER_TERMINAL = {"FILLED", "CANCELLED", "EXPIRED", "FAILED", "REJECTED"}
 MUTATION_UNCERTAIN = {100410, 100500, 101481, 109500, 110500}
+TRANSIENT_VST_CODES = MUTATION_UNCERTAIN | {106551}
+TRANSIENT_RETRY_BACKOFFS_S = (0.5, 1.0)
 
 
 def assert_vst_endpoint(base_url: str) -> None:
@@ -144,6 +146,12 @@ class VSTRejected(RuntimeError):
     def __init__(self, code: int) -> None:
         super().__init__(f"BingX VST API code {code}")
         self.code = code
+
+
+def _is_transient_vst_error(exc: BaseException) -> bool:
+    return isinstance(exc, VSTUnavailable) or (
+        isinstance(exc, VSTRejected) and exc.code in TRANSIENT_VST_CODES
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,31 +275,53 @@ class BingXVSTClient:
     async def lookup(self, symbol, *, client_id=None, oid=None):
         params = {"symbol": symbol}
         params.update({"orderId": oid} if oid else {"clientOrderId": client_id})
-        try:
-            data = await self.request("GET", ORDER, params)
-        except VSTRejected as exc:
-            if exc.code == 109421:
-                return None
-            raise
+        data = None
+        for attempt in range(len(TRANSIENT_RETRY_BACKOFFS_S) + 1):
+            try:
+                data = await self.request("GET", ORDER, params)
+                break
+            except VSTRejected as exc:
+                if exc.code == 109421:
+                    return None
+                if exc.code in TRANSIENT_VST_CODES and attempt < len(TRANSIENT_RETRY_BACKOFFS_S):
+                    await asyncio.sleep(TRANSIENT_RETRY_BACKOFFS_S[attempt])
+                    continue
+                raise
+            except VSTUnavailable:
+                if attempt < len(TRANSIENT_RETRY_BACKOFFS_S):
+                    await asyncio.sleep(TRANSIENT_RETRY_BACKOFFS_S[attempt])
+                    continue
+                raise
         row = (data.get("order") or data) if isinstance(data, dict) else {}
         return row if order_id(row) else None
 
     async def place_entry(self, request):
-        # Any outcome that might have reached the exchange is resolved by client ID.
-        error = None
-        try:
-            data = await self.request("POST", ORDER, request)
-            row = (data.get("order") or data) if isinstance(data, dict) else {}
-            if order_id(row):
+        # Any outcome that might have reached the exchange is resolved by deterministic client ID.
+        payload = dict(request)
+        cid = payload.get("clientOrderId")
+        if not cid:
+            raw_key = f"{payload.get('symbol')}:{payload.get('side')}:{payload.get('type')}:{payload.get('quantity')}:{payload.get('price', '')}"
+            cid = "eh-det-" + hashlib.sha256(raw_key.encode()).hexdigest()[:26]
+            payload["clientOrderId"] = cid
+        for attempt in range(len(TRANSIENT_RETRY_BACKOFFS_S) + 1):
+            error = None
+            try:
+                data = await self.request("POST", ORDER, payload)
+                row = (data.get("order") or data) if isinstance(data, dict) else {}
+                if order_id(row):
+                    return row, None
+            except (VSTUnavailable, VSTRejected) as exc:
+                error = exc
+            # 101400 also covers duplicate IDs. Non-transient rejections fail immediately without retry.
+            if isinstance(error, VSTRejected) and error.code not in TRANSIENT_VST_CODES | {101400}:
+                return None, str(error)
+            if attempt < len(TRANSIENT_RETRY_BACKOFFS_S):
+                await asyncio.sleep(TRANSIENT_RETRY_BACKOFFS_S[attempt])
+            row = await self.lookup(payload["symbol"], client_id=cid)
+            if row is not None:
                 return row, None
-        except (VSTUnavailable, VSTRejected) as exc:
-            error = exc
-        # 101400 also covers duplicate IDs. Resolve ambiguous outcomes by client ID.
-        if isinstance(error, VSTRejected) and error.code not in MUTATION_UNCERTAIN | {101400}:
-            return None, str(error)
-        row = await self.lookup(request["symbol"], client_id=request["clientOrderId"])
-        if row is not None:
-            return row, None
+            if isinstance(error, VSTRejected) and error.code == 101400:
+                break
         return None, None
 
     async def _order_history(self, start_ms, end_ms):
@@ -376,8 +406,17 @@ class BingXVSTClient:
         return AccountView(positions, open_orders, orders_by_id, dual_side, now_ms())
 
     async def market_price(self, contract):
-        data = await self.request("GET", SWAP + "quote/premiumIndex",
-                                  {"symbol": contract}, signed=False)
+        data = None
+        for attempt in range(len(TRANSIENT_RETRY_BACKOFFS_S) + 1):
+            try:
+                data = await self.request("GET", SWAP + "quote/premiumIndex",
+                                          {"symbol": contract}, signed=False)
+                break
+            except (VSTUnavailable, VSTRejected) as exc:
+                if _is_transient_vst_error(exc) and attempt < len(TRANSIENT_RETRY_BACKOFFS_S):
+                    await asyncio.sleep(TRANSIENT_RETRY_BACKOFFS_S[attempt])
+                    continue
+                raise
         if isinstance(data, list):
             data = next((row for row in data if row.get("symbol") == contract), None)
         price = decimal(data.get("markPrice")) if isinstance(data, dict) else None
@@ -598,12 +637,14 @@ class BingXVSTAdapter:
                 )
                 issues.append({"symbol": pos_sym, "code": "VST_ORPHAN_UNPROTECTED_POSITION"})
                 close_side = "SELL" if (pside == "LONG" or decimal(pos.get("positionAmt")) > 0) else "BUY"
+                orphan_key = f"{pos_sym}:{pside}:{pid or decimal_str(qty)}:{view.observed_ms // 60_000}"
                 req = {
                     "symbol": pos_sym,
                     "positionSide": "BOTH" if one_way else pside,
                     "side": close_side,
                     "type": "MARKET",
                     "quantity": decimal_str(qty),
+                    "clientOrderId": "eh-orph-" + hashlib.sha256(orphan_key.encode()).hexdigest()[:24],
                 }
                 if one_way:
                     req["reduceOnly"] = "true"
@@ -783,15 +824,21 @@ class BingXVSTAdapter:
             await self._skip_candidate(row, stamp, "VST_MAX_SAME_SIDE_LIMIT", contract, mark=mark)
             return
         request = execution["request"]
-        try:
-            result = await self.client.request("POST", SWAP + "trade/leverage", {
-                "symbol": contract.symbol, "side": request["positionSide"], "leverage": execution["leverage"],
-            })
-        except VSTRejected as exc:
-            if exc.code in MUTATION_UNCERTAIN:
-                raise
-            await self._skip_candidate(row, stamp, str(exc), contract, mark=mark)
-            return
+        result = None
+        for attempt in range(len(TRANSIENT_RETRY_BACKOFFS_S) + 1):
+            try:
+                result = await self.client.request("POST", SWAP + "trade/leverage", {
+                    "symbol": contract.symbol, "side": request["positionSide"], "leverage": execution["leverage"],
+                })
+                break
+            except (VSTUnavailable, VSTRejected) as exc:
+                if _is_transient_vst_error(exc):
+                    if attempt < len(TRANSIENT_RETRY_BACKOFFS_S):
+                        await asyncio.sleep(TRANSIENT_RETRY_BACKOFFS_S[attempt])
+                        continue
+                    raise
+                await self._skip_candidate(row, stamp, str(exc), contract, mark=mark)
+                return
         if not isinstance(result, dict) or decimal(result.get("leverage")) != execution["leverage"]:
             raise VSTUnavailable("leverage not confirmed")
         if now_ms() >= expiry or not self.signal_data_complete(row["symbol"]):
@@ -919,7 +966,7 @@ class BingXVSTAdapter:
             data = await self.client.request("POST", ORDER, request)
         except VSTRejected as exc:
             legs[label]["error"] = str(exc)
-            legs[label]["rejected"] = exc.code not in MUTATION_UNCERTAIN | {101400}
+            legs[label]["rejected"] = exc.code not in TRANSIENT_VST_CODES | {101400}
         except VSTUnavailable as exc:
             legs[label]["error"] = str(exc)
         else:
