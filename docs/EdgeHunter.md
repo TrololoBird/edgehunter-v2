@@ -1,3 +1,6 @@
+> **STATUS: HISTORICAL ARCHIVE (устарело, актуальная спецификация — SPEC_V2.md и COURSE_V21_SPEC.md)**
+> Все ограничения, настройки и планы ниже относятся к описанному периоду. Действующие документы — [SPEC_V2.md](./SPEC_V2.md) и [COURSE_V21_SPEC.md](./COURSE_V21_SPEC.md).
+
 # EdgeHunter v2 — аудит сигналов, геометрии, исходов и план внедрения
 
 **Сводный документ по диалогу от 1 декабря 2026 года.** Цифры относятся к конкретным снимкам БД во время обсуждения. Записи добавлялись по мере работы бота.
@@ -91,7 +94,7 @@ Read-only `tools/live_smoke.py` и отдельные запросы к `/api/st
 
 ## 7. BingX VST
 
-Сейчас живой API сообщает `enabled=false`, `frozen=true`, `authenticated=false`, `submission_enabled=false`, `dry_run=true`. Наличие настроенных учётных данных подтверждено только булевым флагом. Отправка и сверка демо-ордеров отключены. В `0ffadd3` удалены сетевой исполнитель `execution/bingx_vst.py` и действующий контур сверки. В коде остались `DemoExecutorProtocol`, `DryRunDemoExecutor`, `DemoReceipt`, `vst_demo_orders` и методы SQLite. `DryRunDemoExecutor` работает локально. У `reserve_vst_order()` и `claim_vst_checks()` в актуальном пути нет вызовов.
+На момент архивного аудита API сообщал `enabled=false`, `frozen=true`, `authenticated=false`, `submission_enabled=false`, `dry_run=true`. Наличие настроенных учётных данных подтверждено только булевым флагом. Отправка и сверка демо-ордеров отключены. В `0ffadd3` удалены сетевой исполнитель `execution/bingx_vst.py` и действующий контур сверки. В коде остались `DemoExecutorProtocol`, `DryRunDemoExecutor`, `DemoReceipt`, `vst_demo_orders` и методы SQLite. `DryRunDemoExecutor` работает локально. У `reserve_vst_order()` и `claim_vst_checks()` в актуальном пути нет вызовов.
 
 При будущем включении демо нужно начать с read-only сверки позиций и ордеров, отдельно хранить статус входного ордера и позиции, частичные исполнения, количество, среднюю цену, защитные ордера, комиссии, проскальзывание и фактический PnL. Для сигналов Binance и исполнения BingX цены площадок хранить отдельно. Наличие записи о демо-входе не подтверждает закрытие. Приёмка на одном инструменте и одной политике сопровождения. [Официальные среды BingX](https://github.com/BingX-API/api-ai-skills/blob/main/skills/references/base-urls.md) · [BingX Swap API](https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-trade/api-reference.md)
 

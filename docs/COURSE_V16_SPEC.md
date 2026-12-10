@@ -1,3 +1,6 @@
+> **STATUS: HISTORICAL ARCHIVE (устарело, актуальная спецификация — SPEC_V2.md и COURSE_V21_SPEC.md)**
+> Все ограничения, настройки и планы ниже относятся к описанному периоду. Действующие документы — [SPEC_V2.md](./SPEC_V2.md) и [COURSE_V21_SPEC.md](./COURSE_V21_SPEC.md).
+
 # Course v16 Engineering Specification & Overnight Dry-Run
 
 > **Status:** Design & Read-Only Dry-Run (no changes to `strategies/course.py`, `SIGNAL_LOGIC_VERSION = 15` remains active).

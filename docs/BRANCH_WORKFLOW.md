@@ -1,29 +1,23 @@
-# Branch workflow
+# Работа с репозиторием EdgeHunter v2
 
-## Active lines
+Начинайте с `/opt/edgehunter-v2-live`. Проверьте ветку и рабочее дерево через `git status --short --branch`, сохраните чужие правки и собирайте каждый логический набор изменений отдельным коммитом. Ветки и рабочие копии выбирайте по задаче. Исторические ветки и планы сами по себе не определяют рабочую линию. Каталог `/opt/edgehunter` принадлежит v1 и находится за пределами работы над v2. [Правила проекта](../AGENTS.md) · [Ограничения checkout](../.agents/rules/01-core-guardrails.md)
 
-- `main` is the stable integration line. Do not develop v2 changes directly on
-  `main`.
-- `codex/edgehunter-v2-research-core` is the active v2 development line. New
-  v2 work belongs here unless the owner explicitly redirects it.
-- Keep the production checkout and its running service separate from the v2
-  development worktree. Never switch or restart the production checkout as
-  part of ordinary v2 development.
+## Гейт
 
-## Change records
+Перед коммитом применяйте гейт из `AGENTS.md`. Новые тесты ограничены инвариантами конфигурации, API, хранилища и VST.
 
-- Make each commit cover one coherent change and use a message that states the
-  behavior changed.
-- Add code comments when they explain a non-obvious invariant, safety boundary,
-  or compatibility decision. Do not add comments that merely restate the code.
-- Keep generated analysis output and temporary tooling artifacts out of source
-  commits unless they are intentionally part of the deliverable.
-- Preserve uncommitted work. Before integrating a branch, review its commits,
-  working-tree changes, and generated files separately.
+```bash
+.venv/bin/ruff check . &&
+.venv/bin/pyright &&
+.venv/bin/python -m compileall -q -x '/\.venv(/|$)' . &&
+EDGEHUNTER_PYTHON=.venv/bin/python bash deploy/precheck.sh &&
+node --check delivery/static/app.js &&
+.venv/bin/pytest -q &&
+git diff --check
+```
 
-## Current checkout note
+## Боевые данные, бэкапы и выкладка
 
-This document is maintained on `codex/edgehunter-v2-research-core`. The
-repository currently has additional historical branches and worktrees; this
-policy names the two active development lines and does not imply those archival
-refs have been deleted.
+- Для диагностики открывайте `data/edgehunter_v2_clean.db` через `?mode=ro` и `PRAGMA query_only=ON`. Изменение боевой БД, checkpoint WAL и удаление истории Parquet требуют явного запроса владельца. Не выводите секреты конфигурации.
+- Штатный `edgehunter-backup.timer` запускает резервное копирование в `/var/backups/edgehunter/YYYYMMDD/`. Подготовленный для выкладки git bundle храните в `/var/backups/edgehunter/` и проверьте через `git bundle verify`. Временные копии не помещайте в репозиторий. [Скрипт резервирования](../deploy/edgehunter-backup.sh)
+- Согласованная выкладка выполняется по rollout. После перезапуска проверяются оба сервиса, `tools/live_smoke.py`, журнал и метрики движка из `AGENTS.md`. Документационные изменения сами по себе не требуют перезапуска. [Rollout](../deploy/OVERHAUL_ROLLOUT.md)
