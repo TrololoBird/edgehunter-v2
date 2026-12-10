@@ -2,7 +2,7 @@
   'use strict';
   const C = { bg: '#0B111B', card: '#131B29', border: '#1E293B', text: '#E6EDF7', muted: '#8A99B2', green: '#10B981', red: '#EF4444', amber: '#F59E0B', blue: '#3B82F6', purple: '#8B5CF6' };
   const $ = (id) => document.getElementById(id);
-  const state = { symbol: 'BTCUSDT', tf: '15m', direction: 'LONG', tab: 'terminal', signalId: null, selectedZoneId: null, coin: null, charts: null, allZones: false, logScale: false, zoneTierFilter: 'all' };
+  const state = { symbol: 'BTCUSDT', tf: '15m', direction: 'LONG', tab: 'terminal', signalId: null, selectedZoneId: null, coin: null, charts: null, allZones: false, logScale: false, zoneTierFilter: 'all', chartMode: 'structure', flowMode: 'oi' };
   const esc = (value) => String(value ?? '—').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
   const priceRR = (entry, stop, target) => {
     if (![entry, stop, target].every(p => Number.isFinite(p) && p > 0)) return null;
@@ -248,6 +248,7 @@
 
   function selectSymbol(rawSymbol, options = {}) {
     const symbol = normalizeSymbolInput(rawSymbol) || state.symbol;
+    if (options.signalId) setChartMode('structure');
     if (options.openAnalytics || symbol !== state.symbol) {
       state.signalId = options.signalId || null;
       state.selectedZoneId = null;
@@ -298,6 +299,7 @@
     state.direction = params.get('direction') === 'SHORT' ? 'SHORT' : 'LONG';
     const signalId = params.get('signal_id')?.trim();
     state.signalId = signalId && signalId.length <= 256 ? signalId : null;
+    if (state.signalId) setChartMode('structure');
     restoreStatsFilters(params);
     syncSymbolControls();
     syncChartControls();
@@ -343,40 +345,86 @@
     }, 0);
     const zonePrimitive = new CourseZonePrimitive(price, main);
     main.attachPrimitive(zonePrimitive);
-    state.charts = { price, main, zoneLines: [], zonePrimitive, magnetLabels: [], priorityPrices: [] };
-    const refreshLabels = () => scheduleMagnetLabels(state.charts);
+    state.charts = { price, main, zoneLines: [], zonePrimitive, levels: [] };
+    const refreshLabels = () => scheduleChartLabels(state.charts);
     price.timeScale().subscribeVisibleLogicalRangeChange(refreshLabels);
     price.timeScale().subscribeSizeChange(refreshLabels);
-    $('price-chart').addEventListener('pointerup', refreshLabels);
-    $('price-chart').addEventListener('dblclick', refreshLabels);
+    const node = $('price-chart');
+    for (const event of ['pointermove', 'pointerup', 'wheel', 'dblclick']) {
+      node.addEventListener(event, refreshLabels, { passive: true });
+    }
+    new ResizeObserver(refreshLabels).observe(node);
+    const layers = $('chart-levels'), tooltip = $('chart-tooltip');
+    const showTip = event => {
+      const level = event.target.closest('[data-level-tip]');
+      if (!level) return;
+      tooltip.textContent = level.dataset.levelTip;
+      tooltip.hidden = false;
+      tooltip.style.top = `${Math.max(0, level.offsetTop - 55)}px`;
+    };
+    layers.addEventListener('pointerover', showTip);
+    layers.addEventListener('focusin', showTip);
+    layers.addEventListener('click', showTip);
+    layers.addEventListener('pointerleave', event => { if (event.pointerType !== 'touch') tooltip.hidden = true; });
+    layers.addEventListener('focusout', () => { tooltip.hidden = true; });
+    node.addEventListener('pointerdown', () => { tooltip.hidden = true; });
   }
 
-  function syncFlowPanes(hasOi, hasCvd) {
-    const ch = state.charts;
-    const visible = $('show-flow-panes').checked;
-    $('flow-legend').hidden = !visible;
-    if (!ch) return;
-    hasOi &&= visible;
-    hasCvd &&= visible;
-    if (Boolean(ch.oiLine) === hasOi && Boolean(ch.futures) === hasCvd) return;
-    for (const key of ['futures', 'spot', 'oiLine']) {
-      if (ch[key]) ch.price.removeSeries(ch[key]);
-      ch[key] = null;
+  function drawFlowPane(ch, data, oi, useAggOi, spot, futures) {
+    const width = widths[data.timeframe];
+    const liquidations = new Map();
+    const venues = new Set();
+    for (const event of data.liquidation?.observed_events || []) {
+      if (!width || !Number.isFinite(event.ts_ms) || !(event.notional_usd > 0)
+          || !['long', 'short'].includes(event.side)) continue;
+      const time = Math.floor(event.ts_ms / (width * 1000)) * width;
+      const bucket = liquidations.get(time) || { time, long: 0, short: 0 };
+      bucket[event.side] += event.notional_usd;
+      liquidations.set(time, bucket);
+      if (event.venue) venues.add(event.venue === 'binanceusdm' ? 'Binance' : event.venue);
     }
-    const add = (title, color, pane) => ch.price.addSeries(LightweightCharts.LineSeries, {
-      title, color, lineWidth: 2, priceLineVisible: false, lastValueVisible: false,
-      priceFormat: { type: 'custom', formatter: fmtUsd },
-    }, pane);
-    if (hasOi) ch.oiLine = add('OI', C.blue, 1);
-    if (hasCvd) {
-      const pane = hasOi ? 2 : 1;
-      ch.spot = add('Spot', C.green, pane);
-      ch.futures = add('Perp', C.blue, pane);
+    const sorted = [...liquidations.values()].sort((a, b) => a.time - b.time);
+    const cumulative = points => points.map(p => ({ time: p.time, value: p.value - points[0].value }));
+    const venuesN = (data.derivatives?.oi_venues || []).length;
+    const rows = {
+      oi: { source: useAggOi ? `OI · ${venuesN || 'несколько'} бирж` : 'OI Binance',
+        series: [{ key: 'oiLine', color: C.blue, points: oi }] },
+      cvd: { source: data.source_venue === 'binanceusdm' ? 'CVD Binance · Spot / Perp' : 'CVD · Spot / Perp',
+        series: [{ key: 'spot', title: 'Spot', color: C.green, points: cumulative(spot) },
+          { key: 'futures', title: 'Perp', color: C.blue, points: cumulative(futures) }] },
+      liquidations: { source: `Исполненные ликвидации${venues.size ? ' · ' + [...venues].join(', ') : ''}`,
+        series: ['short', 'long'].map(side => ({ key: side, histogram: true,
+          color: side === 'short' ? C.green : C.red,
+          points: sorted.filter(p => p[side]).map(p => ({ time: p.time, value: p[side] * (side === 'short' ? 1 : -1) })) })) },
+    };
+    const selected = rows[state.flowMode];
+    const active = selected.series.filter(row => row.points.length);
+    for (const option of $('flow-mode').options) {
+      option.disabled = !rows[option.value].series.some(row => row.points.length) && option.value !== state.flowMode;
+      option.title = option.disabled ? 'В проекции нет ряда' : '';
     }
-    for (const series of [ch.oiLine, ch.spot, ch.futures]) {
-      series?.priceScale().applyOptions({ scaleMargins: { top: 0.28, bottom: 0.26 }, minimumWidth: 92 });
+    $('flow-source').textContent = active.length ? selected.source : '';
+    const earliest = Math.min(...active.map(row => row.points[0].time));
+    const latest = Math.max(...active.map(row => row.points.at(-1).time));
+    ch.historyStart = Number.isFinite(earliest) ? earliest : null;
+    $('cvd-window').textContent = ch.historyStart == null
+      ? 'Нет данных для выбранного ряда'
+      : `с ${dateTime(earliest * 1000, { timeZone: 'UTC', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} UTC · до ${timeWithMinutes.format(latest * 1000)} UTC`;
+    for (const [key, series] of Object.entries(ch.flowSeries || {})) {
+      if (!active.some(row => row.key === key)) {
+        ch.price.removeSeries(series);
+        delete ch.flowSeries[key];
+      }
     }
-    ch.price.panes().forEach((pane, index) => pane.setStretchFactor(index === 0 ? 3.8 : 1.35));
+    ch.flowSeries ??= {};
+    for (const row of active) {
+      const series = ch.flowSeries[row.key] ??= ch.price.addSeries(
+        row.histogram ? LightweightCharts.HistogramSeries : LightweightCharts.LineSeries,
+        { title: row.title, color: row.color, lineWidth: 2, priceLineVisible: false,
+          lastValueVisible: false, priceFormat: { type: 'custom', formatter: fmtUsd } }, 1);
+      series.setData(row.points);
+    }
+    ch.price.panes().forEach((pane, index) => pane.setStretchFactor(index ? 1 : 4));
   }
 
   class CourseZonePrimitive {
@@ -399,7 +447,6 @@
       const scale = this.chart.timeScale();
       target.useMediaCoordinateSpace(({ context, mediaSize }) => {
         context.save();
-        const labels = [];
         for (const zone of this.zones) {
           const meta = zone.structure || {};
           const start = this.barTimes.find(time => time >= (meta.started_at_ms ?? 0) / 1000);
@@ -421,12 +468,6 @@
           const rectHeight = Math.max(1, Math.abs(bottom - top));
           context.fillStyle = color + (isSelected ? '3d' : zone.legacy ? '12' : isWeakened ? '18' : rangeCollapsed ? '1a' : '26');
           context.fillRect(left, rectTop, length, rectHeight);
-          if (zone.is_active && meta.timeframe) {
-            const side = meta.kind === 'RANGE' ? 'RANGE' : zone.side === 'support' ? 'SUP' : 'RES';
-            const watchSuffix = isWeakened ? ' (набл.)' : '';
-            labels.push({ text: `${side} ${meta.timeframe}${watchSuffix}`, color, x: left + 5, y: rectTop,
-              priority: isSelected ? 0 : 1 });
-          }
           if (isSelected || isWeakened) {
             context.strokeStyle = color;
             context.lineWidth = isSelected ? 2 : 1;
@@ -445,30 +486,6 @@
             context.lineTo(mediaSize.width, y);
             context.stroke();
           }
-        }
-        const painted = [];
-        context.font = '600 11px Inter, system-ui, sans-serif';
-        context.textBaseline = 'middle';
-        for (const label of labels.sort((a, b) => a.priority - b.priority || a.y - b.y)) {
-          if (label.y < 0 || label.y > mediaSize.height) continue;
-          const w = context.measureText(label.text).width + 10;
-          if (label.x + w > mediaSize.width - 90 && label.priority && ['5m', '15m'].some(tf => label.text.endsWith(tf))) continue;
-          const maxX = Math.max(8, mediaSize.width - w - 56);
-          let x = Math.min(label.x, maxX);
-          let y = Math.min(Math.max(label.y - 16, 2), mediaSize.height - 17);
-          const collides = (cx, cy) => painted.some(p => Math.abs(p.y - cy) < 17 && p.x < cx + w + 4 && cx < p.x + p.w + 4);
-          if (collides(x, y)) {
-            const altX = Math.max(8, x - w - 8);
-            const altY = Math.min(Math.max(label.y + 4, 2), mediaSize.height - 17);
-            if (!collides(altX, y)) x = altX;
-            else if (!collides(x, altY)) y = altY;
-            else continue;
-          }
-          context.fillStyle = C.card;
-          context.fillRect(x, y, w, 15);
-          context.fillStyle = label.color;
-          context.fillText(label.text, x + 5, y + 7.5);
-          painted.push({ x, y, w });
         }
         context.restore();
       });
@@ -532,24 +549,7 @@
     const futuresPoints = dedupSeries(flows, 'futures_cvd', width);
     const visibleSpot = spotPoints;
     const visibleFutures = futuresPoints;
-    const first = Math.min(visibleSpot[0]?.time ?? Infinity, visibleFutures[0]?.time ?? Infinity);
-    const last = Math.max(visibleSpot.at(-1)?.time ?? -Infinity, visibleFutures.at(-1)?.time ?? -Infinity);
-    const hasSpread = points => {
-      if (points.length < 2) return false;
-      let min = Infinity, max = -Infinity;
-      for (const point of points) {
-        if (point.value < min) min = point.value;
-        if (point.value > max) max = point.value;
-      }
-      return max > min;
-    };
-    const cvdMinutes = last > first ? Math.round((last - first) / 60) : 0;
-    const spotHasSpread = hasSpread(visibleSpot);
-    const futuresHasSpread = hasSpread(visibleFutures);
-    const cvdUseful = cvdMinutes >= 1 && (spotHasSpread || futuresHasSpread);
-    $('cvd-window').textContent = cvdUseful
-      ? `окно ${timeWithMinutes.format(first * 1000)}–${timeWithMinutes.format(last * 1000)} UTC (${cvdMinutes} мин) · обновл. ${timeWithSeconds.format(last * 1000)} UTC`
-      : 'Недостаточно истории для ТФ';
+    const hasSpread = points => points.length > 1 && points.some(point => point.value !== points[0].value);
     for (const id of ['scenario-snapshot', 'cvd-snapshot', 'liq-snapshot']) {
       $(id).textContent = data.as_of_ms ? `срез ${timeWithSeconds.format(data.as_of_ms)} UTC` : '';
     }
@@ -561,7 +561,7 @@
       const minMove = tick > 0 && Number.isFinite(tick) ? tick : 0.01;
       const [mantissa, exponent = '0'] = String(minMove).split('e');
       const precision = Math.max(0, (mantissa.split('.')[1]?.length || 0) - Number(exponent));
-      ch.main.applyOptions({ priceFormat: { type: 'price', minMove, precision }, lastValueVisible: true, priceLineVisible: true });
+      ch.main.applyOptions({ priceFormat: { type: 'price', minMove, precision }, lastValueVisible: false, priceLineVisible: false });
       ch.price.priceScale('right').applyOptions({ autoScale: true });
       const bars = (data.candles || []).map(b => ({ time: Math.floor(b.ts_ms / 1000), open: b.open, high: b.high, low: b.low, close: b.close }));
       ch.main.setData(bars);
@@ -606,32 +606,21 @@
       const aggMaskConsistent = aggMasks.size <= 1;
       const useAggOi = hasSpread(aggOi) && (!hasSpread(binOi) || (venuesN > 1 && aggMaskConsistent && aggOi.length >= binOi.length * 0.5));
       const oi = useAggOi ? aggOi : binOi;
-      const oiLeg = $('oi-legend');
-      if (oiLeg) {
-        const degTag = data.flow_archive_degraded ? ' · архив недоступен' : '';
-        oiLeg.textContent = (useAggOi
-          ? `OI (${venuesN || 'agg'} бирж)`
-          : (!aggMaskConsistent && hasSpread(aggOi) ? 'OI Binance (охват agg менялся)' : 'OI Binance')) + degTag;
-      }
-      const oiUseful = hasSpread(oi);
-      syncFlowPanes(oiUseful, cvdUseful);
-      $('oi-empty').hidden = oiUseful || !cvdUseful;
-      const coloredOi = oiUseful ? oi.map((point, idx) => {
-        const prev = idx > 0 ? oi[idx - 1] : null;
-        const maskChanged = useAggOi && prev && point.mask != null && prev.mask != null && point.mask !== prev.mask;
-        return {
-          time: point.time,
-          value: point.value,
-          color: (idx === 0 || maskChanged) ? C.muted : (point.value >= prev.value ? C.green : C.red),
-        };
-      }) : [];
-      ch.oiLine?.setData(coloredOi);
-      for (const [series, points, ok] of [[ch.spot, visibleSpot, spotHasSpread], [ch.futures, visibleFutures, futuresHasSpread]]) {
-        series?.setData(cvdUseful && ok ? points.map(point => ({ ...point, value: point.value - points[0].value })) : []);
-      }
+      drawFlowPane(ch, data, oi.map((point, index) => ({
+        time: point.time, value: point.value,
+        color: index === 0 || oi[index - 1].mask !== point.mask ? C.muted
+          : point.value >= oi[index - 1].value ? C.green : C.red,
+      })), useAggOi, visibleSpot, visibleFutures);
       drawZoneLines(data);
       if (range) scale.setVisibleLogicalRange(range);
-      else if (data.symbol && !sameChart) scale.fitContent();
+      else if (data.symbol && !sameChart && bars.length) {
+        scale.fitContent();
+        const full = scale.getVisibleLogicalRange();
+        const visibleBars = matchMedia('(max-width: 700px)').matches ? 80 : 150;
+        if (full && full.to - full.from > visibleBars) {
+          scale.setVisibleLogicalRange({ from: full.to - visibleBars, to: full.to });
+        }
+      }
       ch.symbol = data.symbol;
       ch.timeframe = data.timeframe;
     }
@@ -662,13 +651,6 @@
     const activeScenario = selectedZoneScenario(data);
     drawTimeframeContext(data);
     drawZoneList(data);
-    const hasSpotPts = (data.flows || []).some(x => x.spot_cvd !== null && x.spot_cvd !== undefined);
-    const spotLeg = $('cvd-spot-legend');
-    if (spotLeg) {
-      const noSpot = data.has_spot_market === false || !hasSpotPts;
-      spotLeg.innerHTML = `<i style="background:${noSpot ? C.muted : C.green}"></i>${noSpot ? 'Spot CVD (нет на Binance)' : 'Spot CVD'}`;
-      spotLeg.classList.toggle('muted', noSpot);
-    }
     const isStale = data.freshness_status === 'STALE' || data.stale === true;
     const isEvicted = data.tracking_status === 'EVICTED';
     const staleBanner = $('stale-banner');
@@ -844,7 +826,7 @@
     const base = data.scenario;
     const baseZoneId = base?.zone_id || base?.zone?.zone_id || null;
     const baseTf = base?.plan?.structure_tf || base?.zone?.structure?.timeframe || null;
-    let targetId = state.selectedZoneId;
+    let targetId = state.selectedZoneId || (state.signalId ? baseZoneId : null);
     if (!targetId) {
       if (baseZoneId && (!baseTf || baseTf === data.timeframe)) {
         targetId = baseZoneId;
@@ -935,102 +917,115 @@
     }
   }
 
+  function setChartQuote(ch, price) {
+    ch.currentPrice = price;
+    if (Number.isFinite(price)) {
+      if (ch.quoteLine) ch.quoteLine.applyOptions({ price });
+      else ch.quoteLine = ch.main.createPriceLine({
+        price, color: C.blue, lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, axisLabelVisible: false,
+      });
+    } else if (ch.quoteLine) {
+      ch.main.removePriceLine(ch.quoteLine);
+      ch.quoteLine = null;
+    }
+  }
+
+  function setChartMode(mode) {
+    state.chartMode = mode;
+    $('chart-mode').value = mode;
+    $('chart-tooltip').hidden = true;
+    if (state.coin) drawZoneLines(state.coin);
+  }
+
   function drawZoneLines(data) {
     const ch = state.charts;
     if (!ch) return;
-    ch.zoneLines.forEach(line => { ch.main.removePriceLine(line); });
+    for (const line of ch.zoneLines) ch.main.removePriceLine(line);
     ch.zoneLines = [];
-    ch.magnetLabels = [];
-    ch.priorityPrices = [];
-    ch.currentPrice = data.candles?.at(-1)?.close ?? data.price;
-    const activeScenario = selectedZoneScenario(data);
-    const linked = activeScenario?.zone;
-    const linkedId = activeScenario?.zone_id || linked?.zone_id || state.selectedZoneId || null;
-    const zones = (data.zones || []).filter(zone => (state.allZones && zone.legacy) || zoneVisible(zone, data.price));
-    if (linked?.structure && !zones.some(zone => zone.zone_id === linked.zone_id)) {
-      zones.push({...linked, legacy: !linked.is_active});
+    ch.levels = [];
+    ch.chartData = data;
+    setChartQuote(ch, data.price ?? data.candles?.at(-1)?.close);
+    const mode = state.chartMode;
+    const scenario = selectedZoneScenario(data);
+    const linked = scenario?.zone;
+    const linkedId = scenario?.zone_id || linked?.zone_id;
+    const distance = zone => Math.max(zone.low - data.price, data.price - zone.high, 0);
+    const zones = (data.zones || []).filter(zone => zoneVisible(zone, data.price)).sort((a, b) => distance(a) - distance(b));
+    const shown = new Map();
+    if (mode === 'structure') {
+      for (const side of ['support', 'resistance']) {
+        const zone = zones.find(candidate => candidate.side === side);
+        if (zone) shown.set(zone.zone_id, zone);
+      }
+      if (state.allZones) {
+        for (const zone of [...zones, ...(data.zones || []).filter(z => z.legacy)]) shown.set(zone.zone_id, zone);
+      }
     }
-    const focused = new Map();
-    for (const zone of zones) {
-      const key = `${zone.structure?.timeframe}:${zone.side}`;
-      if (!focused.has(key) || zone.zone_id === linkedId) focused.set(key, zone);
-    }
-    const primary = new Set(focused.values());
-    const prices = [];
-    const addLine = (price, color, title, style = 0, label = true, scale = false) => {
-      if (!Number.isFinite(price)) return;
-      if (scale) prices.push(price);
-      const line = ch.main.createPriceLine({
-        price, color, title, lineWidth: 1, lineStyle: style, axisLabelVisible: label,
-      });
-      ch.zoneLines.push(line);
-      return line;
+    if (linked && (mode === 'structure' || scenario.plan)) shown.set(linked.zone_id, linked);
+    if (data.scenario?.plan && data.scenario.zone) shown.set(data.scenario.zone.zone_id, data.scenario.zone);
+    ch.zonePrimitive.setZones([...shown.values()], ch.barTimes, linkedId);
+    const add = (price, title, color, priority, details, style = 0, line = true) => {
+      if (!Number.isFinite(price) || price <= 0) return;
+      ch.levels.push({ price, title, color, priority, ...details });
+      if (line) ch.zoneLines.push(ch.main.createPriceLine({
+        price, color, lineStyle: style, lineWidth: 1, axisLabelVisible: false,
+      }));
     };
-    ch.zonePrimitive.setZones(zones.filter(zone => state.allZones || primary.has(zone) || zone.zone_id === linkedId), ch.barTimes, linkedId);
-    if ($('show-magnets').checked) {
-      const higherTf = ['4h', '1d', '1w'].includes(data.timeframe);
-      const refPrice = Number.isFinite(Number(data.price)) ? Number(data.price) : ch.currentPrice;
-      const volume = bin => higherTf ? bin.hyperliquid_usd : bin.notional_usd;
-      const candidates = (data.liquidation?.bins || []).filter(bin =>
-        Number.isFinite(bin.price) && ['long', 'short'].includes(bin.side) && volume(bin) > 0
-        && (refPrice == null || refPrice <= 0 || Math.abs(bin.price - refPrice) / refPrice <= 0.20));
-      const byVolume = (a, b) => volume(b) - volume(a);
-      const top = candidates.filter(bin => refPrice == null || bin.price > refPrice).sort(byVolume).slice(0, 3);
-      const bottom = candidates.filter(bin => refPrice != null && bin.price <= refPrice).sort(byVolume).slice(0, 3);
-      const selected = [...top, ...bottom].sort(byVolume);
-      for (const bin of selected) {
-        const short = bin.side === 'short';
-        const side = short ? 'S' : 'L';
-        const hasFact = bin.hyperliquid_usd > 0;
-        const hasEstimate = !higherTf && bin.cex_est_usd > 0;
-        const { Dashed, Solid } = LightweightCharts.LineStyle;
-        if (hasEstimate) {
-          const estTitle = hasFact ? '' : `${fmtMagnetUsd(bin.cex_est_usd)} ${side}`;
-          const line = addLine(bin.price, short ? '#67e8f9' : '#fbbf24', '', Dashed, false, false);
-          if (!hasFact && line) ch.magnetLabels.push({ price: bin.price, line, title: estTitle, visible: false });
-        }
-        if (hasFact) {
-          const factTitle = `${fmtMagnetUsd(bin.hyperliquid_usd)} ${side}`;
-          const line = addLine(bin.price, short ? '#34d399' : '#fb7185', '', Solid, false, false);
-          if (line) ch.magnetLabels.push({ price: bin.price, line, title: factTitle, visible: false });
-        }
+    const source = data.source_venue === 'binanceusdm' ? 'Binance' : (data.source_venue || 'Рыночный срез');
+    for (const zone of [...shown.values()].slice(0, 12)) {
+      add(zoneLinePrice(zone, data.price), formatZoneLabel(zone), zoneColor(zone), 2, {
+        side: zone.side === 'support' ? 'Поддержка' : zone.side === 'resistance' ? 'Сопротивление' : 'Зона',
+        source, stamp: data.as_of_ms,
+      }, 0, false);
+    }
+    const plan = data.selected_pump_event || scenario?.plan || data.scenario?.plan;
+    const geometry = planGeometry(plan || {});
+    const planLevels = plan ? [
+      [plan.entry ?? plan.entry_price, 'Entry', C.blue], [plan.sl ?? plan.sl_price, 'SL', C.red],
+      [plan.tp1 ?? plan.tp1_price, 'TP1', C.green], [plan.tp2 ?? plan.tp2_price, 'TP2', C.green],
+      [plan.setup_kind === 'RANGE' ? geometry.protective_boundary : null, 'Cancel', C.amber],
+    ] : [];
+    if (planLevels[2]?.[0] === planLevels[3]?.[0] && planLevels.length) {
+      planLevels[2][1] = 'TP1 / TP2';
+      planLevels.splice(3, 1);
+    }
+    for (const [price, title, color] of planLevels) {
+      add(price, title, color, 1, { side: plan.direction || data.scenario_direction, source: 'План EdgeHunter', stamp: data.as_of_ms }, title === 'Cancel' ? 2 : 0);
+    }
+    const status = $('chart-layer-status');
+    status.hidden = mode === 'structure' && !$('show-magnets').checked;
+    if (mode === 'liquidations' || (mode === 'structure' && $('show-magnets').checked)) {
+      const bins = (data.liquidation?.bins || []).filter(b => Number.isFinite(b.price)
+        && ['long', 'short'].includes(b.side) && (b.hyperliquid_usd > 0 || b.cex_est_usd > 0));
+      const score = b => (b.hyperliquid_usd || 0) + (b.cex_est_usd || 0);
+      const ranked = bins.slice().sort((a, b) => score(b) - score(a));
+      const peak = score(ranked[0] || {}) || 1;
+      for (const bin of ranked.slice(0, mode === 'liquidations' ? 24 : 6)) {
+        const fact = bin.hyperliquid_usd || 0, estimate = bin.cex_est_usd || 0;
+        const side = bin.side === 'short' ? 'Ликвидации шортов' : 'Ликвидации лонгов';
+        add(bin.price, fmtMagnetUsd(score(bin)), bin.side === 'short' ? C.green : C.red, 3, {
+          side, source: [fact > 0 && 'HL Fact', estimate > 0 && 'CEX Est'].filter(Boolean).join(' / '),
+          stamp: data.liquidation.as_of_ms, usd: score(bin), fact, estimate,
+          profile: mode === 'liquidations' ? { fact: fact / peak, estimate: estimate / peak } : null,
+        }, estimate && !fact ? 2 : 0, mode === 'structure');
+      }
+      updateHtml(status, bins.length
+        ? '<span><i class="profile-key fact"></i> HL Fact · позиции наблюдаемых адресов Hyperliquid</span><span><i class="profile-key estimate"></i> CEX Est · оценочные кластеры</span>'
+        : 'Нет доступного среза кластеров');
+    } else if (mode === 'orderbook') {
+      const walls = data.coin_state?.orderbook_walls;
+      updateHtml(status, walls?.length ? `Живой стакан · ${walls.length} стен в срезе`
+        : Array.isArray(walls)
+          ? (data.checklist?.orderbook === false ? 'Нет доступного среза стакана' : 'В срезе нет стен, прошедших фильтр')
+          : 'Проекция стен стакана для этой пары недоступна');
+      for (const wall of (walls || []).slice(0, 8)) {
+        const side = wall.side === 'bid' ? 'Bid · покупка' : 'Ask · продажа';
+        add(wall.price, `${wall.side === 'bid' ? 'Bid' : 'Ask'} ${fmtUsd(wall.notional_usd)}`,
+          wall.side === 'bid' ? C.green : C.red, 3, { side, source: wall.venue || source, stamp: data.as_of_ms, usd: wall.notional_usd });
       }
     }
-    const plan = data.selected_pump_event ? null : activeScenario?.plan;
-    if (plan) {
-      const geometry = planGeometry(plan);
-      const levels = [
-        [plan.entry, C.blue, 'Entry', 0],
-        [plan.entry_fill_px !== plan.entry ? plan.entry_fill_px : null, C.purple, 'Fill', 2],
-        [plan.sl, C.red, 'SL', 0],
-        [plan.tp1, C.green, plan.tp1 === plan.tp2 ? 'TP' : 'TP1', 2],
-        ...(plan.tp1 === plan.tp2 ? [] : [[plan.tp2, C.green, 'TP2', 2]]),
-        [geometry.mtf_refined_entry?.entry, C.blue, 'MTF', 2],
-        [geometry.base_on_base?.sl, C.red, 'SL*', 2],
-        [plan.setup_kind === 'RANGE' ? geometry.protective_boundary : undefined, C.muted, '2T', 2],
-      ];
-      levels.forEach(([price, color, title, style]) => {
-        if (Number.isFinite(price)) ch.priorityPrices.push(price);
-        addLine(price, color, title, style, true, true);
-      });
-    }
-    const event = data.selected_pump_event;
-    if (event) {
-      const saved = event.plan || {};
-      for (const [price, color, title, style] of [
-        [event.entry_price, C.blue, 'Pump/Dump Entry', 0],
-        [event.sl_price, C.red, 'Pump/Dump SL', 0],
-        [event.tp1_price, C.green, 'Pump/Dump TP1', 2],
-        [event.tp2_price, C.green, 'Pump/Dump TP2', 2],
-        [saved.entry_zone_low, C.blue, 'Entry zone low', 2],
-        [saved.entry_zone_high, C.blue, 'Entry zone high', 2],
-        [event.local_hl_5m, C.amber, '5m HL', 2],
-      ]) {
-        if (Number.isFinite(price)) ch.priorityPrices.push(price);
-        addLine(price, color, title, style, true, true);
-      }
-    }
-    ch.main.applyOptions({ autoscaleInfoProvider: (original) => {
+    const prices = planLevels.map(row => row[0]).filter(price => Number.isFinite(price) && price > 0);
+    ch.main.applyOptions({ autoscaleInfoProvider: original => {
       const info = original();
       if (!info?.priceRange || !prices.length) return info;
       return { ...info, priceRange: {
@@ -1038,30 +1033,61 @@
         maxValue: Math.max(info.priceRange.maxValue, ...prices),
       }};
     }});
-    scheduleMagnetLabels(ch);
+    scheduleChartLabels(ch);
   }
 
-  function scheduleMagnetLabels(ch) {
-    if (ch.magnetFrame) return;
-    ch.magnetFrame = requestAnimationFrame(() => {
-      ch.magnetFrame = null;
+  function levelDescription(level, data) {
+    const age = Number.isFinite(level.stamp) ? `${Math.max(0, Math.round((Date.now() - level.stamp) / 1000))} с назад` : 'возраст неизвестен';
+    const volume = level.fact || level.estimate
+      ? [level.fact > 0 && `HL Fact ${fmtUsd(level.fact)}`, level.estimate > 0 && `CEX Est ${fmtUsd(level.estimate)}`].filter(Boolean).join(' · ')
+      : Number.isFinite(level.usd) ? fmtUsd(level.usd) : 'объём недоступен';
+    return `${level.side || level.title} · ${fmtTickPrice(level.price, data.tick_size)} · ${volume} · ${level.source} · ${age}`;
+  }
+
+  function scheduleChartLabels(ch) {
+    if (!ch || ch.labelFrame) return;
+    ch.labelFrame = requestAnimationFrame(() => {
+      ch.labelFrame = null;
       const height = ch.price.panes()[0].getHeight();
-      const spacing = Math.max(20, height * .015);
-      const priceY = Number.isFinite(ch.currentPrice) ? ch.main.priceToCoordinate(ch.currentPrice) : null;
-      const occupied = priceY == null ? [] : [priceY];
-      for (const px of ch.priorityPrices || []) {
-        const py = ch.main.priceToCoordinate(px);
-        if (py != null && py >= 0 && py <= height) occupied.push(py);
-      }
-      for (const label of ch.magnetLabels) {
-        const y = ch.main.priceToCoordinate(label.price);
-        const visible = y != null && y >= 0 && y <= height
-          && occupied.every(other => Math.abs(y - other) >= spacing);
-        if (visible) occupied.push(y);
-        if (visible !== label.visible) {
-          label.line.applyOptions({ axisLabelVisible: visible, title: visible ? label.title : '' });
-          label.visible = visible;
+      const width = ch.price.timeScale().width();
+      const data = ch.chartData || {};
+      const spot = {
+        price: ch.currentPrice, title: 'Цена', color: C.blue, priority: 0,
+        source: data.source_venue === 'binanceusdm' ? 'Binance' : (data.source_venue || 'Рыночный срез'),
+        stamp: data.price_ts_ms ?? data.as_of_ms,
+      };
+      const levels = [spot, ...ch.levels].sort((a, b) => a.priority - b.priority);
+      const labels = [], bars = [], occupied = [];
+      const spacing = 24;
+      for (const level of levels) {
+        if (!Number.isFinite(level.price)) continue;
+        const y = ch.main.priceToCoordinate(level.price);
+        if (y == null || y < 0 || y > height) continue;
+        const tip = esc(levelDescription(level, data));
+        if (level.profile) {
+          const maximum = Math.min(98, width * .25);
+          bars.push(`<button type="button" class="profile-bar" style="left:${width - maximum}px;top:${y - 5}px;width:${maximum}px;--level:${level.color}" data-level-tip="${tip}" aria-label="${tip}">${level.profile.fact ? `<i class="fact" style="width:${level.profile.fact * 100}%"></i>` : ''}${level.profile.estimate ? `<i class="estimate" style="width:${level.profile.estimate * 100}%"></i>` : ''}</button>`);
         }
+        const origin = Math.round(Math.min(height - 11, Math.max(11, y)));
+        let position = origin;
+        if (level.priority <= 1) {
+          for (let step = 0; occupied.some(p => Math.abs(position - p) < spacing) && step < height / spacing * 2; step++) {
+            position = origin + (step % 2 ? -1 : 1) * Math.ceil((step + 1) / 2) * spacing;
+            if (position < 11 || position > height - 11) position = origin;
+          }
+        }
+        if (occupied.some(p => Math.abs(position - p) < spacing)) continue;
+        occupied.push(position);
+        const name = esc(level.title), price = esc(fmtTickPrice(level.price, data.tick_size));
+        labels.push(`<button type="button" class="price-tag priority-${level.priority}" style="right:${Math.max(0, $('price-chart').clientWidth - width - 67)}px;top:${position}px;--level:${level.color}" data-level-tip="${tip}" aria-label="${tip}"><span>${name}</span> ${price}</button>`);
+      }
+      updateHtml($('chart-levels'), bars.join('') + labels.join(''));
+      const start = $('history-start');
+      const x = ch.historyStart == null ? null : ch.price.timeScale().timeToCoordinate(ch.historyStart);
+      start.hidden = x == null || x < 0 || x > width;
+      if (!start.hidden) {
+        start.style.left = `${x}px`;
+        start.style.height = `${ch.price.panes().reduce((total, pane) => total + pane.getHeight(), 0)}px`;
       }
     });
   }
@@ -1935,10 +1961,13 @@
           const coin = state.coin;
           const oldPrice = coin.price;
           coin.price = quote.price;
+          coin.price_ts_ms = quote.price_ts_ms;
+          setChartQuote(state.charts, quote.price);
+          scheduleChartLabels(state.charts);
           renderQuote(quote.price, quote.price_ts_ms, 'котировка');
           const priceEl = $('coin-telemetry-price');
           if (priceEl) priceEl.textContent = fmtTickPrice(quote.price, coin.tick_size);
-          if ((coin.zones || []).some(zone =>
+          if (oldPrice !== coin.price && (coin.zones || []).some(zone =>
             zoneVisible(zone, oldPrice) !== zoneVisible(zone, coin.price) ||
             zoneLinePrice(zone, oldPrice) !== zoneLinePrice(zone, coin.price))) {
             drawZoneLines(coin);
@@ -1968,6 +1997,36 @@
   $('chart-png').addEventListener('click', () => {
     const canvas = state.charts?.price.takeScreenshot(true, false);
     if (!canvas) return;
+    const overlay = $('chart-levels');
+    const bounds = overlay.getBoundingClientRect();
+    const ctx = canvas.getContext('2d');
+    ctx.save();
+    ctx.scale(canvas.width / bounds.width, canvas.height / bounds.height);
+    for (const bar of overlay.querySelectorAll('.profile-bar i')) {
+      const rect = bar.getBoundingClientRect();
+      const color = getComputedStyle(bar).getPropertyValue('--level').trim();
+      const x = rect.left - bounds.left, y = rect.top - bounds.top;
+      ctx.fillStyle = ctx.strokeStyle = color;
+      if (bar.classList.contains('fact')) ctx.fillRect(x, y, rect.width, rect.height);
+      else {
+        ctx.setLineDash([2, 2]);
+        ctx.strokeRect(x, y, rect.width, rect.height);
+        ctx.setLineDash([]);
+      }
+    }
+    for (const tag of overlay.querySelectorAll('.price-tag')) {
+      const rect = tag.getBoundingClientRect(), style = getComputedStyle(tag);
+      const x = rect.left - bounds.left, y = rect.top - bounds.top;
+      ctx.fillStyle = style.backgroundColor;
+      ctx.strokeStyle = style.borderColor;
+      ctx.fillRect(x, y, rect.width, rect.height);
+      ctx.strokeRect(x, y, rect.width, rect.height);
+      ctx.fillStyle = style.color;
+      ctx.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+      ctx.textBaseline = 'middle';
+      ctx.fillText(tag.textContent, x + 5, y + rect.height / 2);
+    }
+    ctx.restore();
     const link = document.createElement('a');
     link.download = `${state.symbol}-${state.tf}.png`;
     link.href = canvas.toDataURL('image/png');
@@ -2000,7 +2059,9 @@
     loadCoin();
   }));
   $('show-magnets').addEventListener('change', () => { if (state.coin) drawZoneLines(state.coin); });
-  $('show-flow-panes').addEventListener('change', () => {
+  $('chart-mode').addEventListener('change', event => setChartMode(event.target.value));
+  $('flow-mode').addEventListener('change', event => {
+    state.flowMode = event.target.value;
     if (state.coin) drawCoin(state.coin, { preserveViewport: true });
   });
   $('all-zones').addEventListener('change',event=>{state.allZones=event.target.checked;if(state.coin)drawZoneLines(state.coin);});
@@ -2011,7 +2072,7 @@
     btn.setAttribute('aria-pressed', String(state.logScale));
     if (state.charts?.main) {
       state.charts.main.priceScale('right').applyOptions({ mode: state.logScale ? 1 : 0 });
-      scheduleMagnetLabels(state.charts);
+      scheduleChartLabels(state.charts);
     }
   });
   $('zone-tier-filter')?.addEventListener('click', (ev) => {
@@ -2073,6 +2134,7 @@
   });
   $('scenario-strip').addEventListener('click', event => {
     if (!event.target.closest('#scenario-more')) return;
+    $('terminal-scenario').open = true;
     const detail = $('scenario-detail');
     detail.focus({ preventScroll: true });
     detail.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });

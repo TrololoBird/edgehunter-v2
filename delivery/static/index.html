@@ -5,15 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>EdgeHunter v2.0</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261210-1">
+  <link rel="stylesheet" href="/static/style.css?v=20261210-2">
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script defer src="/static/app.js?v=20261210-1"></script>
+  <script defer src="/static/app.js?v=20261210-2"></script>
 </head>
 <body>
   <header class="topbar">
     <a class="brand" href="/">EDGE<span>HUNTER</span><small>v2.0</small></a>
     <div class="market-select"><select id="symbol-list" aria-label="Ликвидные пары"></select><input id="symbol-input" value="BTCUSDT" placeholder="Монета (BTC, SOL, PEPE…)" aria-label="Символ Binance Futures"><button id="load-symbol">Открыть</button></div>
-    <div id="macro-line" class="macro-line">Макро: загрузка…</div>
     <button type="button" id="live-status-bar" class="live-status-bar" aria-label="Статус системы" title="Открыть вкладку Система">
       <span id="ws-status" class="status-pill warn">RECONNECTING</span>
       <span id="engine-status" class="status-pill">ENGINE</span>
@@ -31,30 +30,57 @@
   <main>
     <section id="view-terminal" class="view active">
       <div class="panel chart-panel">
-        <div class="panel-head"><div><h1 id="coin-title">BTCUSDT</h1><span id="quote-meta" class="muted">Ожидание среза…</span><div id="coin-telemetry" class="telemetry-bar"></div></div>
-          <div class="toolbar"><select id="timeframe"><option>15m</option><option>5m</option><option>1m</option><option>1h</option><option>4h</option><option>1d</option><option>1w</option></select><div class="segmented"><button data-direction="LONG" class="selected long">Long</button><button data-direction="SHORT" class="short">Short</button></div><label class="toggle"><input type="checkbox" id="all-zones"><span>Все зоны</span></label><label class="toggle"><input type="checkbox" id="show-magnets" checked><span>Магниты</span></label><label class="toggle"><input type="checkbox" id="show-flow-panes" checked aria-controls="price-chart flow-legend"><span>OI/CVD</span></label><button type="button" id="scale-mode-btn" title="Шкала цены Linear / Log">Log</button><button type="button" id="events-toggle">События</button><button type="button" id="chart-png">PNG</button></div></div>
-        <div id="timeframe-context" class="timeframe-context" aria-label="Course HTF"></div>
+        <div class="panel-head chart-header">
+          <div class="chart-identity"><h1 id="coin-title">BTCUSDT</h1><span id="quote-meta" class="muted">Ожидание среза…</span></div>
+          <div class="toolbar">
+            <select id="timeframe" aria-label="Таймфрейм"><option>15m</option><option>5m</option><option>1m</option><option>1h</option><option>4h</option><option>1d</option><option>1w</option></select>
+            <select id="chart-mode" aria-label="Режим графика"><option value="structure">Структура</option><option value="liquidations">Ликвидации</option><option value="orderbook">Стакан</option></select>
+            <details class="chart-tools">
+              <summary>Настройки</summary>
+              <div class="chart-tool-menu">
+                <div class="segmented"><button data-direction="LONG" class="selected long">Long</button><button data-direction="SHORT" class="short">Short</button></div>
+                <label class="toggle"><input type="checkbox" id="all-zones"><span>Все зоны</span></label>
+                <label class="toggle"><input type="checkbox" id="show-magnets"><span>Магниты</span></label>
+                <button type="button" id="scale-mode-btn" title="Шкала цены Linear / Log">Log</button>
+                <button type="button" id="events-toggle">События</button><button type="button" id="chart-png">PNG</button>
+              </div>
+            </details>
+          </div>
+        </div>
         <div class="terminal-grid">
           <div class="terminal-chart">
-            <div id="price-chart" class="price-chart" aria-label="Свечи, OI и CVD"></div>
-            <div id="flow-legend" class="sub-label sub-label-row">
-              <span id="oi-legend">OI</span>
-              <span id="oi-empty" hidden>Недостаточно истории для ТФ</span>
-              <span id="cvd-spot-legend">Spot CVD</span><span>Perp CVD</span>
-              <span id="cvd-window"></span><span id="cvd-snapshot" class="snapshot-time"></span>
+            <div class="chart-shell">
+              <div id="price-chart" class="price-chart" aria-label="Свечной график"></div>
+              <div id="chart-levels" class="chart-levels"></div>
+              <div id="chart-tooltip" class="chart-tooltip" role="tooltip" hidden></div>
+              <div id="history-start" class="history-start" title="Начало доступного ряда" hidden></div>
+            </div>
+            <div id="chart-layer-status" class="chart-layer-status" hidden></div>
+            <div id="flow-legend" class="flow-controls">
+              <label for="flow-mode">Индикатор</label>
+              <select id="flow-mode"><option value="oi">OI</option><option value="cvd">CVD</option><option value="liquidations">Ликвидации</option></select>
+              <strong id="flow-source"></strong><span id="cvd-window" class="muted"></span>
+              <span id="cvd-snapshot" class="snapshot-time" hidden></span>
             </div>
           </div>
           <aside id="scenario-detail" class="decision-rail" tabindex="-1">
             <div id="stale-banner" class="stale-banner" hidden></div>
             <div id="scenario-strip" class="scenario-strip" aria-live="polite"></div>
+            <details id="terminal-scenario"><summary>Сценарий и риски</summary>
             <div class="panel-head"><span id="scenario-state" class="badge"></span><time id="plan-countdown"></time></div>
             <div id="scenario-snapshot" class="snapshot-time"></div>
             <div id="scenario-body" class="scenario-body">Ожидание среза</div>
             <div id="risk-context" class="risk-stack"></div>
             <details id="microstructure-details"><summary>Микроструктура</summary><div id="microstructure-context" class="risk-stack"></div></details>
-            <h3>Магниты</h3><div id="liq-snapshot" class="snapshot-time"></div>
+            </details>
+            <details><summary>Рыночный контекст</summary>
+              <div id="coin-telemetry" class="telemetry-bar"></div>
+              <div id="timeframe-context" class="timeframe-context" aria-label="Course HTF"></div>
+              <div id="macro-line" class="macro-line">Макро: загрузка…</div>
+            </details>
+            <details><summary>Профиль ликвидаций</summary><div id="liq-snapshot" class="snapshot-time"></div>
             <p class="liq-legend">Сплошная · HL Fact / пунктир · CEX Est</p>
-            <div id="liq-bars"></div><div id="magnet-summary" class="magnet-summary"></div>
+            <div id="liq-bars"></div><div id="magnet-summary" class="magnet-summary"></div></details>
             <details><summary>Индикаторы</summary><div id="course-indicators"></div></details>
             <details><summary>Post-Impulse</summary><div id="post-impulse"></div></details>
             <details><summary>Журнал · Модель / VST</summary><div id="terminal-journal"></div><div id="terminal-timeline"></div></details>

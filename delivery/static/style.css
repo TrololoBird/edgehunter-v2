@@ -242,3 +242,85 @@ summary { cursor: pointer; }
   .stats-filters label { flex: 1 1 135px; }
   .stats-filters select, .stats-filters input { width: 100%; min-width: 0; }
 }
+
+/* Terminal chart and its two shared axes. */
+.chart-panel .chart-header { display: flex; align-items: center; gap: 8px; }
+.chart-identity { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.chart-identity h1 { margin: 0; }
+.chart-header .toolbar { gap: 7px; }
+.chart-tools { position: relative; }
+.chart-tools summary { cursor: pointer; padding: 7px; color: var(--muted); }
+.chart-tool-menu {
+  position: absolute; right: 0; top: 100%; z-index: 6; min-width: 190px;
+  display: grid; gap: 8px; padding: 10px; background: var(--card); border: 1px solid var(--border);
+  border-radius: 8px; box-shadow: 0 6px 22px #0008;
+}
+.chart-shell { position: relative; isolation: isolate; }
+.terminal-grid { grid-template-columns: minmax(0, 1fr) minmax(230px, 24%); }
+.terminal-chart .price-chart { height: clamp(460px, 69vh, 780px); }
+.chart-levels { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+.price-tag {
+  pointer-events: auto; position: absolute; transform: translateY(-50%); white-space: nowrap;
+  border: 1px solid var(--level); border-radius: 4px; background: var(--card); color: var(--text);
+  padding: 2px 5px; font-size: 11px; line-height: 15px;
+}
+.price-tag span { color: var(--level); }
+.price-tag.priority-0 { background: var(--level); color: #fff; font-weight: 700; }
+.price-tag.priority-0 span { color: inherit; }
+.price-tag.priority-1 { font-weight: 700; }
+.price-tag.priority-2,.price-tag.priority-3 { font-size: 10px; }
+.profile-bar {
+  position: absolute; pointer-events: auto; padding: 0; height: 10px; border: 0;
+  background: transparent; display: flex; justify-content: flex-end; align-items: center; gap: 1px;
+}
+.profile-bar i { height: 6px; min-width: 0; }
+.profile-bar .fact { background: var(--level); }
+.profile-bar .estimate { border: 1px dashed var(--level); background: color-mix(in srgb, var(--level) 20%, transparent); }
+.chart-tooltip {
+  position: absolute; right: 8px; max-width: min(300px, 85%); z-index: 3; pointer-events: none;
+  padding: 7px 9px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  font-size: 12px; box-shadow: 0 4px 12px #0008;
+}
+.history-start {
+  position: absolute; top: 0; border-left: 1px dashed #8a99b288; pointer-events: none; z-index: 1;
+}
+.history-start::after { content: ''; position: absolute; bottom: 0; left: -4px; border: 4px solid transparent; border-bottom-color: var(--muted); }
+.chart-layer-status, .flow-controls { font-size: 11px; color: var(--muted); }
+.chart-layer-status:not([hidden]), .flow-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin-top: 8px; }
+.profile-key { display: inline-block; width: 16px; height: 6px; color: var(--muted); }
+.profile-key.fact { background: currentColor; }
+.profile-key.estimate { border: 1px dashed currentColor; }
+.flow-controls select { padding: 4px 6px; }
+.flow-controls strong { color: var(--text); }
+@media (max-width: 960px) {
+  .terminal-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 700px) {
+  body:has(#view-terminal.active) .topbar { min-height: 0; padding: 5px 9px; position: static; }
+  body:has(#view-terminal.active) .topbar .brand,
+  body:has(#view-terminal.active) .topbar .live-status-bar,
+  body:has(#view-terminal.active) .topbar #symbol-list { display: none; }
+  body:has(#view-terminal.active) .market-select { width: auto; }
+  body:has(#view-terminal.active) .market-select input { width: 120px; }
+  body:has(#view-terminal.active) .market-select input,
+  body:has(#view-terminal.active) .market-select button { padding: 4px 7px; }
+  body:has(#view-terminal.active) #tabs { padding-block: 2px; }
+  #view-terminal .chart-panel { padding: 7px; }
+  .chart-panel .chart-header { flex-wrap: wrap; }
+  .chart-identity { flex-basis: 100%; }
+  .chart-identity h1 { font-size: 16px; }
+  .chart-identity #quote-meta { font-size: 11px; }
+  .chart-header .toolbar { width: 100%; }
+  .chart-header .toolbar select { padding: 4px 6px; }
+  .chart-tools { margin-left: auto; }
+  .chart-tools summary { font-size: 11px; }
+  .terminal-chart .price-chart { height: clamp(400px, 64vh, 630px); }
+  .terminal-grid { margin-top: 6px; }
+  .price-tag { font-size: 10px; }
+  .decision-rail { scroll-margin-top: 10px; }
+}
+@media (min-width: 701px) {
+  body:has(#view-terminal.active) .topbar { min-height: 52px; padding-block: 5px; }
+  body:has(#view-terminal.active) #tabs { padding-block: 5px; }
+  body:has(#view-terminal.active) main { padding-top: 10px; }
+}
