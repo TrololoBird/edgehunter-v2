@@ -166,6 +166,9 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._minute_history: dict[str, deque] = {}
         self._minute_baselines: dict[str, MinuteBaseline] = {}
         self._minute_seen: dict[tuple, int] = {}
+        self._pending_minute_closed: list[tuple] = []
+        self._minute_closed_event = asyncio.Event()
+        self._minute_analytics_task: asyncio.Task | None = None
         self.minute_events = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
         self.phase_closes = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
         self.structure_closes: asyncio.Queue[str] = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
@@ -1235,6 +1238,220 @@ class MarketFeed(UniverseManager, GapRecovery):
             await asyncio.sleep(CLOCK_REFRESH_SECONDS)
             await self._sync_binance_clock()
 
+    @staticmethod
+    def _enrich_minute_candidate(
+        candidate,
+        prior_history: tuple[Candle, ...],
+        candle: Candle,
+        opened: int,
+        received: int,
+        ticker_info: tuple[int, float | None, object],
+        trades: int | None,
+        config: MinuteAlertConfig,
+    ):
+        opens = {bar.ts_ms: bar.open for bar in prior_history[-14:]}
+        opens[opened] = candle.open
+        prices = [opens.get(opened - (minutes - 1) * 60_000) for minutes in (1, 5, 15)]
+        dp1, dp5, dp15 = [(candle.close / price - 1) * 100 if price else None for price in prices]
+        ticker_ms, quote_24h, _ = ticker_info
+        impulse_bars = (*prior_history[-14:], candle) if candidate.kind.startswith("CREEPING_") else (candle,)
+        enriched = replace(
+            candidate,
+            quote_1m=candle.quote_volume,
+            quote_24h=quote_24h if 0 <= received - ticker_ms <= 120_000 else None,
+            trades=trades,
+            dp1=dp1,
+            dp5=dp5,
+            dp15=dp15,
+            high=max(bar.high for bar in impulse_bars),
+            low=min(bar.low for bar in impulse_bars),
+        )
+        reason = liquidity_rejection(asdict(enriched), config)
+        return enriched, reason
+
+    @classmethod
+    def _evaluate_closed_minute_batch(
+        cls,
+        batch: list[tuple],
+        btc_history: tuple[Candle, ...],
+        config: MinuteAlertConfig,
+    ) -> list[tuple]:
+        btc_cache: dict[int, float | None] = {}
+
+        def _btc_return(opened_ms: int) -> float | None:
+            if opened_ms in btc_cache:
+                return btc_cache[opened_ms]
+            btc_window = tuple(b for b in btc_history if opened_ms - 15 * MINUTE_MS <= b.ts_ms < opened_ms)
+            if (
+                len(btc_window) == 15
+                and all(b.ts_ms == opened_ms - (15 - idx) * MINUTE_MS for idx, b in enumerate(btc_window))
+                and btc_window[0].open > 0
+            ):
+                ret: float | None = btc_window[-1].close / btc_window[0].open - 1.0
+            else:
+                ret = None
+            btc_cache[opened_ms] = ret
+            return ret
+
+        batch_baselines: dict[str, MinuteBaseline | None] = {}
+        results: list[tuple] = []
+        for (
+            symbol,
+            opened,
+            stamp,
+            received,
+            offset_is_none,
+            fresh,
+            rest_overlap,
+            candle,
+            prior_history,
+            after_history,
+            store_prior,
+            prev_base,
+            ticker_info,
+            trades,
+        ) in batch:
+            if rest_overlap:
+                base = MinuteBaseline.from_bars(prior_history)
+            elif symbol in batch_baselines:
+                base = batch_baselines[symbol]
+            else:
+                base = prev_base
+            ready = base is not None and base.end_ms == opened
+            skip_key: str | None = None
+            if offset_is_none:
+                skip_key = "tier1_skip:clock_unsynced"
+            elif not fresh:
+                skip_key = "tier1_skip:ingest_lag"
+            elif not ready:
+                skip_key = "tier1_skip:history_gap"
+
+            raw_candidates: list[tuple] = []
+            creeping_btc_gap = False
+            if ready and fresh and base is not None:
+                event = base.evaluate(symbol, candle, stamp, True)
+                btc_ret = _btc_return(opened)
+                if btc_ret is not None:
+                    creep = detect_creeping_impulse(
+                        symbol, prior_history, candle, stamp, base.turnover,
+                        btc_return_15m=btc_ret,
+                    )
+                    if creep is not None:
+                        raw_candidates.append(
+                            cls._enrich_minute_candidate(
+                                creep, prior_history, candle, opened, received, ticker_info, trades, config,
+                            )
+                        )
+                else:
+                    creeping_btc_gap = True
+                if event is not None:
+                    raw_candidates.append(
+                        cls._enrich_minute_candidate(
+                            event, prior_history, candle, opened, received, ticker_info, trades, config,
+                        )
+                    )
+            atr = wilder_atr(prior_history) if raw_candidates else None
+            window = tuple(b for b in after_history if opened - b.ts_ms <= 65 * 60_000)
+            baseline = MinuteBaseline.from_bars(window)
+            rebuilt_bars: tuple[Candle, ...] | None = None
+            if baseline is None and store_prior:
+                merged = (*store_prior, candle)
+                baseline = MinuteBaseline.from_bars(merged)
+                if baseline is not None:
+                    rebuilt_bars = merged
+            batch_baselines[symbol] = baseline
+            results.append((
+                symbol,
+                opened,
+                received,
+                candle,
+                skip_key,
+                creeping_btc_gap,
+                raw_candidates,
+                atr,
+                baseline,
+                rebuilt_bars,
+            ))
+        return results
+
+    def _apply_closed_minute_results(self, results: list[tuple]) -> None:
+        evaluated_ms = now_ms()
+        for (
+            symbol,
+            opened,
+            received,
+            candle,
+            skip_key,
+            creeping_btc_gap,
+            raw_candidates,
+            atr,
+            baseline,
+            rebuilt_bars,
+        ) in results:
+            if skip_key is not None:
+                self.minute_counts[skip_key] += 1
+            if creeping_btc_gap:
+                self.minute_counts["tier1_skip:creeping_btc_history_gap"] += 1
+            candidates = []
+            for candidate, reason in raw_candidates:
+                key = symbol, candidate.direction, candidate.kind, True, reason
+                if self._minute_seen.get(key) != opened:
+                    self._minute_seen[key] = opened
+                    if candidate.kind == "BREAKOUT" and symbol not in self.symbols:
+                        self.store.merge_candles(symbol, "1m", (candle,))
+                    candidates.append((candidate, reason))
+            self._put_event(
+                "minute_events",
+                self.minute_events,
+                (symbol, candle, True, candidates, received, evaluated_ms, atr),
+            )
+            if rebuilt_bars is not None:
+                history = self._minute_history.get(symbol)
+                if history is not None and (not history or history[-1].ts_ms == opened):
+                    history.clear()
+                    history.extend(rebuilt_bars)
+            if baseline is not None:
+                prev = self._minute_baselines.get(symbol)
+                if prev is None or baseline.end_ms >= prev.end_ms:
+                    self._minute_baselines[symbol] = baseline
+            else:
+                prev = self._minute_baselines.get(symbol)
+                if prev is None or prev.end_ms <= opened:
+                    self._minute_baselines.pop(symbol, None)
+            self.minute_counts["closed"] += 1
+
+    async def _minute_analytics_worker(self) -> None:
+        while not self._stop.is_set():
+            await self._minute_closed_event.wait()
+            if self._stop.is_set():
+                return
+            if len(self._pending_minute_closed) < 128:
+                await asyncio.sleep(0.02)
+            self._minute_closed_event.clear()
+            if not self._pending_minute_closed:
+                continue
+            batch = self._pending_minute_closed
+            self._pending_minute_closed = []
+            # Refresh prev_base for items whose previous baseline may have just been installed.
+            refreshed_batch = []
+            for item in batch:
+                if item[11] is None and not item[6]:
+                    item = (*item[:11], self._minute_baselines.get(item[0]), *item[12:])
+                refreshed_batch.append(item)
+            btc_history = tuple(self._minute_history.get("BTCUSDT", ()))
+            try:
+                results = await asyncio.to_thread(
+                    self._evaluate_closed_minute_batch,
+                    refreshed_batch,
+                    btc_history,
+                    self.minute_alert_config,
+                )
+            except Exception:
+                self.minute_counts["minute_processing_errors"] += len(refreshed_batch)
+                logger.exception("Minute analytics worker batch failed (%d items)", len(refreshed_batch))
+                continue
+            self._apply_closed_minute_results(results)
+
     def _on_minute_update(self, row, event_ms, *, received_ms=None):
         symbol = row["s"]
         if symbol not in self.minute_symbols:
@@ -1249,95 +1466,75 @@ class MarketFeed(UniverseManager, GapRecovery):
             return
         received = (time.time_ns() // 1_000_000) if received_ms is None else received_ms
         stamp = opened + MINUTE_MS if closed else int(event_ms or received)
-        if rest_overlap:
-            history = tuple(history)[:-1]
-            base = MinuteBaseline.from_bars(history)
-        else:
-            base = self._minute_baselines.get(symbol)
-        ready = base is not None and base.end_ms == opened
         offset = self.clock_offset_ms
         lag = received + offset - stamp if offset is not None else None
         fresh = lag is not None and (
             -500 <= lag <= self.minute_alert_config.max_ingest_lag_ms if closed else 0 <= lag < MINUTE_MS
         )
-        if closed and offset is None:
-            self.minute_counts["tier1_skip:clock_unsynced"] += 1
-        elif closed and not fresh:
-            self.minute_counts["tier1_skip:ingest_lag"] += 1
-        elif closed and not ready:
-            self.minute_counts["tier1_skip:history_gap"] += 1
-        # Most open-candle updates cannot meet even the turnover gate.
-        if not closed and (not base or base.end_ms != opened or
-                           float(row["q"]) < max(10_000, 8 * base.turnover)):
-            return
-        candle = Candle(opened, *(float(row[k]) for k in ("o", "h", "l", "c", "v", "q", "Q")))
-        candidates = []
-        if ready and fresh:
-            def enqueue(candidate):
-                opens = {bar.ts_ms: bar.open for bar in tuple(history)[-14:]}
-                opens[opened] = candle.open
-                prices = [opens.get(opened - (minutes - 1) * 60_000) for minutes in (1, 5, 15)]
-                dp1, dp5, dp15 = [(candle.close / price - 1) * 100 if price else None for price in prices]
-                ticker_ms, quote_24h, _ = self._minute_ticker_24h.get(symbol, (0, None, None))
-                impulse_bars = (*tuple(history)[-14:], candle) if candidate.kind.startswith("CREEPING_") else (candle,)
-                candidate = replace(
-                    candidate, quote_1m=candle.quote_volume,
-                    quote_24h=quote_24h if 0 <= received - ticker_ms <= 120_000 else None,
-                    trades=int(row["n"]) if row.get("n") is not None else None,
-                    dp1=dp1, dp5=dp5, dp15=dp15,
-                    high=max(bar.high for bar in impulse_bars), low=min(bar.low for bar in impulse_bars),
-                )
-                reason = liquidity_rejection(asdict(candidate), self.minute_alert_config)
-                key = symbol, candidate.direction, candidate.kind, closed, reason
-                if self._minute_seen.get(key) != opened:
-                    self._minute_seen[key] = opened
-                    if closed and candidate.kind == "BREAKOUT" and symbol not in self.symbols:
-                        self.store.merge_candles(symbol, "1m", (candle,))
-                    candidates.append((candidate, reason))
-
-            event = base.evaluate(symbol, candle, stamp, closed)
-            if closed:
-                btc_hist = self._minute_history.get("BTCUSDT", ())
-                btc_window = tuple(b for b in btc_hist if opened - 15 * MINUTE_MS <= b.ts_ms < opened)
-                btc_complete = len(btc_window) == 15 and all(
-                    b.ts_ms == opened - (15 - index) * MINUTE_MS for index, b in enumerate(btc_window)
-                ) and btc_window[0].open > 0
-                if btc_complete:
-                    creep = detect_creeping_impulse(
-                        symbol, history, candle, stamp, base.turnover,
-                        btc_return_15m=btc_window[-1].close / btc_window[0].open - 1.0,
+        if not closed:
+            base = self._minute_baselines.get(symbol)
+            # Most open-candle updates cannot meet even the turnover gate.
+            if not base or base.end_ms != opened or float(row["q"]) < max(10_000, 8 * base.turnover):
+                return
+            candle = Candle(opened, *(float(row[k]) for k in ("o", "h", "l", "c", "v", "q", "Q")))
+            candidates = []
+            if fresh:
+                event = base.evaluate(symbol, candle, stamp, False)
+                if event is not None:
+                    ticker_info = self._minute_ticker_24h.get(symbol, (0, None, None))
+                    trades = int(row["n"]) if row.get("n") is not None else None
+                    enriched, reason = self._enrich_minute_candidate(
+                        event, tuple(history), candle, opened, received, ticker_info, trades,
+                        self.minute_alert_config,
                     )
-                    if creep is not None:
-                        enqueue(creep)
-                else:
-                    self.minute_counts["tier1_skip:creeping_btc_history_gap"] += 1
-            if event:
-                enqueue(event)
-        if closed or candidates:
-            atr = wilder_atr(tuple(history)) if closed and candidates else None
-            self._put_event("minute_events", self.minute_events, (symbol, candle, closed, candidates, received, now_ms(), atr))
-        if closed:
-            self._minute_ws_closed[symbol] = opened
-            history = self._minute_history.setdefault(symbol, deque(maxlen=60))
-            if rest_overlap:
-                history.pop()
-            if history and history[-1].ts_ms + 60_000 != opened:
-                self.minute_counts["gaps"] += 1
-                self._queue_minute_gap(symbol, history[-1].ts_ms + MINUTE_MS, opened)
-            history.append(candle)
-            window = tuple(b for b in history if opened - b.ts_ms <= 65 * 60_000)
-            baseline = MinuteBaseline.from_bars(window)
-            if not baseline and symbol in self.symbols and len(history) < 60:
-                prior = self.store.candles(symbol, "1m", as_of_ms=opened, max_items=59)
-                baseline = MinuteBaseline.from_bars((*prior, candle))
-                if baseline:
-                    history.clear()
-                    history.extend((*prior, candle))
-            if baseline:
-                self._minute_baselines[symbol] = baseline
-            else:
-                self._minute_baselines.pop(symbol, None)
-            self.minute_counts["closed"] += 1
+                    key = symbol, enriched.direction, enriched.kind, False, reason
+                    if self._minute_seen.get(key) != opened:
+                        self._minute_seen[key] = opened
+                        candidates.append((enriched, reason))
+            if candidates:
+                self._put_event("minute_events", self.minute_events, (symbol, candle, False, candidates, received, now_ms(), None))
+            return
+
+        candle = Candle(opened, *(float(row[k]) for k in ("o", "h", "l", "c", "v", "q", "Q")))
+        self._minute_ws_closed[symbol] = opened
+        hist_deque = self._minute_history.setdefault(symbol, deque(maxlen=60))
+        if rest_overlap:
+            hist_deque.pop()
+        prior_history = tuple(hist_deque)
+        if hist_deque and hist_deque[-1].ts_ms + 60_000 != opened:
+            self.minute_counts["gaps"] += 1
+            self._queue_minute_gap(symbol, hist_deque[-1].ts_ms + MINUTE_MS, opened)
+        hist_deque.append(candle)
+        after_history = tuple(hist_deque)
+        store_prior = None
+        if symbol in self.symbols and len(after_history) < 60:
+            store_prior = self.store.candles(symbol, "1m", as_of_ms=opened, max_items=59)
+        ticker_info = self._minute_ticker_24h.get(symbol, (0, None, None))
+        trades = int(row["n"]) if row.get("n") is not None else None
+        prev_base = None if rest_overlap else self._minute_baselines.get(symbol)
+        work_item = (
+            symbol,
+            opened,
+            stamp,
+            received,
+            offset is None,
+            fresh,
+            rest_overlap,
+            candle,
+            prior_history,
+            after_history,
+            store_prior,
+            prev_base,
+            ticker_info,
+            trades,
+        )
+        if self._minute_analytics_task is not None and not self._minute_analytics_task.done():
+            self._pending_minute_closed.append(work_item)
+            self._minute_closed_event.set()
+        else:
+            btc_history = tuple(self._minute_history.get("BTCUSDT", ()))
+            results = self._evaluate_closed_minute_batch([work_item], btc_history, self.minute_alert_config)
+            self._apply_closed_minute_results(results)
 
     def _install_warmed_minute_history(self, symbol, rows, *, cutoff):
         bars = {int(r[0]): Candle(int(r[0]), *map(float, r[1:6]), float(r[7]), float(r[10]))
@@ -2270,7 +2467,8 @@ class MarketFeed(UniverseManager, GapRecovery):
 
 
     async def _run_subscriptions(self, added):
-        jobs = [self._start_task(self._refresh_binance_clock())]
+        self._minute_analytics_task = self._start_task(self._minute_analytics_worker())
+        jobs = [self._start_task(self._refresh_binance_clock()), self._minute_analytics_task]
         if added:
             jobs.append(self._start_task(self.prime_history(symbols=added)))
 

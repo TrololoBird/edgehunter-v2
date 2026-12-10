@@ -112,10 +112,16 @@ class MinuteBaseline:
         bars = tuple(bars)[start:]
         if len(bars) < 45:
             return None
-        volumes = [b.quote_volume for b in bars]
-        if any(v is None or v < 0 for v in volumes):
-            return None
-        base = median(volumes)
+        volumes: list[float] = []
+        for b in bars:
+            v = b.quote_volume
+            if v is None or v < 0:
+                return None
+            volumes.append(v)
+        volumes.sort()
+        n = len(volumes)
+        mid = n >> 1
+        base = volumes[mid] if (n & 1) else 0.5 * (volumes[mid - 1] + volumes[mid])
         if base <= 0:
             return None
         recent = bars[-3:]
@@ -156,6 +162,25 @@ def detect_creeping_impulse(
     bars = (*history, bar)
     if len(bars) < 30 or baseline_turnover <= 0 or bar.close <= 0:
         return None
+    w15 = bars[-15:]
+    q15 = 0.0
+    buy15 = 0.0
+    for b in w15:
+        qv = b.quote_volume
+        bv = b.taker_buy_quote
+        if qv is None or bv is None or not 0 <= bv <= qv:
+            return None
+        q15 += qv
+        buy15 += bv
+    if q15 < 150_000:
+        return None
+    rvol15 = (q15 / 15.0) / baseline_turnover
+    if rvol15 < 1.30:
+        return None
+    di15 = (2.0 * buy15 / q15 - 1.0) if q15 > 0 else 0.0
+    if abs(di15) < 0.06:
+        return None
+
     recent = bars[-31:]
     returns = []
     for prev, curr in zip(recent, recent[1:]):
@@ -184,20 +209,8 @@ def detect_creeping_impulse(
         )
         return abs(window[-1].close - window[0].open) / path if path > 0 else 0.0
 
-    w15 = bars[-15:]
     w30 = bars[-30:]
     er15, er30 = _er(w15), _er(w30)
-    if any(b.quote_volume is None or b.taker_buy_quote is None
-           or not 0 <= b.taker_buy_quote <= b.quote_volume for b in w15):
-        return None
-    q15 = sum(b.quote_volume for b in w15)
-    buy15 = sum(b.taker_buy_quote for b in w15)
-    if q15 < 150_000:
-        return None
-    rvol15 = (q15 / 15.0) / baseline_turnover
-    if rvol15 < 1.30:
-        return None
-    di15 = (2.0 * buy15 / q15 - 1.0) if q15 > 0 else 0.0
 
     hi60 = max(b.high for b in bars[-60:])
     lo60 = min(b.low for b in bars[-60:])
