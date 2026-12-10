@@ -173,6 +173,10 @@ class _Trade:
     origin_open: float | None = None
     adverse_bodies: int = 0
     invalidated_at_ms: int | None = None
+    v18_plus: bool = False
+    trap_adverse_closes: int = 0
+    trap_breakeven: bool = False
+    trap_armed_at_ms: int | None = None
     touched_targets: set[str] = field(default_factory=set)
 
 
@@ -304,7 +308,7 @@ class SignalBook:
                     if hit_entry:
                         entered = (candle.ts_ms if entry_at_open else
                                    entry_touch if entry_touch is not None and cursor < entry_touch < close else close)
-                        self._open_replayed_trade(plan, entered, fill, ttl)
+                        self._open_replayed_trade(plan, entered, fill, ttl, v18_plus=_is_v18_or_newer(row))
                         kwargs = {"entry_fill_px": fill} if plan.setup_kind else {}
                         details = {
                             "entry_reference": "minute_open" if at_open else
@@ -322,7 +326,7 @@ class SignalBook:
                             kwargs["event_details"] = details
                         await self.repository.update_signal_state(plan.signal_id, "IN_TRADE", entered_at_ms=entered, **kwargs)
                 elif plan.signal_id not in self._trades:
-                    self._open_replayed_trade(plan, entered, fill, ttl)
+                    self._open_replayed_trade(plan, entered, fill, ttl, v18_plus=_is_v18_or_newer(row))
                 if entered is not None:
                     entry_bar = candle.ts_ms == _entry_candle_start(entered, at_open=entry_at_open)
                     if entry_bar and path and plan.entry_mode == "limit":
@@ -357,10 +361,11 @@ class SignalBook:
         finally:
             self._trades.pop(plan.signal_id, None)
 
-    def _open_replayed_trade(self, plan: SignalPlan, entered: int, fill: float, ttl: int) -> None:
+    def _open_replayed_trade(self, plan: SignalPlan, entered: int, fill: float, ttl: int, *, v18_plus: bool = False) -> None:
         self.open_trade(
             replace(plan, state="IN_TRADE"), entry_ms=entered,
             entry_price=fill, deadline_ms=entered + ttl, timeframe_ms=MINUTE_MS,
+            v18_plus=v18_plus,
         )
 
     def open_trade(
@@ -371,6 +376,7 @@ class SignalBook:
         entry_price: Optional[float] = None,
         deadline_ms: int,
         timeframe_ms: int = 900_000,
+        v18_plus: bool | None = None,
     ) -> None:
         if plan.state != "IN_TRADE" or plan.entry is None or plan.sl is None or plan.tp1 is None or plan.tp2 is None:
             raise ValueError("SignalBook требует IN_TRADE с entry, sl, tp1 и tp2")
@@ -389,6 +395,7 @@ class SignalBook:
         be_price = entry + sign * cost * entry
         if plan.signal_id in self._trades:
             raise ValueError(f"Сделка уже есть в SignalBook: {plan.signal_id}")
+        is_v18 = _is_v18_or_newer({"signal_id": plan.signal_id}) if v18_plus is None else v18_plus
         self._trades[plan.signal_id] = _Trade(
             plan, entry_ms, entry, sign, cost, risk, be_price,
             deadline_ms, timeframe_ms,
@@ -397,6 +404,7 @@ class SignalBook:
                 "TRACK_B_HOLD": _Track("TRACK_B_HOLD"),
                 "TRACK_C_BE_1R": _Track("TRACK_C_BE_1R"),
             },
+            v18_plus=is_v18,
         )
 
     async def on_closed_candle(
@@ -504,21 +512,34 @@ class SignalBook:
 
     @staticmethod
     def _update_structure(trade: _Trade, candle: Candle, close_ts: int) -> None:
-        if trade.invalidated_at_ms is not None:
-            return
         plan, sign = trade.plan, trade.direction_sign
         width = TIMEFRAME_MS[plan.structure_tf]
         if candle.ts_ms % width == 0 and candle.ts_ms >= trade.entry_ms:
             trade.origin_open = candle.open
         if close_ts % width == 0 and trade.origin_open is not None:
-            boundary = plan.invalidation_low if sign > 0 else plan.invalidation_high
-            outside = max(trade.origin_open, candle.close) < boundary if sign > 0 else (
-                min(trade.origin_open, candle.close) > boundary
-            )
-            trade.adverse_bodies = trade.adverse_bodies + 1 if outside else 0
+            if trade.invalidated_at_ms is None:
+                boundary = plan.invalidation_low if sign > 0 else plan.invalidation_high
+                outside = max(trade.origin_open, candle.close) < boundary if sign > 0 else (
+                    min(trade.origin_open, candle.close) > boundary
+                )
+                trade.adverse_bodies = trade.adverse_bodies + 1 if outside else 0
+                if trade.adverse_bodies >= 2:
+                    trade.invalidated_at_ms = close_ts
+            if trade.v18_plus and not trade.trap_breakeven:
+                if plan.setup_kind == "RANGE":
+                    protected = (plan.invalidation_low if sign > 0 else plan.invalidation_high)
+                    if protected is None:
+                        protected = trade.entry
+                else:
+                    protected = trade.entry
+                if sign * (candle.close - protected) < 0:
+                    trade.trap_adverse_closes += 1
+                    if trade.trap_adverse_closes >= 2:
+                        trade.trap_breakeven = True
+                        trade.trap_armed_at_ms = close_ts
+                else:
+                    trade.trap_adverse_closes = 0
             trade.origin_open = None
-            if trade.adverse_bodies >= 2:
-                trade.invalidated_at_ms = close_ts
 
     def _advance_track(self, trade: _Trade, track: _Track, candle: Candle, ts_ms: int) -> None:
         plan, sign = trade.plan, trade.direction_sign
@@ -542,6 +563,11 @@ class SignalBook:
                 return
             if sign * ((candle.low if sign > 0 else candle.high) - active_stop) <= 0 and tp1_touched:
                 track.ambiguous = True
+            if trade.trap_breakeven and trade.trap_armed_at_ms is not None and trade.trap_armed_at_ms < ts_ms:
+                retest_be = candle.high >= trade.be_price if sign > 0 else candle.low <= trade.be_price
+                if not stop_touched and retest_be and not track.be_armed:
+                    self._finish_leg(trade, track, track.remaining, trade.be_price, "TRAP_BE_EXIT", ts_ms)
+                    return
             if uses_be and not track.be_armed:
                 if stop_touched:
                     self._finish_leg(trade, track, track.remaining, sl, "SL", ts_ms)
@@ -591,6 +617,11 @@ class SignalBook:
             if plan.setup_kind == "RANGE" and trade.invalidated_at_ms is not None and trade.invalidated_at_ms < ts_ms:
                 if not stop_touched and candle.low <= trade.be_price <= candle.high and not tp1_touched:
                     self._finish_leg(trade, track, track.remaining, trade.be_price, "STRUCTURE_BE", ts_ms)
+                    return
+            if trade.trap_breakeven and trade.trap_armed_at_ms is not None and trade.trap_armed_at_ms < ts_ms:
+                retest_be = candle.high >= trade.be_price if sign > 0 else candle.low <= trade.be_price
+                if not stop_touched and retest_be and not track.tp1_seen:
+                    self._finish_leg(trade, track, track.remaining, trade.be_price, "TRAP_BE_EXIT", ts_ms)
                     return
 
         if track.track_type == "TRACK_C_BE_1R":

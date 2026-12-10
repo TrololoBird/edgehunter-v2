@@ -19,8 +19,9 @@ from yarl import URL
 
 from config import VST_BASE_URL
 from engine.course_structure import TF_RANK
-from execution.signal_book import _activation_ms, _replay_limits
+from execution.signal_book import _activation_ms, _is_v18_or_newer, _replay_limits
 from core.instruments import canonical_asset_key, symbol_multiplier
+from snapshot.store import TIMEFRAME_MS
 from strategies.course import SIGNAL_LOGIC_VERSION, TARGET_NET_R, beyond_tp1_progress_limit, min_target_net_r
 
 logger = logging.getLogger(__name__)
@@ -477,9 +478,13 @@ def _price_event(kind, stamp, *, track="", price=None, qty=None, reason=None, de
 
 
 class BingXVSTAdapter:
-    def __init__(self, client, repository, settings, status, *, signal_data_complete, observed_entry_touch=None):
+    def __init__(
+        self, client, repository, settings, status, *,
+        signal_data_complete, observed_entry_touch=None, closed_candles=None,
+    ):
         self.signal_data_complete = signal_data_complete
         self.observed_entry_touch = observed_entry_touch
+        self.closed_candles = closed_candles
         self.client = client
         self.repo = repository
         self.settings = settings
@@ -672,7 +677,23 @@ class BingXVSTAdapter:
         if execution is None:
             await self._skip_candidate(row, stamp, reason, contract, mark=mark)
             return
+        max_same_side = int(getattr(self.settings, "bingx_vst_max_same_side", 4) or 0)
+        same_side_count = 0
+        same_side_on_symbol = 0
+        if max_same_side > 0 and active_by_symbol is not None:
+            for sym_key, sym_trades in active_by_symbol.items():
+                for item in sym_trades:
+                    if item.get("direction") != row["direction"]:
+                        continue
+                    if item.get("state") in {"CLOSED", "NO_FILL_CLOSED", "REJECTED", "EXIT_CLEANUP"}:
+                        continue
+                    same_side_count += 1
+                    if sym_key == contract.symbol:
+                        same_side_on_symbol += 1
         if contract.symbol in busy:
+            if max_same_side > 0 and same_side_on_symbol == 0 and same_side_count >= max_same_side:
+                await self._skip_candidate(row, stamp, "VST_MAX_SAME_SIDE_LIMIT", contract, mark=mark)
+                return
             cand_rank = TF_RANK.get(setup.get("structure_tf"), -1)
             replaced = (
                 active_by_symbol is not None
@@ -682,6 +703,9 @@ class BingXVSTAdapter:
                 await self._skip_candidate(row, stamp, "VST_SYMBOL_BUSY", contract, mark=mark)
                 return
             busy.discard(contract.symbol)
+        elif max_same_side > 0 and same_side_count >= max_same_side:
+            await self._skip_candidate(row, stamp, "VST_MAX_SAME_SIDE_LIMIT", contract, mark=mark)
+            return
         request = execution["request"]
         try:
             result = await self.client.request("POST", SWAP + "trade/leverage", {
@@ -705,6 +729,7 @@ class BingXVSTAdapter:
         if active_by_symbol is not None:
             active_by_symbol[contract.symbol] = [{
                 "signal_id": row["signal_id"], "exchange_symbol": contract.symbol,
+                "direction": row["direction"], "state": "SUBMITTING",
                 "client_order_id": request["clientOrderId"], "entry_order_id": None,
                 "filled_qty": 0.0, "position_status": "FLAT", "entered_at_ms": None,
                 "setup_json": row["setup_json"], "execution_json": json.dumps(execution),
@@ -1274,8 +1299,72 @@ class BingXVSTAdapter:
         if market_exit is not None:
             return "VST_EXIT_UNCONFIRMED"
 
+        if (self.closed_candles is not None and _is_v18_or_newer(row)
+                and not execution.get("trap_be_armed") and not execution.get("be_moved")
+                and not time_expired and not stop_passed and market_exit is None
+                and contract is not None and average and average > 0):
+            setup_meta = json.loads(row.get("setup_json") or "{}")
+            tf_name = setup_meta.get("structure_tf")
+            setup_kind = setup_meta.get("setup_kind")
+            if tf_name in TIMEFRAME_MS:
+                tf_bars = self.closed_candles(row["symbol"], tf_name, stamp)
+                if setup_kind == "RANGE":
+                    raw_protected = (
+                        setup_meta.get("invalidation_low") if sign > 0 else setup_meta.get("invalidation_high")
+                    )
+                    protected = float(raw_protected) if raw_protected is not None else float(average)
+                else:
+                    protected = float(execution["request"].get("price") or row.get("entry_price") or average)
+                consec_adverse = 0
+                trap_triggered = False
+                for bar in tf_bars:
+                    if bar.ts_ms < entered_ms:
+                        continue
+                    if sign * (bar.close - protected) < 0:
+                        consec_adverse += 1
+                        if consec_adverse >= 2:
+                            trap_triggered = True
+                            break
+                    else:
+                        consec_adverse = 0
+                if trap_triggered:
+                    entry_px = Decimal(str(average))
+                    be_rounding = ROUND_CEILING if sign > 0 else ROUND_FLOOR
+                    trap_tp_px = quantize(
+                        entry_px + sign * Decimal("0.001") * entry_px, contract.price_step, be_rounding,
+                    )
+                    if trap_tp_px > 0:
+                        for tp_label in ("TP1", "TP2"):
+                            tp_order = matched.get(tp_label)
+                            if tp_order is not None and order_status(tp_order) in ORDER_ACTIVE:
+                                cancelled, _ = await self._cancel_order_confirmed(symbol, order_id(tp_order))
+                                if cancelled:
+                                    matched.pop(tp_label, None)
+                            tp_leg = legs.get(tp_label)
+                            if isinstance(tp_leg, dict):
+                                old_oid = tp_leg.pop("order_id", None)
+                                if old_oid:
+                                    tp_leg["prior_ids"] = [*tp_leg.get("prior_ids", ()), old_oid]
+                                tp_leg.pop("attempted_at_ms", None)
+                                tp_leg["needs_replace"] = True
+                        execution["targets"]["TP1"] = decimal_str(trap_tp_px)
+                        execution["targets"]["TP2"] = decimal_str(trap_tp_px)
+                        execution["trap_be_armed"] = True
+                        trap_event = _price_event(
+                            "TRAP_BE_ARMED", stamp, track="TP2", price=float(trap_tp_px), reason="TRAP_BE_ARMED",
+                        )
+                        await self.repo.save_vst_trade(
+                            signal_id, stamp, {"execution_json": execution}, (trap_event,),
+                        )
+                        logger.info(
+                            "BingX VST TRAP_BE_ARMED: symbol=%s signal_id=%s tp=%s sl=%s",
+                            row["symbol"], signal_id, decimal_str(trap_tp_px), execution["targets"]["SL"],
+                        )
         counter_trend = bool(execution.get("counter_trend"))
-        if counter_trend:
+        trap_be_armed = bool(execution.get("trap_be_armed"))
+        if trap_be_armed:
+            required_legs = ("SL", "TP2")
+        elif counter_trend:
             required_legs = ("SL", "TP1")
         elif execution["targets"]["TP1"] != execution["targets"]["TP2"]:
             required_legs = ("SL", "TP1", "TP2")

@@ -123,6 +123,7 @@ def _extract_v18_and_vst(
             "reason": vst_reason,
             "realized_pnl_usdt": vst_pnl,
             "owned_stop_live": ex.get("owned_stop_live"),
+            "trap_be_armed": bool(ex.get("trap_be_armed")),
             "legs": legs,
         }
     return v18_flags, risk_usdt, vst

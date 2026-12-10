@@ -11,7 +11,7 @@ from engine.course_structure import TF_RANK, atr14, closed_series, range_wick_in
 from snapshot.store import TIMEFRAME_MS
 from strategies.course_context import cme_weekend, session_tag_utc
 
-SIGNAL_LOGIC_VERSION = 18
+SIGNAL_LOGIC_VERSION = 19
 TRADE_TFS = ("15m", "1h", "4h")
 ENTRY_DIST_ATR_LIMIT = {"15m": 2.0, "1h": 4.0, "4h": 5.0}
 TP2_MAX_FRACTION = {"15m": .15, "1h": .25, "4h": .30}
@@ -187,6 +187,7 @@ def course_zone_tier(reason: str | None, *, risk_atr: float | None = None, risk_
         "COURSE_HTF_CONFLICT",
         "COURSE_WATCH_CONFIRMATION",
         "COURSE_PP_EARLY_REQUIRES_CONFIRMATION",
+        "COURSE_PRE_LEVEL_CONSOLIDATION",
         "COURSE_ADVERSE_FLUSH",
         "COURSE_HTF_REJECTION",
     }:
@@ -350,7 +351,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
     short_oi_flush = oi_chg_15m is not None and oi_chg_15m >= oi_threshold and futures is not None and futures > 0
     long_oi_flush = oi_chg_15m is not None and oi_chg_15m <= -oi_threshold and futures is not None and futures < 0
 
-    def limit_entry_rejection(meta, entry, atr, sign):
+    def limit_entry_rejection(meta, entry, atr, sign, bars, freshness):
         distance = abs(price - entry)
         entry_limit = ENTRY_DIST_ATR_LIMIT[meta.timeframe] * atr
         if meta.kind == "RANGE" and distance > min(entry_limit, (meta.base_high - meta.base_low) / 4):
@@ -359,6 +360,14 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             return "COURSE_ENTRY_TOO_FAR"
         if sign * (price - entry) <= 0:
             return "COURSE_LEVEL_CROSSED"
+        if freshness != "DOUBLE_TRAP":
+            if distance < 0.35 * atr:
+                return "COURSE_PRE_LEVEL_CONSOLIDATION"
+            if len(bars) >= 3:
+                recent3 = bars[-3:]
+                corridor = max(b.high for b in recent3) - min(b.low for b in recent3)
+                if corridor <= 1.0 * atr and all(abs(b.close - entry) < 0.75 * atr for b in recent3):
+                    return "COURSE_PRE_LEVEL_CONSOLIDATION"
         return None
 
     def _evaluate_inner(zone):
@@ -473,7 +482,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 return None, "COURSE_PP_EARLY_REQUIRES_CONFIRMATION"
             if requires_watch_confirmation:
                 return None, "COURSE_WATCH_CONFIRMATION"
-            if reason := limit_entry_rejection(meta, entry, atr, sign):
+            if reason := limit_entry_rejection(meta, entry, atr, sign, bars, freshness):
                 return None, reason
         buffer = _stop_buffer(meta, buffer_fraction, bars, entry)
         stop = round_to_tick(boundary - sign * buffer, tick, rounding)
@@ -553,7 +562,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             ref_risk = sign * (ref_entry - ref_stop)
             ref_reward = sign * (tp2 - ref_entry)
             ref_rr = net_reward_risk(ref_entry, ref_stop, tp2, sign, cost)
-            if (limit_entry_rejection(meta, ref_entry, atr, sign) is None
+            if (limit_entry_rejection(meta, ref_entry, atr, sign, bars, freshness) is None
                     and min(ref_entry, ref_stop) > 0 and ref_risk > 0 and ref_reward > 0
                     and max(MIN_STOP_ATR * atr, MIN_STOP_PCT[tf] * ref_entry) <= ref_risk <= min(max_stop_atr * atr, MAX_STOP_PCT[tf] * ref_entry)
                     and abs(tp2 - ref_entry) / ref_entry <= TP2_MAX_FRACTION[tf]

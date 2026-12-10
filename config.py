@@ -49,6 +49,7 @@ class RuntimeConfig:
     bingx_vst_order_margin_usdt: float = 100.0
     bingx_vst_leverage: int = 5
     bingx_vst_risk_usdt: float = 0.0
+    bingx_vst_max_same_side: int = 4
     bingx_vst_symbol_allowlist: tuple[str, ...] = ()
     macro_endpoints: Mapping[str, str] = field(default_factory=dict)
     grid_dca_enabled: bool = False
@@ -197,6 +198,9 @@ def load_runtime_config(
             else v2.get("bingx_vst_risk_usdt"),
             0.0, allow_zero=True,
         ),
+        bingx_vst_max_same_side=_non_negative_integer(
+            _env_or_toml(env, bingx_vst, "EDGEHUNTER_BINGX_VST_MAX_SAME_SIDE", "max_same_side"), 4,
+        ),
         bingx_vst_symbol_allowlist=vst_allowlist,
         macro_endpoints=endpoints, grid_dca_enabled=enabled,
         grid_dca_interval_minutes=interval, grid_dca_min_volume_usdt=min_volume,
@@ -276,6 +280,13 @@ def _positive_integer(value: object, default: int) -> int:
     result = _integer(value, default)
     if result < 1:
         raise ValueError(f"Значение должно быть положительным, получено {result}")
+    return result
+
+
+def _non_negative_integer(value: object, default: int) -> int:
+    result = _integer(value, default)
+    if result < 0:
+        raise ValueError(f"Значение должно быть неотрицательным, получено {result}")
     return result
 
 

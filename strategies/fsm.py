@@ -48,6 +48,7 @@ REJECT_REASONS_RU: dict[str, str] = {
     "COURSE_PP_EARLY_4H_DISABLED": "PP_EARLY отключён на 4h (требуется полноценная база PP_TRUE/POC)",
     "COURSE_PP_EARLY_UNDER_STRONG_BASE": "Стоп PP_EARLY ложится над сильной базой (риск снятия ликвидности)",
     "COURSE_TOO_CLOSE_TO_TP1": "Цена прошла больше 35% пути от входа до TP1",
+    "COURSE_PRE_LEVEL_CONSOLIDATION": "Прижатие/накопление перед уровнем: слепая лимитка запрещена",
     "COURSE_NO_LOCAL_SWING": "Для FLIP POC на 15m нужен подтверждённый локальный свинг слома",
     "COURSE_WALL_BLOCKS_TP1": "Между входом и TP1 стоит крупная встречная стенка в стакане",
     "COURSE_WAIT_RETEST": "Ожидается подтверждённый тест ПП с обратной стороны",

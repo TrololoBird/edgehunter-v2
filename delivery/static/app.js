@@ -118,6 +118,7 @@
   const tradeState = value => stateLabels[value] ?? value;
   const extraRejectLabels = {
     COURSE_PP_EARLY_REQUIRES_CONFIRMATION: 'Ранний ПП требует подтверждения',
+    COURSE_PRE_LEVEL_CONSOLIDATION: 'Прижатие/накопление перед уровнем',
   };
   const humanRejectReason = value => extraRejectLabels[value] ?? value;
   const vstReasonLabels = {
@@ -129,6 +130,9 @@
     VST_STOP_NOT_CONFIRMED: 'Стоп не подтверждён',
     VST_ENTRY_EXPIRED: 'Вход истёк',
     VST_ENTRY_CANCELLED: 'Ордер отменён',
+    VST_MAX_SAME_SIDE_LIMIT: 'Лимит позиций в одну сторону',
+    TRAP_BE_ARMED: 'Ловушка пробоя → TP в БУ',
+    TRAP_BE_EXIT: 'Выход в БУ после ловушки пробоя',
   };
   const vstReasonText = reason => vstReasonLabels[reason] ?? reason;
   function v18BadgesHtml(flags, riskUsdt, vst, options = {}) {
@@ -145,6 +149,9 @@
         pills.push('<span class="v18-badge vst-ok" title="Защитный SL-ордер активен на BingX VST">SL LIVE</span>');
       } else if (vst.position_status === 'OPEN' && vst.owned_stop_live === false) {
         pills.push('<span class="v18-badge vst-err" title="Нет подтверждённого защитного SL на BingX VST">NO SL</span>');
+      }
+      if (vst.trap_be_armed) {
+        pills.push('<span class="v18-badge vst-warn" title="2 закрытия за уровнем: TP перенесён в безубыток на ретест">TRAP_BE</span>');
       }
       if (Array.isArray(vst.legs) && vst.legs.length) {
         pills.push(`<span class="v18-badge" title="Защитные и целевые ордера BingX VST">${esc(vst.legs.join('·'))}</span>`);
@@ -165,7 +172,7 @@
   function syncVersionSwitch(containerId, attr, value) {
     const box = $(containerId);
     if (!box) return;
-    const norm = value === '' ? '18' : String(value);
+    const norm = value === '' ? '19' : String(value);
     for (const btn of box.querySelectorAll(`[${attr}]`)) {
       btn.classList.toggle('selected', btn.getAttribute(attr) === norm);
     }
@@ -266,8 +273,8 @@
       }
     };
     setField('period', params.get('period') ?? params.get('scope') ?? 'all');
-    setField('logic_version', params.get('logic_version') ?? params.get('version') ?? '18');
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', form.elements.logic_version?.value || '18');
+    setField('logic_version', params.get('logic_version') ?? params.get('version') ?? '19');
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', form.elements.logic_version?.value || '19');
     setField('strategy_id', params.get('strategy_id') ?? '');
     setField('tf', params.get('stats_tf') ?? '');
     setField('symbol', params.get('stats_symbol') ?? '');
@@ -1280,7 +1287,7 @@
 
   async function loadFunnel() {
     try {
-      const fVer = state.funnelVersion ?? '18';
+      const fVer = state.funnelVersion ?? '19';
       const fQuery = fVer && fVer !== 'all' ? `?logic_version=${encodeURIComponent(fVer)}` : '';
       const data = await api(`funnel${fQuery}`);
       const d = data.diagnostics || {};
@@ -1655,7 +1662,7 @@
         };
       });
       $('recent-trades').innerHTML = table(
-        [['Время','ts'],['Версия','ver'],['Монета','symbol'],['Сторона / ТФ','side'],['Правила v18 / Риск','rules'],['Модель','model'],['BingX VST · защита / выход','vst']],
+        [['Время','ts'],['Версия','ver'],['Монета','symbol'],['Сторона / ТФ','side'],['Правила v19 / Риск','rules'],['Модель','model'],['BingX VST · защита / выход','vst']],
         recent,
         new Set(['ver', 'symbol', 'side', 'rules', 'vst']),
       );
@@ -1982,17 +1989,17 @@
   $('anomaly-filter').addEventListener('change',loadAnomalies);
   $('stats-filters').addEventListener('submit', event => {
     event.preventDefault();
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '18');
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '19');
     loadStats().catch(error => { $('stats-content').textContent = error.message; });
   });
   $('stats-filters').addEventListener('change', () => {
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '18');
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '19');
     loadStats().catch(error => { $('stats-content').textContent = error.message; });
   });
   $('stats-version-switch')?.addEventListener('click', event => {
     const btn = event.target.closest('[data-stats-version]');
     if (!btn) return;
-    const ver = btn.getAttribute('data-stats-version') || '18';
+    const ver = btn.getAttribute('data-stats-version') || '19';
     const sel = $('stats-filters')?.elements.logic_version;
     if (sel) sel.value = ver;
     syncVersionSwitch('stats-version-switch', 'data-stats-version', ver);
@@ -2001,7 +2008,7 @@
   $('funnel-version-switch')?.addEventListener('click', event => {
     const btn = event.target.closest('[data-funnel-version]');
     if (!btn) return;
-    state.funnelVersion = btn.getAttribute('data-funnel-version') || '18';
+    state.funnelVersion = btn.getAttribute('data-funnel-version') || '19';
     syncVersionSwitch('funnel-version-switch', 'data-funnel-version', state.funnelVersion);
     loadFunnel();
   });

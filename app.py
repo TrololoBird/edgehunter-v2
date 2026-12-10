@@ -2339,6 +2339,9 @@ class EdgeHunterApp:
                 client, self.repo, self.settings, self._vst_status,
                 signal_data_complete=lambda symbol: not self._core_data_gaps(symbol),
                 observed_entry_touch=self.feed.trade_touches.entry_touch,
+                closed_candles=lambda symbol, tf, as_of_ms: self.feed.store.candles(
+                    symbol, tf, as_of_ms=as_of_ms, max_items=60, require_taker_buy_quote=False,
+                ),
             )
             while not self._stop.is_set():
                 try:
