@@ -263,9 +263,19 @@ class MicrostructureRepository:
     async def pending_zone_alerts(self):
         return await asyncio.to_thread(self._read_rows, """
             SELECT symbol,zone_id,event_ms,COALESCE(observed_ms,event_ms) AS observed_ms,event_json
-            FROM breakout_zone_watch WHERE status IN ('RECLAIMED','DISPLACED')
+            FROM breakout_zone_watch
+            WHERE status IN ('RECLAIMED','DISPLACED') AND COALESCE(delivery_reason,'') != 'QUEUED'
             ORDER BY COALESCE(observed_ms,event_ms),event_ms,symbol,zone_id
         """)
+
+    async def mark_zone_alerts_queued(self, keys):
+        def write():
+            with self._connection() as db:
+                db.executemany("""
+                    UPDATE breakout_zone_watch SET delivery_reason='QUEUED'
+                    WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
+                """, [(symbol, zone_id) for symbol, zone_id in keys])
+        await self._run_write(write)
 
     async def recently_delivered_zone_symbols(self, since_ms):
         rows = await asyncio.to_thread(self._read_rows, """

@@ -113,6 +113,7 @@ def main() -> None:
         "database": database_report(),
         "parquet": parquet_report(),
     }
+    ok = all(info.get("ActiveState") == "active" for info in checks["services"].values())
     for name, path in (
         ("health", "/api/health"), ("macro", "/api/macro"),
         ("liquidations_btc", "/api/liquidations?symbol=BTCUSDT"),
@@ -120,10 +121,19 @@ def main() -> None:
         ("anomalies", "/api/anomalies"), ("funnel", "/api/funnel"),
     ):
         try:
-            checks[name] = get_json(path)
+            res = get_json(path)
+            checks[name] = res
+            status = res.get("http_status")
+            if name == "health" and status != 200:
+                ok = False
+            elif isinstance(status, int) and status >= 500:
+                ok = False
         except Exception as error:  # noqa: BLE001 - report endpoint failures without changing service state.
             checks[name] = {"error": f"{type(error).__name__}: {error}"}
+            ok = False
     print(json.dumps(checks, ensure_ascii=False, indent=2, default=str))
+    if not ok:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

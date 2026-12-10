@@ -10,11 +10,12 @@ def classify_outcome(row, symbol_bars, btc_bars):
     if row["exit_reason"].removeprefix("AMBIGUOUS_") == "SL":
         if len(btc_bars) >= 2 and sign * (btc_bars[-1].close / btc_bars[0].open - 1) < -.01:
             tags.append("SL_BY_BTC_SHOCK")
-        closing = next((bar for bar in symbol_bars if bar.ts_ms <= row["exit_ts_ms"] < bar.ts_ms + 60_000), None)
+        exit_bar_open = (row["exit_ts_ms"] - 1) // 60_000 * 60_000
+        closing = next((bar for bar in symbol_bars if bar.ts_ms == exit_bar_open), None)
         if closing and row["protective_boundary"] is not None and sign * (closing.close - row["protective_boundary"]) < 0:
             tags.append("SL_STRUCTURAL_BREAK")
         if any(sign * ((bar.high if sign > 0 else bar.low) - row["tp1_price"]) >= 0
-               for bar in symbol_bars if bar.ts_ms > row["exit_ts_ms"]):
+               for bar in symbol_bars if bar.ts_ms >= exit_bar_open + 60_000):
             tags.append("SL_STOP_HUNT_REVERSAL")
     if row.get("slippage_bps") is not None and abs(row["slippage_bps"]) > 15:
         tags.append("VST_DIVERGENCE")

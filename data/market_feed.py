@@ -194,6 +194,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._last_book: dict[tuple[str, str], float] = {}
         self._diagnostic_trade_minutes: dict[tuple[str, str], dict[int, tuple[float, float]]] = {}
         self._secondary_market: dict[tuple[str, str, str], object] = {}
+        self._bingx_book_history: dict[str, deque[dict]] = {}
         self._on_demand_at: dict[str, int] = {}
         self._on_demand_tasks: dict[str, asyncio.Task[MarketSnapshot]] = {}
         self._live_candles: dict[tuple[str, str], Candle] = {}
@@ -1891,7 +1892,15 @@ class MarketFeed(UniverseManager, GapRecovery):
     def _bingx_book_frame(self, symbol: str, stamp: int) -> dict:
         if symbol not in self._bingx_book_symbols:
             return {"status": "not_subscribed"}
-        frame = self._secondary_market.get(("bingx", symbol, "book"))
+        history = self._bingx_book_history.get(symbol)
+        frame = None
+        if history:
+            for candidate in reversed(history):
+                if candidate["ts_ms"] <= stamp:
+                    frame = candidate
+                    break
+        if frame is None:
+            frame = self._secondary_market.get(("bingx", symbol, "book"))
         if frame is None:
             return {"status": "missing_book"}
         if not 0 <= stamp - frame["ts_ms"] <= 15_000:
@@ -2152,7 +2161,10 @@ class MarketFeed(UniverseManager, GapRecovery):
         if venue == BINANCE:
             self.store.append_book(name, stamp, bids, asks)
         else:
-            self._secondary_market[venue, name, "book"] = {"ts_ms": stamp, "bids": bids, "asks": asks}
+            book_frame = {"ts_ms": stamp, "bids": bids, "asks": asks}
+            self._secondary_market[venue, name, "book"] = book_frame
+            if venue == "bingx":
+                self._bingx_book_history.setdefault(name, deque(maxlen=32)).append(book_frame)
         return True
 
     def _book(self, venue, book, names):

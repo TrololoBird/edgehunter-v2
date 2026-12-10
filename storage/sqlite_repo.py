@@ -475,12 +475,27 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                               message_id: int | None = None) -> None:
         def write():
             with self._connection() as db:
+                row = db.execute("SELECT payload_json FROM delivery_outbox WHERE id=?", (row_id,)).fetchone()
                 changed = db.execute(
                     "UPDATE delivery_outbox SET state=?,telegram_message_id=? WHERE id=? AND state='SENDING'",
                     (state, message_id, row_id),
                 )
                 if changed.rowcount:
                     self._update_linked_delivery(db, row_id, state, ack_ms)
+                    if row is not None and row["payload_json"]:
+                        try:
+                            keys = json.loads(row["payload_json"]).get("_zone_alert_keys") or ()
+                        except ValueError:
+                            keys = ()
+                        if keys:
+                            delivered = ack_ms if state == "SENT" else None
+                            reason = None if state == "SENT" else state
+                            db.executemany("""
+                                UPDATE breakout_zone_watch SET
+                                    status=CASE status WHEN 'RECLAIMED' THEN 'COMPLETED' ELSE 'BROKEN' END,
+                                    delivered_ms=?,delivery_reason=?
+                                WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
+                            """, [(delivered, reason, k[0], k[1]) for k in keys if isinstance(k, list) and len(k) == 2])
         await self._run_write(write)
 
     async def sync_macro_events(self, events: list[dict], now_ms: int) -> None:

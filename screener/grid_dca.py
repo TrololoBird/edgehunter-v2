@@ -289,7 +289,7 @@ def detect_grid_kill_switches(
             continue
         reasons = _grid_value(row, "reject_reasons", []) or [classification]
         direction = row.get("direction") or previous.get("direction") or "NEUTRAL"
-        risk = classification == "SKIP" and (
+        risk = classification in {"SKIP", "DCA_READY"} and (
             bool(_KILL_SWITCH_REASONS.intersection(reasons))
             or (previous.get("direction") is not None and direction != previous.get("direction"))
         )
@@ -570,6 +570,8 @@ def classify_metrics(
         reasons = tuple(dict.fromkeys([*_rejected_conditions(metrics, config), *grid_preset_reasons]))
     else:
         extra = [*grid_preset_reasons]
+        if classification == "DCA_READY" and not grid_ok:
+            extra.extend(r for r in _rejected_conditions(metrics, config) if r.startswith("GRID_") or r in _KILL_SWITCH_REASONS)
         if not post_dump_ok:
             extra.append("POST_DUMP_COOLING")
         if extra:

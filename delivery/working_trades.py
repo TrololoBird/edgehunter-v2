@@ -157,12 +157,20 @@ def model_summary(plans, outcomes, hits):
         reasons = Counter(row[reason_field] for row in track_rows)
         event_field = "tp1_partial" if letter == "a" else "tp1_touch"
         tp1_tracked = [row for row in track_rows if (row["logic_version"] or 0) >= SIGNAL_LOGIC_VERSION]
-        tp1 = sum(hits.get(row["signal_id"], {}).get(event_field) is not None
-                  and hits[row["signal_id"]][event_field] <= (row[ts_field] or 0) for row in tp1_tracked)
+        tp1 = sum(
+            row[reason_field] in {"TP1", "AMBIGUOUS_TP1"}
+            or (hits.get(row["signal_id"], {}).get(event_field) is not None
+                and hits[row["signal_id"]][event_field] <= (row[ts_field] or 0))
+            for row in tp1_tracked
+        )
         paired[letter] = {
             "closed_count": n, "tp1_rate": tp1 / len(tp1_tracked) if tp1_tracked else None,
             **{key + "_rate": sum(reasons[item] for item in names) / n if n else None
-               for key, names in (("tp2", ("TP2",)), ("sl", ("SL",)), ("be", ("BE", "STRUCTURE_BE")))},
+               for key, names in (
+                   ("tp2", ("TP2", "AMBIGUOUS_TP2")),
+                   ("sl", ("SL", "AMBIGUOUS_SL")),
+                   ("be", ("BE", "STRUCTURE_BE", "TRAP_BE_EXIT", "AMBIGUOUS_BE")),
+               )},
             **_result_stats([row[r_field] for row in track_rows]),
         }
     return {

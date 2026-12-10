@@ -360,7 +360,7 @@ class MacroReboundEngine:
             )]
 
         prev_other = self._last_confirmed.get(other)
-        if prev_other is not None and ts_ms - prev_other["ts_ms"] <= cfg.sync_window_ms:
+        if prev_other is not None and 0 <= ts_ms - prev_other["ts_ms"] <= cfg.sync_window_ms:
             self._last_confirmed.pop(other, None)
             return [self._build_event(
                 subtype="SYNC_V_REBOUND", send_to_telegram=True, lead=conf, pair_symbol=other,
@@ -376,8 +376,10 @@ class MacroReboundEngine:
 
         other_state = self.get_state(other)
         other_live = self._live_metrics.get(other) or {}
-        other_reclaim = other_live.get("reclaim_ratio")
-        other_spot = other_live.get("delta_cvd_spot")
+        other_live_ts = other_live.get("ts_ms")
+        other_live_fresh = other_live_ts is not None and 0 <= ts_ms - other_live_ts <= cfg.sync_window_ms
+        other_reclaim = other_live.get("reclaim_ratio") if other_live_fresh else None
+        other_spot = other_live.get("delta_cvd_spot") if other_live_fresh else None
         if (other_state.phase == "FLUSH_ARMED" and other_reclaim is not None
                 and other_reclaim >= cfg.coalesce_reclaim_min and self._pending_coalesce is None):
             self._pending_coalesce = {

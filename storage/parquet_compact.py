@@ -79,7 +79,7 @@ def publish_parquet(frame: pl.DataFrame, destination: Path, *, verify: bool = Fa
         temp.unlink(missing_ok=True)
 
 
-def compact(root: Path, *, before_ms: int, stopping=None) -> tuple[int, int, int, int]:
+def compact(root: Path, *, before_ms: int, stopping=None, errors: list[str] | None = None) -> tuple[int, int, int, int]:
     if not root.is_dir():
         raise FileNotFoundError(root)
     bases = {path.with_name(f"{match[1]}.parquet") for path in root.rglob("*.parquet")
@@ -116,8 +116,10 @@ def compact(root: Path, *, before_ms: int, stopping=None) -> tuple[int, int, int
             with partition_lock(base):
                 parts = [path for path, _, last in partition_segments(base) if last < before_ms]
                 merge_partition(base, parts, candles=base.parent.name != "flow")
-        except Exception:
+        except Exception as exc:
             logger.exception("Parquet compaction failed for %s", base)
+            if errors is not None:
+                errors.append(f"{base}: {type(exc).__name__}: {exc}")
     for dataset in (root / "candles", root / "flow"):
         candles = dataset.name == "candles"
         for folder in sorted(dataset.glob("*/*" if candles else "*")):
@@ -134,8 +136,10 @@ def compact(root: Path, *, before_ms: int, stopping=None) -> tuple[int, int, int
                 with partition_lock(base):
                     parts = sorted(folder.glob("[0-2][0-9].parquet")) + sorted(folder.glob("stage-*.parquet"))
                     merge_partition(base, parts, candles=candles)
-            except Exception:
+            except Exception as exc:
                 logger.exception("Parquet compaction failed for %s", folder)
+                if errors is not None:
+                    errors.append(f"{folder}: {type(exc).__name__}: {exc}")
     return partitions, removed, rows_before, rows_after
 
 
@@ -147,8 +151,11 @@ def main() -> None:
     args = parser.parse_args()
     now = datetime.now(timezone.utc)
     cutoff = now if args.include_open_day else now.replace(hour=0, minute=0, second=0, microsecond=0)
-    n, removed, before, after = compact(args.root, before_ms=int(cutoff.timestamp() * 1000))
-    print(f"partitions={n} files_removed={removed} rows_before={before} rows_after={after} duplicate_rows={before-after}")
+    errors: list[str] = []
+    n, removed, before, after = compact(args.root, before_ms=int(cutoff.timestamp() * 1000), errors=errors)
+    print(f"partitions={n} files_removed={removed} rows_before={before} rows_after={after} duplicate_rows={before-after} errors={len(errors)}")
+    if errors:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -16,8 +16,10 @@ class TelegramOutbox(TelegramBot):
 
     async def send(self, text, *, topic, reply_to=None, parse_mode="HTML",
                    phase_signal_id=None, rebound_signal_id=None, phase_signal_ids=(), minute_alert_id=None,
-                   chat_id=None, topic_id=None):
+                   zone_alert_keys=(), chat_id=None, topic_id=None):
         payload = {"text": text, "topic": topic, "reply_to": reply_to, "parse_mode": parse_mode}
+        if zone_alert_keys:
+            payload["_zone_alert_keys"] = [list(key) for key in zone_alert_keys]
         if chat_id is not None:
             payload["chat_id"] = chat_id
         if topic_id is not None:
@@ -43,6 +45,7 @@ async def dispatch_outbox(bot, repo):
         ttl_ms = None
         try:
             payload = json.loads(row["payload_json"])
+            payload.pop("_zone_alert_keys", None)
             ttl_ms = payload.pop("_transport_ttl_ms", None)
             urgent = bool(payload.pop("_urgent", False))
             age_ms = time.time_ns() // 1_000_000 - row["created_at_ms"]

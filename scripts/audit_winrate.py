@@ -98,7 +98,7 @@ def audit(db_path, parquet_path, end, horizon_minutes):
                     if row["entered_at_ms"] is None or row["entry_fill_px"] is None:
                         skipped[kind, "unknown_limit_fill"] += 1
                         continue
-                    entry = row["entered_at_ms"] // MINUTE * MINUTE
+                    entry = (row["entered_at_ms"] - 1) // MINUTE * MINUTE
                     fill = row["entry_fill_px"]
                 candles = read_closed_candles(
                     parquet_path, row["symbol"], "1m", min(signal_candle, entry), min(entry + horizon, end),

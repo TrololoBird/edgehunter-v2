@@ -1034,6 +1034,7 @@ class EdgeHunterApp:
                                     topic: str | None = MINUTE_ALERT_TOPIC, allow_hot: bool = False,
                                     phase_signal_id: str | None = None,
                                     minute_alert_id: int | None = None,
+                                    zone_alert_keys: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
                                     breakout_item: dict | None = None,
                                     show_oi: bool = True) -> bool:
         assert self.feed is not None and self.bot is not None
@@ -1058,7 +1059,10 @@ class EdgeHunterApp:
             show_oi=show_oi, market_price=snapshot.price, as_of_ms=now,
         )
         if isinstance(self.bot, TelegramOutbox):
-            await self.bot.send(text, topic=topic, phase_signal_id=phase_signal_id, minute_alert_id=minute_alert_id)
+            await self.bot.send(
+                text, topic=topic, phase_signal_id=phase_signal_id,
+                minute_alert_id=minute_alert_id, zone_alert_keys=zone_alert_keys,
+            )
         else:
             await self.bot.send(text, topic=topic)
         return True
@@ -1497,17 +1501,31 @@ class EdgeHunterApp:
         for (kind, side), group in zone_breakout_batches(eligible.values(), now=now, interval=BREAKOUT_BATCH_MS):
             if len(group) >= 5:
                 symbols = [key[0] for key, _, _ in group]
+                keys = [key for key, _, _ in group]
                 btc = self.feed.store.latest_candle("BTCUSDT", "15m", as_of_ms=now)
                 btc_change = (f"{100 * (btc.close / btc.open - 1):+.2f}%" if btc and btc.open > 0 else "—")
-                await self.bot.send(render_zone_breakout_batch(kind, side, symbols, btc_change), topic=topic)
-                await self._finish_breakout_delivery([key for key, _, _ in group])
+                if isinstance(self.bot, TelegramOutbox):
+                    await self.bot.send(
+                        render_zone_breakout_batch(kind, side, symbols, btc_change),
+                        topic=topic, zone_alert_keys=keys,
+                    )
+                    await self.repo.mark_zone_alerts_queued(keys)
+                else:
+                    await self.bot.send(render_zone_breakout_batch(kind, side, symbols, btc_change), topic=topic)
+                    await self._finish_breakout_delivery(keys)
                 continue
             for key, _, item in group:
                 symbol = key[0]
                 meta = self.feed.store.asset_metadata(symbol)
                 body = render_zone_breakout_card(symbol, item, meta.tick_size if meta else None)
-                if await self._deliver_market_event(symbol, body, topic=topic, breakout_item=item):
-                    await self._finish_breakout_delivery([key])
+                if await self._deliver_market_event(
+                    symbol, body, topic=topic, breakout_item=item,
+                    zone_alert_keys=(key,) if isinstance(self.bot, TelegramOutbox) else (),
+                ):
+                    if isinstance(self.bot, TelegramOutbox):
+                        await self.repo.mark_zone_alerts_queued([key])
+                    else:
+                        await self._finish_breakout_delivery([key])
 
     async def _finish_breakout_delivery(self, keys: list[tuple[str, str]]) -> None:
         delivered = _exchange_now_ms()
@@ -2146,6 +2164,7 @@ class EdgeHunterApp:
                 writer = self.recorder.status()
                 gaps = self.feed.core_signal_gaps(stamp)
                 spot_stale_count, spot_stale_anchors = self.feed.spot_freshness(stamp)
+                spot_stale_symbols = self.feed.spot_stale_symbols(stamp)[:5]
                 previous_btc = self.feed.store.latest_candle(
                     "BTCUSDT", "1m", as_of_ms=stamp, require_taker_buy_quote=False,
                 ) if gaps.get("BTCUSDT") == ("1m",) else None
@@ -2189,7 +2208,7 @@ class EdgeHunterApp:
                     "fresh_tickers": self.feed.fresh_ticker_count(stamp),
                     "spot_stale_count": spot_stale_count,
                     "spot_stale_anchors": spot_stale_anchors,
-                    "spot_stale_symbols": self.feed.spot_stale_symbols(stamp)[:5],
+                    "spot_stale_symbols": spot_stale_symbols,
                     "ws_lag_ms": self.feed.stats.latest_ws_delay_ms,
                     "ws_decode_errors": self.feed.stats.decode_errors,
                     "parquet_writer": writer,

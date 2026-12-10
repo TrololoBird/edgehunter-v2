@@ -276,6 +276,8 @@ class JournalRepository:
                 """, (signal_id, trade_journal.MODEL))
 
     async def pending_outcome_diagnostics(self, now_ms):
+        from execution.outcome_diagnostics import diagnosis_deadline
+
         rows = await asyncio.to_thread(self._read_rows, """
             SELECT o.id,o.exit_reason,o.exit_ts_ms,s.entered_at_ms,s.symbol,s.direction,s.tp1_price,
                    COALESCE(v.vst_slippage_bps, o.vst_slippage_bps) AS slippage_bps,
@@ -283,10 +285,10 @@ class JournalRepository:
                    json_extract(s.setup_json,'$.context_snapshot.geometry.protective_boundary') AS protective_boundary
             FROM trades_outcomes o JOIN signals s USING(signal_id)
             LEFT JOIN working_trades v ON v.signal_id=s.signal_id AND v.source='bingx_vst'
-            WHERE o.diagnostic_tags_json IS NULL AND o.exit_ts_ms<=?
+            WHERE o.diagnostic_tags_json IS NULL
             ORDER BY o.exit_ts_ms LIMIT 200
-        """, (now_ms - 86_400_000,))
-        return [dict(row) for row in rows]
+        """)
+        return [dict(row) for row in rows if diagnosis_deadline(row) <= now_ms]
 
     async def save_outcome_tags(self, outcome_id, tags):
         def write():

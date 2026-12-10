@@ -74,15 +74,28 @@ def _compute_episodes(
             if stamp > episode["observation_ends_at_ms"]:
                 episode["status"] = "WINDOW_COMPLETE"
                 continue
-            close = _json_object(row["metrics_json"]).get("close")
+            metrics_obj = _json_object(row["metrics_json"])
+            close = metrics_obj.get("close")
+            candle_ts = metrics_obj.get("candle_ts_ms")
+            obs_stamp = (
+                min(stamp, int(candle_ts) + 4 * 3_600_000)
+                if isinstance(candle_ts, int) and candle_ts > 0
+                else stamp
+            )
             try:
                 price = Decimal(str(close))
                 bounds = Decimal(episode["range_low"]), Decimal(episode["range_high"])
                 if price.is_finite():
-                    episode["last_observed_at_ms"] = stamp
+                    prev_candle_ts = episode.get("_last_candle_ts_ms")
+                    is_new_bar = isinstance(candle_ts, int) and (prev_candle_ts is None or candle_ts > prev_candle_ts)
+                    if is_new_bar or episode.get("_last_price") != str(price):
+                        episode["last_observed_at_ms"] = max(episode["last_observed_at_ms"], obs_stamp)
+                        if isinstance(candle_ts, int):
+                            episode["_last_candle_ts_ms"] = candle_ts
+                        episode["_last_price"] = str(price)
                     if not bounds[0] <= price <= bounds[1]:
-                        episode["first_observed_range_exit_ms"] = stamp
-                        episode["minutes_to_range_exit"] = (stamp - episode["started_at_ms"]) / 60_000
+                        episode["first_observed_range_exit_ms"] = obs_stamp
+                        episode["minutes_to_range_exit"] = max(0.0, (obs_stamp - episode["started_at_ms"]) / 60_000)
                         episode["status"] = "EXIT_OBSERVED"
                         continue
             except InvalidOperation:
@@ -114,6 +127,9 @@ def _compute_episodes(
                 episode["status"] = "DATA_GAP"
             elif now_ms >= episode["observation_ends_at_ms"]:
                 episode["status"] = "WINDOW_COMPLETE"
+    for ep in episodes:
+        ep.pop("_last_candle_ts_ms", None)
+        ep.pop("_last_price", None)
     episodes.sort(key=lambda item: item["started_at_ms"], reverse=True)
     return episodes
 
