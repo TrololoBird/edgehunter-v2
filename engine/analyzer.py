@@ -153,7 +153,7 @@ def _compute_analysis_stage1(
     macro_window = any(
         isinstance(row, dict)
         and isinstance(row.get("ts_ms"), (int, float))
-        and -15 * 60_000 <= row["ts_ms"] - snapshot_with_zones.as_of_ms <= 30 * 60_000
+        and -30 * 60_000 <= row["ts_ms"] - snapshot_with_zones.as_of_ms <= 30 * 60_000
         for row in macro_events
     )
     weekend, cme_closed = cme_weekend(snapshot_with_zones.as_of_ms)
@@ -493,6 +493,8 @@ async def analyze_market(
             "btc_dp15": btc_dp15,
             "btc_dp30": btc_dp30,
             "orderbook_walls": state.orderbook_walls,
+            "macro_window": bool(state.context_tags.get("macro_window")),
+            "liquidation_bins": state.liquidation.bins,
         }
         evaluation, diagnostics = await asyncio.to_thread(
             _compute_course_stage, snapshot, selection, phase_copy, admission_context,

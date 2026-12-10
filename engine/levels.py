@@ -113,8 +113,20 @@ class LevelEngine:
     def course_chart_zones(snapshot: MarketSnapshot, structures: Sequence[Zone], timeframe: str) -> tuple[Zone, ...]:
         minimum = TF_RANK["4h"] if timeframe == "1d" else TF_RANK.get(timeframe, 0)
         price = snapshot.price or 0.0
+
+        def _chart_side_valid(zone: Zone, px: float | None) -> bool:
+            if px is None or not math.isfinite(px):
+                return True
+            if zone.side == "support":
+                return px >= zone.low
+            if zone.side == "resistance":
+                return px <= zone.high
+            return True
+
         visible = [zone for zone in structures if zone.structure is not None
-                   and TF_RANK[zone.structure.timeframe] >= minimum and on_active_side(zone, snapshot.price)]
+                   and TF_RANK[zone.structure.timeframe] >= minimum
+                   and on_active_side(zone, snapshot.price)
+                   and _chart_side_valid(zone, snapshot.price)]
         zones = []
         for tf in reversed(tuple(TF_RANK)):
             if TF_RANK[tf] < minimum:
