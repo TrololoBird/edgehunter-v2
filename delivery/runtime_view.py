@@ -86,6 +86,58 @@ def _load_coin_candles(
     return rows[-500:]
 
 
+def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, live_flows) -> list[dict]:
+    width = TIMEFRAME_MS[timeframe]
+    origin = 4 * 86_400_000 if width == 7 * 86_400_000 else 0
+    buckets: dict[int, dict] = {}
+
+    def _merge(ts_ms: int, oi_usd, oi_agg_usd, spot_cvd, futures_cvd) -> None:
+        if ts_ms < start_ms or ts_ms > end_ms:
+            return
+        bucket = ((ts_ms - origin) // width) * width + origin
+        row = buckets.get(bucket)
+        if row is None:
+            row = {
+                "ts_ms": ts_ms,
+                "oi_usd": oi_usd,
+                "oi_binance_usd": oi_usd,
+                "oi_agg_usd": oi_agg_usd,
+                "spot_cvd": spot_cvd,
+                "futures_cvd": futures_cvd,
+            }
+            buckets[bucket] = row
+            return
+        if ts_ms >= row["ts_ms"]:
+            row["ts_ms"] = ts_ms
+        if oi_usd is not None:
+            row["oi_usd"] = oi_usd
+            row["oi_binance_usd"] = oi_usd
+        if oi_agg_usd is not None:
+            row["oi_agg_usd"] = oi_agg_usd
+        if spot_cvd is not None:
+            row["spot_cvd"] = spot_cvd
+        if futures_cvd is not None:
+            row["futures_cvd"] = futures_cvd
+
+    if history is not None and hasattr(history, "flow_bars"):
+        try:
+            for pt in history.flow_bars(symbol, timeframe, start_ms=start_ms, end_ms=end_ms):
+                _merge(pt.ts_ms, pt.oi_usd, pt.oi_agg_usd, pt.spot_cvd, pt.futures_cvd)
+        except Exception:
+            pass
+    for item in live_flows or ():
+        ts = item.get("ts_ms")
+        if isinstance(ts, int):
+            _merge(
+                ts,
+                item.get("oi_usd"),
+                item.get("oi_agg_usd"),
+                item.get("spot_cvd"),
+                item.get("futures_cvd"),
+            )
+    return [buckets[k] for k in sorted(buckets)[-600:]]
+
+
 async def coin_view(pool, history, symbol, timeframe, *, now_ms: int | None = None):
     payload = await read_snapshot(pool, "coin", symbol)
     if payload is None:
@@ -97,6 +149,15 @@ async def coin_view(pool, history, symbol, timeframe, *, now_ms: int | None = No
         _load_coin_candles, history, symbol, timeframe,
         end_ms=candle_end_ms, snapshot_ms=stamp, live=live,
     )
+    width = TIMEFRAME_MS[timeframe]
+    live_flows = payload.get("flows", ())
+    if rows:
+        flows = await asyncio.to_thread(
+            _load_coin_flows, history, symbol, timeframe,
+            start_ms=rows[0]["ts_ms"], end_ms=rows[-1]["ts_ms"] + width, live_flows=live_flows,
+        )
+    else:
+        flows = live_flows
     checklist = dict(payload.get("checklist") or {})
     atr_by_tf = checklist.pop("atr_by_tf", None)
     if isinstance(atr_by_tf, dict) and timeframe in atr_by_tf:
@@ -104,7 +165,7 @@ async def coin_view(pool, history, symbol, timeframe, *, now_ms: int | None = No
     payload.update(
         timeframe=timeframe,
         candles=rows,
-        flows=payload.get("flows", ()),
+        flows=flows,
         checklist=checklist,
     )
     return payload

@@ -6,8 +6,8 @@ from pathlib import Path
 
 import polars as pl
 
-from snapshot.store import TIMEFRAME_MS
-from storage.parquet_recorder import read_closed_candles
+from snapshot.store import FlowPoint, TIMEFRAME_MS
+from storage.parquet_recorder import read_closed_candles, read_flow_bucketed
 
 
 logger = logging.getLogger(__name__)
@@ -79,6 +79,10 @@ class CandleHistoryProvider:
             symbol, timeframe, start_ms=as_of_ms - (max_items + 1) * width, end_ms=as_of_ms,
             require_taker_buy_quote=require_taker_buy_quote,
         )[-max_items:]
+
+    def flow_bars(self, symbol: str, timeframe: str, *, start_ms: int, end_ms: int) -> tuple[FlowPoint, ...]:
+        width = TIMEFRAME_MS[timeframe]
+        return read_flow_bucketed(self.path, symbol, width, start_ms, end_ms)
 
     @staticmethod
     def _quality(candle):

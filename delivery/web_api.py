@@ -605,6 +605,22 @@ def create_app(
                       AND s.state IN ('PENDING','IN_TRADE')
                     ORDER BY s.formed_at_ms DESC LIMIT 1
                 """, (symbol, direction, SIGNAL_LOGIC_VERSION))
+            trends_map = payload.get("structure_trends") or {}
+
+            def _reject_ru(item: dict[str, Any]) -> str:
+                code = item.get("reject_reason")
+                if not code:
+                    return ""
+                if code == "COURSE_HTF_CONFLICT" and item.get("tf") == "15m":
+                    htf_list = (item.get("geometry") or {}).get("htf_contexts") or ()
+                    htf_1h = next((h for h in htf_list if h.get("tf") == "1h"), None)
+                    if htf_1h is not None:
+                        if htf_1h.get("direction") is None:
+                            return "Нет подтверждения тренда 1h"
+                    elif not trends_map.get("1h"):
+                        return "Нет подтверждения тренда 1h"
+                return REJECT_REASONS_RU.get(code, code)
+
             scenario = _scalp_setup(rows[0]) if rows else None
             if scenario is None:
                 rejected = (item for item in payload["structure_decisions"]
@@ -612,10 +628,10 @@ def create_app(
                 decision = min(rejected, key=_scenario_rejection_priority, default=None)
                 if decision:
                     linked_zone = next((z for z in payload.get("zones", ()) if z.get("zone_id") == decision.get("zone_id")), None)
-                    scenario = {**decision, "zone": linked_zone, "reject_reason_ru": REJECT_REASONS_RU.get(decision["reject_reason"], decision["reject_reason"])}
+                    scenario = {**decision, "zone": linked_zone, "reject_reason_ru": _reject_ru(decision)}
             for item in payload.get("structure_decisions") or ():
-                if item.get("reject_reason") and not item.get("reject_reason_ru"):
-                    item["reject_reason_ru"] = REJECT_REASONS_RU.get(item["reject_reason"], item["reject_reason"])
+                if item.get("reject_reason"):
+                    item["reject_reason_ru"] = _reject_ru(item)
             plan = (scenario or {}).get("plan") or {}
             if scenario and scenario.get("state") in {"PENDING", "IN_TRADE"}:
                 magnet = (payload.get("stop_liquidation_magnets") or {}).get(scenario["signal_id"])

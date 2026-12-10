@@ -203,8 +203,7 @@
           : sources.some(s => s.includes('session_ny')) ? 'NY'
             : sources.some(s => s.includes('session_london')) ? 'LDN' : '');
     const fvg = sources.some(s => s.toLowerCase().includes('fvg')) ? 'FVG' : '';
-    const score = Number.isFinite(Number(zone.score)) ? `★${Number(zone.score).toFixed(1)}` : '';
-    return [side, tf, fvg, score].filter(Boolean).join(' ');
+    return [side, tf, fvg].filter(Boolean).join(' ');
   };
   const STATS_PARAM_KEYS = ['period', 'logic_version', 'strategy_id', 'stats_tf', 'stats_symbol', 'stats_direction', 'profile_method', 'entry_mode'];
   function syncUrl({ push = false } = {}) {
@@ -372,9 +371,9 @@
       ch.futures = add('Perp', C.blue, pane);
     }
     for (const series of [ch.oiLine, ch.spot, ch.futures]) {
-      series?.priceScale().applyOptions({ scaleMargins: { top: 0.30, bottom: 0.18 }, minimumWidth: 88 });
+      series?.priceScale().applyOptions({ scaleMargins: { top: 0.28, bottom: 0.26 }, minimumWidth: 92 });
     }
-    ch.price.panes().forEach((pane, index) => pane.setStretchFactor(index === 0 ? 4 : 1.2));
+    ch.price.panes().forEach((pane, index) => pane.setStretchFactor(index === 0 ? 3.8 : 1.35));
   }
 
   class CourseZonePrimitive {
@@ -526,9 +525,8 @@
     const width = widths[data.timeframe];
     const spotPoints = dedupSeries(flows, 'spot_cvd', width);
     const futuresPoints = dedupSeries(flows, 'futures_cvd', width);
-    const start = Math.max(spotPoints[0]?.time ?? -Infinity, futuresPoints[0]?.time ?? -Infinity);
-    const visibleSpot = spotPoints.filter(point => point.time >= start);
-    const visibleFutures = futuresPoints.filter(point => point.time >= start);
+    const visibleSpot = spotPoints;
+    const visibleFutures = futuresPoints;
     const first = Math.min(visibleSpot[0]?.time ?? Infinity, visibleFutures[0]?.time ?? Infinity);
     const last = Math.max(visibleSpot.at(-1)?.time ?? -Infinity, visibleFutures.at(-1)?.time ?? -Infinity);
     const hasSpread = points => {
@@ -565,19 +563,28 @@
       ch.lastBarTime = bars.at(-1)?.time ?? -Infinity;
       const barTimes = new Set(bars.map(bar => bar.time));
       ch.barTimes = [...barTimes];
-      const tradeMarkers = (events, source, color) => events
-        .filter(e => ['ENTRY_FILLED', 'PLAN_ENTERED', 'IN_TRADE', 'TP_FILLED', 'TP1_PARTIAL', 'TP_TOUCHED', 'POSITION_CLOSED', 'TRACK_CLOSED'].includes(e.kind))
-        .map(e => {
-          const stamp = Math.floor(e.event_ts_ms / 1000);
-          const entry = ['ENTRY_FILLED', 'PLAN_ENTERED', 'IN_TRADE'].includes(e.kind);
-          const time = ch.barTimes.findLast(value => value <= stamp);
-          if (time == null || stamp >= time + width) return null;
-          const short = data.scenario_direction === 'SHORT';
-          return {time, position: entry && !short ? 'belowBar' : 'aboveBar',
-            shape: entry ? short ? 'arrowDown' : 'arrowUp' : 'circle',
-            color, text: `${source} ${entry ? 'Вход' : e.reason || (e.kind === 'TP1_PARTIAL' ? 'TP1 · 50%' : e.track || 'Выход')} ${fmtTickPrice(e.price, data.tick_size)}`};
-        })
-        .filter(marker => marker && barTimes.has(marker.time));
+      const tradeMarkers = (events, source, color) => {
+        const seen = new Set();
+        return events
+          .filter(e => ['ENTRY_FILLED', 'PLAN_ENTERED', 'IN_TRADE', 'TP_FILLED', 'TP1_PARTIAL', 'TP_TOUCHED', 'POSITION_CLOSED', 'TRACK_CLOSED'].includes(e.kind))
+          .map(e => {
+            if (e.price == null || !Number.isFinite(Number(e.price))) return null;
+            const stamp = Math.floor(e.event_ts_ms / 1000);
+            const entry = ['ENTRY_FILLED', 'PLAN_ENTERED', 'IN_TRADE'].includes(e.kind);
+            const time = ch.barTimes.findLast(value => value <= stamp);
+            if (time == null || stamp >= time + width) return null;
+            const label = entry ? 'Вход' : e.reason || (e.kind === 'TP1_PARTIAL' ? 'TP1 · 50%' : e.track || 'Выход');
+            const priceStr = fmtTickPrice(Number(e.price), data.tick_size);
+            const dedupKey = `${time}|${source}|${label}|${priceStr}`;
+            if (seen.has(dedupKey)) return null;
+            seen.add(dedupKey);
+            const short = data.scenario_direction === 'SHORT';
+            return {time, position: entry && !short ? 'belowBar' : 'aboveBar',
+              shape: entry ? short ? 'arrowDown' : 'arrowUp' : 'circle',
+              color, text: `${source} ${label} ${priceStr}`};
+          })
+          .filter(marker => marker && barTimes.has(marker.time));
+      };
       const markers = width ? [
         ...tradeMarkers(data.model_events || [], 'Модель', C.blue),
         ...tradeMarkers(data.vst_events || [], 'VST', C.purple),
@@ -586,9 +593,9 @@
       ch.markers.setMarkers(markers.sort((a, b) => a.time - b.time));
       const hasOiHist = Array.isArray(data.oi_history) && data.oi_history.length > 0;
       const aggOi = dedupSeries(flows, 'oi_agg_usd', width);
-      const binOi = dedupSeries(hasOiHist ? data.oi_history : flows, 'oi_usd', width);
+      const binOi = dedupSeries(hasOiHist && data.oi_history.length > flows.length ? data.oi_history : flows, 'oi_usd', width);
       const venuesN = (data.derivatives?.oi_venues || []).length;
-      const useAggOi = hasSpread(aggOi) && (venuesN > 1 || !hasSpread(binOi));
+      const useAggOi = hasSpread(aggOi) && (!hasSpread(binOi) || (venuesN > 1 && aggOi.length >= binOi.length * 0.5));
       const oi = useAggOi ? aggOi : binOi;
       const oiLeg = $('oi-legend');
       if (oiLeg) {
@@ -597,7 +604,11 @@
       const oiUseful = hasSpread(oi);
       syncFlowPanes(oiUseful, cvdUseful);
       $('oi-empty').hidden = oiUseful || !cvdUseful;
-      ch.oiLine?.setData(oiUseful ? oi : []);
+      const coloredOi = oiUseful ? oi.map((point, idx) => ({
+        ...point,
+        color: idx === 0 ? C.blue : (point.value >= oi[idx - 1].value ? C.green : C.red),
+      })) : [];
+      ch.oiLine?.setData(coloredOi);
       for (const [series, points, ok] of [[ch.spot, visibleSpot, spotHasSpread], [ch.futures, visibleFutures, futuresHasSpread]]) {
         series?.setData(cvdUseful && ok ? points.map(point => ({ ...point, value: point.value - points[0].value })) : []);
       }
@@ -728,16 +739,6 @@
         if (tags.basis_regime_tag) txt += ` · ${tags.basis_regime_tag}`;
         return txt;
       })(), tags.basis_regime_tag ? 'amber-text' : ''],
-      ['Absorption', fmt(tags.absorption_ratio, 2), ''],
-      ['Amihud · 5m / база', fmt(data.illiq_ratio, 2), ''],
-      ['Kyle λ · 15m', data.kyle_lambda == null ? '—' : Number(data.kyle_lambda).toExponential(2), ''],
-      ['OBI · Binance / BingX', `${fmt(data.obi_binance, 2)} / ${fmt(data.obi_bingx, 2)}`, ''],
-      ...((data.orderbook_wide_spread || data.book_checks?.binance === 'wide_spread') ? [['Стакан Binance', 'Широкий спред', 'amber-text']] : []),
-      ...(data.book_checks?.bingx && data.book_checks.bingx !== 'ok' ? [[
-        'Стакан BingX', ({not_subscribed: 'Вне подписки', missing_book: 'Нет кадров',
-          stale_book: 'Кадр устарел', empty_side: 'Пустая сторона'})[data.book_checks.bingx] || data.book_checks.bingx,
-        data.book_checks.bingx === 'not_subscribed' ? '' : 'amber-text',
-      ]] : []),
       ...(data.checklist_reasons?.atr?.length ? [[
         'ATR', data.checklist_reasons.atr.join(' · '), 'amber-text',
       ]] : []),
@@ -754,8 +755,25 @@
         ['BASE_ON_BASE', 'Короткий SL не защищает вторую базу', geometry.base_on_base?.short_stop_warning],
       ].filter(([, , active]) => active).map(([label, value]) => [label, value, 'amber-text']),
     ];
+    const microRows = [
+      ['Absorption', fmt(tags.absorption_ratio, 2), ''],
+      ['Amihud · 5m / база', fmt(data.illiq_ratio, 2), ''],
+      ['Kyle λ · 15m', data.kyle_lambda == null ? '—' : Number(data.kyle_lambda).toExponential(2), ''],
+      ['OBI · Binance / BingX', `${fmt(data.obi_binance, 2)} / ${fmt(data.obi_bingx, 2)}`, ''],
+      ...((data.orderbook_wide_spread || data.book_checks?.binance === 'wide_spread') ? [['Стакан Binance', 'Широкий спред', 'amber-text']] : []),
+      ...(data.book_checks?.bingx && data.book_checks.bingx !== 'ok' ? [[
+        'Стакан BingX', ({not_subscribed: 'Вне подписки', missing_book: 'Нет кадров',
+          stale_book: 'Кадр устарел', empty_side: 'Пустая сторона'})[data.book_checks.bingx] || data.book_checks.bingx,
+        data.book_checks.bingx === 'not_subscribed' ? '' : 'amber-text',
+      ]] : []),
+    ];
     updateHtml($('risk-context'), rows.map(([label, value, style]) =>
       `<div><span>${esc(label)}</span><b class="${style}">${esc(value)}</b></div>`).join(''));
+    const microEl = $('microstructure-context');
+    if (microEl) {
+      updateHtml(microEl, microRows.map(([label, value, style]) =>
+        `<div><span>${esc(label)}</span><b class="${style}">${esc(value)}</b></div>`).join(''));
+    }
     const journal = $('terminal-journal');
     updateHtml(journal, table(
       [['Источник','source'],['Событие','kind'],['Цена','price']],
@@ -880,7 +898,7 @@
         : '—';
       const sourcesText = (zone.sources || []).map(formatZoneSource).filter(Boolean).join(' · ');
       const metaText = [freshnessLabel(zone.structure?.freshness), zone.legacy ? 'Архив' : '', ...(zone.tags || [])].filter(Boolean).join(' · ');
-      row.innerHTML = `<div class="zone-main"><span class="tag ${sideBadge}">${esc(formatZoneLabel(zone))}</span>${tierBadge ? ` ${tierBadge}` : ''} <span class="price-range">${fmtTickPrice(zone.low, data.tick_size)} – ${fmtTickPrice(zone.high, data.tick_size)}</span> <span class="tag">· ${esc(distPct)}</span>${sourcesText ? ` <span class="tag">· ${esc(sourcesText)}</span>` : ''}${metaText ? ` <span class="tag">· ${esc(metaText)}</span>` : ''}</div><span class="zone-score">${fmt(zone.score, 2)}</span><span class="muted">×${esc(zone.touches)}</span>`;
+      row.innerHTML = `<div class="zone-main"><span class="tag ${sideBadge}">${esc(formatZoneLabel(zone))}</span>${tierBadge ? ` ${tierBadge}` : ''} <span class="price-range">${fmtTickPrice(zone.low, data.tick_size)} – ${fmtTickPrice(zone.high, data.tick_size)}</span> <span class="tag">· ${esc(distPct)}</span>${sourcesText ? ` <span class="tag">· ${esc(sourcesText)}</span>` : ''}${metaText ? ` <span class="tag">· ${esc(metaText)}</span>` : ''}</div><span class="muted">×${esc(zone.touches)}</span>`;
       return row.outerHTML;
     });
     const listEl = $('zones-list');
@@ -949,14 +967,14 @@
         const hasEstimate = !higherTf && bin.cex_est_usd > 0;
         const { Dashed, Solid } = LightweightCharts.LineStyle;
         if (hasEstimate) {
-          const line = addLine(bin.price, short ? '#67e8f9' : '#fbbf24',
-            hasFact ? '' : `${fmtMagnetUsd(bin.cex_est_usd)} ${side}`, Dashed, false, true);
-          if (!hasFact) ch.magnetLabels.push({ price: bin.price, line, visible: false });
+          const estTitle = hasFact ? '' : `${fmtMagnetUsd(bin.cex_est_usd)} ${side}`;
+          const line = addLine(bin.price, short ? '#67e8f9' : '#fbbf24', '', Dashed, false, true);
+          if (!hasFact && line) ch.magnetLabels.push({ price: bin.price, line, title: estTitle, visible: false });
         }
         if (hasFact) {
-          const line = addLine(bin.price, short ? '#34d399' : '#fb7185',
-            `${fmtMagnetUsd(bin.hyperliquid_usd)} ${side}`, Solid, false, true);
-          ch.magnetLabels.push({ price: bin.price, line, visible: false });
+          const factTitle = `${fmtMagnetUsd(bin.hyperliquid_usd)} ${side}`;
+          const line = addLine(bin.price, short ? '#34d399' : '#fb7185', '', Solid, false, true);
+          if (line) ch.magnetLabels.push({ price: bin.price, line, title: factTitle, visible: false });
         }
       }
     }
@@ -964,14 +982,14 @@
     if (plan) {
       const geometry = planGeometry(plan);
       const levels = [
-        [plan.entry, C.blue, 'Entry · план', 0],
-        [plan.entry_fill_px !== plan.entry ? plan.entry_fill_px : null, C.purple, 'Entry · fill', 2],
+        [plan.entry, C.blue, 'Entry', 0],
+        [plan.entry_fill_px !== plan.entry ? plan.entry_fill_px : null, C.purple, 'Fill', 2],
         [plan.sl, C.red, 'SL', 0],
         [plan.tp1, C.green, plan.tp1 === plan.tp2 ? 'TP' : 'TP1', 2],
         ...(plan.tp1 === plan.tp2 ? [] : [[plan.tp2, C.green, 'TP2', 2]]),
-        [geometry.mtf_refined_entry?.entry, C.blue, 'MTF Entry', 2],
-        [geometry.base_on_base?.sl, C.red, 'Защитный SL', 2],
-        [plan.setup_kind === 'RANGE' ? geometry.protective_boundary : undefined, C.muted, '2T Cancel', 2],
+        [geometry.mtf_refined_entry?.entry, C.blue, 'MTF', 2],
+        [geometry.base_on_base?.sl, C.red, 'SL*', 2],
+        [plan.setup_kind === 'RANGE' ? geometry.protective_boundary : undefined, C.muted, '2T', 2],
       ];
       levels.forEach(([price, color, title, style]) => {
         if (Number.isFinite(price)) ch.priorityPrices.push(price);
@@ -1023,7 +1041,7 @@
           && occupied.every(other => Math.abs(y - other) >= spacing);
         if (visible) occupied.push(y);
         if (visible !== label.visible) {
-          label.line.applyOptions({ axisLabelVisible: visible });
+          label.line.applyOptions({ axisLabelVisible: visible, title: visible ? label.title : '' });
           label.visible = visible;
         }
       }
@@ -1102,7 +1120,13 @@
       }
       const retestTooFar = scenario?.reject_reason === 'COURSE_WATCH_CONFIRMATION'
         && scenario.watch_confirmation?.state === 'retest_too_far';
+      const htf1h = (scenario?.geometry?.htf_contexts || []).find(item => item.tf === '1h');
+      const trend1h = coinData?.structure_trends?.['1h'] ?? coinData?.course_htf?.['1h'] ?? coinData?.coin_state?.context_tags?.course_htf?.['1h'];
+      const neutral1hFor15m = scenario?.reject_reason === 'COURSE_HTF_CONFLICT'
+        && (zoneTf === '15m' || scenario?.tf === '15m')
+        && (htf1h ? htf1h.direction == null : !trend1h);
       const reject = retestTooFar ? 'Защищённый ретест есть · закрытие дальше 0,35 ATR от POC'
+        : neutral1hFor15m ? 'Нет подтверждения тренда 1h'
         : humanRejectReason(scenario?.reject_reason_ru) || 'Нет подтверждённого сценария';
       const missing = (scenario?.missing_fields || []).length ? ` · нет: ${(scenario.missing_fields || []).join(', ')}` : '';
       const preview = scenario?.geometry?.preview ? ' · геометрия предварительная' : '';

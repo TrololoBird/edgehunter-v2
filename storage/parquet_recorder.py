@@ -104,6 +104,31 @@ def read_flow(root: Path, symbol: str, start_ms: int, end_ms: int) -> tuple[Flow
     return () if rows is None else tuple(FlowPoint(*row) for row in rows.select("ts_ms", *FLOW_FIELDS).iter_rows())
 
 
+def read_flow_bucketed(
+    root: Path,
+    symbol: str,
+    bucket_ms: int,
+    start_ms: int,
+    end_ms: int,
+) -> tuple[FlowPoint, ...]:
+    rows = _market_rows(root, symbol, "flow", start_ms, end_ms)
+    if rows is None or rows.is_empty():
+        return ()
+    if bucket_ms <= 0:
+        return tuple(FlowPoint(*row) for row in rows.select("ts_ms", *FLOW_FIELDS).iter_rows())
+    origin = 4 * 86_400_000 if bucket_ms == 7 * 86_400_000 else 0
+    agg = (
+        rows.with_columns((((pl.col("ts_ms") - origin) // bucket_ms) * bucket_ms + origin).alias("_bucket"))
+        .group_by("_bucket", maintain_order=True)
+        .agg(
+            pl.col("ts_ms").last().alias("ts_ms"),
+            *(pl.col(name).drop_nulls().last().alias(name) for name in FLOW_FIELDS),
+        )
+        .sort("ts_ms")
+    )
+    return tuple(FlowPoint(*row) for row in agg.select("ts_ms", *FLOW_FIELDS).iter_rows())
+
+
 @dataclass(frozen=True, slots=True)
 class ParquetRecord:
     symbol: str
