@@ -1137,6 +1137,18 @@ def evaluate_outcome_horizon(
     exit_px = window[-1].close
     if sl_price is not None and tp1_price is not None:
         for idx, bar in enumerate(window):
+            open_past_sl = bar.open <= sl_price if long else bar.open >= sl_price
+            open_past_tp1 = bar.open >= tp1_price if long else bar.open <= tp1_price
+            if open_past_sl:
+                tag = "SL_FIRST"
+                exit_idx = idx
+                exit_px = bar.open
+                break
+            if open_past_tp1:
+                tag = "TP1_FIRST"
+                exit_idx = idx
+                exit_px = bar.open
+                break
             stop = bar.low <= sl_price if long else bar.high >= sl_price
             target = bar.high >= tp1_price if long else bar.low <= tp1_price
             if stop and target:

@@ -850,10 +850,15 @@ class BingXVSTAdapter:
         seq = previous.get("seq", previous.get("attempts", 0)) + 1
         attempts = 1 if (resize or previous.get("needs_replace")) else previous.get("attempts", 0) + 1
         client_id = leg_client_id(execution["request"]["clientOrderId"], label, seq)
+        prior_ids = list(dict.fromkeys([
+            *previous.get("prior_ids", ()),
+            *([previous["order_id"]] if previous.get("order_id") else []),
+        ]))
         legs[label] = {"attempted_at_ms": stamp, "qty": qty, "client_id": client_id,
                        "attempts": attempts, "seq": seq,
-                       "prior_ids": [*previous.get("prior_ids", ()), *([previous["order_id"]]
-                                     if previous.get("order_id") else [])]}
+                       "prior_ids": prior_ids,
+                       **({"pending_cancel_ids": list(dict.fromkeys(previous["pending_cancel_ids"]))}
+                          if previous.get("pending_cancel_ids") else {})}
         await self.repo.save_vst_trade(row["signal_id"], stamp, {"execution_json": execution})
         entry = execution["request"]
         request = {
@@ -1030,12 +1035,16 @@ class BingXVSTAdapter:
                 price = Decimal(execution["targets"][label])
                 if sign * (mark - price) >= 0:
                     events.append(_price_event("TP_TOUCHED", stamp, track=label, price=float(price)))
-        exit_fills = []
+        exit_fills_by_id: dict[str, dict] = {}
         exit_roles = {}
         for label, ids in ids_by_leg.items():
-            leg_fills = [fill for oid in ids for fill in fills_by_order[oid]]
-            exit_fills.extend(leg_fills)
+            leg_fills_by_id: dict[str, dict] = {}
+            for oid in dict.fromkeys(ids):
+                for fill in fills_by_order[oid]:
+                    leg_fills_by_id.setdefault(fill["fill_id"], fill)
+            leg_fills = list(leg_fills_by_id.values())
             for fill in leg_fills:
+                exit_fills_by_id.setdefault(fill["fill_id"], fill)
                 exit_roles.setdefault(fill["fill_id"], set()).add(label)
             child = matched.get(label)
             if not label.startswith("TP") or child is None or order_status(child) != "FILLED":
@@ -1051,6 +1060,7 @@ class BingXVSTAdapter:
                 events.append(_price_event("TP_FILLED", max(fill["fill_ts_ms"] for fill in leg_fills),
                                            track=label, price=fill_px, qty=aggregate_qty))
 
+        exit_fills = list(exit_fills_by_id.values())
         exited_qty = sum(fill["quantity"] for fill in exit_fills)
         fill_pnls: dict[str, float] = {}
         if average and average > 0 and exit_fills:
@@ -1061,7 +1071,8 @@ class BingXVSTAdapter:
                     calc_pnl = float(sign_pnl * (Decimal(str(fill["price"])) - avg_dec) * Decimal(str(fill["quantity"])))
                     fill["realized_pnl_usdt"] = calc_pnl
                     fill_pnls[fill["fill_id"]] = calc_pnl
-        paid_fees = [fill["fee_usdt"] for fill in entry_fills + exit_fills if fill["fee_usdt"] is not None]
+        all_fills_by_id = {fill["fill_id"]: fill for fill in entry_fills + exit_fills}
+        paid_fees = [fill["fee_usdt"] for fill in all_fills_by_id.values() if fill["fee_usdt"] is not None]
         if paid_fees:
             updates["vst_fee_usdt"] = sum(paid_fees)
         fully_matched = executed > 0 and abs(exited_qty - executed) <= max(1e-12, executed * 1e-8)
@@ -1306,6 +1317,18 @@ class BingXVSTAdapter:
                             await self._submit_leg(row, execution, "SL", target_sl_qty, position, resize=True)
                         await self.repo.save_vst_trade(signal_id, stamp, {"execution_json": execution})
                         stop_live = True
+        if isinstance(sl_leg, dict) and sl_leg.get("pending_cancel_ids"):
+            remaining_cancels = []
+            for stale_oid in dict.fromkeys(sl_leg["pending_cancel_ids"]):
+                cancelled, _ = await self._cancel_order_confirmed(symbol, stale_oid)
+                if not cancelled:
+                    remaining_cancels.append(stale_oid)
+            if remaining_cancels != list(sl_leg["pending_cancel_ids"]):
+                if remaining_cancels:
+                    sl_leg["pending_cancel_ids"] = remaining_cancels
+                else:
+                    sl_leg.pop("pending_cancel_ids", None)
+                await self.repo.save_vst_trade(signal_id, stamp, {"execution_json": execution})
         if not time_expired and not stop_passed and market_exit is None and contract is not None:
             if stop_inadequate and active_stop is not None:
                 target_sl_qty = quantize(position_qty, contract.qty_step)
@@ -1332,10 +1355,18 @@ class BingXVSTAdapter:
                             # Place the resized SL BEFORE cancelling the old SL to avoid any unprotected gap.
                             placed = await self._submit_leg(row, execution, "SL", target_sl_qty, position, resize=True)
                             if placed and old_oid:
-                                await self._cancel_order_confirmed(symbol, old_oid)
+                                cancelled, _ = await self._cancel_order_confirmed(symbol, old_oid)
+                                if not cancelled:
+                                    sl_dict = legs.setdefault("SL", {})
+                                    sl_dict["pending_cancel_ids"] = list(dict.fromkeys([
+                                        *sl_dict.get("pending_cancel_ids", ()), old_oid,
+                                    ]))
+                                    await self.repo.save_vst_trade(signal_id, stamp, {"execution_json": execution})
                             elif not placed and old_oid:
-                                # Keep old SL tracked as live until a replacement succeeds.
-                                legs.setdefault("SL", {})["order_id"] = old_oid
+                                # Keep old SL tracked as live without duplicating it in prior_ids.
+                                sl_dict = legs.setdefault("SL", {})
+                                sl_dict["order_id"] = old_oid
+                                sl_dict["prior_ids"] = [oid for oid in sl_dict.get("prior_ids", ()) if oid != old_oid]
                                 await self.repo.save_vst_trade(signal_id, stamp, {"execution_json": execution})
             elif not stop_live and was_stop_live and isinstance(sl_leg, dict):
                 # Previously confirmed SL disappeared (e.g. after TP1 fill); attempt immediate replacement before stalling

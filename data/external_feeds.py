@@ -224,6 +224,7 @@ class MacroFeed(_SessionOwner):
         self.last_error_by_source: dict[str, str] = {}
         self._cache: dict[str, tuple[float, Any]] = {}
         self.fetched_at_ms: dict[str, int] = {}
+        self.source_ts_ms: dict[str, int] = {}
         self._cooldown_until: dict[str, float] = {}
 
     def _record_error(self, key: str, reason: str) -> None:
@@ -246,7 +247,11 @@ class MacroFeed(_SessionOwner):
                 if key == "ETF_flows":
                     local_value = _load_local_etf_flows(self.etf_flows_path)
                     if local_value is not None:
-                        self.fetched_at_ms[key] = time.time_ns() // 1_000_000
+                        try:
+                            file_mtime_ms = int(self.etf_flows_path.stat().st_mtime * 1000)
+                        except OSError:
+                            file_mtime_ms = time.time_ns() // 1_000_000
+                        self.fetched_at_ms[key] = file_mtime_ms
                         self._cache[key] = (now, local_value)
                         return key, local_value
                 if now < self._cooldown_until.get(key, 0.0):
@@ -260,11 +265,13 @@ class MacroFeed(_SessionOwner):
                             await response.read()
                             return key, cached[1] if cached is not None else None
                         body = await response.read()
-                    value = _parse_macro_payload(key, url, body)
+                    value, source_ts_ms = _parse_macro_payload_with_ts(key, url, body)
                     if value is None:
                         self._record_error(key, "unrecognized_or_empty_payload")
                         return key, cached[1] if cached is not None else None
                     self.fetched_at_ms[key] = time.time_ns() // 1_000_000
+                    if source_ts_ms is not None:
+                        self.source_ts_ms[key] = source_ts_ms
                     if key in ttl_by_key:
                         self._cache[key] = (now, value)
                     return key, value
@@ -312,8 +319,13 @@ class ExternalFeeds:
         freshness = {}
         for key in macro:
             stamp = self.macro.fetched_at_ms.get(key)
+            source_ts = self.macro.source_ts_ms.get(key)
             ttl_ms = (24 if key in {"ETF_flows", "macro_calendar"} else 6) * 3_600_000
-            freshness[key] = {"fetched_at_ms": stamp, "stale": stamp is None or now_ms - stamp >= ttl_ms}
+            freshness[key] = {
+                "fetched_at_ms": stamp,
+                "source_ts_ms": source_ts,
+                "stale": stamp is None or now_ms - stamp >= ttl_ms,
+            }
         return ExternalSnapshot(now_ms, hl, self.hyperliquid.catalog_loaded(), {**macro, **self._macro_cache},
                                 hl_wallet_coverage=self.hyperliquid.wallet_coverage(),
                                 external_feed_errors=self.error_count, macro_freshness=freshness)
@@ -341,6 +353,12 @@ def _macro_endpoints_from_env() -> dict[str, str]:
     return result
 
 
+def _parse_macro_payload_with_ts(key: str, url: str, body: bytes) -> tuple[Optional[Any], Optional[int]]:
+    if "query1.finance.yahoo.com/v8/finance/chart/" in url:
+        return _parse_yahoo_price_with_ts(key, json.loads(body))
+    return _parse_macro_payload(key, url, body), None
+
+
 def _parse_macro_payload(key: str, url: str, body: bytes) -> Optional[Any]:
     if key == "ETF_flows":
         return _parse_farside_flows(body.decode("utf-8", errors="replace"))
@@ -356,7 +374,7 @@ def _parse_macro_payload(key: str, url: str, body: bytes) -> Optional[Any]:
         return None
 
 
-def _parse_yahoo_price(key: str, payload: Any) -> Optional[float]:
+def _parse_yahoo_price_with_ts(key: str, payload: Any) -> tuple[Optional[float], Optional[int]]:
     try:
         result = payload["chart"]["result"][0]
         meta = result["meta"]
@@ -364,9 +382,15 @@ def _parse_yahoo_price(key: str, payload: Any) -> Optional[float]:
         if value is None:
             closes = result.get("indicators", {}).get("quote", [{}])[0].get("close", [])
             value = next((item for item in reversed(closes) if item is not None), None)
-        return _optional_float(value)
+        raw_ts = meta.get("regularMarketTime")
+        ts_ms = int(raw_ts) * 1000 if isinstance(raw_ts, (int, float)) and raw_ts > 0 else None
+        return _optional_float(value), ts_ms
     except (KeyError, IndexError, TypeError):
-        return None
+        return None, None
+
+
+def _parse_yahoo_price(key: str, payload: Any) -> Optional[float]:
+    return _parse_yahoo_price_with_ts(key, payload)[0]
 
 
 def _parse_last_csv_value(text: str) -> Optional[float]:
