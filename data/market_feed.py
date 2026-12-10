@@ -2758,7 +2758,10 @@ class MarketFeed(UniverseManager, GapRecovery):
                 direct_keys.append(key)
                 self._spot_trade_streams.update((spot_id_to_native[spot_id], key) for spot_id in shard)
                 # The replacement socket must accept a trade before publishing pre-rotation spot CVD.
-                self._agg_trade_waiting.update(("binance-spot", spot_id_to_native[spot_id]) for spot_id in shard)
+                self._agg_trade_waiting.update(
+                    trade_key for spot_id in shard
+                    if (trade_key := ("binance-spot", spot_id_to_native[spot_id])) in self._trade_cursors
+                )
 
             self._direct_streams = (firehose, global_stream, futures_hot, futures_depth, macro_klines, spot_trades)
             jobs.append(self._start_task(firehose.run()))

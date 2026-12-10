@@ -2263,6 +2263,8 @@ class EdgeHunterApp:
                 writer = self.recorder.status()
                 gaps = self.feed.core_signal_gaps(stamp)
                 spot_stale_count, spot_stale_anchors = self.feed.spot_freshness(stamp)
+                # Read mutable feed state before awaits can advance it beyond the sample timestamp.
+                market_coverage = self.feed.flow_coverage(stamp)
                 spot_stale_symbols = self.feed.spot_stale_symbols(stamp)[:5]
                 previous_btc = self.feed.store.latest_candle(
                     "BTCUSDT", "1m", as_of_ms=stamp, require_taker_buy_quote=False,
@@ -2332,7 +2334,7 @@ class EdgeHunterApp:
                     "ok": readiness["ok"],
                     "queue_drops_total": self.feed.queue_drops_total,
                     "queue_drops": dict(self.feed.queue_drops),
-                    "market_coverage": self.feed.flow_coverage(stamp),
+                    "market_coverage": market_coverage,
                     "queue_drops_by_queue": self.feed.queue_drops_by_queue,
                     "bingx_books": self.feed.bingx_book_health(stamp),
                     "course_core_count": len(self.feed.symbols),
