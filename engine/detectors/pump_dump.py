@@ -2112,7 +2112,7 @@ def evaluate_outcome_horizon(
     tp1_price: Optional[float] = None,
     legacy_window: bool = False,
     require_entry: bool = False,
-) -> Optional[tuple[float, float, float, str]]:
+) -> Optional[tuple[Optional[float], Optional[float], Optional[float], str]]:
     """Use all complete one-minute bars strictly inside the evaluation window."""
     minute = TIMEFRAME_MS["1m"]
     start, end = outcome_window(ts_ms, horizon_ms, legacy=legacy_window)
@@ -2144,6 +2144,8 @@ def evaluate_outcome_horizon(
                 break
         else:
             entry_status = "NO_ENTRY_IN_WINDOW"
+    if entry_status is not None:
+        return None, None, None, entry_status
     metric_bars = window
     if entry_bar is not None and entry_bar.open != entry_price:
         metric_bars = window[1:]
@@ -2154,9 +2156,6 @@ def evaluate_outcome_horizon(
     mfe = ((hi - entry_price) if long else (entry_price - lo)) / entry_price * 100
     mae = ((lo - entry_price) if long else (entry_price - hi)) / entry_price * 100
     ret = (close - entry_price) / entry_price * (100 if long else -100)
-
-    if entry_status is not None:
-        return mfe, mae, ret, entry_status
 
     tag = "NO_LEVELS" if sl_price is None or tp1_price is None else "NO_EXIT_IN_WINDOW"
     if sl_price is not None and tp1_price is not None:

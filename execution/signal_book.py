@@ -429,36 +429,65 @@ class SignalBook:
         events = []
         sign = trade.direction_sign
         extreme = candle.high if sign > 0 else candle.low
-        if trade_path:
-            prices = [price for _, price in trade_path]
-            self._update_excursions(trade, replace(candle, high=max(prices), low=min(prices)))
         first_tp1 = None
-        for track in trade.tracks.values():
-            if track.outcome is not None:
-                continue
-            saw_tp1 = track.tp1_seen
-            if trade_path:
-                for instant, price in trade_path:
-                    tick = Candle(instant, price, price, price, price, 0.0)
+        saw_tp1_a = trade.tracks["TRACK_A_BE"].tp1_seen
+        if trade_path:
+            sl = trade.plan.sl
+            sl_hit = False
+            was_open = {t.track_type for t in trade.tracks.values() if t.outcome is None}
+            for instant, price in trade_path:
+                open_tracks = [t for t in trade.tracks.values() if t.outcome is None]
+                if not open_tracks:
+                    break
+                tick = Candle(instant, price, price, price, price, 0.0)
+                if not sl_hit:
+                    if sl is not None and sign * (price - sl) <= 0:
+                        sl_hit = True
+                        self._update_excursions(trade, Candle(instant, sl, sl, sl, sl, 0.0))
+                    else:
+                        self._update_excursions(trade, tick)
+                for track in open_tracks:
                     self._advance_track(trade, track, tick, instant)
-                    if track.track_type == "TRACK_A_BE" and not saw_tp1 and track.tp1_seen and first_tp1 is None:
+                    if track.track_type == "TRACK_A_BE" and not saw_tp1_a and track.tp1_seen and first_tp1 is None:
                         first_tp1 = instant
-                    if track.outcome is not None:
-                        break
-                if track.outcome is None:
-                    close_tick = Candle(close_ts, candle.close, candle.close, candle.close, candle.close, 0.0)
+            open_tracks = [t for t in trade.tracks.values() if t.outcome is None]
+            if open_tracks:
+                close_tick = Candle(close_ts, candle.close, candle.close, candle.close, candle.close, 0.0)
+                if not sl_hit:
+                    if sl is not None and sign * (candle.close - sl) <= 0:
+                        sl_hit = True
+                        self._update_excursions(trade, Candle(close_ts, sl, sl, sl, sl, 0.0))
+                    else:
+                        self._update_excursions(trade, close_tick)
+                for track in open_tracks:
                     self._advance_track(trade, track, close_tick, close_ts)
-            else:
+            for track in trade.tracks.values():
+                if track.track_type not in was_open:
+                    continue
+                if track.track_type == "TRACK_A_BE" and not saw_tp1_a and track.tp1_seen:
+                    events.append({"kind": "TP1_PARTIAL", "track": track.track_type,
+                                   "event_ts_ms": first_tp1 if first_tp1 is not None else close_ts,
+                                   "price": trade.plan.tp1, "details": {"fraction": 0.5, "ambiguous": track.ambiguous}})
+                if track.outcome is not None:
+                    outcome = track.outcome
+                    events.append({"kind": "TRACK_CLOSED", "track": track.track_type, "event_ts_ms": outcome.exit_ts_ms,
+                                   "price": outcome.exit_price, "reason": outcome.exit_reason,
+                                   "details": {"pnl_r": outcome.pnl_r_net, "mfe_r": outcome.mfe_r, "mae_r": outcome.mae_r}})
+        else:
+            for track in trade.tracks.values():
+                if track.outcome is not None:
+                    continue
+                saw_tp1 = track.tp1_seen
                 self._advance_track(trade, track, candle, close_ts)
-            if track.track_type == "TRACK_A_BE" and not saw_tp1 and track.tp1_seen:
-                events.append({"kind": "TP1_PARTIAL", "track": track.track_type,
-                               "event_ts_ms": first_tp1 if first_tp1 is not None else close_ts,
-                               "price": trade.plan.tp1, "details": {"fraction": 0.5, "ambiguous": track.ambiguous}})
-            if track.outcome is not None:
-                outcome = track.outcome
-                events.append({"kind": "TRACK_CLOSED", "track": track.track_type, "event_ts_ms": outcome.exit_ts_ms,
-                               "price": outcome.exit_price, "reason": outcome.exit_reason,
-                               "details": {"pnl_r": outcome.pnl_r_net, "mfe_r": outcome.mfe_r, "mae_r": outcome.mae_r}})
+                if track.track_type == "TRACK_A_BE" and not saw_tp1 and track.tp1_seen:
+                    events.append({"kind": "TP1_PARTIAL", "track": track.track_type,
+                                   "event_ts_ms": close_ts,
+                                   "price": trade.plan.tp1, "details": {"fraction": 0.5, "ambiguous": track.ambiguous}})
+                if track.outcome is not None:
+                    outcome = track.outcome
+                    events.append({"kind": "TRACK_CLOSED", "track": track.track_type, "event_ts_ms": outcome.exit_ts_ms,
+                                   "price": outcome.exit_price, "reason": outcome.exit_reason,
+                                   "details": {"pnl_r": outcome.pnl_r_net, "mfe_r": outcome.mfe_r, "mae_r": outcome.mae_r}})
         closed = all(track.outcome is not None for track in trade.tracks.values())
         active_end = (max(track.outcome.exit_ts_ms for track in trade.tracks.values()) if closed else close_ts)
         for target, price in (("TP1", trade.plan.tp1), ("TP2", trade.plan.tp2)):
@@ -499,16 +528,22 @@ class SignalBook:
         return None
 
     def _update_excursions(self, trade: _Trade, candle: Candle) -> None:
+        sign = trade.direction_sign
+        sl = trade.plan.sl
         favorable = (
-            (candle.high - trade.entry) if trade.direction_sign > 0
+            (candle.high - trade.entry) if sign > 0
             else (trade.entry - candle.low)
         )
-        adverse = (
-            (trade.entry - candle.low) if trade.direction_sign > 0
-            else (candle.high - trade.entry)
-        )
+        adverse_px = candle.low if sign > 0 else candle.high
+        sl_crossed = sl is not None and sign * (adverse_px - sl) <= 0
+        if sl_crossed:
+            adverse_px = sl if sign * (candle.open - sl) > 0 else candle.open
+        adverse = (trade.entry - adverse_px) if sign > 0 else (adverse_px - trade.entry)
+        mae_candidate = -adverse / trade.entry / trade.risk_pct
+        if sl_crossed and sign * (candle.open - sl) > 0:
+            mae_candidate = max(-1.0, mae_candidate)
         trade.mfe_r = max(trade.mfe_r, favorable / trade.entry / trade.risk_pct)
-        trade.mae_r = min(trade.mae_r, -adverse / trade.entry / trade.risk_pct)
+        trade.mae_r = min(trade.mae_r, mae_candidate)
 
     @staticmethod
     def _update_structure(trade: _Trade, candle: Candle, close_ts: int) -> None:

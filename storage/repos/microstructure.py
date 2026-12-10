@@ -437,7 +437,8 @@ class MicrostructureRepository:
 
     async def record_pump_dump_outcome(
         self, signal_id: str, horizon: str, evaluated_at_ms: int,
-        entry_price: float, mfe_pct: float, mae_pct: float, ret_close_pct: float, failure_tag: str,
+        entry_price: float, mfe_pct: Optional[float], mae_pct: Optional[float],
+        ret_close_pct: Optional[float], failure_tag: str,
     ) -> None:
         await self._run_write(
             self._record_pump_dump_outcome_sync,
@@ -446,7 +447,8 @@ class MicrostructureRepository:
 
     def _record_pump_dump_outcome_sync(
         self, signal_id: str, horizon: str, evaluated_at_ms: int,
-        entry_price: float, mfe_pct: float, mae_pct: float, ret_close_pct: float, failure_tag: str,
+        entry_price: float, mfe_pct: Optional[float], mae_pct: Optional[float],
+        ret_close_pct: Optional[float], failure_tag: str,
     ) -> None:
         with self._connection() as connection:
             connection.execute(
@@ -454,7 +456,10 @@ class MicrostructureRepository:
                     signal_id,horizon,evaluated_at_ms,entry_price,mfe_pct,mae_pct,ret_close_pct,failure_tag
                 ) VALUES (?,?,?,?,?,?,?,?)""",
                 (signal_id, horizon, int(evaluated_at_ms), float(entry_price),
-                 float(mfe_pct), float(mae_pct), float(ret_close_pct), failure_tag),
+                 float(mfe_pct) if mfe_pct is not None else None,
+                 float(mae_pct) if mae_pct is not None else None,
+                 float(ret_close_pct) if ret_close_pct is not None else None,
+                 failure_tag),
             )
 
     async def save_macro_rebound_event(self, event: Any) -> None:

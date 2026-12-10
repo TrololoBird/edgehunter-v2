@@ -249,9 +249,9 @@ CREATE TABLE IF NOT EXISTS pump_dump_outcomes (
     horizon TEXT NOT NULL,
     evaluated_at_ms INTEGER NOT NULL,
     entry_price REAL NOT NULL,
-    mfe_pct REAL NOT NULL,
-    mae_pct REAL NOT NULL,
-    ret_close_pct REAL NOT NULL,
+    mfe_pct REAL,
+    mae_pct REAL,
+    ret_close_pct REAL,
     failure_tag TEXT NOT NULL,
     PRIMARY KEY (signal_id, horizon)
 );
@@ -542,9 +542,9 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 13:
+            if version > 14:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
-            if version == 13:
+            if version == 14:
                 return
             if version:
                 if version == 1:
@@ -568,8 +568,10 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                     self._migrate_track_c_v11(connection)
                 if version < 12:
                     self._migrate_radar_delivery_v12(connection)
-                self._migrate_radar_replies_v13(connection)
-                connection.execute("PRAGMA user_version=13")
+                if version < 13:
+                    self._migrate_radar_replies_v13(connection)
+                self._migrate_nullable_pump_outcomes_v14(connection)
+                connection.execute("PRAGMA user_version=14")
                 return
             _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
             event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
@@ -660,7 +662,35 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             self._migrate_track_c_v11(connection)
             self._migrate_radar_delivery_v12(connection)
             self._migrate_radar_replies_v13(connection)
-            connection.execute("PRAGMA user_version=13")
+            self._migrate_nullable_pump_outcomes_v14(connection)
+            connection.execute("PRAGMA user_version=14")
+
+    @staticmethod
+    def _migrate_nullable_pump_outcomes_v14(connection: sqlite3.Connection) -> None:
+        info = connection.execute("PRAGMA table_info(pump_dump_outcomes)").fetchall()
+        if not info or all(
+            row["notnull"] == 0 for row in info if row["name"] in {"mfe_pct", "mae_pct", "ret_close_pct"}
+        ):
+            return
+        connection.execute("""
+            CREATE TABLE pump_dump_outcomes_v14 (
+                signal_id TEXT NOT NULL,
+                horizon TEXT NOT NULL,
+                evaluated_at_ms INTEGER NOT NULL,
+                entry_price REAL NOT NULL,
+                mfe_pct REAL,
+                mae_pct REAL,
+                ret_close_pct REAL,
+                failure_tag TEXT NOT NULL,
+                PRIMARY KEY (signal_id, horizon)
+            )
+        """)
+        cols = ", ".join(row["name"] for row in info)
+        connection.execute(
+            f"INSERT INTO pump_dump_outcomes_v14 ({cols}) SELECT {cols} FROM pump_dump_outcomes",
+        )
+        connection.execute("DROP TABLE pump_dump_outcomes")
+        connection.execute("ALTER TABLE pump_dump_outcomes_v14 RENAME TO pump_dump_outcomes")
 
     @staticmethod
     def _migrate_radar_replies_v13(connection: sqlite3.Connection) -> None:
