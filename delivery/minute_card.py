@@ -337,7 +337,7 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
 
     meta_parts = []
     if isinstance(score, int) and score > 0:
-        meta_parts.append(f"Сила сигнала: {score}/5")
+        meta_parts.append(f"Сила сигнала: {score} / 5")
     if win_label:
         meta_parts.append(win_label)
     human_tags = [_PUMP_DUMP_TAG_LABELS[t] for t in all_tags if t in _PUMP_DUMP_TAG_LABELS and not (unsupported and t == "UNSUPPORTED_PUMP")]

@@ -259,17 +259,30 @@ class CardRenderer:
             ax.vlines(i, bar.low, bar.high, color=color, linewidth=.8)
             ax.add_patch(Rectangle((i - .31, min(bar.open, bar.close)), .62,
                                    max(abs(bar.open - bar.close), .001 * span), color=color, linewidth=0))
-        label_groups = []
+        font_size = 9
+        axes_height_pt = fig.get_figheight() * .60 * 72
+        min_sep = 2 * font_size / axes_height_pt * (top - bottom)
+        badges: list[tuple[float, int, str, str]] = []
+        last_price_by_label: dict[str, float] = {}
         for price, priority, label, color in sorted(zone_labels):
-            if label_groups and price - label_groups[-1][0] < .043 * (top - bottom):
-                label_groups[-1][1][label] = (priority, color)
-            else:
-                label_groups.append((price, {label: (priority, color)}))
-        for price, group in label_groups:
-            selected = sorted(group, key=lambda label: (group[label][0], label))[:2]
-            colors = {group[label][1] for label in selected}
-            ax.text(.012, price, " · ".join(selected), transform=ax.get_yaxis_transform(),
-                    color=next(iter(colors)) if len(colors) == 1 else c["text"], fontsize=9, va="center",
+            previous_price = last_price_by_label.get(label)
+            if previous_price is not None and price - previous_price < min_sep:
+                continue
+            badges.append((price, priority, label, color))
+            last_price_by_label[label] = price
+
+        y_min, y_max = bottom + min_sep / 2, top - min_sep / 2
+        slots = int((y_max - y_min) / min_sep) + 1
+        if len(badges) > slots:
+            badges = sorted(sorted(badges, key=lambda badge: badge[1])[:slots])
+
+        # Reserve room above each badge so a cluster near the top also fits.
+        y = y_min - min_sep
+        for index, (price, _, label, color) in enumerate(badges):
+            ceiling = y_max - (len(badges) - index - 1) * min_sep
+            y = min(max(price, y + min_sep), ceiling)
+            ax.text(.012, y, label, transform=ax.get_yaxis_transform(),
+                    color=color, fontsize=font_size, va="center",
                     bbox={"facecolor": c["card"], "edgecolor": "none", "alpha": .85, "pad": 1.8})
         last = 0.0
         for index, (label, price, color) in enumerate(sorted(lines, key=lambda item: item[1])):

@@ -53,10 +53,13 @@ VST_REASONS = {
     "VST_POSITION_ID_MISSING": "Биржа не вернула идентификатор позиции",
     "VST_POSITION_QTY_MISMATCH": "Объём позиции расходится с исполнениями",
     "VST_STOP_CROSSED": "Цена прошла уровень стопа",
+    "VST_STOP_NOT_CONFIRMED": "Защитный стоп не подтверждён биржей",
     "VST_STOP_PENDING_CONFIRMATION": "Стоп ожидает подтверждения биржи",
     "VST_TP_PENDING_CONFIRMATION": "Цели ожидают подтверждения биржи",
     "VST_ENTRY_CANCELLING_FOR_EXIT": "Остаток входного ордера отменяется перед выходом",
     "VST_PROTECTION_UNCONFIRMED": "Защитные ордера ожидают подтверждения биржи",
+    "VST_MAX_SAME_SIDE_LIMIT": "Достигнут лимит однонаправленных демо-позиций",
+    "VST_REPLACED_BY_SENIOR_TF": "Лимит младшего ТФ заменён старшим планом",
 }
 
 
