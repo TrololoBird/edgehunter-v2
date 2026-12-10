@@ -101,14 +101,31 @@ def load_flow_5m() -> pl.DataFrame:
     raw = raw.sort(["symbol", "ts_ms", "ingested_ns"]).unique(subset=["symbol", "ts_ms"], keep="last")
     raw = raw.with_columns(((pl.col("ts_ms") // MS_5M) * MS_5M).alias("bar_ts_ms"))
 
-    # Point-in-time OI: take last valid non-null oi_usd and oi_agg_usd inside each 5m bucket
+    # Ensure new derivative columns exist even on legacy Parquet files
+    for col_name, dtype in (
+        ("funding_rate", pl.Float64),
+        ("funding_interval_h", pl.Int16),
+        ("basis_pct", pl.Float64),
+        ("spot_quote_volume", pl.Float64),
+        ("obi_top5", pl.Float64),
+        ("mark_price", pl.Float64),
+    ):
+        if col_name not in raw.columns:
+            raw = raw.with_columns(pl.lit(None).cast(dtype).alias(col_name))
+
+    # Point-in-time OI & derivatives: take last valid non-null inside each 5m bucket
     oi_5m = (
-        raw.filter(pl.col("oi_usd").is_not_null() & (pl.col("oi_usd") > 0))
-        .sort(["symbol", "ts_ms"])
+        raw.sort(["symbol", "ts_ms"])
         .group_by(["symbol", "bar_ts_ms"])
         .agg([
-            pl.col("oi_usd").last().alias("oi_usd"),
+            pl.col("oi_usd").filter(pl.col("oi_usd").is_not_null() & (pl.col("oi_usd") > 0)).last().alias("oi_usd"),
             pl.col("oi_agg_usd").drop_nulls().last().alias("oi_agg_usd"),
+            pl.col("funding_rate").drop_nulls().last().alias("funding_rate"),
+            pl.col("funding_interval_h").drop_nulls().last().alias("funding_interval_h"),
+            pl.col("basis_pct").drop_nulls().last().alias("basis_pct"),
+            pl.col("spot_quote_volume").drop_nulls().last().alias("spot_quote_volume_end"),
+            pl.col("obi_top5").drop_nulls().last().alias("obi_top5"),
+            pl.col("mark_price").drop_nulls().last().alias("mark_price"),
         ])
     )
 
@@ -156,9 +173,9 @@ def print_data_audit(c1m: pl.DataFrame, c5m: pl.DataFrame, c15m: pl.DataFrame, c
     ft1 = datetime.fromtimestamp(int(np.max(fts_arr)) / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
     print(f"  {'flow/5m_agg':11s}: syms={flow_raw['symbol'].n_unique():3d}, rows={flow_raw.height:8d}, range={ft0} .. {ft1} UTC")
     print("  Available in Parquet: 1m/5m/15m/1h/4h/1d Futures OHLCV + quote_volume + taker_buy_quote;")
-    print("                        flow: spot_cvd, perp_cvd, oi_usd, oi_agg_usd, oi_venues_mask.")
-    print("  MISSING in Parquet  : funding_8h, basis, OBI_top5, spot_volume (Vol_spot / PerpShare).")
-    print("  Hygiene rules       : coin_oi = oi_usd / close; CVD reset-gaps (>120s or |dCVD|>5*bar_qvol) masked;")
+    print("                        flow: spot_cvd, perp_cvd, oi_usd, oi_agg_usd, oi_venues_mask,")
+    print("                              funding_rate, funding_interval_h, basis_pct, spot_quote_volume, obi_top5, mark_price.")
+    print("  Hygiene rules       : coin_oi = oi_usd / mark_price (fallback close); CVD reset-gaps masked;")
     print("                        BTC 15m return computed causally from BTCUSDT 5m bars; 1m intrabar SL-first execution.\n")
 
 
@@ -173,9 +190,15 @@ class SymbolSeries:
     vol: np.ndarray         # quote_volume
     perp_delta_bar: np.ndarray  # 2*taker_buy_quote - quote_volume (exact Binance futures bar delta)
     oi_usd: np.ndarray      # float64 (nan if missing)
-    coin_oi: np.ndarray     # oi_usd / close
+    coin_oi: np.ndarray     # oi_usd / mark_price (fallback close)
     d_spot_cvd: np.ndarray  # 5m delta of Spot CVD (nan across resets/missing)
     d_perp_cvd: np.ndarray  # 5m delta of Perp CVD (from flow, fallback nan)
+    funding_rate: np.ndarray
+    funding_interval_h: np.ndarray
+    basis_pct: np.ndarray
+    d_spot_vol: np.ndarray
+    obi_top5: np.ndarray
+    mark_price: np.ndarray
     session_vwap: np.ndarray
     atr_5m: np.ndarray
     atr_15m: np.ndarray     # causal ATR(14) mapped from closed 15m bars (at close <= ts+300s)
@@ -239,7 +262,14 @@ def build_symbol_series(
         perp_delta_bar = 2.0 * tbq - qvol
 
         oi_usd = df5["oi_usd"].fill_null(np.nan).to_numpy().astype(np.float64)
-        coin_oi = np.where((oi_usd > 0) & (cl > 0), oi_usd / cl, np.nan)
+        mark_price = df5["mark_price"].fill_null(np.nan).to_numpy().astype(np.float64)
+        ref_px = np.where(np.isfinite(mark_price) & (mark_price > 0), mark_price, cl)
+        coin_oi = np.where((oi_usd > 0) & (ref_px > 0), oi_usd / ref_px, np.nan)
+        funding_rate = df5["funding_rate"].fill_null(np.nan).to_numpy().astype(np.float64)
+        funding_interval_h = df5["funding_interval_h"].fill_null(8).to_numpy().astype(np.float64)
+        basis_pct = df5["basis_pct"].fill_null(np.nan).to_numpy().astype(np.float64)
+        obi_top5 = df5["obi_top5"].fill_null(np.nan).to_numpy().astype(np.float64)
+        spot_vol_end = df5["spot_quote_volume_end"].fill_null(np.nan).to_numpy().astype(np.float64)
 
         spot_end = df5["spot_cvd_end"].fill_null(np.nan).to_numpy().astype(np.float64)
         perp_end = df5["perp_cvd_end"].fill_null(np.nan).to_numpy().astype(np.float64)
@@ -248,6 +278,7 @@ def build_symbol_series(
         n = len(ts)
         d_spot = np.full(n, np.nan, dtype=np.float64)
         d_perp = np.full(n, np.nan, dtype=np.float64)
+        d_spot_vol = np.full(n, np.nan, dtype=np.float64)
         for i in range(1, n):
             if ts[i] - ts[i - 1] != MS_5M:
                 continue
@@ -261,6 +292,10 @@ def build_symbol_series(
                 dp = perp_end[i] - perp_end[i - 1]
                 if abs(dp) <= thresh:
                     d_perp[i] = dp
+            if not math.isnan(spot_vol_end[i]) and not math.isnan(spot_vol_end[i - 1]) and max_dt[i] <= 120_000:
+                dv = spot_vol_end[i] - spot_vol_end[i - 1]
+                if 0.0 <= dv <= thresh:
+                    d_spot_vol[i] = dv
 
         # Session VWAP resetting at 00:00 UTC each day
         session_vwap = np.full(n, np.nan, dtype=np.float64)
@@ -342,6 +377,12 @@ def build_symbol_series(
             coin_oi=coin_oi,
             d_spot_cvd=d_spot,
             d_perp_cvd=d_perp,
+            funding_rate=funding_rate,
+            funding_interval_h=funding_interval_h,
+            basis_pct=basis_pct,
+            d_spot_vol=d_spot_vol,
+            obi_top5=obi_top5,
+            mark_price=mark_price,
             session_vwap=session_vwap,
             atr_5m=atr_5m,
             atr_15m=atr_15m,
@@ -792,11 +833,29 @@ def run_bse_short(
             if i - pk_idx < 3:
                 continue
 
-            # Spot_CVD <= 0 branch from pump qualification
+            # Pump derivative qualification: PerpShare >= 5.0 OR Perp_OI >= 2*Spot_Vol_24h OR Spot_CVD <= 0
             if require_spot_cvd_div:
                 spot_since_peak = _sum_valid(s.d_spot_cvd, pk_idx, i + 1, min_valid=max(2, (i + 1 - pk_idx) // 2))
                 spot_1h = _sum_valid(s.d_spot_cvd, i - 11, i + 1, min_valid=6)
-                if not ((spot_since_peak is not None and spot_since_peak <= 0.0) or (spot_1h is not None and spot_1h <= 0.0)):
+                spot_div_ok = (spot_since_peak is not None and spot_since_peak <= 0.0) or (spot_1h is not None and spot_1h <= 0.0)
+                spot_vol_4h = _sum_valid(s.d_spot_vol, max(0, i - 47), i + 1, min_valid=12)
+                perp_vol_4h = float(np.sum(s.vol[max(0, i - 47) : i + 1]))
+                perp_share_ok = spot_vol_4h is not None and spot_vol_4h > 0 and (perp_vol_4h / spot_vol_4h) >= 5.0
+                spot_vol_24h = _sum_valid(s.d_spot_vol, max(0, i - 287), i + 1, min_valid=48)
+                oi_dom_ok = (
+                    not math.isnan(s.oi_usd[i]) and spot_vol_24h is not None and spot_vol_24h > 0
+                    and s.oi_usd[i] >= 2.0 * spot_vol_24h
+                )
+                if not (spot_div_ok or perp_share_ok or oi_dom_ok):
+                    continue
+
+            # Anti-squeeze funding veto (Section 5.2)
+            f_now = s.funding_rate[i]
+            f_int = s.funding_interval_h[i]
+            if not math.isnan(f_now):
+                if f_now < -0.0005:
+                    continue
+                if int(round(f_int)) == 1 and f_now < 0.0:
                     continue
 
             # Structure after H_pump: pullback to L_1, then LH < H_pump, then Deathline breakdown close[i] < L_1
@@ -825,13 +884,28 @@ def run_bse_short(
             if not np.any(s.close[pk_idx : i + 1] < avwap[pk_idx - low_idx :]):
                 continue
 
-            # OI / Delta_Perp confirmation: Δcoin_oi_30m <= 0 OR (Δcoin_oi_15m > 0 and Delta_Perp_15m < 0)
+            # OI / Delta_Perp confirmation + Basis compression + OBI_top5 < -0.25 (when available)
             if require_oi_confirm:
                 oi_30m = _coin_oi_pct_change(s, i, 6)
                 oi_15m = _coin_oi_pct_change(s, i, 3)
                 perp_15m = float(np.sum(s.perp_delta_bar[i - 2 : i + 1]))
                 ok_oi = (oi_30m is not None and oi_30m <= 0.0) or (oi_15m is not None and oi_15m > 0.0 and perp_15m < 0.0)
                 if not ok_oi:
+                    continue
+                b_now = s.basis_pct[i]
+                if not math.isnan(b_now):
+                    b_seg = s.basis_pct[low_idx : i + 1]
+                    b_valid = b_seg[np.isfinite(b_seg)]
+                    b_peak = float(np.max(b_valid)) if len(b_valid) else np.nan
+                    b_prev = s.basis_pct[i - 1]
+                    basis_ok = (
+                        (not math.isnan(b_peak) and b_peak > 0 and b_now < 0.5 * b_peak)
+                        or (not math.isnan(b_prev) and b_now < b_prev)
+                    )
+                    if not basis_ok:
+                        continue
+                obi_now = s.obi_top5[i]
+                if not math.isnan(obi_now) and obi_now >= -0.25:
                     continue
 
             sl_px = max(lh_px + 0.75 * s.atr_15m[i], s.close[i] + 1.5 * s.atr_15m[i])

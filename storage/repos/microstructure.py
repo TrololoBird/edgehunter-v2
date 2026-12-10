@@ -412,7 +412,7 @@ class MicrostructureRepository:
             """, (signal.bar_close_ms, signal.lag_move_pct, signal.oi_adv_available,
                   signal.observation_kind, signal.is_trade_entry, delivery_status,
                   _json_value({
-                      "outcome_method": "entry_touch_v2",
+                      "outcome_method": "bse_market_v1" if signal.signal_type == "BSE_SHORT" else "entry_touch_v2",
                       "plan": signal.pump_trade_plan if signal.sl_price is not None else None,
                       "local_hl_5m": signal.local_hl_5m,
                   }, None) if inserted.rowcount else None, signal.signal_id))

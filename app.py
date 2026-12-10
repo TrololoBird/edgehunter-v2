@@ -172,9 +172,7 @@ class EdgeHunterApp:
         self._fatal_error: Exception | None = None
         self._history_ready = asyncio.Event()
         self._external_first_refresh = asyncio.Event()
-        self.pump_dump_engine = PumpDumpEngine(
-            PumpDumpConfig(tg_send_late_overextended_pump=self.settings.tg_send_late_overextended_pump),
-        )
+        self.pump_dump_engine = PumpDumpEngine(PumpDumpConfig())
         self._market_dump_last_batch_ms: int = 0
         self._market_dump_pending = asyncio.Event()
         self.macro_rebound_engine = MacroReboundEngine()

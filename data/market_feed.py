@@ -540,10 +540,15 @@ class MarketFeed(UniverseManager, GapRecovery):
                     px = candle.close if candle is not None else None
                 if px is not None and px > 0 and qty > 0:
                     venue["oi_usd"] = float(qty) * float(px)
+        extra: dict[str, float] = {}
+        mi = self._mark_index.get(symbol)
+        if mi is not None and 0 <= stamp - mi[0] <= 60_000 and mi[1] > 0 and mi[2] > 0:
+            extra["mark_price"] = float(mi[1])
+            extra["basis_pct"] = (float(mi[1]) - float(mi[2])) / float(mi[2]) * 100.0
         if venue:
             venues[BINANCE] = venue
-            return {**data, "venues": venues}
-        return data
+            return {**data, **extra, "venues": venues}
+        return {**data, **extra} if extra else data
 
     async def warm_hot_history(self, symbol: str) -> None:
         _, volume, _ = self._minute_ticker_24h.get(symbol, (0, None, None))
