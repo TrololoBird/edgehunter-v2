@@ -29,6 +29,12 @@ async def grid_dca(
            FROM screener_grid_dca_latest"""
     )
     now_ms = time.time_ns() // 1_000_000
+    alerts = await request.app.state.read_pool.fetch_all(
+        """SELECT as_of_ms,payload_json FROM runtime_snapshots
+           WHERE kind='grid_alert' AND as_of_ms>=?
+           ORDER BY as_of_ms DESC,snapshot_key LIMIT 50""",
+        (now_ms - 24 * 3_600_000,),
+    )
     max_age = request.app.state.screener_snapshot_max_age_ms
     items = [_screener_item(row, age_ms=max(0, now_ms - row["as_of_ms"]), max_age_ms=max_age)
              for row in rows]
@@ -50,6 +56,8 @@ async def grid_dca(
         "count": len(items),
         "total_count": len(rows),
         "latest_as_of_ms": max((row["as_of_ms"] for row in rows), default=None),
+        "recent_alerts": [{**_json_object(row["payload_json"]), "observed_at_ms": row["as_of_ms"]}
+                          for row in alerts],
     }
 
 

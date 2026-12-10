@@ -386,6 +386,12 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                 self._liquidation_history_progress[key] = progress
         await self._run_write(write)
 
+    async def save_grid_alert(self, key: str, as_of_ms: int, payload_json: str) -> bool:
+        def write() -> bool:
+            with self._connection() as db:
+                return runtime.save_grid_alert(db, key, as_of_ms, payload_json)
+        return await self._run_write(write)
+
     async def enqueue_delivery(
         self,
         payload: dict,
@@ -619,6 +625,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
     async def due_macro_events(self, start_ms: int, end_ms: int) -> list[dict]:
         rows = await asyncio.to_thread(self._read_rows, """
             SELECT * FROM macro_events WHERE ts_ms BETWEEN ? AND ?
+              AND currency='USD' AND impact IN ('High', 'Medium')
               AND notified_at_ms IS NULL AND tg_msg_id IS NULL ORDER BY ts_ms,event_id
         """, (start_ms, end_ms))
         return [dict(row) for row in rows]

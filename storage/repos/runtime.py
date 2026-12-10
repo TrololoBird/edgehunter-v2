@@ -57,6 +57,16 @@ def save(db, kind: str, key: str, as_of_ms: int, payload_json: str) -> None:
     """, (kind, key, as_of_ms, payload_json))
 
 
+def save_grid_alert(db, key: str, as_of_ms: int, payload_json: str) -> bool:
+    return db.execute("""
+        INSERT INTO runtime_snapshots(kind,snapshot_key,as_of_ms,payload_json)
+        VALUES('grid_alert',?,?,?)
+        ON CONFLICT(kind,snapshot_key) DO UPDATE SET
+            as_of_ms=excluded.as_of_ms,payload_json=excluded.payload_json
+        WHERE runtime_snapshots.as_of_ms<=?
+    """, (key, as_of_ms, payload_json, as_of_ms - 2 * 3_600_000)).rowcount == 1
+
+
 OUTBOX_SCHEMA = """
 CREATE TABLE IF NOT EXISTS delivery_outbox (
     id INTEGER PRIMARY KEY,

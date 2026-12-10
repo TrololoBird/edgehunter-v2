@@ -139,14 +139,15 @@ class LevelEngine:
             if TF_RANK[tf] < minimum:
                 continue
             atr = getattr(snapshot, f"atr_{tf}", None) or atr14(closed_series(snapshot, tf)) or 0.0
+            vicinity = 0.35 * atr
 
             def distance(zone):
                 return max(zone.low - price, price - zone.high, 0.0)
 
             def micro_watch(zone):
                 return zone.structure.freshness == "WEAKENED" and (
-                    (distance(zone) < 0.35 * atr
-                     and (zone.structure.kind not in key_kinds or zone.high - zone.low < 0.35 * atr))
+                    (distance(zone) < vicinity
+                     and (zone.structure.kind not in key_kinds or zone.high - zone.low < vicinity))
                     or any(low <= zone.low <= zone.high <= high and zone.high - zone.low < high - low
                            for low, high in active_ranges)
                 )
@@ -154,8 +155,10 @@ class LevelEngine:
             for side in ("support", "resistance"):
                 active = [zone for zone in visible if zone.structure.timeframe == tf and zone.side == side]
                 ranked = sorted(active, key=lambda zone: (
-                    micro_watch(zone), zone.structure.freshness in {"WEAKENED", "USED"},
-                    distance(zone), -(zone.confirmed_at or 0),
+                    micro_watch(zone),
+                    math.floor(distance(zone) / vicinity) if vicinity > 0 else distance(zone),
+                    zone.structure.freshness in {"WEAKENED", "USED"}, distance(zone),
+                    -(zone.confirmed_at or 0),
                 ))
                 if not ranked and tf in SENIOR_CHART_TFS:
                     ranked = list(senior_display_levels(snapshot, tf, side))

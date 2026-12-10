@@ -375,6 +375,11 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
             or _valid_plan(getattr(state, "backside_short_plan", None) if state is not None else None)
         )
     )
+    if sig_type == "BSE_SHORT" and plan and plan.get("shadow") is True:
+        entry, stop, target = (plan.get(key) for key in ("entry_price", "sl_price", "tp1_price"))
+        if all(isinstance(value, (int, float)) and isfinite(value) and value > 0
+               for value in (entry, stop, target)):
+            lines.append(f"Виртуальные уровни · Entry {_px(entry)} · SL {_px(stop)} · TP {_px(target)}")
     if sig_type == "IGNITION":
         base_lvl = getattr(state, "base_price", None) if state is not None else mss_lvl
         high_lvl = getattr(state, "impulse_high", None) if state is not None else None

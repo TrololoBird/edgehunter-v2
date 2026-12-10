@@ -205,22 +205,20 @@ class EdgeHunterApp:
         self._prev_grid_rows: list[dict[str, Any]] = []
         self._ready_grid_assets: dict[str, dict[str, Any]] = {}
         self._last_screener_seen_ms: int = 0
-        self._grid_kill_cooldowns: dict[tuple[str, str], int] = {}
 
-    async def _send_grid_kill_switch(self, event: dict[str, Any], now_ms: int) -> None:
-        if self.bot is None or not self.settings.tg_send_grid_alerts:
-            return
+    async def _record_grid_alert(self, event: dict[str, Any], now_ms: int) -> None:
         symbol = str(event.get("symbol") or "")
-        key = (symbol, str(event.get("level") or "KILL_SWITCH"))
-        last = self._grid_kill_cooldowns.get(key)
-        if not symbol or (last is not None and now_ms - last < 2 * 3_600_000):
+        if not symbol:
+            return
+        key = f"{symbol}:{event['level']}"
+        if not await self.repo.save_grid_alert(key, now_ms, orjson.dumps(event).decode()):
+            return
+        if self.bot is None or not self.settings.tg_send_grid_alerts:
             return
         try:
             await self.bot.send(format_grid_kill_switch_alert(event), topic="Демо / Сервис")
         except Exception as exc:
             self._record_error("grid_kill_switch_alert", exc, symbol=symbol)
-        else:
-            self._grid_kill_cooldowns[key] = now_ms
 
     def _record_error(self, source: str, exc: Exception, *, symbol: str = "—",
                       as_of_ms: int | None = None, signal_id: str = "—") -> None:
@@ -1790,7 +1788,7 @@ class EdgeHunterApp:
                         topic=self.bot.zone_alert_topic(),
                         allow_hot=True, phase_signal_id=pd_sig.signal_id, show_oi=False,
                     )
-                if self.bot is not None and (
+                if (
                     state.phase in {"IGNITION", "EXPANSION", "PREP", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP", "POST_PUMP_BLEED"}
                     or "RE_IGNITION_WATCH" in state.tags
                 ):
@@ -1801,7 +1799,7 @@ class EdgeHunterApp:
                     previous = self._ready_grid_assets.get(asset)
                     if previous is not None:
                         reasons = [r for r in (state.phase, *(state.tags or ())) if r]
-                        await self._send_grid_kill_switch({
+                        await self._record_grid_alert({
                             "symbol": asset,
                             "previous_classification": previous["classification"],
                             "current_classification": "PUMP_DUMP_REGIME", "level": "KILL_SWITCH",
@@ -2393,9 +2391,8 @@ class EdgeHunterApp:
                     completed = scan[0]["completed_ms"]
                     if completed > self._last_screener_seen_ms:
                         grid_rows = [row for row in scan if row["symbol"]]
-                        if self.bot is not None:
-                            for event in detect_grid_kill_switches(self._prev_grid_rows, grid_rows):
-                                await self._send_grid_kill_switch(event, stamp)
+                        for event in detect_grid_kill_switches(self._prev_grid_rows, grid_rows):
+                            await self._record_grid_alert(event, stamp)
                         self._prev_grid_rows = grid_rows
                         self._last_screener_seen_ms = completed
                         self._ready_grid_assets = {
@@ -2536,6 +2533,9 @@ class EdgeHunterApp:
             "telegram": {
                 "enabled": bool(self.settings.telegram_token and self.settings.telegram_chat_id),
                 "trade_followup_enabled": self.settings.telegram_trade_followup_enabled,
+                "minute_alerts_enabled": self.bot is not None and self.bot.minute_alerts_enabled(),
+                "raw_zone_alerts_enabled": self.bot is not None and self.settings.tg_send_raw_zone_alerts,
+                "grid_alerts_enabled": self.bot is not None and self.settings.tg_send_grid_alerts,
             },
             "bingx_vst": {key: self._vst_status.get(key) for key in (
                 "enabled", "authenticated", "last_reconcile_ms", "open_positions_count", "open_orders_count",

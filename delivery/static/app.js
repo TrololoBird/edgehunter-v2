@@ -902,8 +902,11 @@
         `<div><span>${esc(label)}</span><b class="${style}">${esc(value)}</b></div>`).join(''));
     }
     const journal = $('terminal-journal');
-    const review = data.scenario?.signal_id && data.scenario.plan && !chartScenarioVisible(data.scenario)
-      ? '<button type="button" id="review-trade">Показать сделку на графике</button>' : '';
+    const event = data.selected_pump_event;
+    const reviewId = event?.sl_price != null ? event.signal_id
+      : data.scenario?.plan && !chartScenarioVisible(data.scenario) ? data.scenario.signal_id : null;
+    const review = reviewId && reviewId !== state.reviewedSignalId
+      ? `<button type="button" id="review-trade" data-signal-id="${esc(reviewId)}">Показать уровни на графике</button>` : '';
     updateHtml(journal, review + table(
       [['Источник','source'],['Событие','kind'],['Цена','price']],
       [['Модель', data.model_events], ['VST', data.vst_events]].flatMap(([source, events]) =>
@@ -1091,7 +1094,7 @@
       .filter(([low, high]) => low <= price && price <= high);
     const distance = z => Math.max(z.low - price, price - z.high, 0);
     const senior = z => widths[z.structure?.timeframe] || 0;
-    const micro = z => z.structure?.freshness === 'WEAKENED' && (
+    const micro = z => !z.chartRangeEdge && z.structure?.freshness === 'WEAKENED' && (
       (distance(z) < 0.35 * atr && (!keyKinds.has(z.structure.kind) || z.high - z.low < 0.35 * atr)) || boxes.some(([low, high]) => low <= z.low && z.high <= high && z.high - z.low < high - low)
     );
     const oppositeEdges = zones.flatMap(z => {
@@ -1102,18 +1105,22 @@
       const edge = side === 'resistance' ? meta.base_high : meta.base_low;
       return [{ ...z, zone_id: `${z.zone_id}:chart-edge`, side, low: edge, high: edge, chartRangeEdge: true }];
     });
-    const weak = z => Number(['WEAKENED', 'USED'].includes(z.structure?.freshness));
-    const tier = z => z.structure?.freshness === 'USED' ? 2 : weak(z);
+    const minimum = data.timeframe === '1d' ? widths['4h'] : width;
+    const tier = z => z.structure?.freshness === 'USED' ? 2 : Number(z.structure?.freshness === 'WEAKENED');
+    const bucket = z => atr ? Math.floor(distance(z) / (0.35 * atr)) : distance(z);
+    const overlaps = (a, b) => a.low <= b.high && b.low <= a.high;
     return ['support', 'resistance'].flatMap(side => {
-      const candidates = [...zones, ...oppositeEdges].filter(z => z.side === side && senior(z) >= width && !micro(z))
-        .sort((a, b) => Number(Boolean(b.chartRangeEdge)) - Number(Boolean(a.chartRangeEdge))
+      const candidates = [...zones, ...oppositeEdges].filter(z => z.side === side && senior(z) >= minimum && !micro(z))
+        .sort((a, b) => bucket(a) - bucket(b)
+          || Number(Boolean(b.chartRangeEdge)) - Number(Boolean(a.chartRangeEdge))
           || tier(a) - tier(b)
-          || (atr ? Math.floor(distance(a) / (0.35 * atr)) - Math.floor(distance(b) / (0.35 * atr)) : 0)
-          || (atr ? senior(b) - senior(a) : 0)
+          || senior(b) - senior(a)
           || distance(a) - distance(b) || (b.score || 0) - (a.score || 0));
       const selected = [];
       for (const zone of candidates) {
-        if (selected.some(other => zone.low <= other.high && other.low <= zone.high)) continue;
+        if (selected.some(other => overlaps(zone, other))) continue;
+        if (!zone.chartRangeEdge && tier(zone) && candidates.some(other =>
+          tier(other) < tier(zone) && overlaps(zone, other))) continue;
         selected.push(zone);
         if (selected.length === 2) break;
       }
@@ -1133,7 +1140,9 @@
     const scenario = selectedZoneScenario(data);
     const chartScenario = chartScenarioVisible(scenario) ? scenario
       : chartScenarioVisible(data.scenario) ? data.scenario : null;
-    const plan = data.selected_pump_event || chartScenario?.plan;
+    const pumpEvent = data.selected_pump_event;
+    const reviewedPumpEvent = pumpEvent && pumpEvent.signal_id === state.reviewedSignalId ? pumpEvent : null;
+    const plan = reviewedPumpEvent || chartScenario?.plan;
     const linked = state.selectedZoneId ? scenario?.zone : chartScenario?.zone;
     const linkedId = linked?.zone_id;
     const distance = zone => Math.max(zone.low - data.price, data.price - zone.high, 0);
@@ -1143,7 +1152,7 @@
     if (mode === 'structure') {
       for (const zone of pickNearestZones(zones, data)) shown.set(zone.zone_id, zone);
     }
-    if (linked && (mode === 'structure' || plan)) shown.set(linked.zone_id, linked);
+    if (linked && (mode === 'structure' ? state.selectedZoneId : plan)) shown.set(linked.zone_id, linked);
     const additional = mode === 'structure' && state.allZones
       ? [...zones, ...(data.zones || []).filter(zone => zone.legacy)]
         .filter(zone => !shown.has(zone.zone_id)).map(zone => ({ ...zone, chartSecondary: true }))
@@ -1257,14 +1266,13 @@
           bars.push(`<button type="button" class="profile-bar" style="left:${width - maximum}px;top:${y - 5}px;width:${maximum}px;--level:${level.color}" data-level-tip="${tip}" aria-label="${tip}">${level.profile.fact ? `<i class="fact" style="width:${level.profile.fact * 100}%"></i>` : ''}${level.profile.estimate ? `<i class="estimate" style="width:${level.profile.estimate * 100}%"></i>` : ''}</button>`);
         }
         const origin = Math.round(Math.min(height - 11, Math.max(11, y)));
-        let position = origin;
-        if (level.priority <= 2) {
-          for (let step = 0; occupied.some(p => Math.abs(position - p) < spacing) && step < height / spacing * 2; step++) {
-            position = origin + (step % 2 ? -1 : 1) * Math.ceil((step + 1) / 2) * spacing;
-            if (position < 11 || position > height - 11) position = origin;
-          }
-        }
-        if (occupied.some(p => Math.abs(position - p) < spacing)) continue;
+        const candidates = level.priority <= 2
+          ? [origin, ...occupied.flatMap(position => [position - spacing, position + spacing])]
+          : [origin];
+        const position = candidates
+          .filter(p => p >= 11 && p <= height - 11 && occupied.every(other => Math.abs(p - other) >= spacing))
+          .sort((a, b) => Math.abs(a - origin) - Math.abs(b - origin))[0];
+        if (position == null) continue;
         occupied.push(position);
         const name = esc(level.title), price = esc(fmtTickPrice(level.price, data.tick_size));
         const off = Math.round(y - position);
@@ -1288,10 +1296,11 @@
     const event = coinData?.selected_pump_event;
     if (event) {
       const price = value => fmtTickPrice(value, tickSize);
-      const status = event.plan?.status ?? event.observation_kind ?? 'Наблюдение';
+      const title = event.signal_type === 'BSE_SHORT' ? 'BSE-SHORT · SHADOW · наблюдение'
+        : `${event.signal_type} · ${event.plan?.status ?? event.observation_kind ?? 'Наблюдение'}`;
       const levels = event.sl_price == null ? '' : `<span>Entry <b>${price(event.entry_price)}</b> · SL <b>${price(event.sl_price)}</b> · TP1 <b>${price(event.tp1_price)}</b> · TP2 <b>${price(event.tp2_price)}</b> · ${fmt(event.rr_net, 2)}R net</span>`;
       updateHtml(strip, `<span class="dir-badge ${direction === 'LONG' ? 'long' : 'short'}">${esc(direction)}</span>
-        <strong>${esc(event.signal_type)} · ${esc(status)}</strong>
+        <strong>${esc(title)}</strong>
         <span>${esc(dateTime(event.ts_ms))} UTC</span>${levels}`);
       return;
     }
@@ -1675,9 +1684,11 @@
               ? (hasMss ? 'Подтверждённый слом пампа' : 'Самостоятельный слив 15m')
               : x.signal_type === 'MARKET_DUMP_BREAKDOWN'
                 ? 'Самостоятельный слив 15m'
-                : x.signal_type === 'SQUEEZE_WARNING'
-                  ? 'Риск шорт-сквиза'
-                  : x.signal_type;
+                : x.signal_type === 'BSE_SHORT'
+                  ? 'BSE-SHORT · SHADOW · наблюдение'
+                  : x.signal_type === 'SQUEEZE_WARNING'
+                    ? 'Риск шорт-сквиза'
+                    : x.signal_type;
         const tgStatus = x.tg_ack_ms
           ? `Отправлено (${dateTime(x.tg_ack_ms)})`
           : x.outbox_id
@@ -2067,6 +2078,17 @@
     try {
       const data=await fetchJson(`/api/screener/grid-dca?mode=${encodeURIComponent(mode)}`);
       if (request !== screenerRequest) return;
+      const alerts = (data.recent_alerts || []).map(event => ({
+        time: dateTime(event.observed_at_ms),
+        symbol: event.symbol,
+        level: event.level === 'KILL_SWITCH' ? 'Стоп-сигнал' : 'Предупреждение',
+        status: `${event.previous_classification} → ${event.current_classification}`,
+        reasons: event.reasons?.join(', ') || '—',
+      }));
+      updateHtml($('grid-alerts'), alerts.length
+        ? table([['Время','time'], ['Символ','symbol'], ['Событие','level'],
+          ['Смена режима','status'], ['Причины','reasons']], alerts)
+        : '<div class="empty">Событий за 24 часа нет</div>');
       const expanded = new Set([...$('screener-content').querySelectorAll('details[open]')].map(x => x.dataset.symbol));
       const rows=data.items||[];
       $('screener-meta').textContent = `${data.count} из ${data.total_count} пар · обновлено ${dateTime(data.latest_as_of_ms)}`;
@@ -2100,6 +2122,7 @@
     } catch (error) {
       if (request !== screenerRequest) return;
       $('screener-meta').textContent = 'Срез недоступен';
+      updateHtml($('grid-alerts'), '<div class="empty">События недоступны</div>');
       $('screener-content').innerHTML = `<div class="empty screener-error"><span class="red" role="alert">Не удалось загрузить скринер: ${esc(error.message)}</span><button type="button" id="screener-retry">Повторить</button></div>`;
     }
   }
@@ -2256,8 +2279,9 @@
     if (state.coin) drawZoneLines(state.coin);
   });
   $('terminal-journal').addEventListener('click', event => {
-    if (!event.target.closest('#review-trade') || !state.coin?.scenario?.signal_id) return;
-    state.reviewedSignalId = state.coin.scenario.signal_id;
+    const button = event.target.closest('#review-trade');
+    if (!button || !state.coin) return;
+    state.reviewedSignalId = button.dataset.signalId;
     drawCoin(state.coin, { preserveViewport: true });
   });
   $('liquidation-history').addEventListener('change', () => {
@@ -2376,7 +2400,7 @@
     const btn = event.target.closest('[data-open-symbol]');
     if (btn) selectSymbol(btn.dataset.openSymbol, {
       openAnalytics: true, signalId: btn.dataset.signalId, direction: btn.dataset.signalDirection, tf: btn.dataset.signalTf,
-      reviewTrade: Boolean(btn.closest('#funnel-content, #stats-content')),
+      reviewTrade: Boolean(btn.closest('#funnel-content, #stats-content, #pump-dump-content')),
     });
   });
   window.addEventListener('popstate', restoreUrl);
