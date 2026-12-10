@@ -117,7 +117,10 @@ def _flow_interpretation(spot_cvd, perp_cvd) -> str | None:
 def terminal_link(symbol: str, *, tf: str = "15m", direction: str | None = None,
                   signal_id: str | None = None, label: str = "Открыть терминал") -> str | None:
     origin = os.getenv("EDGEHUNTER_PUBLIC_WEB_URL", "").rstrip("/")
-    parsed = urlsplit(origin)
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return None
     if not (parsed.scheme == "https" and parsed.netloc and not parsed.username and not parsed.query and not parsed.fragment):
         return None
     params = {"tab": "terminal", "symbol": symbol, "tf": tf}
@@ -419,7 +422,12 @@ def render_trade_event_reply(event, *, sibling=None):
         "ORDER_OPEN": "Ордер выставлен",
         "ORDER_REJECTED": "Ордер отклонён",
     }
-    tracks = {"TRACK_A_BE": "A · TP1 + безубыток", "TRACK_B_HOLD": "B · удержание", "TRACK_C_BE_1R": "C · БУ 1R"}
+    tracks = {
+        "TRACK_A_BE": "A · TP1 + безубыток",
+        "TRACK_B_HOLD": "B · удержание",
+        "TRACK_C_BE_1R": "C · БУ 1R",
+        "TRAP_BE": "TRAP_BE (безубыток)",
+    }
     siblings = list(sibling) if isinstance(sibling, (list, tuple)) else ([sibling] if sibling is not None else [])
     kind = "Треки закрыты" if siblings and event["kind"] == "TRACK_CLOSED" else labels.get(event["kind"], event["kind"])
     track = event["track"]

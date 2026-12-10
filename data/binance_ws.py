@@ -14,7 +14,7 @@ import picows
 logger = logging.getLogger(__name__)
 
 _FSTREAM_MARKET_WS = "wss://fstream.binance.com/market/ws"
-_FSTREAM_PUBLIC_WS = "wss://fstream.binance.com/ws"
+_FSTREAM_PUBLIC_WS = "wss://fstream.binance.com/public/ws"
 _SPOT_WS = "wss://stream.binance.com:9443/ws"
 _ROTATE_AFTER_S = 23 * 3600.0
 _OVERLAP_S = 10.0
@@ -23,11 +23,11 @@ _MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 
 
 def binance_ws_url(stream_name: str, *, market: str = "futures") -> str:
-    """Route Binance streams to the documented public (/ws) or market (/market/ws) endpoint."""
+    """Route Binance streams to the documented public (/public/ws) or market (/market/ws) endpoint."""
     if market == "spot":
         return _SPOT_WS
     lower = stream_name.lower()
-    if "@depth" in lower or "@rpidepth" in lower:
+    if "@depth" in lower or "@rpidepth" in lower or "@bookticker" in lower:
         return _FSTREAM_PUBLIC_WS
     return _FSTREAM_MARKET_WS
 
@@ -156,11 +156,12 @@ async def _run_socket(
                     on_message, stream._message_failed, on_heartbeat=on_heartbeat,
                     timestamp_messages=isinstance(stream, BinanceMinuteFirehose),
                 )
-                transport, _ = await picows.ws_connect(
-                    lambda: listener, url, enable_auto_ping=True,
-                    auto_ping_idle_timeout=15.0, auto_ping_reply_timeout=10.0,
-                    auto_ping_strategy=picows.WSAutoPingStrategy.PING_WHEN_IDLE,
-                )
+                async with asyncio.timeout(15):
+                    transport, _ = await picows.ws_connect(
+                        lambda: listener, url, enable_auto_ping=True,
+                        auto_ping_idle_timeout=15.0, auto_ping_reply_timeout=10.0,
+                        auto_ping_strategy=picows.WSAutoPingStrategy.PING_WHEN_IDLE,
+                    )
                 stream.connections += 1
                 disconnect = asyncio.create_task(transport.wait_disconnected())
                 stop = asyncio.create_task(stream._stop.wait())

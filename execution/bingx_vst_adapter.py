@@ -423,7 +423,7 @@ def _entry_rejection(
     if mode == "limit" and beyond_tp1_progress_limit(mark, entry, tp1, sign, ratio=Decimal("0.35")):
         return "VST_TOO_CLOSE_TO_TP1"
     net_risk = risk / reference + cost
-    rr_target = tp1 if counter_trend else tp2
+    rr_target = tp2
     net_reward = sign * (rr_target - reference) / reference - cost
     if net_reward < Decimal(str(min_rr)) * net_risk:
         return "VST_GEOMETRY_REJECTED"
@@ -457,7 +457,7 @@ def make_entry(row, contract, dual_side, mark, margin, leverage, *, risk_usdt: f
     reference = mark if mode == "next_open" else entry
     cap_qty = Decimal(str(margin)) * Decimal(str(leverage)) / reference
     risk_budget = Decimal(str(risk_usdt or 0.0))
-    if counter_trend and risk_budget > 0:
+    if (counter_trend or setup.get("structure_tf") == "15m") and risk_budget > 0:
         risk_budget = risk_budget * Decimal("0.5")
     if risk_budget > 0:
         stop_dist = abs(reference - stop)
@@ -573,6 +573,48 @@ class BingXVSTAdapter:
                     issues.append({"symbol": row["symbol"], "code": issue})
             except (VSTRejected, VSTUnavailable) as exc:
                 issues.append({"symbol": row["symbol"], "code": str(exc)})
+        if not self.settings.bingx_vst_readonly_only:
+            active_symbols = {row["exchange_symbol"] for row in active}
+            for pos in view.positions:
+                pos_sym = pos.get("symbol")
+                qty = abs(decimal(pos.get("positionAmt")))
+                if not pos_sym or qty <= 0 or pos_sym in active_symbols:
+                    continue
+                has_protection = any(
+                    o.get("symbol") == pos_sym
+                    and str(o.get("type") or "").upper() in {
+                        "STOP_MARKET", "STOP", "TAKE_PROFIT_MARKET", "TAKE_PROFIT",
+                    }
+                    for o in view.open_orders
+                )
+                if has_protection:
+                    continue
+                pside = str(pos.get("positionSide") or "").upper()
+                one_way = bool(pos.get("onlyOnePosition"))
+                pid = identifier(pos, "positionId")
+                logger.warning(
+                    "VST_ORPHAN_UNPROTECTED_POSITION: symbol=%s position_id=%s side=%s qty=%s — closing by market",
+                    pos_sym, pid, pside, decimal_str(qty),
+                )
+                issues.append({"symbol": pos_sym, "code": "VST_ORPHAN_UNPROTECTED_POSITION"})
+                close_side = "SELL" if (pside == "LONG" or decimal(pos.get("positionAmt")) > 0) else "BUY"
+                req = {
+                    "symbol": pos_sym,
+                    "positionSide": "BOTH" if one_way else pside,
+                    "side": close_side,
+                    "type": "MARKET",
+                    "quantity": decimal_str(qty),
+                }
+                if one_way:
+                    req["reduceOnly"] = "true"
+                elif pid:
+                    req["positionId"] = pid
+                try:
+                    _, err = await self.client.place_entry(req)
+                    if err:
+                        logger.warning("VST_ORPHAN_UNPROTECTED_POSITION close failed: symbol=%s err=%s", pos_sym, err)
+                except (VSTRejected, VSTUnavailable) as exc:
+                    logger.warning("VST_ORPHAN_UNPROTECTED_POSITION close error: symbol=%s exc=%s", pos_sym, exc)
         self.status["trade_issues"] = issues
         self.status["submission_enabled"] = contracts is not None and not self.settings.bingx_vst_readonly_only
 
@@ -1031,7 +1073,8 @@ class BingXVSTAdapter:
                 pass
         if mark is not None:
             sign = 1 if row["direction"] == "LONG" else -1
-            for label in ("TP1", "TP2"):
+            tp_labels = ("TP1",) if execution["targets"]["TP1"] == execution["targets"]["TP2"] else ("TP1", "TP2")
+            for label in tp_labels:
                 price = Decimal(execution["targets"][label])
                 if sign * (mark - price) >= 0:
                     events.append(_price_event("TP_TOUCHED", stamp, track=label, price=float(price)))
@@ -1049,16 +1092,19 @@ class BingXVSTAdapter:
             child = matched.get(label)
             if not label.startswith("TP") or child is None or order_status(child) != "FILLED":
                 continue
+            is_trap_be = bool(execution.get("trap_be_armed")) and label == "TP2"
+            tp_track = "TRAP_BE" if is_trap_be else label
+            tp_reason = "TRAP_BE_EXIT" if is_trap_be else None
             if not leg_fills:
                 price, qty = numeric(child.get("avgPrice")), numeric(child.get("executedQty"))
                 if price and qty:
                     events.append(_price_event("TP_FILLED", int(child.get("updateTime") or stamp),
-                                               track=label, price=price, qty=qty))
+                                               track=tp_track, price=price, qty=qty, reason=tp_reason))
             else:
                 aggregate_qty = sum(fill["quantity"] for fill in leg_fills)
                 fill_px = sum(fill["price"] * fill["quantity"] for fill in leg_fills) / aggregate_qty
                 events.append(_price_event("TP_FILLED", max(fill["fill_ts_ms"] for fill in leg_fills),
-                                           track=label, price=fill_px, qty=aggregate_qty))
+                                           track=tp_track, price=fill_px, qty=aggregate_qty, reason=tp_reason))
 
         exit_fills = list(exit_fills_by_id.values())
         exited_qty = sum(fill["quantity"] for fill in exit_fills)
@@ -1303,20 +1349,34 @@ class BingXVSTAdapter:
                 be_rounding = ROUND_CEILING if sign > 0 else ROUND_FLOOR
                 be_px = quantize(entry_px + sign * cost_val * entry_px, contract.price_step, be_rounding)
                 if be_px > 0 and sign * (mark - be_px) > 0:
-                    cancelled = True
-                    if active_stop is not None:
-                        cancelled, _ = await self._cancel_order_confirmed(symbol, order_id(active_stop))
-                    if cancelled:
+                    target_sl_qty = quantize(position_qty, contract.qty_step)
+                    if target_sl_qty >= max(contract.min_qty, contract.qty_step):
+                        prev_sl_target = execution["targets"]["SL"]
+                        old_oid = order_id(active_stop) if active_stop is not None else None
                         execution["targets"]["SL"] = decimal_str(be_px)
-                        execution["be_moved"] = True
-                        matched.pop("SL", None)
-                        active_stop = None
-                        stop_inadequate = False
-                        target_sl_qty = quantize(position_qty, contract.qty_step)
-                        if target_sl_qty >= max(contract.min_qty, contract.qty_step):
-                            await self._submit_leg(row, execution, "SL", target_sl_qty, position, resize=True)
-                        await self.repo.save_vst_trade(signal_id, stamp, {"execution_json": execution})
-                        stop_live = True
+                        # Place new BE SL BEFORE cancelling the old SL to avoid any unprotected gap.
+                        placed = await self._submit_leg(row, execution, "SL", target_sl_qty, position, resize=True)
+                        if placed:
+                            execution["be_moved"] = True
+                            matched.pop("SL", None)
+                            active_stop = None
+                            stop_inadequate = False
+                            stop_live = True
+                            if old_oid:
+                                cancelled, _ = await self._cancel_order_confirmed(symbol, old_oid)
+                                if not cancelled:
+                                    sl_dict = legs.setdefault("SL", {})
+                                    sl_dict["pending_cancel_ids"] = list(dict.fromkeys([
+                                        *sl_dict.get("pending_cancel_ids", ()), old_oid,
+                                    ]))
+                            await self.repo.save_vst_trade(signal_id, stamp, {"execution_json": execution})
+                        else:
+                            execution["targets"]["SL"] = prev_sl_target
+                            if old_oid:
+                                sl_dict = legs.setdefault("SL", {})
+                                sl_dict["order_id"] = old_oid
+                                sl_dict["prior_ids"] = [oid for oid in sl_dict.get("prior_ids", ()) if oid != old_oid]
+                            await self.repo.save_vst_trade(signal_id, stamp, {"execution_json": execution})
         if isinstance(sl_leg, dict) and sl_leg.get("pending_cancel_ids"):
             remaining_cancels = []
             for stale_oid in dict.fromkeys(sl_leg["pending_cancel_ids"]):
@@ -1433,12 +1493,15 @@ class BingXVSTAdapter:
                         entry_px + sign * be_cost * entry_px, contract.price_step, be_rounding,
                     )
                     if trap_tp_px > 0:
+                        all_cancelled = True
                         for tp_label in ("TP1", "TP2"):
                             tp_order = matched.get(tp_label)
                             if tp_order is not None and order_status(tp_order) in ORDER_ACTIVE:
                                 cancelled, _ = await self._cancel_order_confirmed(symbol, order_id(tp_order))
-                                if cancelled:
-                                    matched.pop(tp_label, None)
+                                if not cancelled:
+                                    all_cancelled = False
+                                    continue
+                                matched.pop(tp_label, None)
                             tp_leg = legs.get(tp_label)
                             if isinstance(tp_leg, dict):
                                 old_oid = tp_leg.pop("order_id", None)
@@ -1446,19 +1509,22 @@ class BingXVSTAdapter:
                                     tp_leg["prior_ids"] = [*tp_leg.get("prior_ids", ()), old_oid]
                                 tp_leg.pop("attempted_at_ms", None)
                                 tp_leg["needs_replace"] = True
-                        execution["targets"]["TP1"] = decimal_str(trap_tp_px)
-                        execution["targets"]["TP2"] = decimal_str(trap_tp_px)
-                        execution["trap_be_armed"] = True
-                        trap_event = _price_event(
-                            "TRAP_BE_ARMED", stamp, track="TP2", price=float(trap_tp_px), reason="TRAP_BE_ARMED",
-                        )
-                        await self.repo.save_vst_trade(
-                            signal_id, stamp, {"execution_json": execution}, (trap_event,),
-                        )
-                        logger.info(
-                            "BingX VST TRAP_BE_ARMED: symbol=%s signal_id=%s tp=%s sl=%s",
-                            row["symbol"], signal_id, decimal_str(trap_tp_px), execution["targets"]["SL"],
-                        )
+                        if all_cancelled:
+                            execution["targets"]["TP1"] = decimal_str(trap_tp_px)
+                            execution["targets"]["TP2"] = decimal_str(trap_tp_px)
+                            execution["trap_be_armed"] = True
+                            trap_event = _price_event(
+                                "TRAP_BE_ARMED", stamp, track="TP2", price=float(trap_tp_px), reason="TRAP_BE_ARMED",
+                            )
+                            await self.repo.save_vst_trade(
+                                signal_id, stamp, {"execution_json": execution}, (trap_event,),
+                            )
+                            logger.info(
+                                "BingX VST TRAP_BE_ARMED: symbol=%s signal_id=%s tp=%s sl=%s",
+                                row["symbol"], signal_id, decimal_str(trap_tp_px), execution["targets"]["SL"],
+                            )
+                        else:
+                            await self.repo.save_vst_trade(signal_id, stamp, {"execution_json": execution})
         counter_trend = bool(execution.get("counter_trend"))
         trap_be_armed = bool(execution.get("trap_be_armed"))
         if trap_be_armed:

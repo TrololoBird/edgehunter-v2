@@ -316,7 +316,7 @@ class SignalBook:
                         )
                         return
                     if hit_entry:
-                        entered = (candle.ts_ms if entry_at_open else
+                        entered = (candle.ts_ms if (entry_at_open or at_open) else
                                    entry_touch if entry_touch is not None and cursor < entry_touch < close else close)
                         self._open_replayed_trade(
                             plan, entered, fill, ttl,
@@ -418,7 +418,7 @@ class SignalBook:
             raise ValueError(f"Сделка уже есть в SignalBook: {plan.signal_id}")
         is_v18 = _is_v18_or_newer({"signal_id": plan.signal_id}) if v18_plus is None else v18_plus
         is_v21 = _is_v21_or_newer({"signal_id": plan.signal_id}) if v21_plus is None else v21_plus
-        risk_scale = 0.5 if (is_v21 and plan.counter_trend) else 1.0
+        risk_scale = 0.5 if (is_v21 and (plan.counter_trend or plan.structure_tf == "15m")) else 1.0
         self._trades[plan.signal_id] = _Trade(
             plan, entry_ms, entry, sign, cost, risk, be_price,
             deadline_ms, timeframe_ms,
@@ -533,7 +533,8 @@ class SignalBook:
             )
         )
         active_end = (max(track.outcome.exit_ts_ms for track in trade.tracks.values()) if closed else close_ts)
-        for target, price in (("TP1", trade.plan.tp1), ("TP2", trade.plan.tp2)):
+        targets = (("TP1", trade.plan.tp1),) if trade.plan.tp1 == trade.plan.tp2 else (("TP1", trade.plan.tp1), ("TP2", trade.plan.tp2))
+        for target, price in targets:
             if target in trade.touched_targets or stopped_all_on_bar:
                 continue
             first = (next((instant for instant, touch in trade_path

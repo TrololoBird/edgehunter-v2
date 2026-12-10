@@ -321,8 +321,7 @@ class MarketFeed(UniverseManager, GapRecovery):
     def _spot_shard_live(self, symbol: str, as_of_ms: int) -> bool:
         shard = self._spot_trade_streams.get(symbol)
         key = ("binance-spot", symbol)
-        if (shard is None or not self._stream_conn_counts[shard]
-                or key in self._agg_trade_waiting or key in self._cvd_reseed_after):
+        if shard is None or not self._stream_conn_counts[shard] or key in self._agg_trade_waiting:
             return False
         shard_stamp = self._stream_updates.get(shard)
         return shard_stamp is not None and 0 <= as_of_ms - shard_stamp <= FLOW_FRESH_MAX_AGE_MS
@@ -354,8 +353,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         streams = self._spot_trade_streams if venue == "binance-spot" else self._futures_trade_streams
         shard = streams.get(symbol)
         key = (venue, symbol)
-        if (shard is None or not self._stream_conn_counts[shard]
-                or key in self._agg_trade_waiting or key in self._cvd_reseed_after):
+        if shard is None or not self._stream_conn_counts[shard] or key in self._agg_trade_waiting:
             return False
         latest = self._trade_cursors.get(key, (None, None))[0]
         return latest is not None and 0 <= as_of_ms - latest <= FLOW_FRESH_MAX_AGE_MS
@@ -1502,6 +1500,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             return
 
         candle = Candle(opened, *(float(row[k]) for k in ("o", "h", "l", "c", "v", "q", "Q")))
+        trades = int(row["n"]) if row.get("n") is not None else None
         self._minute_ws_closed[symbol] = opened
         hist_deque = self._minute_history.setdefault(symbol, deque(maxlen=60))
         if rest_overlap:
@@ -1516,7 +1515,6 @@ class MarketFeed(UniverseManager, GapRecovery):
         if symbol in self.symbols and len(after_history) < 60:
             store_prior = self.store.candles(symbol, "1m", as_of_ms=opened, max_items=59)
         ticker_info = self._minute_ticker_24h.get(symbol, (0, None, None))
-        trades = int(row["n"]) if row.get("n") is not None else None
         prev_base = None if rest_overlap else self._minute_baselines.get(symbol)
         work_item = (
             symbol,
@@ -2294,7 +2292,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                         amount = number(row.get("openInterestAmount"))
                         mark = number(rate.get("markPrice"))
                         if amount is not None and mark is not None:
-                            oi = amount * mark
+                            oi = amount * float(instrument.contract_size or 1.0) * mark
                     stamp = row.get("timestamp") or now_ms()
                     hours = funding_hours(rate)
                     if venue == BINANCE and hours is None and intervals is not None:
@@ -2464,7 +2462,11 @@ class MarketFeed(UniverseManager, GapRecovery):
                     task.cancel()
                 await asyncio.gather(refresh, streams, catalog, return_exceptions=True)
             clients = (*self.transport.clients.values(), await self.transport.binance_spot())
-            await asyncio.gather(*(client.close_ws_clients() for client in clients))
+            try:
+                async with asyncio.timeout(10.0):
+                    await asyncio.gather(*(client.close_ws_clients() for client in clients), return_exceptions=True)
+            except TimeoutError:
+                logger.warning("Timed out closing CCXT WS clients during rotation")
             for client in clients:
                 client.orderbooks.clear()
             self._futures_trade_streams.clear()
@@ -2492,9 +2494,38 @@ class MarketFeed(UniverseManager, GapRecovery):
         self.store.reset_cvd(symbol)
 
 
+    async def _maintain_secondary_ws(self) -> None:
+        last_dns_clear = time.monotonic()
+        last_catalog_reload = time.monotonic()
+        last_bingx_reset = 0.0
+        while not self._stop.is_set():
+            await asyncio.sleep(30.0)
+            now_mono = time.monotonic()
+            if now_mono - last_dns_clear >= 1800.0:
+                self.transport.clear_dns_caches()
+                last_dns_clear = now_mono
+            if now_mono - last_catalog_reload >= 4 * 3600.0:
+                await self.transport.reload_secondary_catalogs()
+                last_catalog_reload = now_mono
+            bingx = self.transport.clients.get("bingx")
+            if bingx is not None and self._bingx_book_symbols and now_mono - last_bingx_reset >= 120.0:
+                last_seen = max((self._last_book.get(("bingx", sym), 0.0) for sym in self._bingx_book_symbols), default=0.0)
+                if last_seen > 0.0 and now_mono - last_seen > 60.0:
+                    logger.warning("BingX orderbook silent for %.0fs; recycling BingX WS client", now_mono - last_seen)
+                    last_bingx_reset = now_mono
+                    try:
+                        async with asyncio.timeout(10.0):
+                            await bingx.close_ws_clients()
+                    except Exception as exc:
+                        logger.warning("BingX WS recycle failed: %s", type(exc).__name__)
+
     async def _run_subscriptions(self, added):
         self._minute_analytics_task = self._start_task(self._minute_analytics_worker())
-        jobs = [self._start_task(self._refresh_binance_clock()), self._minute_analytics_task]
+        jobs = [
+            self._start_task(self._refresh_binance_clock()),
+            self._start_task(self._maintain_secondary_ws()),
+            self._minute_analytics_task,
+        ]
         if added:
             jobs.append(self._start_task(self.prime_history(symbols=added)))
 
@@ -2547,7 +2578,8 @@ class MarketFeed(UniverseManager, GapRecovery):
                             start(venue, "liquidations", client.watch_liquidations, (symbol,),
                                   lambda rows, v=venue, n=names: self._liquidations(v, rows, n))
                     if client.has.get("watchTickers"):
-                        chunks = _symbol_chunks(symbols, 25)
+                        chunk_size = 10 if venue == "bybit" else 25
+                        chunks = _symbol_chunks(symbols, chunk_size)
                         logger.info("WS batched watch_tickers venue=%s chunks=%d symbols=%d",
                                     venue, len(chunks), len(symbols))
                         def put_tickers(rows, v=venue, n=names):
