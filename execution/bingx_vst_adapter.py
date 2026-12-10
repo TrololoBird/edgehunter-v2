@@ -362,6 +362,17 @@ class BingXVSTClient:
         self._fills_through = stamp
         return AccountView(positions, open_orders, orders_by_id, dual_side, observed), len(fills)
 
+    async def light_view(self) -> AccountView:
+        mode = await self.request("GET", "/openApi/swap/v1/positionSide/dual")
+        if not isinstance(mode, dict) or str(mode.get("dualSidePosition")).lower() not in {"true", "false"}:
+            raise VSTUnavailable("unknown position mode")
+        dual_side = str(mode["dualSidePosition"]).lower() == "true"
+        open_orders = records(await self.request("GET", SWAP + "trade/openOrders"), "orders")
+        orders_by_id = {oid: row for row in open_orders if (oid := order_id(row)) is not None}
+        positions = [row for row in records(await self.request("GET", SWAP + "user/positions"), "positions")
+                     if decimal(row.get("positionAmt"))]
+        return AccountView(positions, open_orders, orders_by_id, dual_side, now_ms())
+
     async def market_price(self, contract):
         data = await self.request("GET", SWAP + "quote/premiumIndex",
                                   {"symbol": contract}, signed=False)
@@ -405,7 +416,7 @@ def _entry_rejection(mark, entry, stop, tp1, tp2, cost, *, sign, mode, min_rr: f
     if not (min(entry, stop, tp1, tp2) > 0 and risk > 0 and cost is not None and cost >= 0
             and sign * (tp1 - reference) > 0 and sign * (mark - stop) > 0 and sign * (tp1 - mark) > 0):
         return "VST_GEOMETRY_REJECTED"
-    if mode == "limit" and beyond_tp1_progress_limit(mark, entry, tp1, sign, ratio=Decimal("0.65")):
+    if mode == "limit" and beyond_tp1_progress_limit(mark, entry, tp1, sign, ratio=Decimal("0.35")):
         return "VST_TOO_CLOSE_TO_TP1"
     net_risk = risk / reference + cost
     net_reward = sign * (tp2 - reference) / reference - cost
@@ -490,10 +501,36 @@ class BingXVSTAdapter:
         self.settings = settings
         self.status = status
         self._fill_floor_ms = None
+        self._last_view: AccountView | None = None
 
     async def step(self, watermark_ms):
         if self._fill_floor_ms is None:
             self._fill_floor_ms = await self.repo.vst_fill_floor()
+        issues = []
+        contracts = None
+        if not self.settings.bingx_vst_readonly_only:
+            candidates = await self.repo.vst_candidates(watermark_ms)
+            if candidates:
+                try:
+                    contracts = await self.client.contracts()
+                except (VSTRejected, VSTUnavailable) as exc:
+                    issues.append({"symbol": None, "code": str(exc)})
+                if contracts is not None:
+                    submit_view = self._last_view
+                    if submit_view is None or now_ms() - submit_view.observed_ms > 60_000:
+                        submit_view = await self.client.light_view()
+                        self._last_view = submit_view
+                    active_before = await self.repo.active_vst_trades()
+                    active_by_symbol: dict[str, list[dict]] = defaultdict(list)
+                    for item in active_before:
+                        active_by_symbol[item["exchange_symbol"]].append(item)
+                    busy = {item["exchange_symbol"] for item in active_before}
+                    busy.update(item.get("symbol") for item in submit_view.open_orders + submit_view.positions if item.get("symbol"))
+                    for row in candidates:
+                        try:
+                            await self._submit_candidate(row, submit_view, contracts, busy, active_by_symbol)
+                        except (VSTRejected, VSTUnavailable) as exc:
+                            issues.append({"symbol": row["symbol"], "code": str(exc)})
         active = await self.repo.active_vst_trades()
         oldest = min((int(json.loads(row["execution_json"]).get("submit_started_ms") or row["formed_at_ms"])
                       for row in active), default=None)
@@ -506,6 +543,7 @@ class BingXVSTAdapter:
         view, fills_count = await self.client.reconcile(
             self.repo, fill_floor_ms=self._fill_floor_ms, oldest_intent_ms=oldest, unmatched_fill_ms=unmatched,
         )
+        self._last_view = view
         self.status.update(authenticated=True, last_reconcile_ms=view.observed_ms,
                            open_positions=len(view.positions), open_orders=len(view.open_orders),
                            last_sync_ms=view.observed_ms, open_positions_count=len(view.positions),
@@ -513,12 +551,12 @@ class BingXVSTAdapter:
                            last_fill_batch_count=fills_count, last_error=None)
         if self.status.get("open_positions_at_start") is None:
             self.status["open_positions_at_start"] = len(view.positions)
-        issues = []
-        try:
-            contracts = await self.client.contracts()
-        except (VSTRejected, VSTUnavailable) as exc:
-            contracts = None
-            issues.append({"symbol": None, "code": str(exc)})
+        if contracts is None:
+            try:
+                contracts = await self.client.contracts()
+            except (VSTRejected, VSTUnavailable) as exc:
+                contracts = None
+                issues.append({"symbol": None, "code": str(exc)})
         for row in active:
             try:
                 issue = await self._reconcile_trade(row, view, contracts or {})
@@ -528,19 +566,6 @@ class BingXVSTAdapter:
                 issues.append({"symbol": row["symbol"], "code": str(exc)})
         self.status["trade_issues"] = issues
         self.status["submission_enabled"] = contracts is not None and not self.settings.bingx_vst_readonly_only
-        if contracts is None or self.settings.bingx_vst_readonly_only:
-            return
-        active_after = await self.repo.active_vst_trades()
-        active_by_symbol: dict[str, list[dict]] = defaultdict(list)
-        for item in active_after:
-            active_by_symbol[item["exchange_symbol"]].append(item)
-        busy = {item["exchange_symbol"] for item in active_after}
-        busy.update(item.get("symbol") for item in view.open_orders + view.positions if item.get("symbol"))
-        for row in await self.repo.vst_candidates(watermark_ms):
-            try:
-                await self._submit_candidate(row, view, contracts, busy, active_by_symbol)
-            except (VSTRejected, VSTUnavailable) as exc:
-                issues.append({"symbol": row["symbol"], "code": str(exc)})
 
     async def _skip_candidate(self, row, stamp, reason, contract=None, *, mark=None):
         symbol = contract.symbol if contract else row["symbol"].removesuffix("USDT") + "-USDT"
@@ -888,7 +913,8 @@ class BingXVSTAdapter:
         if entry is not None and entry_response_ms is None:
             entry_response_ms = now_ms()
         if entry is None:
-            if row["entry_order_id"] and row["filled_qty"] and row["entry_order_status"] in ORDER_ACTIVE | ORDER_TERMINAL:
+            if (row["entry_order_id"] and row["filled_qty"]
+                    and row["entry_order_status"] in ORDER_ACTIVE | ORDER_TERMINAL | {"PARTIALLY_FILLED"}):
                 entry = {"orderId": row["entry_order_id"], "status": row["entry_order_status"],
                          "executedQty": row["filled_qty"], "avgPrice": row["vst_fill_px"]}
             elif row["filled_qty"]:
@@ -945,7 +971,12 @@ class BingXVSTAdapter:
         events = []
         if position and executed > 0 and observed_position and not expected_position:
             execution["position_id"] = observed_position
-        updates = {"entry_order_id": eid, "entry_order_status": status, "filled_qty": executed}
+        saved_entry_status = (
+            "PARTIALLY_FILLED"
+            if status in ORDER_TERMINAL - {"FILLED"} and (executed > 0 or position_qty > 0)
+            else status
+        )
+        updates = {"entry_order_id": eid, "entry_order_status": saved_entry_status, "filled_qty": executed}
         if row["state"] in {"SUBMITTING", "VERIFY"} and status in ORDER_ACTIVE:
             events.append(_price_event("ORDER_OPEN", timestamp(entry, stamp), price=numeric(entry.get("price"))))
         if average and average > 0 and executed > 0:
@@ -953,7 +984,7 @@ class BingXVSTAdapter:
             sign = 1 if row["direction"] == "LONG" else -1
             slippage = sign * (average / reference - 1) * 10_000 if reference else None
             updates.update(vst_fill_px=average, entered_at_ms=entered_ms, vst_slippage_bps=slippage)
-            if status in ORDER_TERMINAL and row["entry_order_status"] != status:
+            if status in ORDER_TERMINAL and row["entry_order_status"] not in {status, "PARTIALLY_FILLED"}:
                 events.append(_price_event("ENTRY_FILLED", entry_fills[-1]["fill_ts_ms"] if entry_fills else entered_ms,
                                            price=average, qty=executed, details={"slippage_bps": slippage}))
             elif row["entered_at_ms"] is None:
@@ -1165,6 +1196,25 @@ class BingXVSTAdapter:
             signal_id, stamp, updates, events, order_ids,
             response_ms=entry_response_ms, fill_pnls=fill_pnls or None,
         )
+        if updates.get("state") == "CLOSED":
+            final_fill_px = (
+                updates["vst_fill_px"] if updates.get("vst_fill_px") is not None else (average or row.get("vst_fill_px"))
+            )
+            final_pnl = updates["realized_pnl_usdt"] if "realized_pnl_usdt" in updates else row.get("realized_pnl_usdt")
+            ref_entry = numeric(row.get("entry_price") or row.get("binance_ref_px"))
+            sign_slip = 1 if row["direction"] == "LONG" else -1
+            final_slip = (
+                sign_slip * (final_fill_px / ref_entry - 1) * 10_000
+                if final_fill_px and final_fill_px > 0 and ref_entry and ref_entry > 0
+                else updates.get("vst_slippage_bps", row.get("vst_slippage_bps"))
+            )
+            await self.repo.record_vst_execution(
+                signal_id,
+                order_id=eid or row.get("entry_order_id"),
+                fill_px=final_fill_px,
+                slippage_bps=final_slip,
+                pnl_usdt=final_pnl,
+            )
         if self.settings.bingx_vst_readonly_only:
             return None
         if status in ORDER_ACTIVE:
@@ -1182,7 +1232,7 @@ class BingXVSTAdapter:
                         entry_px = Decimal(str(execution["request"].get("price") or row["entry_price"]))
                         tp1_px = Decimal(execution["targets"]["TP1"])
                         if sign_act * (mark - tp1_px) >= 0 or beyond_tp1_progress_limit(
-                            mark, entry_px, tp1_px, sign_act, ratio=Decimal("0.65"),
+                            mark, entry_px, tp1_px, sign_act, ratio=Decimal("0.35"),
                         ):
                             cancel_active = True
             if cancel_active:

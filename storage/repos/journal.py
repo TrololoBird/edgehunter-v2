@@ -218,22 +218,46 @@ class JournalRepository:
             tracks_to_save = [("TRACK_A_BE", track_a), ("TRACK_B_HOLD", track_b)]
             if track_c is not None:
                 tracks_to_save.append(("TRACK_C_BE_1R", track_c))
+            vst_exec = None
+            vst_row = connection.execute("""
+                SELECT w.entry_order_id, w.vst_fill_px, w.realized_pnl_usdt, s.entry_price, s.direction
+                FROM working_trades w JOIN signals s USING(signal_id)
+                WHERE w.signal_id=? AND w.source='bingx_vst' AND w.state='CLOSED'
+            """, (signal_id,)).fetchone()
+            if vst_row is not None and vst_row["vst_fill_px"] is not None:
+                ref_px = vst_row["entry_price"]
+                sign = 1 if vst_row["direction"] == "LONG" else -1
+                slip = (
+                    sign * (vst_row["vst_fill_px"] / ref_px - 1) * 10_000
+                    if ref_px and ref_px > 0 else None
+                )
+                vst_exec = (
+                    vst_row["entry_order_id"], vst_row["vst_fill_px"],
+                    slip, vst_row["realized_pnl_usdt"],
+                )
             for track_type, outcome in tracks_to_save:
+                vst_fields = vst_exec if track_type == "TRACK_B_HOLD" and vst_exec is not None else (None, None, None, None)
                 connection.execute(
                     """INSERT INTO trades_outcomes (
                         signal_id, track_type, exit_ts_ms, exit_price, exit_reason,
-                        pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id,
+                        vst_order_id, vst_fill_px, vst_slippage_bps, vst_pnl_usdt
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(signal_id, track_type) DO UPDATE SET
                         exit_ts_ms=excluded.exit_ts_ms, exit_price=excluded.exit_price,
                         exit_reason=excluded.exit_reason, pnl_pct_net=excluded.pnl_pct_net,
                         pnl_r_net=excluded.pnl_r_net, mfe_r=excluded.mfe_r,
-                        mae_r=excluded.mae_r, bingx_order_id=excluded.bingx_order_id""",
+                        mae_r=excluded.mae_r, bingx_order_id=excluded.bingx_order_id,
+                        vst_order_id=COALESCE(excluded.vst_order_id, trades_outcomes.vst_order_id),
+                        vst_fill_px=COALESCE(excluded.vst_fill_px, trades_outcomes.vst_fill_px),
+                        vst_slippage_bps=COALESCE(excluded.vst_slippage_bps, trades_outcomes.vst_slippage_bps),
+                        vst_pnl_usdt=COALESCE(excluded.vst_pnl_usdt, trades_outcomes.vst_pnl_usdt)""",
                     (
                         signal_id, track_type, outcome["exit_ts_ms"], outcome["exit_price"],
                         outcome["exit_reason"], outcome.get("pnl_pct_net"),
                         outcome.get("pnl_r_net"), outcome.get("mfe_r"),
                         outcome.get("mae_r"), outcome.get("bingx_order_id"),
+                        *vst_fields,
                     ),
                 )
 

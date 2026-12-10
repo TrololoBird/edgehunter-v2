@@ -66,7 +66,7 @@ class VstRepository:
     async def active_vst_trades(self) -> list[dict[str, Any]]:
         rows = await asyncio.to_thread(self._read_rows, """
             SELECT w.*,s.symbol,s.direction,s.setup_json,s.formed_at_ms,s.snapshot_ref,
-                   s.state AS signal_state
+                   s.entry_price,s.state AS signal_state
             FROM working_trades w JOIN signals s USING(signal_id)
             WHERE w.source='bingx_vst' AND w.execution_json IS NOT NULL
               AND w.state NOT IN ('CLOSED','NO_FILL_CLOSED','REJECTED')
@@ -117,7 +117,8 @@ class VstRepository:
                 """, (stamp, stamp, reason, client_id, symbol, signal_id))
                 if changed.rowcount:
                     db.execute("""
-                        UPDATE signals SET vst_mark_price=COALESCE(?,vst_mark_price),terminal_reason=?
+                        UPDATE signals SET vst_mark_price=COALESCE(?,vst_mark_price),
+                            terminal_reason=CASE WHEN state IN ('PENDING','IN_TRADE') THEN terminal_reason ELSE ? END
                         WHERE signal_id=?
                     """, (mark_price, reason, signal_id))
                     state = "EXPIRED" if reason == "VST_ENTRY_WINDOW_EXPIRED" else "FAILED"
@@ -203,7 +204,7 @@ class VstRepository:
                 vst_fill_px=CASE WHEN COALESCE(filled_qty,0)<=? THEN ? ELSE vst_fill_px END,
                 vst_slippage_bps=CASE WHEN COALESCE(filled_qty,0)<=? THEN ? ELSE vst_slippage_bps END,
                 filled_qty=MAX(COALESCE(filled_qty,0),?),
-                entry_order_status=CASE WHEN entry_order_status IN ('FILLED','CANCELLED','EXPIRED','FAILED','REJECTED')
+                entry_order_status=CASE WHEN entry_order_status IN ('FILLED','CANCELLED','EXPIRED','FAILED','REJECTED','PARTIALLY_FILLED')
                                    THEN entry_order_status ELSE ? END
             WHERE signal_id=? AND source='bingx_vst'
         """, (stamp, fill["first_at"], fill["first_at"], order_id, fill["fee"], fill["qty"], fill["avg_px"],
@@ -323,8 +324,10 @@ class VstRepository:
                         WHERE signal_id=? AND vst_attempt_ms IS NOT NULL
                     """, (response_ms, signal_id))
                 if updates.get("reason") and updates.get("state") in {"REJECTED", "NO_FILL_CLOSED"}:
-                    db.execute("UPDATE signals SET terminal_reason=? WHERE signal_id=?",
-                               (updates["reason"], signal_id))
+                    db.execute(
+                        "UPDATE signals SET terminal_reason=? WHERE signal_id=? AND state NOT IN ('PENDING','IN_TRADE')",
+                        (updates["reason"], signal_id),
+                    )
                 for order_id in order_ids:
                     db.execute("""
                         UPDATE vst_fills SET signal_id=? WHERE signal_id IS NULL
@@ -343,7 +346,8 @@ class VstRepository:
                 if "entry_order_status" in updates:
                     state = {"FILLED": "FILLED", "CANCELLED": "CANCELLED",
                              "EXPIRED": "EXPIRED", "FAILED": "FAILED", "REJECTED": "FAILED",
-                             "NEW": "OPEN", "PENDING": "OPEN", "PARTIALLYFILLED": "OPEN"}.get(
+                             "NEW": "OPEN", "PENDING": "OPEN", "PARTIALLYFILLED": "OPEN",
+                             "PARTIALLY_FILLED": "OPEN"}.get(
                                  updates["entry_order_status"], "SUBMITTING")
                     db.execute("""
                         UPDATE vst_demo_orders SET state=?,order_id=COALESCE(?,order_id),

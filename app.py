@@ -163,6 +163,7 @@ class EdgeHunterApp:
         self._macro_acks: dict[str, tuple[int, int]] = {}
         self._priority_symbols: dict[str, None] = {}
         self._strategy_pending = asyncio.Event()
+        self._vst_pending = asyncio.Event()
         self._hot_warm_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=5_000)
         self._warmup_tasks: dict[str, asyncio.Task[None]] = {}
         self.server: Any = None
@@ -763,6 +764,7 @@ class EdgeHunterApp:
             row = await self.repo.get_signal(plan.signal_id)
             if row is not None:
                 self._watch_course_entry(row)
+            self._vst_pending.set()
         return reason
 
     def _watch_course_entry(self, row):
@@ -2345,6 +2347,7 @@ class EdgeHunterApp:
                 ),
             )
             while not self._stop.is_set():
+                self._vst_pending.clear()
                 try:
                     await adapter.step(watermark)
                 except (VSTRejected, VSTUnavailable) as exc:
@@ -2353,7 +2356,11 @@ class EdgeHunterApp:
                     self._vst_status.update(authenticated=False, submission_enabled=False, last_error=str(exc))
                     await asyncio.sleep(20)
                 else:
-                    await asyncio.sleep(3)
+                    if not self._vst_pending.is_set():
+                        try:
+                            await asyncio.wait_for(self._vst_pending.wait(), timeout=3)
+                        except TimeoutError:
+                            pass
 
     def _health_integrations(self) -> dict[str, Any]:
         self._refresh_integration_status()
