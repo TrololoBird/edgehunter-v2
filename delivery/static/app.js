@@ -51,8 +51,7 @@
   const setupLabel = (kind, strategy) => kind === 'RANGE' ?
     strategyLabels.ABSORPTION_BOUNCE : kind || strategyLabel(strategy);
   const planGeometry = plan => plan?.geometry ?? plan?.context_snapshot?.geometry ?? {};
-  const zoneColor = zone => zone.structure?.freshness === 'WEAKENED' ? C.amber
-    : zone.legacy || zone.structure?.freshness === 'USED' ? C.muted
+  const zoneColor = zone => zone.legacy || zone.structure?.freshness === 'USED' ? C.muted
     : zone.side === 'support' ? C.green : C.red;
 
   const fmtPrice = (value) => {
@@ -120,6 +119,9 @@
     COURSE_PP_EARLY_REQUIRES_CONFIRMATION: 'Ранний ПП требует подтверждения',
     COURSE_PRE_LEVEL_CONSOLIDATION: 'Прижатие/накопление перед уровнем',
     COURSE_LEVEL_SAWED: 'Уровень распилен (пила)',
+    COURSE_MACRO_EVENT_LIMIT_BLOCK: 'Окно макро-новости (±30 мин): слепая лимитка запрещена',
+    COURSE_SL_INSIDE_HTF_ZONE: 'Стоп попадает внутрь охватывающей старшей зоны (4h/1d)',
+    COURSE_SL_BEFORE_LIQ_MAGNET: 'За стопом стоит крупный магнит ликвидаций',
   };
   const humanRejectReason = value => extraRejectLabels[value] ?? value;
   const vstReasonLabels = {
@@ -183,8 +185,8 @@
     if (!zone.is_active) return false;
     if (!Number.isFinite(price)) return true;
     const structure = zone.structure;
-    if (zone.side === 'support') return price >= (structure?.wick_low ?? structure?.base_low ?? zone.low);
-    if (zone.side === 'resistance') return price <= (structure?.wick_high ?? structure?.base_high ?? zone.high);
+    if (zone.side === 'support') return price >= zone.low && price >= (structure?.wick_low ?? structure?.base_low ?? zone.low);
+    if (zone.side === 'resistance') return price <= zone.high && price <= (structure?.wick_high ?? structure?.base_high ?? zone.high);
     return true;
   };
   const zoneLinePrice = (zone, price) => {
@@ -203,7 +205,8 @@
           : sources.some(s => s.includes('session_ny')) ? 'NY'
             : sources.some(s => s.includes('session_london')) ? 'LDN' : '');
     const fvg = sources.some(s => s.toLowerCase().includes('fvg')) ? 'FVG' : '';
-    return [side, tf, fvg].filter(Boolean).join(' ');
+    const watch = zone.structure?.freshness === 'WEAKENED' ? '(набл.)' : '';
+    return [side, tf, fvg, watch].filter(Boolean).join(' ');
   };
   const STATS_PARAM_KEYS = ['period', 'logic_version', 'strategy_id', 'stats_tf', 'stats_symbol', 'stats_direction', 'profile_method', 'entry_mode'];
   function syncUrl({ push = false } = {}) {
@@ -412,20 +415,22 @@
           const left = Math.max(0, x);
           if (left >= mediaSize.width) continue;
           const length = mediaSize.width - left;
+          const isWeakened = meta.freshness === 'WEAKENED';
           const color = zoneColor(zone);
           const rectTop = Math.min(top, bottom);
           const rectHeight = Math.max(1, Math.abs(bottom - top));
-          context.fillStyle = color + (isSelected ? '3d' : zone.legacy ? '12' : rangeCollapsed ? '1a' : '26');
+          context.fillStyle = color + (isSelected ? '3d' : zone.legacy ? '12' : isWeakened ? '18' : rangeCollapsed ? '1a' : '26');
           context.fillRect(left, rectTop, length, rectHeight);
           if (zone.is_active && meta.timeframe) {
             const side = meta.kind === 'RANGE' ? 'RANGE' : zone.side === 'support' ? 'SUP' : 'RES';
-            labels.push({ text: `${side} ${meta.timeframe}`, color, x: left + 5, y: rectTop,
+            const watchSuffix = isWeakened ? ' (набл.)' : '';
+            labels.push({ text: `${side} ${meta.timeframe}${watchSuffix}`, color, x: left + 5, y: rectTop,
               priority: isSelected ? 0 : 1 });
           }
-          if (isSelected) {
+          if (isSelected || isWeakened) {
             context.strokeStyle = color;
-            context.lineWidth = 2;
-            context.setLineDash([]);
+            context.lineWidth = isSelected ? 2 : 1;
+            context.setLineDash(isSelected ? [] : [4, 4]);
             context.strokeRect(left, rectTop, length, rectHeight);
           }
           context.strokeStyle = color;
