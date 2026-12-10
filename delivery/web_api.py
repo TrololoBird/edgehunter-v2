@@ -34,7 +34,9 @@ from data.feed_values import now_ms as _shared_now_ms, set_clock_offset_ms
 from engine.coin_state import CoinStates, build_coin_state, liquidity_pools
 from engine.course_structure import STRUCTURE_TFS
 from engine.levels import LevelEngine
-from engine.liq_map import LiquidationMapEngine, cex_input_from_binance_quantity, stop_liquidation_magnet
+from engine.liq_map import (
+    LiquidationMapEngine, cex_input_from_binance_quantity, last_binance_oi_delta_usd, stop_liquidation_magnet,
+)
 from engine.market_diagnostics import primary_book_checklist, trajectory_metrics
 from engine.detectors.macro_rebound import MACRO_REBOUND_HORIZONS
 from engine.microstructure import (
@@ -2006,7 +2008,7 @@ def _scalp_item(store, symbol, setup, positions, as_of_ms, oi_samples=(), market
                   distance / snap.atr_15m if distance is not None and snap.atr_15m else None,
                   "rvol": flow.rvol, "spot_cvd": flow.spot_cvd_change, "futures_cvd": flow.futures_cvd_change,
                   "has_spot_market": snap.has_spot_market,
-                  "oi_delta": cex.oi_delta_usd if cex else None,
+                  "oi_delta": last_binance_oi_delta_usd(cex),
                   "window_ms": 900_000,
                   "stage": setup["state"] if setup else None, "setup": setup,
             "top_magnet": liq.top_magnet.price if liq.top_magnet else None,

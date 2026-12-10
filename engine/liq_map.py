@@ -5,6 +5,7 @@ import math
 from dataclasses import dataclass, replace
 from typing import Mapping, Optional, Sequence
 
+from core.instruments import split_contract_base
 from core.math_utils import round_to_tick
 from core.types import Candle
 from strategies.market_context import sampled_oi
@@ -42,6 +43,20 @@ class CexEstimateInput:
     long_short_ratios: Optional[Mapping[int, float]] = None
 
 
+def last_binance_oi_delta_usd(source: CexEstimateInput | None) -> float | None:
+    if source is None or not source.candles_15m or not source.oi_samples:
+        return None
+    bar = source.candles_15m[-1]
+    end = bar.ts_ms + 900_000
+    if not 0 <= source.as_of_ms - end < 900_000:
+        return None
+    points = sampled_oi(source.oi_samples, end, 900_000, 2)
+    if len(points) != 2:
+        return None
+    (_, before), (_, after) = points
+    return (after - before) * bar.close
+
+
 def _causal_oi_at(
     sample_ts: Sequence[int], sample_vals: Sequence[float], target_ms: int,
     *, tolerance_ms: int = 240_000,
@@ -68,16 +83,10 @@ def cex_input_from_binance_quantity(
     if len(ordered_samples) < 2:
         return None
     end = bars_15m[-1].ts_ms + 900_000
-    last_delta_usd = None
-    if 0 <= snapshot.as_of_ms - end < 900_000:
-        points = sampled_oi(ordered_samples, end, 900_000, 2)
-        if len(points) == 2:
-            (_, before), (_, after) = points
-            last_delta_usd = (after - before) * bars_15m[-1].close
     candles_1m = tuple(snapshot.candles_1m or ())
     mmr = float(maintenance_margin_pct) if (maintenance_margin_pct and 0.0 < maintenance_margin_pct < 0.5) else 0.005
     return CexEstimateInput(
-        last_delta_usd, snapshot.price, snapshot.as_of_ms, end,
+        None, snapshot.price, snapshot.as_of_ms, end,
         candles_1m, 60_000,
         maintenance_margin_pct=mmr,
         max_leverage=max_leverage,
@@ -155,11 +164,15 @@ class LiquidationMapEngine:
     ) -> LiquidationMap:
         if reference_price is not None and (not math.isfinite(reference_price) or reference_price <= 0):
             raise ValueError("reference_price должен быть конечным и положительным или None")
-        if atr_1h is not None and (not math.isfinite(atr_1h) or atr_1h < 0):
-            raise ValueError("atr_1h должен быть конечным и неотрицательным или None")
-        window_radius = (min(6.0 * atr_1h, 0.15 * reference_price)
-                         if atr_1h is not None and reference_price is not None else None)
-        fact = self._fact_layer(as_of_ms, reference_price, hyperliquid_positions, symbol)
+        if atr_1h is not None and not math.isfinite(atr_1h):
+            raise ValueError("atr_1h должен быть конечным или None")
+        window_radius = None if reference_price is None else 0.15 * reference_price
+        if window_radius is not None and atr_1h is not None and atr_1h > 0:
+            window_radius = min(6.0 * atr_1h, window_radius)
+        fact = self._fact_layer(
+            as_of_ms, reference_price, hyperliquid_positions, symbol,
+            cex.candles_1m if cex is not None else None,
+        )
         if fact is not None:
             fact = replace(fact, wallet_coverage=hl_wallet_coverage)
         estimate = self._cex_layer(cex, as_of_ms, reference_price)
@@ -188,11 +201,13 @@ class LiquidationMapEngine:
     ) -> Optional[LiquidationLayer]:
         if layer is None:
             return None
-        if reference_price is None or radius is None:
+        if reference_price is None:
             note = layer.note
-            reason = "Нет цены или ATR_1h для ограничения окна ±6 ATR (не шире 15%)"
+            reason = "Нет цены для ограничения окна ликвидаций"
             return replace(layer, bins=(), excluded_out_of_range=layer.excluded_out_of_range + len(layer.bins),
                            note=f"{note}; {reason}" if note else reason)
+        if radius is None or radius <= 0:
+            radius = 0.15 * reference_price
         kept = tuple(row for row in layer.bins if abs(row.price - reference_price) <= radius)
         excluded = len(layer.bins) - len(kept)
         note = layer.note
@@ -208,16 +223,23 @@ class LiquidationMapEngine:
         reference_price: Optional[float],
         positions: Optional[Sequence[HyperliquidPosition]],
         symbol: Optional[str],
+        candles_1m: Optional[Sequence[Candle]],
     ) -> Optional[LiquidationLayer]:
         if positions is None:
             return None
-        target_coin = _hyperliquid_coin(symbol) if symbol is not None else None
+        target_coin, target_multiplier = _hyperliquid_coin(symbol)
+        # Only closed bars entirely after a position observation can prove a sweep.
+        closed_minutes = tuple(
+            bar for bar in (candles_1m or ())
+            if as_of_ms - HL_MAX_POSITION_AGE_MS <= bar.ts_ms <= as_of_ms - 60_000
+        )
         bins = []
         excluded = 0
         burned = 0
         ages = []
         for position in positions:
-            if target_coin is not None and (position.coin or "").upper() != target_coin:
+            coin, multiplier = _hyperliquid_coin(position.coin)
+            if target_coin is not None and coin != target_coin:
                 continue
             if (
                 position.confirmed_at is None
@@ -235,29 +257,42 @@ class LiquidationMapEngine:
                 excluded += 1
                 continue
             ages.append(as_of_ms - position.source_as_of_ms)
+            # Convert prices into the Binance contract's units before checking the sweep.
             liq_price = position.liquidation_price
-            if reference_price is not None and (
+            if target_coin is not None:
+                liq_price *= target_multiplier / multiplier
+            crossed_now = reference_price is not None and (
                 (position.side == "long" and reference_price <= liq_price)
                 or (position.side == "short" and reference_price >= liq_price)
-            ):
+            )
+            crossed_closed = any(
+                bar.ts_ms >= position.source_as_of_ms
+                and (bar.low <= liq_price if position.side == "long" else bar.high >= liq_price)
+                for bar in closed_minutes
+            )
+            if crossed_now or crossed_closed:
                 burned += 1
                 continue
             bins.append(LiqBin(liq_price, position.side, position.notional_usd,
-                               ("hyperliquid_fact",), 1))
+                               ("hyperliquid_fact",), 1, hyperliquid_usd=position.notional_usd))
         return LiquidationLayer("Hyperliquid Fact", tuple(bins), True, excluded, burned,
                                 oldest_age_ms=max(ages, default=None), newest_age_ms=min(ages, default=None))
 
     def _cex_layer(self, source: Optional[CexEstimateInput], as_of_ms: int, reference_price: Optional[float] = None) -> Optional[LiquidationLayer]:
         if source is None or source.as_of_ms != as_of_ms:
             return None
-        leverage_grid = tuple((leverage, weight) for leverage, weight in source.leverage_grid
-                              if source.max_leverage is None or leverage <= source.max_leverage)
+        if any(leverage <= 1 or weight < 0 for leverage, weight in source.leverage_grid):
+            raise ValueError("Некорректная сетка плеч")
+        mmr = source.maintenance_margin_pct
+        # At high MMR the liquidation level can cross the entry price.
+        leverage_grid = tuple(
+            (leverage, weight) for leverage, weight in source.leverage_grid
+            if mmr < 0.85 / leverage and (source.max_leverage is None or leverage <= source.max_leverage)
+        )
         total_weight = sum(weight for _, weight in leverage_grid)
         if total_weight <= 0:
             return LiquidationLayer("CEX Est", (), False, note="Нет допустимого плеча для расчётной сетки",
                                     reason="no_supported_leverage")
-        if any(leverage <= 1 or weight < 0 for leverage, weight in source.leverage_grid):
-            raise ValueError("Некорректная сетка плеч")
 
         if source.candles_15m is not None:
             return self._cex_cumulative_24h_layer(
@@ -287,7 +322,6 @@ class LiquidationMapEngine:
             if weight == 0:
                 continue
             allocated = source.oi_delta_usd * weight / total_weight / 2
-            mmr = source.maintenance_margin_pct
             long_price = source.reference_price * (1 - 1 / leverage) / max(1e-6, 1 - mmr)
             short_price = source.reference_price * (1 + 1 / leverage) / (1 + mmr)
             for side, liq_price in (("long", long_price), ("short", short_price)):
@@ -297,7 +331,7 @@ class LiquidationMapEngine:
                 if crossed or self._basket_burned(source, side, liq_price):
                     burned += 1
                     continue
-                bins.append(LiqBin(liq_price, side, allocated, ("cex_est",), 1))
+                bins.append(LiqBin(liq_price, side, allocated, ("cex_est",), 1, cex_est_usd=allocated))
         return LiquidationLayer("CEX Est", tuple(bins), True, burned_baskets=burned,
                                 note="Оценка распределена симметрично по сторонам; это не фактические позиции")
 
@@ -323,6 +357,7 @@ class LiquidationMapEngine:
         burned = 0
 
         for bar in bars_15m:
+            burned_usd = 0.0
             # 1. Sweep open baskets hit by this 15m candle before adding new flow.
             if baskets:
                 kept: list[list] = []
@@ -331,6 +366,7 @@ class LiquidationMapEngine:
                     hit = (side == "long" and bar.low <= liq_px) or (side == "short" and bar.high >= liq_px)
                     if hit:
                         burned += 1
+                        burned_usd += basket[3]
                     else:
                         kept.append(basket)
                 baskets = kept
@@ -344,9 +380,9 @@ class LiquidationMapEngine:
             delta_qty = q_end - q_start
 
             # 3. Positive OI delta opens directional leveraged baskets.
+            if not math.isfinite(bar.close) or bar.close <= 0:
+                continue
             if delta_qty > 0:
-                if not math.isfinite(bar.close) or bar.close <= 0:
-                    continue
                 delta_usd = delta_qty * bar.close
                 lsr_map = source.long_short_ratios or {}
                 ratio = lsr_map.get(bar.ts_ms)
@@ -377,9 +413,11 @@ class LiquidationMapEngine:
                         baskets.append([bar_close_ms, "long", long_px, gross * long_share])
                     if short_share > 0 and gross * short_share > 0:
                         baskets.append([bar_close_ms, "short", short_px, gross * short_share])
-            # 4. Non-positive OI delta scales down open baskets proportionally.
-            elif q_start > 0 and baskets:
-                scale = max(0.0, 1.0 - abs(delta_qty) / q_start)
+            # 4. Remove swept exposure from the OI reduction before scaling surviving baskets.
+            elif delta_qty < 0 and baskets:
+                burned_qty = burned_usd / bar.close
+                remaining_reduction = max(0.0, abs(delta_qty) - burned_qty)
+                scale = max(0.0, 1.0 - remaining_reduction / q_start)
                 if scale <= 0.0:
                     baskets.clear()
                 else:
@@ -413,7 +451,7 @@ class LiquidationMapEngine:
             decay = 0.5 ** (max(0, as_of_ms - created_ts_ms) / 86_400_000)
             decayed = notional * decay
             if decayed > 0 and math.isfinite(decayed):
-                bins.append(LiqBin(liq_px, side, decayed, ("cex_est",), 1))
+                bins.append(LiqBin(liq_px, side, decayed, ("cex_est",), 1, cex_est_usd=decayed))
 
         if not bins:
             return LiquidationLayer(
@@ -447,12 +485,19 @@ class LiquidationMapEngine:
             key = item.side, int(round(item.price / step))
             grouped.setdefault(key, []).append(item)
         result = []
-        for (side, bucket), rows in grouped.items():
+        for (side, _), rows in grouped.items():
             notional = sum(row.notional_usd for row in rows)
             price = sum(row.price * row.notional_usd for row in rows) / notional
             layers = tuple(sorted({layer for row in rows for layer in row.layers}))
-            fact = sum(row.notional_usd for row in rows if "hyperliquid_fact" in row.layers)
-            cex = sum(row.notional_usd for row in rows if "cex_est" in row.layers)
+            fact = sum(row.hyperliquid_usd for row in rows)
+            cex = sum(row.cex_est_usd for row in rows)
+            # Legacy single-layer rows can lack a breakdown.
+            for row in rows:
+                if row.hyperliquid_usd == row.cex_est_usd == 0:
+                    if row.layers == ("hyperliquid_fact",):
+                        fact += row.notional_usd
+                    elif row.layers == ("cex_est",):
+                        cex += row.notional_usd
             result.append(LiqBin(price, side, notional, layers,
                                  sum(row.source_count for row in rows), fact, cex))
         return tuple(sorted(result, key=lambda row: (row.price, row.side)))
@@ -488,34 +533,42 @@ class LiquidationMapEngine:
         return None
 
 
-def stop_liquidation_magnet(direction, stop, atr, bins, *, min_cex_usd=10_000):
+def stop_liquidation_magnet(direction, stop, atr, bins, *, min_cex_usd=10_000, min_hl_usd: float = 5_000.0):
     """Select the nearest factual cluster, then a material estimated cluster."""
     if direction not in {"LONG", "SHORT"} or not stop or not atr or stop <= 0 or atr <= 0:
         return None
     long = direction == "LONG"
     side = "long" if long else "short"
-    lower = stop - (.5 if long else .15) * atr
-    upper = stop + (.15 if long else .5) * atr
+    # Only the risk side of the stop qualifies, with a float rounding tolerance.
+    lower = stop - 0.5 * atr if long else stop
+    upper = stop if long else stop + 0.5 * atr
     candidates = []
     for row in bins:
         if not isinstance(row, dict):
             row = {"price": row.price, "side": row.side,
                    "hyperliquid_usd": row.hyperliquid_usd, "cex_est_usd": row.cex_est_usd}
         price = row["price"]
-        if row["side"] != side or not lower <= price <= upper:
+        if row["side"] != side or not lower - 1e-9 <= price <= upper + 1e-9:
             continue
         fact = row.get("hyperliquid_usd", 0)
         estimate = row.get("cex_est_usd", 0)
-        if fact > 0 or estimate >= min_cex_usd:
-            candidates.append((not fact, abs(price - stop), price, "hyperliquid" if fact else "cex_est"))
+        material_fact = fact >= min_hl_usd
+        if material_fact or estimate >= min_cex_usd:
+            candidates.append((not material_fact, abs(price - stop), price,
+                               "hyperliquid" if material_fact else "cex_est"))
     if not candidates:
         return None
     _, _, price, source = min(candidates)
     return {"tag": "SL_BEFORE_LIQ_MAGNET", "price": price, "source": source}
 
 
-def _hyperliquid_coin(symbol: Optional[str]) -> Optional[str]:
+def _hyperliquid_coin(symbol: Optional[str]) -> tuple[Optional[str], int]:
     if not symbol:
-        return None
+        return None, 1
     base = symbol.upper().split(":", 1)[0].split("/", 1)[0]
-    return base[:-4] if base.endswith("USDT") else base
+    base = base.removesuffix("USDT").removesuffix("-")
+    if base.startswith("K"):
+        asset, multiplier = split_contract_base(f"1000{base[1:]}")
+        if multiplier == 1000:
+            return asset, multiplier
+    return split_contract_base(base)

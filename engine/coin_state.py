@@ -9,6 +9,7 @@ from engine.liq_map import (
     LiquidationMap,
     LiquidationMapEngine,
     cex_input_from_binance_quantity,
+    last_binance_oi_delta_usd,
 )
 from engine.market_diagnostics import basis_history_metrics, funding_history_metrics
 from engine.microstructure import quantity_oi_deltas
@@ -190,7 +191,7 @@ def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=N
         snapshot.spot_cvd_15m, snapshot.futures_cvd_15m, oi_15,
         liq, empty, walls, dict(trends or {}), tuple(z for z in zones if z.is_active),
         context_tags={**_context_tags(snapshot, feed, zones, walls), **cvd_oi}, price=snapshot.price,
-        oi_delta_15m_usd=cex.oi_delta_usd if cex is not None else None,
+        oi_delta_15m_usd=last_binance_oi_delta_usd(cex),
     )
 
 
