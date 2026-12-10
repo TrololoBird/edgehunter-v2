@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import threading
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -271,14 +272,30 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
 
     def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
         self.db_path = Path(db_path)
-        self._writer = SQLiteWriter()
+        self._writer_conn: sqlite3.Connection | None = None
+        self._writer_thread_id: int | None = None
+        self._writer = SQLiteWriter(on_close=self._close_writer_connection)
+
+    @property
+    def pending_writes(self) -> int:
+        return self._writer.pending_writes
+
+    def _close_writer_connection(self) -> None:
+        conn = self._writer_conn
+        self._writer_conn = None
+        self._writer_thread_id = None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
 
     async def close(self) -> None:
         await self._writer.close()
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.db_path, timeout=10)
+        connection = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout = 5000")
         connection.execute("PRAGMA synchronous=NORMAL")
@@ -288,13 +305,47 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
         return connection
 
     @contextmanager
-    def _connection(self) -> Iterator[sqlite3.Connection]:
-        connection = self._connect()
+    def _connection(self, *, immediate: bool = True) -> Iterator[sqlite3.Connection]:
+        tid = threading.get_ident()
+        is_writer_thread = threading.current_thread().name.startswith("sqlite-writer")
+        reused = False
+        if is_writer_thread:
+            if self._writer_conn is None or self._writer_thread_id != tid:
+                self._close_writer_connection()
+                self._writer_conn = self._connect()
+                self._writer_thread_id = tid
+            connection = self._writer_conn
+            reused = True
+        else:
+            connection = self._connect()
         try:
-            with connection:
-                yield connection
+            if immediate:
+                connection.execute("BEGIN IMMEDIATE")
+            yield connection
+            if connection.in_transaction:
+                connection.commit()
+        except BaseException:
+            if connection.in_transaction:
+                try:
+                    connection.rollback()
+                except sqlite3.Error:
+                    if reused:
+                        self._close_writer_connection()
+            raise
         finally:
-            connection.close()
+            if not reused:
+                connection.close()
+
+    @contextmanager
+    def _read_connection(self) -> Iterator[sqlite3.Connection]:
+        uri = self.db_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA busy_timeout=5000")
+            connection.execute("PRAGMA cache_size=-16000")
+            connection.execute("PRAGMA temp_store=MEMORY")
+            yield connection
 
     async def initialize(self) -> None:
         """Create the six-table schema and enable WAL mode."""
@@ -339,7 +390,6 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
         def write():
             stamp = time.time_ns() // 1_000_000
             with self._connection() as db:
-                db.execute("BEGIN IMMEDIATE")
                 if phase_ids:
                     phases = db.execute("""
                         SELECT outbox_id FROM microstructure_events
@@ -416,13 +466,27 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                         UPDATE macro_rebound_events SET outbox_id=?,tg_delivery_status='PENDING'
                         WHERE signal_id=?
                     """, (outbox_id, rebound_signal_id))
+                zone_keys = payload.get("_zone_alert_keys") or ()
+                if zone_keys:
+                    db.executemany("""
+                        UPDATE breakout_zone_watch SET delivery_reason='QUEUED'
+                        WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
+                    """, [(k[0], k[1]) for k in zone_keys if isinstance(k, (list, tuple)) and len(k) == 2])
                 return outbox_id
         return await self._run_write(write)
 
     async def claim_delivery(self) -> dict | None:
+        def has_pending() -> bool:
+            try:
+                return bool(self._read_rows("SELECT 1 FROM delivery_outbox WHERE state='PENDING' LIMIT 1"))
+            except sqlite3.OperationalError:
+                return True
+
+        if not await asyncio.to_thread(has_pending):
+            return None
+
         def write():
             with self._connection() as db:
-                db.execute("BEGIN IMMEDIATE")
                 row = db.execute("""
                     UPDATE delivery_outbox SET state='SENDING',sending_started_at_ms=?
                     WHERE id=(
@@ -464,10 +528,22 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                     UPDATE delivery_outbox SET state='AMBIGUOUS'
                     WHERE state='SENDING' AND (? IS NULL OR sending_started_at_ms IS NULL
                                               OR sending_started_at_ms<=?)
-                    RETURNING id
+                    RETURNING id, payload_json
                 """, (cutoff_ms, cutoff_ms)).fetchall()
                 for row in rows:
                     self._update_linked_delivery(db, row["id"], "AMBIGUOUS")
+                    if row["payload_json"]:
+                        try:
+                            keys = json.loads(row["payload_json"]).get("_zone_alert_keys") or ()
+                        except ValueError:
+                            keys = ()
+                        if keys:
+                            db.executemany("""
+                                UPDATE breakout_zone_watch SET
+                                    status=CASE status WHEN 'RECLAIMED' THEN 'COMPLETED' ELSE 'BROKEN' END,
+                                    delivered_ms=NULL,delivery_reason='AMBIGUOUS'
+                                WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
+                            """, [(k[0], k[1]) for k in keys if isinstance(k, list) and len(k) == 2])
                 return len(rows)
         return await self._run_write(write)
 
@@ -543,17 +619,28 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
 
 
     def _read_rows(self, sql: str, params: tuple | dict = ()) -> list[sqlite3.Row]:
-        uri = self.db_path.resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
-            connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA query_only=ON")
-            connection.execute("PRAGMA busy_timeout=5000")
-            connection.execute("PRAGMA cache_size=-16000")
-            connection.execute("PRAGMA temp_store=MEMORY")
+        with self._read_connection() as connection:
             return connection.execute(sql, params).fetchall()
 
+    async def wal_checkpoint_noop(self) -> tuple[int, int, int]:
+        def read() -> tuple[int, int, int]:
+            with self._read_connection() as connection:
+                row = connection.execute("PRAGMA wal_checkpoint(NOOP)").fetchone()
+                return (int(row[0]), int(row[1]), int(row[2])) if row is not None else (0, 0, 0)
+        return await asyncio.to_thread(read)
+
+    async def wal_checkpoint(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
+        if mode not in {"PASSIVE", "RESTART", "TRUNCATE"}:
+            raise ValueError(f"Unsupported WAL checkpoint mode: {mode}")
+
+        def write() -> tuple[int, int, int]:
+            with self._connection(immediate=False) as connection:
+                row = connection.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+                return (int(row[0]), int(row[1]), int(row[2])) if row is not None else (0, 0, 0)
+        return await self._run_write(write)
+
     def _initialize_sync(self) -> None:
-        with self._connection() as connection:
+        with self._connection(immediate=False) as connection:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
@@ -985,7 +1072,7 @@ CREATE TABLE IF NOT EXISTS macro_rebound_outcomes (
 
     def _get_one_sync(self, table: str, key: str, value: str) -> Optional[dict[str, Any]]:
         # Table and key are selected only by the repository's fixed public methods.
-        with self._connection() as connection:
+        with self._read_connection() as connection:
             row = connection.execute(f"SELECT * FROM {table} WHERE {key}=?", (value,)).fetchone()
             return dict(row) if row is not None else None
 

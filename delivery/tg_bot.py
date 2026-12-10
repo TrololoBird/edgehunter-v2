@@ -37,6 +37,19 @@ class FollowupResult:
     retry_after_s: int | None = None
 
 
+class TelegramPermanentError(RuntimeError):
+    """Non-retryable Telegram API error (e.g. 400 Bad Request, 403 Forbidden)."""
+
+    def __init__(self, code: int | None, description: str) -> None:
+        super().__init__(f"Telegram API error {code}: {description}")
+        self.error_code = code
+        self.description = description
+
+
+class TelegramConflictError(RuntimeError):
+    """HTTP/API 409 Conflict from getUpdates (duplicate polling instance)."""
+
+
 class TelegramBot:
     def __init__(self, *, token: Optional[str] = None, chat_id: Optional[str] = None,
                  topic_ids: Optional[Mapping[str, int]] = None, repository: Any = None,
@@ -182,7 +195,9 @@ class TelegramBot:
         if not self.token or not self.chat_id:
             raise RuntimeError("Не настроены Telegram token/chat id")
         if self._session is None:
-            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout_s))
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=self.timeout_s, connect=5.0, sock_read=10.0),
+            )
         url = f"https://api.telegram.org/bot{self.token}/{method}"
         for attempt in range(4):
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
@@ -191,14 +206,24 @@ class TelegramBot:
             try:
                 if photo is None:
                     async with self._session.post(url, json=payload) as response:
-                        data = await response.json()
+                        status = response.status
+                        retry_hdr = response.headers.get("Retry-After")
+                        try:
+                            data = await response.json(content_type=None)
+                        except (ValueError, aiohttp.ContentTypeError):
+                            data = None
                 else:
                     form = aiohttp.FormData()
                     for key, value in payload.items():
                         form.add_field(key, json.dumps(value) if isinstance(value, dict) else str(value))
                     form.add_field("photo", io.BytesIO(photo), filename="card.png", content_type="image/png")
                     async with self._session.post(url, data=form) as response:
-                        data = await response.json()
+                        status = response.status
+                        retry_hdr = response.headers.get("Retry-After")
+                        try:
+                            data = await response.json(content_type=None)
+                        except (ValueError, aiohttp.ContentTypeError):
+                            data = None
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 if attempt >= 3:
                     raise
@@ -208,16 +233,36 @@ class TelegramBot:
                 await asyncio.sleep(backoff)
                 logger.warning("Telegram %s network retry %d/3 (%s)", method, attempt + 1, type(exc).__name__)
                 continue
+            if not isinstance(data, dict):
+                if status == 429 and attempt < 3:
+                    retry = max(1.0, float(retry_hdr or 1.0))
+                    if deadline_monotonic is not None and time.monotonic() + retry >= deadline_monotonic:
+                        raise asyncio.TimeoutError("transport TTL expired on HTTP 429 Retry-After")
+                    await asyncio.sleep(retry)
+                    continue
+                if status >= 500 and attempt < 3:
+                    backoff = (1.0, 2.0, 2.0)[attempt]
+                    if deadline_monotonic is not None and time.monotonic() + backoff >= deadline_monotonic:
+                        raise asyncio.TimeoutError("transport TTL expired on HTTP 5xx")
+                    await asyncio.sleep(backoff)
+                    continue
+                raise RuntimeError(f"Telegram HTTP {status} non-JSON response")
             if data.get("ok"):
                 return data["result"]
-            if data.get("error_code") == 429 and attempt < 3:
-                retry = max(1.0, float(data.get("parameters", {}).get("retry_after", 1)))
+            params = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
+            if params.get("migrate_to_chat_id") is not None:
+                logger.error("Telegram chat migrated to chat_id=%s (update config)", params["migrate_to_chat_id"])
+            error_code = data.get("error_code")
+            if (status == 429 or error_code == 429) and attempt < 3:
+                retry = max(1.0, float(params.get("retry_after") or retry_hdr or 1))
                 if deadline_monotonic is not None and time.monotonic() + retry >= deadline_monotonic:
                     raise asyncio.TimeoutError("transport TTL expired on 429 retry_after")
                 await asyncio.sleep(retry)
                 continue
             desc = str(data.get("description") or "")
-            raise RuntimeError(f"Telegram API error {data.get('error_code')}: {desc}")
+            if error_code in (400, 403):
+                raise TelegramPermanentError(error_code, desc)
+            raise RuntimeError(f"Telegram API error {error_code}: {desc}")
         raise RuntimeError("Telegram retries exhausted")
 
     async def send(self, text: str, *, topic: str | int | None, reply_to: Optional[int] = None,
@@ -235,7 +280,7 @@ class TelegramBot:
             return await self._post("sendMessage", payload, urgent=urgent, deadline_monotonic=deadline_monotonic)
         except RuntimeError as exc:
             msg = str(exc).lower()
-            if thread_id is not None and ("thread" in msg or "topic" in msg or "error 400" in msg):
+            if thread_id is not None and ("thread" in msg or "topic" in msg):
                 fallback_thread = self.topic_id("RADAR_CONTEXT") if topic != "RADAR_CONTEXT" else None
                 fb_payload = dict(payload)
                 if fallback_thread and fallback_thread != thread_id:
@@ -362,16 +407,28 @@ class TelegramBot:
         if not self.token:
             raise RuntimeError("Не настроен Telegram token")
         if self._session is None:
-            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_s + 5))
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=self.timeout_s, connect=5.0, sock_read=10.0),
+            )
         url = f"https://api.telegram.org/bot{self.token}/getUpdates"
         if self._update_offset is None:
             self._update_offset = await self.repository.telegram_update_offset() if self.repository else 0
-        params = {"offset": self._update_offset, "timeout": max(0, min(timeout_s, 50)),
+        poll_timeout = max(0, min(timeout_s, 50))
+        params = {"offset": self._update_offset, "timeout": poll_timeout,
                   "allowed_updates": '["message"]'}
-        async with self._session.get(url, params=params) as response:
-            payload = await response.json()
+        req_timeout = aiohttp.ClientTimeout(total=poll_timeout + 10.0, connect=5.0, sock_read=poll_timeout + 5.0)
+        async with self._session.get(url, params=params, timeout=req_timeout) as response:
+            status = response.status
+            payload = await response.json(content_type=None)
         if not payload.get("ok"):
-            raise RuntimeError(f"Telegram getUpdates error {payload.get('error_code')}")
+            code = payload.get("error_code") or status
+            if code == 409:
+                raise TelegramConflictError("Telegram getUpdates 409 Conflict (duplicate poller)")
+            if code == 429:
+                retry = max(1.0, float((payload.get("parameters") or {}).get("retry_after", 5.0)))
+                await asyncio.sleep(retry)
+                return 0
+            raise RuntimeError(f"Telegram getUpdates error {code}")
         updates = payload.get("result", [])
         for update in sorted(updates, key=lambda item: int(item["update_id"])):
             message = update.get("message", {})
@@ -404,6 +461,10 @@ class TelegramBot:
                 await self.poll_once()
             except asyncio.CancelledError:
                 raise
+            except TelegramConflictError as exc:
+                self.poll_errors += 1
+                logger.error("%s; backing off 30s", exc)
+                await asyncio.sleep(30.0)
             except Exception as exc:
                 self.poll_errors += 1
                 logger.warning("Telegram polling failed (%s)", type(exc).__name__)

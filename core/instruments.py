@@ -36,7 +36,7 @@ class InstrumentId:
 
     @classmethod
     def from_market(cls, venue: str, market: dict[str, Any]) -> InstrumentId | None:
-        if not market.get("swap") or not market.get("linear") or market.get("active") is False:
+        if not market.get("swap") or not market.get("linear") or market.get("active") is not True:
             return None
         expected = "USDC" if venue == "hyperliquid" else "USDT"
         if market.get("quote") != expected or market.get("settle") != expected:

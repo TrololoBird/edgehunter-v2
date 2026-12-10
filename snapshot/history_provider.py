@@ -74,6 +74,8 @@ class CandleHistoryProvider:
                 tuple(recovered[stamp] for stamp in sorted(recovered)))
 
     def candles(self, symbol, timeframe, *, as_of_ms, max_items, require_taker_buy_quote=False):
+        if max_items <= 0:
+            return ()
         width = TIMEFRAME_MS[timeframe]
         return self.window(
             symbol, timeframe, start_ms=as_of_ms - (max_items + 1) * width, end_ms=as_of_ms,

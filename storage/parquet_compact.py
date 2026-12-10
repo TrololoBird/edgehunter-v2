@@ -150,9 +150,10 @@ def main() -> None:
                         help="Merge already sealed segments of the current UTC day too")
     args = parser.parse_args()
     now = datetime.now(timezone.utc)
-    cutoff = now if args.include_open_day else now.replace(hour=0, minute=0, second=0, microsecond=0)
+    midnight_ms = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+    before_ms = midnight_ms + 86_400_000 if args.include_open_day else midnight_ms
     errors: list[str] = []
-    n, removed, before, after = compact(args.root, before_ms=int(cutoff.timestamp() * 1000), errors=errors)
+    n, removed, before, after = compact(args.root, before_ms=before_ms, errors=errors)
     print(f"partitions={n} files_removed={removed} rows_before={before} rows_after={after} duplicate_rows={before-after} errors={len(errors)}")
     if errors:
         raise SystemExit(1)

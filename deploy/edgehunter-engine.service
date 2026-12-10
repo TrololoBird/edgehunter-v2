@@ -4,7 +4,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+WatchdogSec=45
 User=edgehunter
 Group=edgehunter
 WorkingDirectory=/opt/edgehunter-v2-live
@@ -14,14 +15,18 @@ Environment=EDGEHUNTER_V2_CONFIG=/opt/edgehunter-v2-live/config.local.toml
 Environment=PYTHONUNBUFFERED=1
 Environment=POLARS_MAX_THREADS=1
 Environment=_RJEM_MALLOC_CONF=dirty_decay_ms:500,muzzy_decay_ms:0
+Environment=MALLOC_ARENA_MAX=2
 Environment=EDGEHUNTER_V2_DB=/opt/edgehunter-v2-live/data/edgehunter_v2_clean.db
 Environment=EDGEHUNTER_PARQUET_DIR=/opt/edgehunter-v2-live/data/parquet
 ExecStart=/opt/edgehunter-v2-live/.venv/bin/python -m app --mode engine
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=90
+TimeoutStopSec=45
+KillMode=mixed
 KillSignal=SIGTERM
 MemoryMax=3G
+MemorySwapMax=0
+OOMPolicy=stop
 LimitNOFILE=65536
 NoNewPrivileges=true
 PrivateTmp=true

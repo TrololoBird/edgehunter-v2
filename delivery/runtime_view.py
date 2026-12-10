@@ -111,18 +111,19 @@ def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, 
             }
             buckets[bucket] = row
             return
-        if ts_ms >= row["ts_ms"]:
+        newer = ts_ms >= row["ts_ms"]
+        if newer:
             row["ts_ms"] = ts_ms
-        if oi_usd is not None:
+        if oi_usd is not None and (newer or row["oi_usd"] is None):
             row["oi_usd"] = oi_usd
             row["oi_binance_usd"] = oi_usd
-        if oi_agg_usd is not None:
+        if oi_agg_usd is not None and (newer or row["oi_agg_usd"] is None):
             row["oi_agg_usd"] = oi_agg_usd
             if oi_venues_mask is not None:
                 row["oi_venues_mask"] = oi_venues_mask
-        if spot_cvd is not None:
+        if spot_cvd is not None and (newer or row["spot_cvd"] is None):
             row["spot_cvd"] = spot_cvd
-        if futures_cvd is not None:
+        if futures_cvd is not None and (newer or row["futures_cvd"] is None):
             row["futures_cvd"] = futures_cvd
 
     archive_error: str | None = None

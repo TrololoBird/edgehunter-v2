@@ -93,7 +93,7 @@ def _compute_episodes(
                         if isinstance(candle_ts, int):
                             episode["_last_candle_ts_ms"] = candle_ts
                         episode["_last_price"] = str(price)
-                    if not bounds[0] <= price <= bounds[1]:
+                    if obs_stamp >= episode["started_at_ms"] and not bounds[0] <= price <= bounds[1]:
                         episode["first_observed_range_exit_ms"] = obs_stamp
                         episode["minutes_to_range_exit"] = max(0.0, (obs_stamp - episode["started_at_ms"]) / 60_000)
                         episode["status"] = "EXIT_OBSERVED"

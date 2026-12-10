@@ -29,6 +29,7 @@ def main():
     legacy_watch = 0
     legacy_confirmed_below_minute_threshold = 0
     with sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True) as db:
+        db.execute("PRAGMA query_only=ON")
         db.row_factory = sqlite3.Row
         cutoff = end
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='minute_alert_candidates'").fetchone():

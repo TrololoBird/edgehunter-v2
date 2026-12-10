@@ -5,7 +5,7 @@ import json
 import logging
 import time
 
-from delivery.tg_bot import TelegramBot
+from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot, TelegramPermanentError
 
 logger = logging.getLogger(__name__)
 CLAIM_TIMEOUT_S = 300
@@ -16,8 +16,10 @@ class TelegramOutbox(TelegramBot):
 
     async def send(self, text, *, topic, reply_to=None, parse_mode="HTML",
                    phase_signal_id=None, rebound_signal_id=None, phase_signal_ids=(), minute_alert_id=None,
-                   zone_alert_keys=(), chat_id=None, topic_id=None):
+                   zone_alert_keys=(), chat_id=None, topic_id=None, urgent: bool = False):
         payload = {"text": text, "topic": topic, "reply_to": reply_to, "parse_mode": parse_mode}
+        if urgent:
+            payload["_urgent"] = 1
         if zone_alert_keys:
             payload["_zone_alert_keys"] = [list(key) for key in zone_alert_keys]
         if chat_id is not None:
@@ -37,11 +39,14 @@ async def dispatch_outbox(bot, repo):
     if hasattr(bot, "verify_routes"):
         routes = await bot.verify_routes()
         logger.info("Telegram outbox routes verified: %s", routes)
+    idle_sleep = 0.1
     while True:
         row = await repo.claim_delivery()
         if row is None:
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(idle_sleep)
+            idle_sleep = min(0.5, idle_sleep * 2.0)
             continue
+        idle_sleep = 0.1
         ttl_ms = None
         try:
             payload = json.loads(row["payload_json"])
@@ -49,7 +54,8 @@ async def dispatch_outbox(bot, repo):
             ttl_ms = payload.pop("_transport_ttl_ms", None)
             urgent = bool(payload.pop("_urgent", False))
             age_ms = time.time_ns() // 1_000_000 - row["created_at_ms"]
-            if hasattr(bot, "minute_alerts_enabled") and not bot.minute_alerts_enabled() and not payload.get("chat_id"):
+            if (payload.get("topic") == MINUTE_ALERT_TOPIC and hasattr(bot, "minute_alerts_enabled")
+                    and not bot.minute_alerts_enabled() and not payload.get("chat_id")):
                 await repo.finish_delivery(row["id"], "ROUTE_UNAVAILABLE")
                 continue
             if ttl_ms is not None and age_ms >= ttl_ms:
@@ -72,6 +78,9 @@ async def dispatch_outbox(bot, repo):
             if deadline_m is not None:
                 send_kwargs["deadline_monotonic"] = deadline_m
             result = await asyncio.wait_for(bot.send(**send_kwargs), timeout_s)
+        except TelegramPermanentError as exc:
+            await repo.finish_delivery(row["id"], "FAILED")
+            logger.warning("Telegram outbox permanent failure for row %s: %s", row["id"], exc)
         except asyncio.TimeoutError:
             await repo.finish_delivery(row["id"], "AMBIGUOUS")
             logger.warning("Telegram outbox send timed out (result ambiguous) for row %s", row["id"])

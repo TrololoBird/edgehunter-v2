@@ -1566,6 +1566,8 @@ def create_app(
                       "bingx_vst": vst, "recent_trades": recent_trades, "failure_matrix": list(failure_matrix.values()),
                       "reject_summary": diagnostics, **lifecycle})
 
+    MAX_WS_CLIENTS = 64
+
     @app.websocket("/ws/live")
     async def ws_live(websocket: WebSocket) -> None:
         symbol = websocket.query_params.get("symbol", "BTCUSDT").strip().upper()
@@ -1573,8 +1575,15 @@ def create_app(
         if timeframe not in TIMEFRAME_NAMES or not symbol.isalnum() or len(symbol) > 32:
             await websocket.close(code=1008)
             return
-        await websocket.accept()
+        if len(app.state.ws_clients) >= MAX_WS_CLIENTS:
+            await websocket.close(code=1013)
+            return
         app.state.ws_clients.add(websocket)
+        try:
+            await websocket.accept()
+        except Exception:
+            app.state.ws_clients.discard(websocket)
+            raise
         previous_messages = -1
         previous_candle = None
         previous_context_ms = 0

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import random
 import time
 from collections import deque
 from engine.microstructure import (
@@ -171,7 +172,8 @@ class GapRecovery:
                     self._gap_inflight = None
                 if advanced < end:
                     count = retries.get((symbol, "1m"), (0, 0))[1] + 1 if advanced <= start else 0
-                    retries[(symbol, "1m")] = (time.monotonic() + min(60, 2 ** min(count, 6)) if count else 0, count)
+                    delay = min(60.0, 2 ** min(count, 6)) * random.uniform(0.85, 1.15) if count else 0.0
+                    retries[(symbol, "1m")] = (time.monotonic() + delay if count else 0.0, count)
                     self._queue_minute_gap(symbol, advanced, end)
                 else:
                     retries.pop((symbol, "1m"), None)
@@ -189,7 +191,8 @@ class GapRecovery:
                     advanced = start
                 if advanced < end:
                     count = retries.get(macro_key, (0, 0))[1] + 1 if advanced <= start else 0
-                    retries[macro_key] = (time.monotonic() + min(60, 2 ** min(count, 6)) if count else 0, count)
+                    delay = min(60.0, 2 ** min(count, 6)) * random.uniform(0.85, 1.15) if count else 0.0
+                    retries[macro_key] = (time.monotonic() + delay if count else 0.0, count)
                     self._queue_macro_gap(m_sym, m_tf, advanced, end)
                 else:
                     retries.pop(macro_key, None)

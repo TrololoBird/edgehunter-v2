@@ -84,17 +84,17 @@ class JournalRepository:
         if row.get("kind") != "TRACK_CLOSED" or row.get("track") not in tracks:
             return []
         def write():
+            now_ms = time.time_ns() // 1_000_000
             with self._connection() as connection:
-                connection.execute("BEGIN IMMEDIATE")
                 siblings = connection.execute("""
                     SELECT e.*,s.symbol,s.direction,s.tg_chat_id,s.tg_topic_id,s.tg_root_msg_id
                     FROM trade_events e JOIN signals s ON s.signal_id=e.signal_id
                     WHERE e.signal_id=? AND e.source=? AND e.kind='TRACK_CLOSED'
                       AND e.event_ts_ms=? AND COALESCE(e.reason,'')=COALESCE(?,'')
                       AND e.id!=? AND e.track IN ('TRACK_A_BE','TRACK_B_HOLD','TRACK_C_BE_1R')
-                      AND e.tg_state IN ('PENDING','RETRY')
+                      AND (e.tg_state='PENDING' OR (e.tg_state='RETRY' AND COALESCE(e.tg_retry_at_ms,0)<=?))
                     ORDER BY e.id ASC
-                """, (row["signal_id"], row["source"], row["event_ts_ms"], row.get("reason"), row["id"])).fetchall()
+                """, (row["signal_id"], row["source"], row["event_ts_ms"], row.get("reason"), row["id"], now_ms)).fetchall()
                 if not siblings:
                     return []
                 claim_ids = [row["id"], *(s["id"] for s in siblings)]
@@ -121,7 +121,6 @@ class JournalRepository:
     async def claim_trade_followup(self, event_id: int) -> bool:
         def write():
             with self._connection() as connection:
-                connection.execute("BEGIN IMMEDIATE")
                 meta = connection.execute(
                     "SELECT signal_id,source,kind,event_ts_ms FROM trade_events WHERE id=?",
                     (event_id,),
@@ -195,7 +194,6 @@ class JournalRepository:
         track_c: dict[str, Any] | None, close_signal: bool, events,
     ) -> None:
         with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
             historical_timeout = close_signal and track_c is not None and connection.execute("""
                 SELECT COUNT(DISTINCT track) = 2 FROM trade_events
                 WHERE signal_id=? AND source=? AND kind='TRACK_CLOSED'

@@ -6,6 +6,7 @@ import aiohttp
 import asyncio
 import logging
 import math
+import random
 import re
 import time
 from collections import defaultdict, deque
@@ -87,11 +88,11 @@ class RestBreaker:
         if network_failure:
             self.failures += 1
             if self.failures >= 3:
-                backoff_s = min(120, 30 * (1 + max(0, self.failures - 3)))
+                backoff_s = min(120, 30 * (1 + max(0, self.failures - 3))) * random.uniform(0.85, 1.15)
                 self.until = now + backoff_s
                 if not was_open:
                     self.openings += 1
-                    logger.warning("CCXT %s REST circuit opened for %ds (failures=%d)", self.venue, backoff_s, self.failures)
+                    logger.warning("CCXT %s REST circuit opened for %.0fs (failures=%d)", self.venue, backoff_s, self.failures)
         else:
             if was_open:
                 logger.info("CCXT %s REST circuit closed", self.venue)
@@ -130,7 +131,7 @@ class VenueBudget:
                     raise RuntimeError(f"REST cooldown active ({int(blocked)}s)")
                 await asyncio.sleep(blocked)
                 continue
-            now = time.time()
+            now = time.monotonic()
             self.roll(now)
             if self.used + weight <= ceiling:
                 self.used += weight
@@ -138,7 +139,7 @@ class VenueBudget:
             await asyncio.sleep(min(1.0, self.window_sec - now % self.window_sec + 0.05))
 
     def observe(self, status: int, headers: Any, body: str, *, url: str = "") -> None:
-        self.roll(time.time())
+        self.roll(time.monotonic())
         headers = {k.lower(): v for k, v in (headers or {}).items()}
         if "bookticker" not in url.lower() and "/futures/data/" not in url.lower():
             try:
@@ -150,20 +151,27 @@ class VenueBudget:
                 self.backoff = 1.0
             return
         self.http_429 += status == 429
-        delay = self.backoff
+        delay = self.backoff * random.uniform(0.85, 1.15)
         retry = headers.get("retry-after")
         if retry:
             try:
-                delay = float(retry)
+                parsed_retry = float(retry)
+                if math.isfinite(parsed_retry):
+                    delay = parsed_retry
             except ValueError:
                 try:
-                    delay = parsedate_to_datetime(retry).timestamp() - time.time()
+                    parsed_retry = parsedate_to_datetime(retry).timestamp() - time.time()
+                    if math.isfinite(parsed_retry):
+                        delay = parsed_retry
                 except (TypeError, ValueError, OverflowError):
                     pass
         ban = _BAN_UNTIL.search(body or "")
         if ban:
-            delay = max(delay, int(ban[1]) / 1000 - time.time())
-        self.resume_at = max(self.resume_at, time.monotonic() + max(1.0, delay))
+            ban_delay = int(ban[1]) / 1000 - time.time()
+            if math.isfinite(ban_delay):
+                delay = max(delay, ban_delay)
+        delay = min(300.0, max(1.0, delay)) if math.isfinite(delay) else 60.0
+        self.resume_at = max(self.resume_at, time.monotonic() + delay)
         self.backoff = min(60.0, self.backoff * 2)
 
 
@@ -264,7 +272,7 @@ def normalize_liquidation(instrument: InstrumentId, row: dict[str, Any]) -> Liqu
         ts_ms = int(row["timestamp"])
         value = row.get("quoteValue")
         if value is None:
-            value = float(row["contracts"]) * float(instrument.contract_size) * price
+            value = float(row["contracts"]) * float(instrument.contract_size or 1.0) * price
         value = float(value)
     except (TypeError, ValueError, OverflowError, KeyError):
         return None
@@ -311,6 +319,7 @@ class MultiExchangeTransport:
             adapter = type(f"Budgeted{venue}", (_BudgetedClient, *mixin, getattr(pro, venue)), {})
             opts: dict[str, Any] = {
                 "defaultType": "swap",
+                "adjustForTimeDifference": True,
                 "fetchMarkets": {"types": _MARKET_OPTIONS[venue]},
                 "tradesLimit": 200,
                 "OHLCVLimit": 10,
@@ -335,10 +344,50 @@ class MultiExchangeTransport:
 
     def _attach_session(self, client: Any) -> None:
         if getattr(client, "session", None) is None:
-            session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=100, limit_per_host=24))
+            session = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit=100, limit_per_host=24, ttl_dns_cache=120),
+                timeout=aiohttp.ClientTimeout(total=30.0, connect=5.0, sock_read=10.0),
+            )
             client.session = session
             client.own_session = False
             self._sessions.append(session)
+
+    def clear_dns_caches(self) -> None:
+        for session in self._sessions:
+            connector = getattr(session, "connector", None)
+            if connector is not None and hasattr(connector, "clear_dns_cache"):
+                connector.clear_dns_cache()
+
+    def ccxt_ws_clients_count(self) -> int:
+        total = 0
+        for client in self.clients.values():
+            total += len(getattr(client, "clients", None) or ())
+        if self._spot is not None:
+            total += len(getattr(self._spot, "clients", None) or ())
+        return total
+
+    async def reload_secondary_catalogs(self) -> None:
+        for venue in tuple(self.clients):
+            if venue == BINANCE_VENUE:
+                continue
+            try:
+                async with asyncio.timeout(15):
+                    markets = await self.rest(venue, "load_markets", True)
+                instruments = {}
+                for market in markets.values():
+                    instrument = InstrumentId.from_market(venue, market)
+                    if instrument is not None:
+                        instruments[instrument.native_id] = instrument
+                if instruments:
+                    self.instruments[venue] = instruments
+                    by_asset = defaultdict(list)
+                    for asset, contracts in self.by_asset.items():
+                        by_asset[asset].extend(item for item in contracts if item.venue != venue)
+                    for instrument in instruments.values():
+                        by_asset[instrument.asset].append(instrument)
+                    self.by_asset = by_asset
+            except Exception as error:
+                logger.warning("CCXT %s secondary catalog reload failed: %s", venue, type(error).__name__)
 
     async def __aenter__(self) -> MultiExchangeTransport:
         for client in self.clients.values():
@@ -413,7 +462,10 @@ class MultiExchangeTransport:
             if self._spot is not None:
                 return self._spot
             adapter = type("BudgetedBinanceSpot", (_BudgetedClient, pro.binance), {})
-            session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=100, limit_per_host=24))
+            session = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit=100, limit_per_host=24, ttl_dns_cache=120),
+                timeout=aiohttp.ClientTimeout(total=30.0, connect=5.0, sock_read=10.0),
+            )
             client = None
             try:
                 client = adapter({

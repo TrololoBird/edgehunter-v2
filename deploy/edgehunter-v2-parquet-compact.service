@@ -8,8 +8,13 @@ Group=edgehunter
 WorkingDirectory=/opt/edgehunter-v2-live
 Environment=EDGEHUNTER_PARQUET_DIR=/opt/edgehunter-v2-live/data/parquet
 Environment=POLARS_MAX_THREADS=2
+Environment=_RJEM_MALLOC_CONF=dirty_decay_ms:500,muzzy_decay_ms:0
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=/opt/edgehunter-v2-live/.venv/bin/python -m storage.parquet_compact
 Nice=10
 IOSchedulingClass=idle
+MemoryMax=1G
+MemorySwapMax=0
+OOMPolicy=stop
 NoNewPrivileges=true
 PrivateTmp=true

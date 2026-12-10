@@ -180,6 +180,13 @@ class CandleRingBuffer:
                 continue
             if candle.ts_ms < 0 or candle.high < max(candle.open, candle.close, candle.low) or candle.low > min(candle.open, candle.close):
                 continue
+            existing = by_ts.get(candle.ts_ms)
+            if existing is not None and (candle.quote_volume is None or candle.taker_buy_quote is None):
+                candle = Candle(
+                    candle.ts_ms, candle.open, candle.high, candle.low, candle.close, candle.volume,
+                    candle.quote_volume if candle.quote_volume is not None else existing.quote_volume,
+                    candle.taker_buy_quote if candle.taker_buy_quote is not None else existing.taker_buy_quote,
+                )
             by_ts[candle.ts_ms] = candle
         merged = [by_ts[ts] for ts in sorted(by_ts)[-self.capacity:]]
         self._head = 0
@@ -386,10 +393,22 @@ class _FlowRing:
         return end[1] - start[1]
 
     def _mask_at(self, ts_ms: int) -> int:
+        if not self.count:
+            return 0
         start = (self.head - self.count) % self.capacity
-        for offset in range(self.count - 1, -1, -1):
+        left, right = 0, self.count
+        while left < right:
+            mid = (left + right) // 2
+            if int(self.rows[(start + mid) % self.capacity]["ts_ms"]) <= ts_ms:
+                left = mid + 1
+            else:
+                right = mid
+        for offset in range(left - 1, -1, -1):
             row = self.rows[(start + offset) % self.capacity]
-            if int(row["ts_ms"]) == ts_ms and row["oi_agg_valid"]:
+            row_ts = int(row["ts_ms"])
+            if row_ts < ts_ms:
+                break
+            if row_ts == ts_ms and row["oi_agg_valid"]:
                 return int(row["oi_venues_mask"])
         return 0
 
@@ -521,6 +540,7 @@ class SnapshotStore:
         self._oi_flows: dict[str, _FlowRing] = {}
         self._books: dict[str, list[Optional[BookPoint]]] = {}
         self._book_heads: dict[str, int] = {}
+        self._latest_books: dict[str, BookPoint] = {}
         self._liquidations: dict[str, np.ndarray] = {}
         self._liq_heads: dict[str, int] = {}
         self._liq_counts: dict[str, int] = {}
@@ -681,6 +701,9 @@ class SnapshotStore:
         head = self._book_heads[symbol]
         self._books[symbol][head] = point
         self._book_heads[symbol] = (head + 1) % self._book_capacity
+        prev_latest = self._latest_books.get(symbol)
+        if prev_latest is None or point.ts_ms >= prev_latest.ts_ms:
+            self._latest_books[symbol] = point
 
     def append_liquidation(
         self, symbol: str, *, ts_ms: int, price: float, notional_usd: float,
@@ -969,9 +992,13 @@ class SnapshotStore:
         return tuple(sorted(points, key=lambda point: point.ts_ms))
 
     def latest_book(self, symbol: str, *, as_of_ms: int, max_age_ms: int = 2_000) -> Optional[BookPoint]:
-        if symbol not in self._books:
+        cached = self._latest_books.get(symbol)
+        if cached is not None and cached.ts_ms <= as_of_ms:
+            return cached if as_of_ms - cached.ts_ms <= max_age_ms else None
+        ring = self._books.get(symbol)
+        if ring is None:
             return None
-        points = (point for point in self._books[symbol] if point is not None and point.ts_ms <= as_of_ms)
+        points = (point for point in ring if point is not None and point.ts_ms <= as_of_ms)
         latest = max(points, key=lambda point: point.ts_ms, default=None)
         return latest if latest is not None and as_of_ms - latest.ts_ms <= max_age_ms else None
 
@@ -993,7 +1020,7 @@ class SnapshotStore:
         return tuple(result)
 
     def evict_symbol(self, symbol: str) -> None:
-        for name in ("_candles", "_flows", "_oi_flows", "_books", "_book_heads", "_liquidations",
+        for name in ("_candles", "_flows", "_oi_flows", "_books", "_book_heads", "_latest_books", "_liquidations",
                      "_liq_heads", "_liq_counts", "_metadata", "_last_market", "_market_aux_ts",
                      "_flow_cvd_live", "_live_minutes", "_derivatives", "_flow_aux"):
             getattr(self, name).pop(symbol, None)
@@ -1003,7 +1030,7 @@ class SnapshotStore:
     def copy_symbol(self, symbol: str) -> "SnapshotStore":
         """Copy one symbol's rings on their owning thread for worker calculations."""
         result = SnapshotStore()
-        for name in ("_candles", "_flows", "_oi_flows", "_books", "_book_heads", "_liquidations",
+        for name in ("_candles", "_flows", "_oi_flows", "_books", "_book_heads", "_latest_books", "_liquidations",
                      "_liq_heads", "_liq_counts", "_metadata", "_last_market", "_market_aux_ts",
                      "_flow_cvd_live", "_live_minutes"):
             source = getattr(self, name)

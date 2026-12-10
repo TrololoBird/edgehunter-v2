@@ -145,6 +145,8 @@ class UniverseManager:
         self.store.evict_symbol(symbol)
         for cache in (self._minute_history, self._minute_baselines, self._minute_gaps, self._on_demand_at,
                       self._mark_index, self._outside_universe_since,
+                      getattr(self, "_minute_ws_closed", {}),
+                      getattr(self, "_minute_ticker_24h", {}),
                       getattr(self, "_ls_ratio_history", {}),
                       getattr(self, "_funding_history", {}),
                       getattr(self, "_basis_history", {}),

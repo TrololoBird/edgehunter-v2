@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import copy
 import json
 import logging
 import math
 import os
+import random
 import re
 import signal
 import sqlite3
 import sys
 import time
 from bisect import bisect_right
+from collections import deque
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from html import escape
@@ -59,6 +62,17 @@ from engine.detectors.macro_rebound import (
 )
 from engine.loop_lag import WINDOW_SECONDS, LoopLag
 from engine.liq_map import LiquidationMapEngine, _causal_oi_at, cex_input_from_binance_quantity
+from engine.sd_notify import (
+    freeze_warm_objects,
+    gc_pause_max_ms,
+    install_gc_pause_tracker,
+    malloc_trim,
+    read_cgroup_memory_events,
+    read_fd_count,
+    sd_notify,
+    setup_nonblocking_logging,
+    watchdog_loop,
+)
 from engine.market_diagnostics import primary_book_checklist, thin_book_metrics
 from engine.microstructure import (
     ALERT_PRIORITY,
@@ -239,7 +253,7 @@ class EdgeHunterApp:
                     self.request_stop()
                     return
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=5.0)
+                await asyncio.wait_for(self._stop.wait(), timeout=5.0 * random.uniform(0.85, 1.15))
             except TimeoutError:
                 pass
 
@@ -318,8 +332,14 @@ class EdgeHunterApp:
                              pump_dump_engine=self.pump_dump_engine, archive_status=self.recorder.status,
                              coin_states=self.coin_states)
             self.web_app = web
-            config = uvicorn.Config(web, host=self.host, port=self.port, log_level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
+            config = uvicorn.Config(
+                web, host=self.host, port=self.port,
+                log_level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info"),
+                ws_max_queue=32, ws_max_size=1_048_576,
+                ws_ping_interval=20.0, ws_ping_timeout=20.0,
+            )
             self.server = uvicorn.Server(config)
+            self.server.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
         self._tasks = [
             self._start_supervised(self._loop_lag.run, "v2-loop-lag"),
             self._start_supervised(self._publish_runtime_system, "v2-runtime-system"),
@@ -334,7 +354,6 @@ class EdgeHunterApp:
             self._start_supervised(self._warm_internal_triggers, "v2-internal-trigger-warm"),
             self._start_supervised(self._pump_radar, "v2-pump-radar"),
             self._start_supervised(self._seed_parquet, "v2-parquet-seed", restart_on_return=False),
-            self._start_supervised(self._parquet_compaction_loop, "v2-parquet-compact"),
             self._start_supervised(self._course_closes, "v2-course-closes"),
             self._start_supervised(self._data_pipeline, "v2-data-pipeline"),
             self._start_supervised(self._archive_loop, "v2-parquet-archive"),
@@ -375,9 +394,15 @@ class EdgeHunterApp:
                 active_loop.default_exception_handler(context)
 
         loop.set_exception_handler(handle_loop_exception)
+        install_gc_pause_tracker()
+        self._tasks.append(self._start_supervised(
+            lambda: watchdog_loop(self._stop, interval_s=15.0), "v2-sd-watchdog",
+        ))
         if self.settings.grid_dca_enabled:
             self._tasks.append(self._start_supervised(self._grid_dca_after_history, "v2-grid-dca-worker"))
+        sd_notify("READY=1")
         await self._stop.wait()
+        sd_notify("STOPPING=1")
         await self.shutdown()
         if self._fatal_error is not None:
             raise RuntimeError("Критическая фоновая задача остановила сервис") from self._fatal_error
@@ -515,32 +540,6 @@ class EdgeHunterApp:
             now_ms = _exchange_now_ms()
             if now_ms - max(started_ms, updated_ms or 0) >= stale_after * 1000:
                 return "stale"
-
-    async def _parquet_compaction_loop(self) -> None:
-        from datetime import datetime, timezone
-
-        from storage.parquet_compact import compact
-
-        try:
-            await asyncio.wait_for(self._stop.wait(), timeout=60.0)
-            return
-        except TimeoutError:
-            pass
-        while not self._stop.is_set():
-            try:
-                now = datetime.now(timezone.utc)
-                cutoff = now.replace(hour=0, minute=0, second=0, microsecond=0)
-                partitions, removed, _, _ = await asyncio.to_thread(
-                    compact, Path(self.parquet_path), before_ms=int(cutoff.timestamp() * 1000),
-                )
-                if partitions or removed:
-                    logger.info("Parquet compaction: partitions=%d files_removed=%d", partitions, removed)
-            except Exception as exc:
-                self._record_error("parquet_compact", exc)
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=6 * 3600.0)
-            except TimeoutError:
-                pass
 
     async def _seed_parquet(self) -> None:
         assert self.feed is not None
@@ -1509,7 +1508,6 @@ class EdgeHunterApp:
                         render_zone_breakout_batch(kind, side, symbols, btc_change),
                         topic=topic, zone_alert_keys=keys,
                     )
-                    await self.repo.mark_zone_alerts_queued(keys)
                 else:
                     await self.bot.send(render_zone_breakout_batch(kind, side, symbols, btc_change), topic=topic)
                     await self._finish_breakout_delivery(keys)
@@ -1522,9 +1520,7 @@ class EdgeHunterApp:
                     symbol, body, topic=topic, breakout_item=item,
                     zone_alert_keys=(key,) if isinstance(self.bot, TelegramOutbox) else (),
                 ):
-                    if isinstance(self.bot, TelegramOutbox):
-                        await self.repo.mark_zone_alerts_queued([key])
-                    else:
+                    if not isinstance(self.bot, TelegramOutbox):
                         await self._finish_breakout_delivery([key])
 
     async def _finish_breakout_delivery(self, keys: list[tuple[str, str]]) -> None:
@@ -2158,9 +2154,14 @@ class EdgeHunterApp:
                 "engine_main_thread_cpu_pct": main_cpu_pct,
             }
 
+        rss_samples: deque[tuple[float, int]] = deque(maxlen=240)
+        last_trim_mono = time.monotonic()
+        last_wal_noop: tuple[int, int, int] | None = None
+        last_wal_check_mono = 0.0
         try:
             while not self._stop.is_set():
                 stamp = _exchange_now_ms()
+                now_mono = time.monotonic()
                 writer = self.recorder.status()
                 gaps = self.feed.core_signal_gaps(stamp)
                 spot_stale_count, spot_stale_anchors = self.feed.spot_freshness(stamp)
@@ -2177,6 +2178,17 @@ class EdgeHunterApp:
                     booting=not bool(self.feed.symbols),
                     warming=not self._history_ready.is_set(),
                 )
+                if readiness["lifecycle_state"] == "READY":
+                    freeze_warm_objects()
+                if now_mono - last_trim_mono >= 1800.0:
+                    malloc_trim()
+                    last_trim_mono = now_mono
+                if now_mono - last_wal_check_mono >= 60.0:
+                    try:
+                        last_wal_noop = await self.repo.wal_checkpoint_noop()
+                    except Exception:
+                        pass
+                    last_wal_check_mono = now_mono
                 if stamp - audit.get("as_of_ms", 0) >= 180_000:
                     previous_audit = audit
                     audit = await audit_runtime(pool.fetch_all, self.feed, self.recorder, self.db_path, stamp)
@@ -2185,13 +2197,36 @@ class EdgeHunterApp:
                         for key in ("wal_bytes", "vst_snapshots", "queue_drops_total")
                     }
                 lag_now = asyncio.get_running_loop().time()
+                proc_metrics = read_proc_metrics()
+                rss_now = proc_metrics.get("engine_rss_bytes")
+                rss_slope_mb_per_hr: float | None = None
+                if isinstance(rss_now, int):
+                    rss_samples.append((now_mono, rss_now))
+                    if len(rss_samples) >= 2:
+                        dt_hr = (rss_samples[-1][0] - rss_samples[0][0]) / 3600.0
+                        if dt_hr >= 0.05:
+                            rss_slope_mb_per_hr = round(
+                                ((rss_samples[-1][1] - rss_samples[0][1]) / (1024.0 * 1024.0)) / dt_hr, 2,
+                            )
                 health = {
                     **self._loop_lag.metrics(lag_now),
                     "rest_circuit_breaker_openings": {
                         venue: breaker.openings for venue, breaker in self.feed.transport.rest_breakers.items()
                     },
                     "watchdog": {**audit, "readiness": readiness}, "engine_pid": os.getpid(),
-                    **read_proc_metrics(),
+                    **proc_metrics,
+                    "asyncio_tasks_count": len(asyncio.all_tasks()),
+                    "ccxt_clients_count": self.feed.transport.ccxt_ws_clients_count(),
+                    "fd_count": read_fd_count(),
+                    "cgroup_memory_events": read_cgroup_memory_events(),
+                    "rss_slope_mb_per_hr": rss_slope_mb_per_hr,
+                    "gc_pause_max_ms": gc_pause_max_ms(reset=True),
+                    "sqlite_pending_writes": self.repo.pending_writes,
+                    "parquet_queue_depth": self.recorder.pending_records,
+                    "wal_checkpoint_noop": (
+                        {"busy": last_wal_noop[0], "log": last_wal_noop[1], "checkpointed": last_wal_noop[2]}
+                        if last_wal_noop is not None else None
+                    ),
                     "lifecycle_state": readiness["lifecycle_state"],
                     "warmup_elapsed_s": readiness["warmup_elapsed_s"],
                     "venues": self.feed.venue_stats(), **asdict(self.feed.stats), "as_of_ms": stamp,
@@ -2220,7 +2255,9 @@ class EdgeHunterApp:
                                              if self.feed.last_binance_trade_ms else None),
                     "integrations": self._health_integrations(),
                 }
-                await self.repo.publish_runtime_snapshot("system", "health", stamp, json.dumps(health, allow_nan=False))
+                await self.repo.publish_runtime_snapshot(
+                    "system", "health", stamp, orjson.dumps(health).decode("utf-8"),
+                )
                 if self.bot is not None:
                     health_eval = {**health, "loop_lag_window_end_ms": int(lag_now * 1000)}
                     if self._loop_lag.started_at is None or lag_now - self._loop_lag.started_at < WINDOW_SECONDS:
@@ -2232,6 +2269,7 @@ class EdgeHunterApp:
                                 topic="Демо / Сервис",
                                 chat_id=self.settings.telegram_system_chat_id,
                                 topic_id=self.settings.telegram_system_topic_id,
+                                urgent=True,
                             )
                         except Exception as exc:
                             self._record_error(f"watchdog_alert_{alert_key}", exc)
@@ -2576,15 +2614,18 @@ async def _run(mode: str) -> None:
 
 
 def main() -> None:
-    logging.basicConfig(level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info").upper())
+    log_listener = setup_nonblocking_logging(os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
     try:
-        import uvloop
-        uvloop.install()
-    except ImportError:
-        pass
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=("all", "engine", "delivery"), default="all")
-    asyncio.run(_run(parser.parse_args().mode))
+        try:
+            import uvloop
+            uvloop.install()
+        except ImportError:
+            pass
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--mode", choices=("all", "engine", "delivery"), default="all")
+        asyncio.run(_run(parser.parse_args().mode))
+    finally:
+        log_listener.stop()
 
 
 if __name__ == "__main__":

@@ -89,7 +89,7 @@ class MicrostructureRepository:
 
     async def minute_alert_rows(self, since_ms, *, delivered=False):
         def read():
-            with self._connection() as db:
+            with self._read_connection() as db:
                 if delivered:
                     rows = db.execute("""SELECT * FROM minute_alert_candidates WHERE delivered_ms>=?
                                          ORDER BY delivered_ms,id""", (since_ms,))
@@ -236,7 +236,6 @@ class MicrostructureRepository:
     async def prune_zone_watches(self, cutoff_ms, allowed_tfs):
         def write():
             with self._connection() as db:
-                db.execute("BEGIN IMMEDIATE")
                 db.execute("""
                     DELETE FROM breakout_zone_watch
                     WHERE status IN ('INTACT','SWEEP_PENDING')
@@ -362,7 +361,7 @@ class MicrostructureRepository:
         return await asyncio.to_thread(self._load_pump_dump_state_sync, config_hash, since_ms)
 
     def _load_pump_dump_state_sync(self, config_hash: str, since_ms: int) -> tuple[list, list]:
-        with self._connection() as connection:
+        with self._read_connection() as connection:
             states = connection.execute(
                 "SELECT state_json FROM pump_dump_state WHERE config_hash = ?", (config_hash,),
             ).fetchall()
@@ -431,7 +430,7 @@ class MicrostructureRepository:
         return await asyncio.to_thread(self._pending_pump_dump_signals_sync, since_ms)
 
     def _pending_pump_dump_signals_sync(self, since_ms: int) -> list[dict[str, Any]]:
-        with self._connection() as connection:
+        with self._read_connection() as connection:
             rows = connection.execute(
                 """SELECT s.signal_id,s.ts_ms,s.symbol,s.direction,s.entry_price,s.sl_price,s.tp1_price,s.config_hash,
                           json_extract(m.context_json, '$.outcome_method') AS outcome_method,
@@ -509,7 +508,7 @@ class MicrostructureRepository:
         return await asyncio.to_thread(self._pending_macro_rebound_signals_sync, since_ms)
 
     def _pending_macro_rebound_signals_sync(self, since_ms: int) -> list[dict[str, Any]]:
-        with self._connection() as connection:
+        with self._read_connection() as connection:
             rows = connection.execute(
                 """SELECT e.signal_id,e.ts_ms,e.symbol,e.direction,e.entry_price,
                           GROUP_CONCAT(o.horizon) AS done_horizons

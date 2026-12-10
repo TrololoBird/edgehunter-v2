@@ -226,3 +226,15 @@ def test_grid_dca_episodes_respects_limit_query_param(tmp_path, repo):
                 assert bad.status_code == 422
 
     asyncio.run(exercise())
+
+
+def test_sqlite_wal_noop_and_empty_outbox_skips_writer(repo):
+    async def exercise():
+        assert await repo.claim_delivery() is None
+        busy, log_frames, checkpointed = await repo.wal_checkpoint_noop()
+        assert busy == 0
+        assert log_frames >= 0
+        assert checkpointed >= 0
+        assert repo.pending_writes == 0
+
+    asyncio.run(exercise())

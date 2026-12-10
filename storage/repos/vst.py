@@ -79,7 +79,6 @@ class VstRepository:
     ) -> bool:
         def write():
             with self._connection() as db:
-                db.execute("BEGIN IMMEDIATE")
                 changed = db.execute("""
                     INSERT INTO working_trades (signal_id,source,state,updated_at_ms,binance_ref_px,
                                                 exchange_symbol,client_order_id,entry_order_status,
@@ -224,7 +223,6 @@ class VstRepository:
     async def save_vst_snapshot(self, stamp: int, positions, open_orders, orders_count: int, fills) -> None:
         def write():
             with self._connection() as db:
-                db.execute("BEGIN IMMEDIATE")
                 previous = db.execute(
                     "SELECT observed_at_ms,positions_json,open_orders_json "
                     "FROM vst_reconcile_snapshots ORDER BY id DESC LIMIT 1"
@@ -299,7 +297,6 @@ class VstRepository:
                   "vst_fee_usdt", "vst_slippage_bps")
         def write():
             with self._connection() as db:
-                db.execute("BEGIN IMMEDIATE")
                 updates = {field: changes[field] for field in fields if field in changes}
                 if "execution_json" in updates:
                     updates["execution_json"] = json.dumps(updates["execution_json"], allow_nan=False)
@@ -403,7 +400,6 @@ class VstRepository:
 
     def _claim_vst_checks_sync(self, now_ms: int) -> list[dict[str, Any]]:
         with self._connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
             rows = [dict(row) for row in conn.execute(
                 """SELECT o.*, s.state AS signal_state
                    FROM vst_demo_orders o JOIN signals s USING(signal_id)

@@ -1,8 +1,10 @@
 """Run the delivery process against journal and projection data only."""
 
 import asyncio
+import contextlib
 import json
 import logging
+import signal
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from html import escape
@@ -16,6 +18,7 @@ from delivery.card_renderer import CardRenderer
 from delivery.course_card import render_course_card, render_trade_event_reply
 from engine.course_structure import closed_series
 from engine.liq_map import stop_liquidation_magnet
+from engine.sd_notify import sd_notify, watchdog_loop
 from delivery.outbox import dispatch_outbox
 from delivery.runtime_view import _rollup_from_1m, read_snapshot, recent_snapshot_cutoff
 from delivery.tg_bot import TelegramBot
@@ -211,7 +214,20 @@ async def serve_delivery(db_path, parquet_path, port):
     renderer = CardRenderer(workers=4)
     app = create_app(db_path=db_path, parquet_dir=parquet_path,
                      initialize_db=False, projections_only=True)
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port))
+    server = uvicorn.Server(uvicorn.Config(
+        app, host="127.0.0.1", port=port,
+        ws_max_queue=32, ws_max_size=1_048_576,
+        ws_ping_interval=20.0, ws_ping_timeout=20.0,
+    ))
+    server.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
+    loop = asyncio.get_running_loop()
+    installed_signals: list[signal.Signals] = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, setattr, server, "should_exit", True)
+            installed_signals.append(sig)
+        except (NotImplementedError, RuntimeError):
+            pass
     tasks = []
     bot = None
     await pool.open()
@@ -228,15 +244,27 @@ async def serve_delivery(db_path, parquet_path, port):
             if settings.telegram_trade_followup_enabled:
                 workers.append(delivery.followups)
             tasks = [asyncio.create_task(worker()) for worker in workers]
+        async def _notify_when_started() -> None:
+            while not server.started and not server.should_exit:
+                await asyncio.sleep(0.05)
+            if server.started:
+                sd_notify("READY=1")
+
+        tasks.append(asyncio.create_task(watchdog_loop(interval_s=15.0)))
+        ready_task = asyncio.create_task(_notify_when_started())
         web = asyncio.create_task(server.serve())
         try:
             done, _ = await asyncio.wait([web, *tasks], return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
         finally:
+            sd_notify("STOPPING=1")
+            ready_task.cancel()
             server.should_exit = True
             await web
     finally:
+        for sig in installed_signals:
+            loop.remove_signal_handler(sig)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

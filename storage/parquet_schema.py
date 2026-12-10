@@ -52,10 +52,12 @@ def merge_rows(frames, *, candles):
     if not candles:
         key = ["symbol", "ts_ms"]
         return frame.sort("ingested_ns", maintain_order=True).group_by(key).agg(
-            *(pl.col(field).drop_nulls().last() for field in FLOW_FIELDS[:3]),
-            *(pl.col(field).filter(pl.col("oi_agg_usd").is_not_null()).last()
+            *(pl.col(field).filter(pl.col(field).is_finite()).last() for field in FLOW_FIELDS[:3]),
+            *(pl.col(field).filter(pl.col("oi_agg_usd").is_finite()).last()
               for field in FLOW_FIELDS[3:5]),
-            *(pl.col(field).drop_nulls().last() for field in FLOW_FIELDS[5:]),
+            *(pl.col(field).filter(pl.col(field).is_finite()).last()
+              if FLOW[field] == pl.Float64 else pl.col(field).drop_nulls().last()
+              for field in FLOW_FIELDS[5:]),
             pl.col("ingested_ns").last(),
         ).sort(key)
     key = ["symbol", "timeframe", "ts_ms"]

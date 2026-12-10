@@ -38,7 +38,7 @@ class SignalCandleWindow:
 def number(value):
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return parsed if math.isfinite(parsed) else None
 

@@ -208,6 +208,8 @@ def build_dca_preset(
             raw_sl = max(1e-9, last_order * (1.0 - buf))
             sl_price = (round_price_to_tick(raw_sl, tick_size, mode="floor")
                         if tick_size is not None and tick_size > 0 else Decimal(str(round(raw_sl, 6))))
+            if sl_price <= 0:
+                sl_price = tick_size if (tick_size is not None and tick_size > 0) else Decimal("0.000001")
     return DcaPreset(step_pct, tp_pct, multiplier, max_additions, base_order,
                      leverage, deposit.quantize(Decimal("0.01")), side, tp_roi_pct, sl_price,
                      "bingx_and_preset_cap" if bingx_max_leverage is not None else "preset_cap_unverified")

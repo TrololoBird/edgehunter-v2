@@ -320,7 +320,7 @@ def quantity_oi_deltas(
 
     def change(lookback_ms: int) -> Optional[float]:
         target = cur_ts - lookback_ms
-        ref = next((val for ts, val in reversed(valid) if ts <= target), None)
+        ref = next((val for ts, val in reversed(valid) if ts <= target and target - ts <= 600_000), None)
         if ref is None or ref <= 0:
             return None
         return (cur_oi - ref) / ref * 100.0
@@ -337,7 +337,7 @@ def _oi_change_window(samples: Sequence[tuple[int, float]], as_of_ms: int, lookb
     if as_of_ms - cur_ts > 600_000:
         return None
     target = cur_ts - lookback_ms
-    ref = next((val for ts, val in reversed(valid) if ts <= target), None)
+    ref = next((val for ts, val in reversed(valid) if ts <= target and target - ts <= 600_000), None)
     if ref is None or ref <= 0:
         return None
     return (cur_oi - ref) / ref * 100.0

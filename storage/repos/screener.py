@@ -26,7 +26,11 @@ class ScreenerRepository:
     ) -> None:
         history_limit = now_ms - history_hours * 60 * 60 * 1000
         with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+            prev_row = connection.execute(
+                "SELECT CAST(value AS INTEGER) FROM service_state WHERE key='grid_scan_completed_ms'",
+            ).fetchone()
+            if prev_row is not None and prev_row[0] is not None and int(prev_row[0]) > now_ms:
+                return
             connection.execute("""
                 INSERT INTO service_state(key,value) VALUES ('grid_scan_completed_ms',?)
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value
@@ -90,7 +94,6 @@ class ScreenerRepository:
         deleted = 0
         while True:
             with self._connection() as connection:
-                connection.execute("BEGIN IMMEDIATE")
                 cursor = connection.execute(
                     """DELETE FROM screener_grid_dca_history WHERE id IN (
                         SELECT id FROM screener_grid_dca_history WHERE as_of_ms < ?
@@ -113,7 +116,7 @@ class ScreenerRepository:
     def _hours_in_regime_read_sync(
         self, symbol: str, classification: str, now_ms: int, cutoff_ms: int
     ) -> Optional[float]:
-        with self._connection() as connection:
+        with self._read_connection() as connection:
             return self._hours_in_regime_sync(connection, symbol, classification, now_ms, cutoff_ms)
 
     @staticmethod

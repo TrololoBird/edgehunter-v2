@@ -54,7 +54,7 @@ def render_zone_breakout_card(symbol, item, tick_size):
     if kind == "DISPLACED":
         body = (
             f"<b>{escape(symbol)} · Пробой {level_tf} уровня ({side})</b>\n"
-            f"Уровень {level_tf}: {level_px} · Закрытие 1m: {close_px}"
+            f"Уровень {level_tf}: {level_px} · Закрытие {level_tf}: {close_px}"
         )
         if extreme is not None and _tick_price(extreme, tick_size) != close_px:
             body += f" · Экстремум {_tick_price(extreme, tick_size)}"

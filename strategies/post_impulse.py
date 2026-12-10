@@ -137,7 +137,8 @@ def analyze_post_impulse(
         else:
             break
     ordered = ordered[:closed_count]
-    if len(rvol) < len(ordered) or len(trend_1d) < len(ordered):
+    if (len(rvol) < len(ordered) or len(trend_1d) < len(ordered)
+            or (historical_tiers is not None and len(historical_tiers) < len(ordered))):
         return None
     returns = [math.log(ordered[i].close / ordered[i - 1].close) for i in range(1, len(ordered))]
     minimum_history = 20

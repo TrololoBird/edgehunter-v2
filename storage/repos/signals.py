@@ -88,7 +88,6 @@ class SignalsRepository:
 
     def _admit_signal_sync(self, zone: Zone, plan: SignalPlan, as_of_ms: int, context=None) -> Optional[str]:
         with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
             reason = self._signal_blocker(connection, zone, plan)
             if reason is not None:
                 connection.rollback()
@@ -127,7 +126,7 @@ class SignalsRepository:
         return await asyncio.to_thread(self._signal_blocker_sync, zone, plan)
 
     def _signal_blocker_sync(self, zone: Zone, plan: SignalPlan) -> Optional[str]:
-        with self._connection() as connection:
+        with self._read_connection() as connection:
             return self._signal_blocker(connection, zone, plan)
 
     @staticmethod
@@ -267,7 +266,6 @@ class SignalsRepository:
                                   entry_fill_px: Optional[float] = None, reject_reason: str | None = None,
                                   event_details: dict[str, Any] | None = None) -> None:
         with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("SELECT state FROM signals WHERE signal_id=?", (signal_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Сигнал не найден: {signal_id}")
@@ -330,12 +328,12 @@ class SignalsRepository:
         if symbol is not None:
             query += " AND symbol=?"
             params = (symbol,)
-        with self._connection() as connection:
+        with self._read_connection() as connection:
             return [dict(row) for row in connection.execute(query + " ORDER BY formed_at_ms", params)]
 
     async def pending_course_signal(self, symbol: str, kinds: tuple[str, ...]) -> Optional[dict[str, Any]]:
         def read():
-            with self._connection() as connection:
+            with self._read_connection() as connection:
                 row = connection.execute(
                     """SELECT * FROM signals WHERE symbol=? AND state='PENDING' AND logic_version=?
                        AND json_extract(setup_json,'$.setup_kind') IN (SELECT value FROM json_each(?))
@@ -376,7 +374,7 @@ class SignalsRepository:
     async def unpublished_pending_signals(self, since_ms: int, include_scalp: bool = True, *,
                                           eligible_symbols: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
         def read():
-            with self._connection() as connection:
+            with self._read_connection() as connection:
                 rows = [dict(row) for row in connection.execute(
                     """SELECT signal_id,symbol,strategy_id,direction,entry_price,sl_price,tp1_price,tp2_price,setup_json,state,entry_fill_px,rr_net
                        FROM signals WHERE tg_root_msg_id IS NULL AND state IN ('PENDING','IN_TRADE')

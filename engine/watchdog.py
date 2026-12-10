@@ -199,12 +199,11 @@ class WatchdogAlertMonitor:
             prev_rec = self._last_sent_ms.get("recovered")
             if was_sent and (prev_rec is None or now_ms - prev_rec >= self.cooldown_ms):
                 self._last_sent_ms["recovered"] = now_ms
-                return [(
+                alerts.append((
                     "recovered",
                     f"✅ <b>Watchdog · Восстановлено</b>\n"
                     f"Состояние: READY (recovery_ms={rec_ms}) · ready_core={ready}/{core}",
-                )]
-            return []
+                ))
 
         spot_anchors = health.get("spot_stale_anchors") or ()
         spot_outage = ok is False or (spot_stale > 0 and (bool(spot_anchors) or spot_stale > 10))

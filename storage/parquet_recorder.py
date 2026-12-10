@@ -34,8 +34,15 @@ def _market_rows(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms:
             return []
         if len(paths) > 1 and all(p.name == "day.parquet" or p.name.startswith("stage-") for p in paths):
             try:
-                frame = pl.read_parquet(paths).filter(
-                    (pl.col("symbol") == symbol) & pl.col("ts_ms").is_between(start_ms, end_ms)
+                frame = (
+                    pl.scan_parquet(
+                        paths,
+                        missing_columns="insert",
+                        extra_columns="ignore",
+                        cast_options=pl.ScanCastOptions(integer_cast="upcast"),
+                    )
+                    .filter((pl.col("symbol") == symbol) & pl.col("ts_ms").is_between(start_ms, end_ms))
+                    .collect()
                 )
                 if frame.is_empty():
                     return []
@@ -45,8 +52,10 @@ def _market_rows(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms:
                 pass
         frames = []
         for path in paths:
-            frame = pl.read_parquet(path).filter(
-                (pl.col("symbol") == symbol) & pl.col("ts_ms").is_between(start_ms, end_ms)
+            frame = (
+                pl.scan_parquet(path)
+                .filter((pl.col("symbol") == symbol) & pl.col("ts_ms").is_between(start_ms, end_ms))
+                .collect()
             )
             if frame.is_empty():
                 continue

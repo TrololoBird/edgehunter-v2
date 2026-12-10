@@ -236,7 +236,7 @@ class MacroFeed(_SessionOwner):
         result: dict[str, Optional[Any]] = {key: None for key in MACRO_KEYS}
         if not self.endpoints:
             return result
-        timeout = aiohttp.ClientTimeout(total=self.timeout_s)
+        timeout = aiohttp.ClientTimeout(total=self.timeout_s, connect=5.0, sock_read=self.timeout_s)
         now = time.monotonic()
         ttl_by_key = {"macro_calendar": 4 * 3600.0, "ETF_flows": 1800.0}
         async with self.session(timeout=timeout, headers={"User-Agent": "Mozilla/5.0 EdgeHunterV2/2.0"}) as session:
@@ -301,7 +301,8 @@ class ExternalFeeds:
 
     async def __aenter__(self) -> "ExternalFeeds":
         self.macro._session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=self.macro.timeout_s),
+            connector=aiohttp.TCPConnector(limit=32, limit_per_host=12, ttl_dns_cache=120),
+            timeout=aiohttp.ClientTimeout(total=self.macro.timeout_s, connect=5.0, sock_read=self.macro.timeout_s),
             headers={"User-Agent": "Mozilla/5.0 EdgeHunterV2/2.0"})
         return self
 
@@ -378,6 +379,8 @@ def _parse_yahoo_price_with_ts(key: str, payload: Any) -> tuple[Optional[float],
     try:
         result = payload["chart"]["result"][0]
         meta = result["meta"]
+        if not isinstance(meta, dict):
+            return None, None
         value = meta.get("regularMarketPrice")
         if value is None:
             closes = result.get("indicators", {}).get("quote", [{}])[0].get("close", [])
@@ -385,7 +388,7 @@ def _parse_yahoo_price_with_ts(key: str, payload: Any) -> tuple[Optional[float],
         raw_ts = meta.get("regularMarketTime")
         ts_ms = int(raw_ts) * 1000 if isinstance(raw_ts, (int, float)) and raw_ts > 0 else None
         return _optional_float(value), ts_ms
-    except (KeyError, IndexError, TypeError):
+    except (KeyError, IndexError, TypeError, AttributeError):
         return None, None
 
 
