@@ -1,5 +1,6 @@
 """BTC/ETH liquidation snapshots and observed exchange executions."""
 
+import math
 import sqlite3
 from collections import Counter
 
@@ -44,9 +45,10 @@ EXECUTIONS_QUERY = """
 
 
 def save(db: sqlite3.Connection, symbol: str, stamp: int, payload_json: str,
-         events: tuple[LiquidationPoint, ...]) -> None:
+         events: tuple[LiquidationPoint, ...], *, last_saved_ms: int = 0,
+         last_cleanup_ms: int = 0) -> tuple[int, int]:
     if symbol not in SYMBOLS:
-        return
+        return last_saved_ms, last_cleanup_ms
     bucket = stamp // FRAME_MS * FRAME_MS
     if db.execute("SELECT 1 FROM liquidation_frames WHERE symbol=? AND bucket_ms=?", (symbol, bucket)).fetchone() is None:
         liquidation = orjson.loads(payload_json).get("liquidation") or {}
@@ -60,17 +62,36 @@ def save(db: sqlite3.Connection, symbol: str, stamp: int, payload_json: str,
                 "INSERT INTO liquidation_frames VALUES(?,?,?,?)",
                 (symbol, bucket, observed, orjson.dumps(bins).decode()),
             )
-            for table, column in (("liquidation_frames", "bucket_ms"), ("liquidation_executions", "ts_ms")):
-                db.execute(f"DELETE FROM {table} WHERE symbol=? AND {column}<?", (symbol, stamp - RETENTION_MS))
-    # A replay of the in-memory ring must not increase totals. Keep multiplicity
-    # when the feed accepted more than one identical execution in the same ms.
+    if stamp - last_cleanup_ms >= FRAME_MS:
+        for table, column in (("liquidation_frames", "bucket_ms"), ("liquidation_executions", "ts_ms")):
+            db.execute(f"DELETE FROM {table} WHERE symbol=? AND {column}<?", (symbol, stamp - RETENTION_MS))
+        last_cleanup_ms = stamp
+
+    cutoff = max(stamp - WINDOW_MS, last_saved_ms - 2_000)
+    # The overlap permits late arrivals while an identical replay keeps its original multiplicity.
     rows = Counter(
-        (row.ts_ms, row.venue, row.side, row.price, row.notional_usd)
+        (row.ts_ms, row.venue, row.side, round(row.price, 8), round(row.notional_usd, 2))
         for row in events
-        if row.venue and stamp - WINDOW_MS <= row.ts_ms <= stamp
+        if row.venue and cutoff <= row.ts_ms <= stamp
+        and math.isfinite(row.price) and row.price > 0
+        and math.isfinite(row.notional_usd) and row.notional_usd > 0
     )
+    if not rows:
+        return last_saved_ms, last_cleanup_ms
+
+    # Existing unrounded keys still contribute to chart totals after a restart.
+    legacy: Counter = Counter()
+    for ts, venue, side, price, usd, count in db.execute(
+        """SELECT ts_ms, venue, side, price, notional_usd, occurrences
+           FROM liquidation_executions WHERE symbol=? AND ts_ms BETWEEN ? AND ?""",
+        (symbol, cutoff, stamp),
+    ):
+        rounded = round(price, 8), round(usd, 2)
+        if rounded != (price, usd):
+            legacy[ts, venue, side, *rounded] += count
     db.executemany("""
         INSERT INTO liquidation_executions VALUES(?,?,?,?,?,?,?)
         ON CONFLICT DO UPDATE SET occurrences=excluded.occurrences
         WHERE excluded.occurrences > liquidation_executions.occurrences
-    """, [(symbol, *key, count) for key, count in rows.items()])
+    """, [(symbol, *key, count - legacy[key]) for key, count in rows.items() if count > legacy[key]])
+    return max(last_saved_ms, max(key[0] for key in rows)), last_cleanup_ms

@@ -275,6 +275,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
         self.db_path = Path(db_path)
         self._writer_conn: sqlite3.Connection | None = None
         self._writer_thread_id: int | None = None
+        self._liquidation_history_progress: dict[str, tuple[int, int]] = {}
         self._writer = SQLiteWriter(on_close=self._close_writer_connection)
 
     @property
@@ -371,10 +372,18 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
     async def publish_runtime_snapshot(self, kind: str, key: str, as_of_ms: int, payload_json: str,
                                        *, liquidation_events: tuple[LiquidationPoint, ...] = ()) -> None:
         def write():
+            progress = None
             with self._connection() as db:
                 runtime.save(db, kind, key, as_of_ms, payload_json)
                 if kind == "coin" and key in liquidation_history.SYMBOLS:
-                    liquidation_history.save(db, key, as_of_ms, payload_json, liquidation_events)
+                    last_saved, last_cleanup = self._liquidation_history_progress.get(key, (0, 0))
+                    progress = liquidation_history.save(
+                        db, key, as_of_ms, payload_json, liquidation_events,
+                        last_saved_ms=last_saved, last_cleanup_ms=last_cleanup,
+                    )
+            # Advance the writer-owned cursor only after the transaction commits.
+            if progress is not None:
+                self._liquidation_history_progress[key] = progress
         await self._run_write(write)
 
     async def enqueue_delivery(
