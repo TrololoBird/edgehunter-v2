@@ -41,6 +41,7 @@ REJECT_REASONS_RU: dict[str, str] = {
     "COURSE_STALE_PRICE": "Нет актуальной цены: расчёт входа приостановлен",
     "COURSE_STALE_STRUCTURE": "Нет последней закрытой свечи исходного ТФ",
     "COURSE_ACTIVE_SYMBOL": "По паре уже есть активный сетап",
+    "COURSE_HTF_TARGET_BLOCKED": "Встречная зона старшего ТФ не оставляет достаточной цели",
     "COURSE_HTF_CONFLICT": "Сетап против приоритета старшего ТФ",
     "COURSE_HTF_REJECTION": "На 1h или 4h недавно был встречный SFP или пробой",
     "COURSE_ADVERSE_FLUSH": "Встречный импульс по монете, потоку или BTC",

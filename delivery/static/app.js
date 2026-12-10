@@ -2,7 +2,7 @@
   'use strict';
   const C = { bg: '#0B111B', card: '#131B29', border: '#1E293B', text: '#E6EDF7', muted: '#8A99B2', green: '#10B981', red: '#EF4444', amber: '#F59E0B', blue: '#3B82F6', purple: '#8B5CF6' };
   const $ = (id) => document.getElementById(id);
-  const state = { symbol: 'BTCUSDT', tf: '15m', direction: 'LONG', tab: 'terminal', signalId: null, selectedZoneId: null, coin: null, charts: null, allZones: false, logScale: false, zoneTierFilter: 'all', chartMode: 'structure', flowMode: 'oi' };
+  const state = { symbol: 'BTCUSDT', tf: '15m', direction: 'LONG', tab: 'terminal', signalId: null, selectedZoneId: null, coin: null, charts: null, allZones: false, logScale: false, zoneTierFilter: 'all', chartMode: 'structure', flowMode: 'oi', structureMagnets: false, reviewedSignalId: null };
   const esc = (value) => String(value ?? '—').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
   const priceRR = (entry, stop, target) => {
     if (![entry, stop, target].every(p => Number.isFinite(p) && p > 0)) return null;
@@ -248,6 +248,7 @@
 
   function selectSymbol(rawSymbol, options = {}) {
     const symbol = normalizeSymbolInput(rawSymbol) || state.symbol;
+    state.reviewedSignalId = options.reviewTrade ? options.signalId : null;
     if (options.signalId) setChartMode('structure');
     if (options.openAnalytics || symbol !== state.symbol) {
       state.signalId = options.signalId || null;
@@ -289,6 +290,9 @@
 
   function restoreUrl() {
     state.selectedZoneId = null;
+    state.reviewedSignalId = null;
+    state.structureMagnets = false;
+    $('show-magnets').checked = false;
     const params = new URLSearchParams(location.search);
     const aliases = {analytics: 'terminal', health: 'system', stats: 'diagnostics', 'scalp-map': 'scanner'};
     const requested = params.get('tab');
@@ -464,7 +468,7 @@
       option.disabled = !rows[option.value].series.some(row => row.points.length) && option.value !== state.flowMode;
       option.title = option.disabled ? 'В проекции нет ряда' : '';
     }
-    $('flow-source').textContent = active.length ? selected.source : '';
+    $('flow-source').textContent = active.length ? `${selected.source} · ${data.timeframe}` : '';
     const earliest = Math.min(...active.map(row => row.points[0].time));
     const latest = Math.max(...active.map(row => row.points.at(-1).time));
     ch.historyStart = Number.isFinite(earliest) ? earliest : null;
@@ -720,7 +724,7 @@
           })
           .filter(marker => marker && barTimes.has(marker.time));
       };
-      const markers = width ? [
+      const markers = width && chartScenarioVisible(data.scenario) ? [
         ...tradeMarkers(data.model_events || [], 'Модель', C.blue),
         ...tradeMarkers(data.vst_events || [], 'VST', C.purple),
       ] : [];
@@ -898,7 +902,9 @@
         `<div><span>${esc(label)}</span><b class="${style}">${esc(value)}</b></div>`).join(''));
     }
     const journal = $('terminal-journal');
-    updateHtml(journal, table(
+    const review = data.scenario?.signal_id && data.scenario.plan && !chartScenarioVisible(data.scenario)
+      ? '<button type="button" id="review-trade">Показать сделку на графике</button>' : '';
+    updateHtml(journal, review + table(
       [['Источник','source'],['Событие','kind'],['Цена','price']],
       [['Модель', data.model_events], ['VST', data.vst_events]].flatMap(([source, events]) =>
         (events || []).slice(-5).map(event => ({source, kind: event.kind, price: fmtPrice(event.price)}))),
@@ -1064,6 +1070,48 @@
     if (state.charts && heatEnabled()) showHistoryWindow(state.charts);
   }
 
+  function chartScenarioVisible(scenario) {
+    return Boolean(scenario?.plan && (['PENDING', 'IN_TRADE'].includes(scenario.state)
+      || (scenario.signal_id && state.reviewedSignalId === scenario.signal_id)));
+  }
+
+  function pickNearestZones(zones, data) {
+    const price = data.price;
+    if (!Number.isFinite(price)) return [];
+    const width = widths[data.timeframe] || 0;
+    const bars = (data.candles || []).filter(b => b.ts_ms + width * 1000 <= data.as_of_ms);
+    const ranges = bars.slice(1).map((b, i) => Math.max(
+      b.high - b.low, Math.abs(b.high - bars[i].close), Math.abs(b.low - bars[i].close),
+    ));
+    const atr = ranges.length >= 14 ? ranges.slice(14).reduce((a, tr) => (13 * a + tr) / 14,
+      ranges.slice(0, 14).reduce((sum, tr) => sum + tr, 0) / 14) : 0;
+    const keyKinds = new Set(['RANGE', 'POC', 'PP_TRUE', 'FLIP_POC']);
+    const boxes = zones.filter(z => keyKinds.has(z.structure?.kind))
+      .map(z => z.structure.kind === 'RANGE' ? [z.structure.base_low, z.structure.base_high] : [z.low, z.high])
+      .filter(([low, high]) => low <= price && price <= high);
+    const distance = z => Math.max(z.low - price, price - z.high, 0);
+    const senior = z => widths[z.structure?.timeframe] || 0;
+    const micro = z => z.structure?.freshness === 'WEAKENED' && (
+      (distance(z) < 0.35 * atr && (!keyKinds.has(z.structure.kind) || z.high - z.low < 0.35 * atr)) || boxes.some(([low, high]) => low <= z.low && z.high <= high && z.high - z.low < high - low)
+    );
+    const weak = z => Number(['WEAKENED', 'USED'].includes(z.structure?.freshness));
+    const tier = z => z.structure?.freshness === 'USED' ? 2 : weak(z);
+    return ['support', 'resistance'].flatMap(side => {
+      const candidates = zones.filter(z => z.side === side && senior(z) >= width && !micro(z))
+        .sort((a, b) => tier(a) - tier(b)
+          || (atr ? Math.floor(distance(a) / (0.35 * atr)) - Math.floor(distance(b) / (0.35 * atr)) : 0)
+          || (atr ? senior(b) - senior(a) : 0)
+          || distance(a) - distance(b) || (b.score || 0) - (a.score || 0));
+      const selected = [];
+      for (const zone of candidates) {
+        if (selected.some(other => zone.low <= other.high && other.low <= zone.high)) continue;
+        selected.push(zone);
+        if (selected.length === 2) break;
+      }
+      return selected;
+    });
+  }
+
   function drawZoneLines(data) {
     const ch = state.charts;
     if (!ch) return;
@@ -1074,22 +1122,19 @@
     setChartQuote(ch, data.price ?? data.candles?.at(-1)?.close);
     const mode = state.chartMode;
     const scenario = selectedZoneScenario(data);
-    const plan = data.selected_pump_event || scenario?.plan || data.scenario?.plan;
-    const linked = state.selectedZoneId || scenario?.plan ? scenario?.zone : data.scenario?.plan ? data.scenario.zone : null;
+    const chartScenario = chartScenarioVisible(scenario) ? scenario
+      : chartScenarioVisible(data.scenario) ? data.scenario : null;
+    const plan = data.selected_pump_event || chartScenario?.plan;
+    const linked = state.selectedZoneId ? scenario?.zone : chartScenario?.zone;
     const linkedId = linked?.zone_id;
     const distance = zone => Math.max(zone.low - data.price, data.price - zone.high, 0);
     const zones = (data.zones || []).filter(zone => zoneVisible(zone, data.price))
       .sort((a, b) => distance(a) - distance(b) || (b.score || 0) - (a.score || 0));
-    const suitable = zones.filter(z => (widths[z.structure?.timeframe] || 0) >= widths[data.timeframe]);
     const shown = new Map();
     if (mode === 'structure') {
-      for (const side of ['support', 'resistance']) {
-        const nearest = suitable.find(zone => zone.side === side);
-        if (nearest) shown.set(nearest.zone_id, nearest);
-      }
+      for (const zone of pickNearestZones(zones, data)) shown.set(zone.zone_id, zone);
     }
     if (linked && (mode === 'structure' || plan)) shown.set(linked.zone_id, linked);
-    if (data.scenario?.plan && data.scenario.zone) shown.set(data.scenario.zone.zone_id, data.scenario.zone);
     const additional = mode === 'structure' && state.allZones
       ? [...zones, ...(data.zones || []).filter(zone => zone.legacy)]
         .filter(zone => !shown.has(zone.zone_id)).map(zone => ({ ...zone, chartSecondary: true }))
@@ -1126,8 +1171,8 @@
       add(price, title, color, 1, { side: plan.direction || data.scenario_direction, source: 'План EdgeHunter', stamp: data.as_of_ms }, title === 'Cancel' ? 2 : 0);
     }
     const status = $('chart-layer-status');
-    status.hidden = mode === 'structure' && !$('show-magnets').checked;
-    if (mode === 'liquidations' || (mode === 'structure' && $('show-magnets').checked)) {
+    status.hidden = mode === 'structure' && !state.structureMagnets;
+    if (mode === 'liquidations' || (mode === 'structure' && state.structureMagnets)) {
       const bins = (data.liquidation?.bins || []).filter(b => Number.isFinite(b.price)
         && ['long', 'short'].includes(b.side) && (b.hyperliquid_usd > 0 || b.cex_est_usd > 0));
       const score = b => (b.hyperliquid_usd || 0) + (b.cex_est_usd || 0);
@@ -1204,7 +1249,7 @@
         }
         const origin = Math.round(Math.min(height - 11, Math.max(11, y)));
         let position = origin;
-        if (level.priority <= 1) {
+        if (level.priority <= 2) {
           for (let step = 0; occupied.some(p => Math.abs(position - p) < spacing) && step < height / spacing * 2; step++) {
             position = origin + (step % 2 ? -1 : 1) * Math.ceil((step + 1) / 2) * spacing;
             if (position < 11 || position > height - 11) position = origin;
@@ -2197,7 +2242,15 @@
     syncUrl({ push: true });
     loadCoin();
   }));
-  $('show-magnets').addEventListener('change', () => { if (state.coin) drawZoneLines(state.coin); });
+  $('show-magnets').addEventListener('change', event => {
+    state.structureMagnets = event.target.checked;
+    if (state.coin) drawZoneLines(state.coin);
+  });
+  $('terminal-journal').addEventListener('click', event => {
+    if (!event.target.closest('#review-trade') || !state.coin?.scenario?.signal_id) return;
+    state.reviewedSignalId = state.coin.scenario.signal_id;
+    drawCoin(state.coin, { preserveViewport: true });
+  });
   $('liquidation-history').addEventListener('change', () => {
     if (!state.coin) return;
     if (heatEnabled()) {
@@ -2314,6 +2367,7 @@
     const btn = event.target.closest('[data-open-symbol]');
     if (btn) selectSymbol(btn.dataset.openSymbol, {
       openAnalytics: true, signalId: btn.dataset.signalId, direction: btn.dataset.signalDirection, tf: btn.dataset.signalTf,
+      reviewTrade: Boolean(btn.closest('#funnel-content, #stats-content')),
     });
   });
   window.addEventListener('popstate', restoreUrl);

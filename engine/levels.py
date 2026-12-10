@@ -8,7 +8,7 @@ from typing import Optional, Sequence
 
 from core.types import MarketSnapshot, Zone
 from engine.course_structure import (
-    SENIOR_CHART_TFS, TF_RANK, course_levels, on_active_side, senior_display_levels,
+    SENIOR_CHART_TFS, TF_RANK, atr14, closed_series, course_levels, on_active_side, senior_display_levels,
 )
 
 
@@ -127,17 +127,39 @@ class LevelEngine:
                    and TF_RANK[zone.structure.timeframe] >= minimum
                    and on_active_side(zone, snapshot.price)
                    and _chart_side_valid(zone, snapshot.price)]
+        key_kinds = {"RANGE", "POC", "PP_TRUE", "FLIP_POC"}
+        active_ranges = [
+            (z.structure.base_low, z.structure.base_high)
+            if z.structure.kind == "RANGE" else (z.low, z.high)
+            for z in visible if z.structure.kind in key_kinds
+        ]
+        active_ranges = [(low, high) for low, high in active_ranges if low <= price <= high]
         zones = []
         for tf in reversed(tuple(TF_RANK)):
             if TF_RANK[tf] < minimum:
                 continue
+            atr = getattr(snapshot, f"atr_{tf}", None) or atr14(closed_series(snapshot, tf)) or 0.0
+
+            def distance(zone):
+                return max(zone.low - price, price - zone.high, 0.0)
+
+            def micro_watch(zone):
+                return zone.structure.freshness == "WEAKENED" and (
+                    (distance(zone) < 0.35 * atr
+                     and (zone.structure.kind not in key_kinds or zone.high - zone.low < 0.35 * atr))
+                    or any(low <= zone.low <= zone.high <= high and zone.high - zone.low < high - low
+                           for low, high in active_ranges)
+                )
+
             for side in ("support", "resistance"):
                 active = [zone for zone in visible if zone.structure.timeframe == tf and zone.side == side]
-                if not active and tf in SENIOR_CHART_TFS:
-                    active = senior_display_levels(snapshot, tf, side)
-                zones.extend(sorted(active, key=lambda zone: (
-                    max(zone.low - price, price - zone.high, 0.0), -zone.confirmed_at,
-                ))[:2 if tf in SENIOR_CHART_TFS else 1])
+                ranked = sorted(active, key=lambda zone: (
+                    micro_watch(zone), zone.structure.freshness in {"WEAKENED", "USED"},
+                    distance(zone), -(zone.confirmed_at or 0),
+                ))
+                if not ranked and tf in SENIOR_CHART_TFS:
+                    ranked = list(senior_display_levels(snapshot, tf, side))
+                zones.extend(ranked[:2])
         return tuple(zones)
 
     def _atr(self, snapshot: MarketSnapshot) -> Optional[float]:

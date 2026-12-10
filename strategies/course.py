@@ -252,6 +252,39 @@ def _targets(zone, levels, entry, sign, bars, atr, *, stop, cost, tick, counter_
     return intermediate, target
 
 
+def _nearest_htf_target_barrier(levels, timeframe, direction, entry, target, sign):
+    nearest = None
+    for zone in levels:
+        meta = zone.structure
+        if (not zone.is_active or meta is None or meta.direction == direction
+                or meta.timeframe not in {"1h", "4h", "1d"}
+                or TF_RANK[meta.timeframe] <= TF_RANK[timeframe]):
+            continue
+        edge = zone.low if sign > 0 else zone.high
+        if 0 < sign * (edge - entry) <= sign * (target - entry):
+            if nearest is None or sign * (edge - nearest[0]) < 0:
+                nearest = (edge, meta.timeframe, zone.zone_id)
+    return nearest
+
+
+def _cap_htf_targets(entry, stop, tp1, tp2, edge, atr, tick, sign, cost, minimum_rr, counter_trend):
+    rounding = "floor" if sign > 0 else "ceil"
+    cap = round_to_tick(edge - sign * 0.15 * atr, tick, rounding)
+    far = min(tp2, cap) if sign > 0 else max(tp2, cap)
+    near_limit = round_to_tick(float(Decimal(str(far)) - sign * Decimal(str(tick))), tick, rounding)
+    near = min(tp1, near_limit) if sign > 0 else max(tp1, near_limit)
+    rr = net_reward_risk(entry, stop, far, sign, cost)
+    if (min(near, far) <= 0 or not 0 < sign * (near - entry) < sign * (far - entry)
+            or rr < minimum_rr):
+        return None
+    if near != tp1 or counter_trend:
+        minimum_tp1_rr = 1.8 if counter_trend else 1.5
+        if (sign * (near - entry) < sign * (entry - stop)
+                or net_reward_risk(entry, stop, near, sign, cost) < minimum_tp1_rr):
+            return None
+    return near, far, rr
+
+
 def _select_tp1(meta, intermediate, entry, stop, tp2, risk, reward, sign, cost, tick, rounding, *, counter_trend: bool):
     if counter_trend:
         candidates = []
@@ -705,6 +738,11 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         rr_gross = sign * (rr_target - entry) / risk
         metrics.update(rr_gross=rr_gross, rr_net=rr, cost_pct=cost)
         if rr < required_rr:
+            barrier = _nearest_htf_target_barrier(levels, tf, meta.direction, entry, tp2, sign)
+            if barrier:
+                edge, barrier_tf, barrier_zone_id = barrier
+                metrics["htf_target_barrier"] = {"price": edge, "tf": barrier_tf, "zone_id": barrier_zone_id}
+                return None, "COURSE_HTF_TARGET_BLOCKED"
             return None, ("COURSE_COUNTER_TREND_RR_BELOW_1_8" if counter_trend else "COURSE_RR_BELOW_3")
         weekend_formed = cme_weekend(meta.started_at_ms)[0] and cme_weekend(meta.breakout_at_ms)[0]
         weekend_cme_warning = (tf in {"15m", "1h"} and weekend_now) or weekend_formed
@@ -813,6 +851,19 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                     buffer = abs(boundary - stop)
                     metrics.update(risk_pct=100 * risk / entry, risk_atr=risk / atr,
                                    rr_gross=sign * (tp2 - entry) / risk, rr_net=rr)
+        barrier = _nearest_htf_target_barrier(levels, tf, meta.direction, entry, tp2, sign)
+        if barrier:
+            edge, barrier_tf, barrier_zone_id = barrier
+            metrics["htf_target_barrier"] = {"price": edge, "tf": barrier_tf, "zone_id": barrier_zone_id}
+            capped = _cap_htf_targets(entry, stop, tp1, tp2, edge, atr, tick, sign, cost, required_rr, counter_trend)
+            if capped is None:
+                return None, "COURSE_HTF_TARGET_BLOCKED"
+            capped_tp1, tp2, rr = capped
+            if capped_tp1 != tp1:
+                tp1, tf1, kind1 = capped_tp1, barrier_tf, "htf_barrier"
+            target_tf, target_kind = barrier_tf, "htf_barrier"
+            distance_fraction = abs(tp2 - entry) / entry
+            metrics.update(rr_gross=sign * (tp2 - entry) / risk, rr_net=rr)
         opposing_wall = "ask" if sign > 0 else "bid"
         blocking_walls = [wall for wall in orderbook_walls
                           if (wall.get("role") == "target_obstacle"
@@ -842,6 +893,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             "value_low": zone.low, "value_high": zone.high, "protective_boundary": boundary,
             "protection_source": protection_source, "stop_buffer_atr": buffer / atr, "stop_buffer": buffer,
             "risk_pct": metrics["risk_pct"], "risk_atr": metrics["risk_atr"], "structure_atr": atr,
+            "htf_target_barrier": metrics.get("htf_target_barrier"),
             "tp1_source": {"kind": kind1, "tf": tf1}, "tp1_rr": abs(tp1-entry) / risk,
             "tp2_source": {"kind": target_kind, "tf": target_tf}, "tp2_dist_atr": target_distance,
             "tp2_dist_pct": 100 * distance_fraction,
