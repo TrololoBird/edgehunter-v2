@@ -32,10 +32,20 @@ class Pivot:
 
 def closed_series(snapshot: MarketSnapshot, tf: str, *, lookback: int = LOOKBACK) -> tuple[Candle, ...]:
     width = TIMEFRAME_MS[tf]
-    rows = tuple(sorted(
-        (b for b in (getattr(snapshot, f"candles_{tf}") or ()) if b.ts_ms + width <= snapshot.as_of_ms),
-        key=lambda bar: bar.ts_ms,
-    ))[-lookback:]
+    raw = getattr(snapshot, f"candles_{tf}") or ()
+    if not raw:
+        return ()
+    if (
+        isinstance(raw, tuple)
+        and raw[-1].ts_ms + width <= snapshot.as_of_ms
+        and all(raw[i].ts_ms < raw[i + 1].ts_ms for i in range(len(raw) - 1))
+    ):
+        rows = raw[-lookback:]
+    else:
+        rows = tuple(sorted(
+            (b for b in raw if b.ts_ms + width <= snapshot.as_of_ms),
+            key=lambda bar: bar.ts_ms,
+        ))[-lookback:]
     if not rows or rows[-1].ts_ms + 2 * width <= snapshot.as_of_ms:
         return ()
     start = next((i + 1 for i in range(len(rows) - 2, -1, -1)

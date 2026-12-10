@@ -286,7 +286,8 @@ class JournalRepository:
             WHERE o.diagnostic_tags_json IS NULL
             ORDER BY o.exit_ts_ms LIMIT 200
         """)
-        return [dict(row) for row in rows if diagnosis_deadline(row) <= now_ms]
+        converted = [dict(row) for row in rows]
+        return [item for item in converted if diagnosis_deadline(item) <= now_ms]
 
     async def save_outcome_tags(self, outcome_id, tags):
         def write():

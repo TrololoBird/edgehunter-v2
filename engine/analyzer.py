@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
 from collections import Counter
 from collections.abc import Iterable
@@ -57,6 +56,16 @@ def _freeze_snapshot(snapshot: Any) -> Any:
         if val is not None and not isinstance(val, tuple):
             changes[field] = _freeze_seq(val)
     return replace(snapshot, **changes) if changes else snapshot
+
+
+def _shallow_derivatives(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    out = dict(raw)
+    venues = raw.get("venues")
+    if isinstance(venues, dict):
+        out["venues"] = {k: dict(v) if isinstance(v, dict) else v for k, v in venues.items()}
+    return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,11 +344,11 @@ async def analyze_market(
     snapshot = _freeze_snapshot(snapshot)
     symbol = snapshot.symbol
     as_of_ms = snapshot.as_of_ms
-    in_core = symbol in set(feed.symbols)
+    in_core = symbol in feed.symbols
     data_gaps = tuple(feed.incomplete_signal_data(symbol, as_of_ms) or ())
     oi_samples = tuple(feed.pump_dump_oi(symbol) or ())
     raw_derivs = feed.store.derivatives(symbol, as_of_ms=as_of_ms)
-    derivatives = copy.deepcopy(raw_derivs) if raw_derivs is not None else None
+    derivatives = _shallow_derivatives(raw_derivs)
     btc_dp15, btc_dp30 = _btc_changes(snapshot, feed.store)
     walls_raw = (coin_states if coin_states is not None else CoinStates()).book_walls(snapshot, feed)
     walls = tuple(dict(w) for w in (walls_raw or ()))
@@ -350,7 +359,8 @@ async def analyze_market(
     else:
         leverage = getattr(feed, "maximum_leverage", lambda _: None)(symbol)
         mmr = 0.005
-    ls_ratios = copy.deepcopy(getattr(feed, "long_short_ratios", lambda _: None)(symbol))
+    raw_ls = getattr(feed, "long_short_ratios", lambda _: None)(symbol)
+    ls_ratios = dict(raw_ls) if isinstance(raw_ls, dict) else raw_ls
     spot_act = getattr(feed, "spot_activity", lambda *_: None)(symbol, as_of_ms)
     univ_status = dict(getattr(feed, "universe_status", lambda _: {})(symbol) or {})
     basis_hist = tuple(getattr(feed, "basis_history", lambda _: ())(symbol) or ())
@@ -361,17 +371,19 @@ async def analyze_market(
     hlp_pos = getattr(feed, "hlp_position_usd", lambda _: None)(symbol)
 
     raw_positions = getattr(external, "hyperliquid_positions", external)
-    if isinstance(raw_positions, dict):
-        positions: Any = copy.deepcopy(raw_positions)
+    if isinstance(raw_positions, tuple):
+        positions: Any = raw_positions
+    elif isinstance(raw_positions, dict):
+        positions = dict(raw_positions)
     elif isinstance(raw_positions, Iterable) and not isinstance(raw_positions, (str, bytes)):
         positions = tuple(raw_positions)
     else:
         positions = raw_positions
     raw_hl_cov = getattr(external, "hl_wallet_coverage", None)
-    hl_wallet_coverage = copy.deepcopy(raw_hl_cov) if isinstance(raw_hl_cov, dict) else raw_hl_cov
+    hl_wallet_coverage = dict(raw_hl_cov) if isinstance(raw_hl_cov, dict) else raw_hl_cov
     raw_macro = (getattr(external, "macro", {}) or {}).get("macro_calendar") or ()
     macro_events = tuple(dict(r) if isinstance(r, dict) else r for r in raw_macro)
-    phase_copy = copy.deepcopy(phase_context) if isinstance(phase_context, dict) else None
+    phase_copy = dict(phase_context) if isinstance(phase_context, dict) else None
 
     detached_feed = _DetachedFeedView(
         store=_DetachedStoreView(derivatives),
@@ -442,7 +454,7 @@ async def analyze_market(
         }
         raw_tm, raw_books = feed.diagnostic_market_inputs(symbol, as_of_ms)
         trade_minutes = {venue: dict(buckets) for venue, buckets in raw_tm.items()}
-        books = copy.deepcopy(raw_books)
+        books = {venue: dict(frame) if isinstance(frame, dict) else frame for venue, frame in raw_books.items()}
         active_rows: tuple[dict[str, Any], ...] = ()
         if repo is not None and state.liquidation.bins:
             active_rows = tuple(dict(r) for r in await repo.active_signals(symbol))
@@ -485,8 +497,8 @@ async def analyze_market(
     if in_core and snapshot.has_spot_market is True:
         recent_anom, recent_brk = await repo.recent_course_events(symbol, as_of_ms) if repo else ((), ())
         admission_context = {
-            "recent_anomalies": tuple(copy.deepcopy(a) for a in (recent_anom or ())),
-            "recent_breakouts": tuple(copy.deepcopy(b) for b in (recent_brk or ())),
+            "recent_anomalies": tuple(dict(a) if isinstance(a, dict) else a for a in (recent_anom or ())),
+            "recent_breakouts": tuple(dict(b) if isinstance(b, dict) else b for b in (recent_brk or ())),
             "spot_cvd_15m": state.spot_cvd_15m,
             "futures_cvd_15m": state.futures_cvd_15m,
             "oi_chg_15m": state.oi_chg_15m,

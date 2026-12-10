@@ -197,8 +197,12 @@ class MicrostructureRepository:
         await self._run_write(write)
 
     async def load_zone_watches(self, symbol):
-        return await asyncio.to_thread(self._read_rows,
-            "SELECT zone_id,status,state_json FROM breakout_zone_watch WHERE symbol=?", (symbol,))
+        rows = await asyncio.to_thread(
+            self._read_rows,
+            "SELECT zone_id,status,state_json FROM breakout_zone_watch WHERE symbol=?",
+            (symbol,),
+        )
+        return [dict(row) for row in rows]
 
     async def archived_zone_ids(self, symbol, zone_ids):
         if not zone_ids:
@@ -260,12 +264,13 @@ class MicrostructureRepository:
         return await self._run_write(write)
 
     async def pending_zone_alerts(self):
-        return await asyncio.to_thread(self._read_rows, """
+        rows = await asyncio.to_thread(self._read_rows, """
             SELECT symbol,zone_id,event_ms,COALESCE(observed_ms,event_ms) AS observed_ms,event_json
             FROM breakout_zone_watch
             WHERE status IN ('RECLAIMED','DISPLACED') AND COALESCE(delivery_reason,'') != 'QUEUED'
             ORDER BY COALESCE(observed_ms,event_ms),event_ms,symbol,zone_id
         """)
+        return [dict(row) for row in rows]
 
     async def mark_zone_alerts_queued(self, keys):
         def write():

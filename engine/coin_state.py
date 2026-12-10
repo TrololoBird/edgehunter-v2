@@ -66,9 +66,16 @@ class CoinStates:
 
     def book_walls(self, snapshot, feed):
         store = getattr(feed, "store", None)
-        books = store.book_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms) if store else ()
-        latest = books[-1] if books else None
+        if store is None:
+            return ()
         previous, first_seen = self._book_levels.get(snapshot.symbol, (None, {}))
+        latest_fn = getattr(store, "latest_book", None)
+        if callable(latest_fn) and previous is not None:
+            fast_latest = latest_fn(snapshot.symbol, as_of_ms=snapshot.as_of_ms, max_age_ms=BOOK_MAX_AGE_MS)
+            if fast_latest is previous:
+                return _walls(snapshot, fast_latest, first_seen)
+        books = store.book_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
+        latest = books[-1] if books else None
         if latest is None or snapshot.as_of_ms - latest.ts_ms > BOOK_MAX_AGE_MS:
             if previous is not None and snapshot.as_of_ms - previous.ts_ms > BOOK_MAX_AGE_MS:
                 self._book_levels.pop(snapshot.symbol, None)
