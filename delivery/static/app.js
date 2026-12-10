@@ -173,7 +173,7 @@
   function syncVersionSwitch(containerId, attr, value) {
     const box = $(containerId);
     if (!box) return;
-    const norm = value === '' ? '20' : String(value);
+    const norm = value === '' ? '21' : String(value);
     for (const btn of box.querySelectorAll(`[${attr}]`)) {
       btn.classList.toggle('selected', btn.getAttribute(attr) === norm);
     }
@@ -273,8 +273,8 @@
       }
     };
     setField('period', params.get('period') ?? params.get('scope') ?? 'all');
-    setField('logic_version', params.get('logic_version') ?? params.get('version') ?? '20');
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', form.elements.logic_version?.value || '20');
+    setField('logic_version', params.get('logic_version') ?? params.get('version') ?? '21');
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', form.elements.logic_version?.value || '21');
     setField('strategy_id', params.get('strategy_id') ?? '');
     setField('tf', params.get('stats_tf') ?? '');
     setField('symbol', params.get('stats_symbol') ?? '');
@@ -1312,7 +1312,7 @@
 
   async function loadFunnel() {
     try {
-      const fVer = state.funnelVersion ?? '20';
+      const fVer = state.funnelVersion ?? '21';
       const fQuery = fVer && fVer !== 'all' ? `?logic_version=${encodeURIComponent(fVer)}` : '';
       const data = await api(`funnel${fQuery}`);
       const d = data.diagnostics || {};
@@ -1687,7 +1687,7 @@
         };
       });
       $('recent-trades').innerHTML = table(
-        [['Время','ts'],['Версия','ver'],['Монета','symbol'],['Сторона / ТФ','side'],['Правила v20 / Риск','rules'],['Модель','model'],['BingX VST · защита / выход','vst']],
+        [['Время','ts'],['Версия','ver'],['Монета','symbol'],['Сторона / ТФ','side'],['Правила v21 / Риск','rules'],['Модель','model'],['BingX VST · защита / выход','vst']],
         recent,
         new Set(['ver', 'symbol', 'side', 'rules', 'vst']),
       );
@@ -2014,17 +2014,17 @@
   $('anomaly-filter').addEventListener('change',loadAnomalies);
   $('stats-filters').addEventListener('submit', event => {
     event.preventDefault();
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '20');
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '21');
     loadStats().catch(error => { $('stats-content').textContent = error.message; });
   });
   $('stats-filters').addEventListener('change', () => {
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '20');
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '21');
     loadStats().catch(error => { $('stats-content').textContent = error.message; });
   });
   $('stats-version-switch')?.addEventListener('click', event => {
     const btn = event.target.closest('[data-stats-version]');
     if (!btn) return;
-    const ver = btn.getAttribute('data-stats-version') || '20';
+    const ver = btn.getAttribute('data-stats-version') || '21';
     const sel = $('stats-filters')?.elements.logic_version;
     if (sel) sel.value = ver;
     syncVersionSwitch('stats-version-switch', 'data-stats-version', ver);
@@ -2033,7 +2033,7 @@
   $('funnel-version-switch')?.addEventListener('click', event => {
     const btn = event.target.closest('[data-funnel-version]');
     if (!btn) return;
-    state.funnelVersion = btn.getAttribute('data-funnel-version') || '20';
+    state.funnelVersion = btn.getAttribute('data-funnel-version') || '21';
     syncVersionSwitch('funnel-version-switch', 'data-funnel-version', state.funnelVersion);
     loadFunnel();
   });

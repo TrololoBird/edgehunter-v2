@@ -410,7 +410,9 @@ def entry_client_id(signal_id: str) -> str:
     return prefix + hashlib.sha256(signal_id.encode()).hexdigest()[:34 - len(prefix)]
 
 
-def _entry_rejection(mark, entry, stop, tp1, tp2, cost, *, sign, mode, min_rr: float = TARGET_NET_R):
+def _entry_rejection(
+    mark, entry, stop, tp1, tp2, cost, *, sign, mode, min_rr: float = TARGET_NET_R, counter_trend: bool = False,
+):
     reference = mark if mode == "next_open" else entry
     risk = sign * (reference - stop)
     if not (min(entry, stop, tp1, tp2) > 0 and risk > 0 and cost is not None and cost >= 0
@@ -419,7 +421,8 @@ def _entry_rejection(mark, entry, stop, tp1, tp2, cost, *, sign, mode, min_rr: f
     if mode == "limit" and beyond_tp1_progress_limit(mark, entry, tp1, sign, ratio=Decimal("0.35")):
         return "VST_TOO_CLOSE_TO_TP1"
     net_risk = risk / reference + cost
-    net_reward = sign * (tp2 - reference) / reference - cost
+    rr_target = tp1 if counter_trend else tp2
+    net_reward = sign * (rr_target - reference) / reference - cost
     if net_reward < Decimal(str(min_rr)) * net_risk:
         return "VST_GEOMETRY_REJECTED"
     return None
@@ -445,11 +448,15 @@ def make_entry(row, contract, dual_side, mark, margin, leverage, *, risk_usdt: f
     cost = decimal(row.get("cost_pct"))
     if cost is None:
         return None, "VST_GEOMETRY_REJECTED"
-    if reason := _entry_rejection(mark, entry, stop, tp1, tp2, cost, sign=sign, mode=mode, min_rr=required_rr):
+    if reason := _entry_rejection(
+        mark, entry, stop, tp1, tp2, cost, sign=sign, mode=mode, min_rr=required_rr, counter_trend=counter_trend,
+    ):
         return None, reason
     reference = mark if mode == "next_open" else entry
     cap_qty = Decimal(str(margin)) * Decimal(str(leverage)) / reference
     risk_budget = Decimal(str(risk_usdt or 0.0))
+    if counter_trend and risk_budget > 0:
+        risk_budget = risk_budget * Decimal("0.5")
     if risk_budget > 0:
         stop_dist = abs(reference - stop)
         if stop_dist <= 0:

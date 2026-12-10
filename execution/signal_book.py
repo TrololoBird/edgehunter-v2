@@ -43,16 +43,24 @@ _PLAN_SETUP_FIELDS = {
 }
 
 
-def _is_v18_or_newer(row: dict[str, Any]) -> bool:
+def _logic_version(row: dict[str, Any]) -> int:
     version = row.get("logic_version")
     if version is not None:
-        return int(version) >= 18
+        return int(version)
     sid = str(row.get("signal_id") or "")
     if sid.startswith("v") and ":" in sid:
         prefix = sid[1:sid.index(":")]
         if prefix.isdecimal():
-            return int(prefix) >= 18
-    return False
+            return int(prefix)
+    return 0
+
+
+def _is_v18_or_newer(row: dict[str, Any]) -> bool:
+    return _logic_version(row) >= 18
+
+
+def _is_v21_or_newer(row: dict[str, Any]) -> bool:
+    return _logic_version(row) >= 21
 
 
 def _target_kind(row: dict[str, Any]) -> str | None:
@@ -174,6 +182,7 @@ class _Trade:
     adverse_bodies: int = 0
     invalidated_at_ms: int | None = None
     v18_plus: bool = False
+    risk_scale: float = 1.0
     trap_adverse_closes: int = 0
     trap_breakeven: bool = False
     trap_armed_at_ms: int | None = None
@@ -269,7 +278,8 @@ class SignalBook:
                         if candle.open <= 0:
                             return
                         risk = sign * (candle.open - plan.sl) / candle.open + plan.cost_pct
-                        reward = sign * (plan.tp2 - candle.open) / candle.open - plan.cost_pct
+                        target_px = plan.tp1 if plan.counter_trend else plan.tp2
+                        reward = sign * (target_px - candle.open) / candle.open - plan.cost_pct
                         required_rr = min_target_net_r(
                             counter_trend=plan.counter_trend,
                             setup_kind=plan.setup_kind,
@@ -308,7 +318,11 @@ class SignalBook:
                     if hit_entry:
                         entered = (candle.ts_ms if entry_at_open else
                                    entry_touch if entry_touch is not None and cursor < entry_touch < close else close)
-                        self._open_replayed_trade(plan, entered, fill, ttl, v18_plus=_is_v18_or_newer(row))
+                        self._open_replayed_trade(
+                            plan, entered, fill, ttl,
+                            v18_plus=_is_v18_or_newer(row),
+                            v21_plus=_is_v21_or_newer(row),
+                        )
                         kwargs = {"entry_fill_px": fill} if plan.setup_kind else {}
                         details = {
                             "entry_reference": "minute_open" if at_open else
@@ -326,7 +340,11 @@ class SignalBook:
                             kwargs["event_details"] = details
                         await self.repository.update_signal_state(plan.signal_id, "IN_TRADE", entered_at_ms=entered, **kwargs)
                 elif plan.signal_id not in self._trades:
-                    self._open_replayed_trade(plan, entered, fill, ttl, v18_plus=_is_v18_or_newer(row))
+                    self._open_replayed_trade(
+                        plan, entered, fill, ttl,
+                        v18_plus=_is_v18_or_newer(row),
+                        v21_plus=_is_v21_or_newer(row),
+                    )
                 if entered is not None:
                     entry_bar = candle.ts_ms == _entry_candle_start(entered, at_open=entry_at_open)
                     if entry_bar and path and plan.entry_mode == "limit":
@@ -361,11 +379,13 @@ class SignalBook:
         finally:
             self._trades.pop(plan.signal_id, None)
 
-    def _open_replayed_trade(self, plan: SignalPlan, entered: int, fill: float, ttl: int, *, v18_plus: bool = False) -> None:
+    def _open_replayed_trade(
+        self, plan: SignalPlan, entered: int, fill: float, ttl: int, *, v18_plus: bool = False, v21_plus: bool = False,
+    ) -> None:
         self.open_trade(
             replace(plan, state="IN_TRADE"), entry_ms=entered,
             entry_price=fill, deadline_ms=entered + ttl, timeframe_ms=MINUTE_MS,
-            v18_plus=v18_plus,
+            v18_plus=v18_plus, v21_plus=v21_plus,
         )
 
     def open_trade(
@@ -377,6 +397,7 @@ class SignalBook:
         deadline_ms: int,
         timeframe_ms: int = 900_000,
         v18_plus: bool | None = None,
+        v21_plus: bool | None = None,
     ) -> None:
         if plan.state != "IN_TRADE" or plan.entry is None or plan.sl is None or plan.tp1 is None or plan.tp2 is None:
             raise ValueError("SignalBook требует IN_TRADE с entry, sl, tp1 и tp2")
@@ -396,6 +417,8 @@ class SignalBook:
         if plan.signal_id in self._trades:
             raise ValueError(f"Сделка уже есть в SignalBook: {plan.signal_id}")
         is_v18 = _is_v18_or_newer({"signal_id": plan.signal_id}) if v18_plus is None else v18_plus
+        is_v21 = _is_v21_or_newer({"signal_id": plan.signal_id}) if v21_plus is None else v21_plus
+        risk_scale = 0.5 if (is_v21 and plan.counter_trend) else 1.0
         self._trades[plan.signal_id] = _Trade(
             plan, entry_ms, entry, sign, cost, risk, be_price,
             deadline_ms, timeframe_ms,
@@ -405,6 +428,7 @@ class SignalBook:
                 "TRACK_C_BE_1R": _Track("TRACK_C_BE_1R"),
             },
             v18_plus=is_v18,
+            risk_scale=risk_scale,
         )
 
     async def on_closed_candle(
@@ -745,7 +769,7 @@ class SignalBook:
         net_pct = sign * (price - trade.entry) / trade.entry - trade.cost_pct
         leg_r = net_pct / trade.risk_pct
         track.realized_pnl_pct += fraction * net_pct
-        track.realized_r += fraction * leg_r
+        track.realized_r += fraction * leg_r * trade.risk_scale
         track.exit_price_weighted += fraction * price
         track.remaining = max(0.0, track.remaining - fraction)
         if terminal:
