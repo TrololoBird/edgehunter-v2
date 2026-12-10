@@ -579,7 +579,7 @@
             context.fillRect(left, y, length, 1);
             continue;
           }
-          const collapsedRange = meta.kind === 'RANGE' && zone.low === zone.high
+          const collapsedRange = !zone.chartRangeEdge && meta.kind === 'RANGE' && zone.low === zone.high
             && Number.isFinite(meta.base_low) && Number.isFinite(meta.base_high) && meta.base_high > meta.base_low;
           const hi = this.series.priceToCoordinate(collapsedRange ? meta.base_high : zone.high);
           const lo = this.series.priceToCoordinate(collapsedRange ? meta.base_low : zone.low);
@@ -1094,11 +1094,20 @@
     const micro = z => z.structure?.freshness === 'WEAKENED' && (
       (distance(z) < 0.35 * atr && (!keyKinds.has(z.structure.kind) || z.high - z.low < 0.35 * atr)) || boxes.some(([low, high]) => low <= z.low && z.high <= high && z.high - z.low < high - low)
     );
+    const oppositeEdges = zones.flatMap(z => {
+      const meta = z.structure;
+      if (meta?.kind !== 'RANGE' || !(meta.base_low < price && price < meta.base_high)
+          || !['support', 'resistance'].includes(z.side)) return [];
+      const side = z.side === 'support' ? 'resistance' : 'support';
+      const edge = side === 'resistance' ? meta.base_high : meta.base_low;
+      return [{ ...z, zone_id: `${z.zone_id}:chart-edge`, side, low: edge, high: edge, chartRangeEdge: true }];
+    });
     const weak = z => Number(['WEAKENED', 'USED'].includes(z.structure?.freshness));
     const tier = z => z.structure?.freshness === 'USED' ? 2 : weak(z);
     return ['support', 'resistance'].flatMap(side => {
-      const candidates = zones.filter(z => z.side === side && senior(z) >= width && !micro(z))
-        .sort((a, b) => tier(a) - tier(b)
+      const candidates = [...zones, ...oppositeEdges].filter(z => z.side === side && senior(z) >= width && !micro(z))
+        .sort((a, b) => Number(Boolean(b.chartRangeEdge)) - Number(Boolean(a.chartRangeEdge))
+          || tier(a) - tier(b)
           || (atr ? Math.floor(distance(a) / (0.35 * atr)) - Math.floor(distance(b) / (0.35 * atr)) : 0)
           || (atr ? senior(b) - senior(a) : 0)
           || distance(a) - distance(b) || (b.score || 0) - (a.score || 0));
