@@ -103,9 +103,19 @@ def _source(source):
     return escape(" ".join(str(SOURCES.get(source[key], source[key])) for key in ("kind", "tf") if source.get(key)))
 
 
+def _spot_cvd_is_neutral(spot_cvd, perp_cvd) -> bool:
+    return (
+        spot_cvd is not None and perp_cvd is not None
+        and isfinite(spot_cvd) and isfinite(perp_cvd)
+        and abs(spot_cvd) < max(5_000, 0.10 * abs(perp_cvd))
+    )
+
+
 def _flow_interpretation(spot_cvd, perp_cvd) -> str | None:
     if spot_cvd is None or perp_cvd is None or not (isfinite(spot_cvd) and isfinite(perp_cvd)):
         return None
+    if _spot_cvd_is_neutral(spot_cvd, perp_cvd):
+        return "Фьючерсный поток без участия спота" if perp_cvd else "Нейтральный спот"
     if spot_cvd < 0 and perp_cvd > 0:
         return "Фьючерсный спрос без спота"
     if spot_cvd > 0 and perp_cvd > 0:
@@ -339,7 +349,9 @@ def render_course_card(
         "SPOT_PERP_ALIGNED": aligned_label,
         "SPOT_PERP_DIVERGENT": "Спот и перп разнонаправлены",
     }
-    if lead in flow_labels:
+    if lead in {"SPOT_PERP_ALIGNED", "SPOT_PERP_DIVERGENT"} and _spot_cvd_is_neutral(spot_cvd, perp_cvd):
+        context_line += " · Нейтральный спот"
+    elif lead in flow_labels:
         context_line += f" · {flow_labels[lead]}"
     cvd_pattern = tags.get("cvd_pattern")
     if cvd_pattern:

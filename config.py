@@ -39,7 +39,9 @@ class RuntimeConfig:
     reversal_short_oi_gate: bool = True
     course_stop_buffer_fraction: float = 0.15
     course_adverse_flush_oi_pct: float = 1.5
-    send_minute_alerts_to_main: bool = False  # Only minute impulses; terminal zone alerts have their own route.
+    send_minute_alerts_to_main: bool = True
+    tg_send_raw_zone_alerts: bool = False
+    tg_send_grid_alerts: bool = False
     tg_send_early_watch: bool = False
     tg_send_sol_major_moves: bool = False
     bingx_api_key: Optional[str] = field(default=None, repr=False)
@@ -175,7 +177,13 @@ def load_runtime_config(
         reversal_short_oi_gate=_boolean(env.get("EDGEHUNTER_COURSE_REVERSAL_SHORT_OI_GATE"), True),
         telegram_trade_followup_enabled=_boolean(env.get("EDGEHUNTER_TG_TRADE_FOLLOWUP_ENABLED"), True),
         tg_send_late_overextended_pump=_boolean(env.get("EDGEHUNTER_TG_SEND_LATE_OVEREXTENDED_PUMP"), False),
-        send_minute_alerts_to_main=_boolean(env.get("SEND_MINUTE_ALERTS_TO_MAIN"), False),
+        send_minute_alerts_to_main=_boolean(env.get("SEND_MINUTE_ALERTS_TO_MAIN"), True),
+        tg_send_raw_zone_alerts=_boolean(
+            _env_or_toml(env, notify, "EDGEHUNTER_TG_SEND_RAW_ZONE_ALERTS", "send_raw_zone_alerts"), False,
+        ),
+        tg_send_grid_alerts=_boolean(
+            _env_or_toml(env, notify, "EDGEHUNTER_TG_SEND_GRID_ALERTS", "send_grid_alerts"), False,
+        ),
         tg_send_early_watch=_boolean(env.get("EDGEHUNTER_TG_SEND_EARLY_WATCH"), False),
         tg_send_sol_major_moves=_boolean(env.get("EDGEHUNTER_TG_SEND_SOL_MAJOR_MOVES"), False),
         bingx_api_key=key, bingx_api_secret=secret,

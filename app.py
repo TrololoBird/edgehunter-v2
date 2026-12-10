@@ -208,7 +208,7 @@ class EdgeHunterApp:
         self._grid_kill_cooldowns: dict[tuple[str, str], int] = {}
 
     async def _send_grid_kill_switch(self, event: dict[str, Any], now_ms: int) -> None:
-        if self.bot is None:
+        if self.bot is None or not self.settings.tg_send_grid_alerts:
             return
         symbol = str(event.get("symbol") or "")
         key = (symbol, str(event.get("level") or "KILL_SWITCH"))
@@ -375,7 +375,7 @@ class EdgeHunterApp:
             if self.mode == "all":
                 self._tasks.append(self._start_supervised(self._macro_reminders_loop, "v2-macro-reminders"))
                 self._tasks.append(self._start_supervised(
-                    lambda: dispatch_outbox(self.bot, self.repo), "v2-telegram-outbox",
+                    lambda: dispatch_outbox(self.bot, self.repo, self.settings), "v2-telegram-outbox",
                 ))
                 self._tasks.append(self._start_supervised(self.bot.run, "v2-telegram"))
                 self._tasks.append(self._start_supervised(self._deliver_strategy_signals, "v2-signal-delivery"))
@@ -1489,6 +1489,11 @@ class EdgeHunterApp:
         rows = await self.repo.pending_zone_alerts()
         if not rows:
             return
+        if not self.settings.tg_send_raw_zone_alerts:
+            await self.repo.finish_zone_alerts([
+                ((row["symbol"], row["zone_id"]), None, "telegram_muted") for row in rows
+            ])
+            return
         cooldown = await self.repo.recently_delivered_zone_symbols(now - BREAKOUT_SYMBOL_COOLDOWN_MS)
         eligible = {}
         finished = []
@@ -2549,7 +2554,8 @@ class EdgeHunterApp:
                 "topics_missing": topics_missing,
                 "minute_alerts_enabled": self.bot.minute_alerts_enabled() if self.bot is not None else False,
                 "terminal_zone_alert_route": (
-                    (self.bot.zone_alert_topic() or "main_chat_without_thread_id") if self.bot is not None else None
+                    (self.bot.zone_alert_topic() or "main_chat_without_thread_id")
+                    if self.bot is not None and self.settings.tg_send_raw_zone_alerts else None
                 ),
                 "topics_fallback": {
                     topic: ("main_chat_without_thread_id" if topic == "Коллы дня" or (

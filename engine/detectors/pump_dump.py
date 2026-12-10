@@ -26,13 +26,10 @@ OUTCOME_HORIZONS = {
     "24h": 86_400_000,
 }
 
-# BSE_SHORT runs strictly in shadow/telemetry mode (no Telegram spam, no VST orders).
 _TG_MUTED_SIGNAL_TYPES = frozenset({
-    "BSE_SHORT",
     "IGNITION",
     "PUMP_EXPANSION",
     "SHAKEOUT_CONTINUATION",
-    "PUMP_EXHAUSTION",
     "PRE_PUMP_COMPRESSION",
     "CONTINUATION_LONG",
 })

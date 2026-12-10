@@ -33,7 +33,7 @@ class TelegramOutbox(TelegramBot):
         return {"queued": True, "outbox_id": outbox_id}
 
 
-async def dispatch_outbox(bot, repo):
+async def dispatch_outbox(bot, repo, settings):
     # Delivery owns this queue. A prior process may have sent a claimed message.
     await repo.recover_delivery_claims()
     if hasattr(bot, "verify_routes"):
@@ -50,7 +50,14 @@ async def dispatch_outbox(bot, repo):
         ttl_ms = None
         try:
             payload = json.loads(row["payload_json"])
-            payload.pop("_zone_alert_keys", None)
+            zone_keys = payload.pop("_zone_alert_keys", ())
+            if (
+                zone_keys and not settings.tg_send_raw_zone_alerts
+                or not settings.tg_send_grid_alerts and payload.get("topic") == "Демо / Сервис"
+                and payload.get("text", "").startswith(("🛑 Стоп-сигнал Grid ·", "⚠️ Предупреждение Grid ·"))
+            ):
+                await repo.finish_delivery(row["id"], "telegram_muted")
+                continue
             ttl_ms = payload.pop("_transport_ttl_ms", None)
             urgent = bool(payload.pop("_urgent", False))
             age_ms = time.time_ns() // 1_000_000 - row["created_at_ms"]

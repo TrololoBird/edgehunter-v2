@@ -307,6 +307,8 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
         else:
             header = f"🔻 <b>{symbol} · Самостоятельный слив 15m · Наблюдение</b>"
             action_line = "Самостоятельный 15m-слив без предшествующего пампа"
+    elif sig_type == "BSE_SHORT":
+        header = f"🔻 <b>{symbol} · BSE-SHORT · SHADOW · наблюдение</b>"
     elif sig_type == "MARKET_DUMP_BREAKDOWN":
         header = f"🔻 <b>{symbol} · Самостоятельный слив 15m · Наблюдение</b>"
         action_line = "Самостоятельный пробой вниз на закрытии 15m"

@@ -234,13 +234,14 @@ async def serve_delivery(db_path, parquet_path, port):
     try:
         if settings.telegram_token and settings.telegram_chat_id:
             bot = TelegramBot(token=settings.telegram_token, chat_id=settings.telegram_chat_id,
-                              topic_ids=settings.telegram_topic_ids, repository=repo)
+                              topic_ids=settings.telegram_topic_ids, repository=repo,
+                              send_minute_alerts_to_main=settings.send_minute_alerts_to_main)
             delivery = TelegramDelivery(
                 repo, pool, CandleHistoryProvider(parquet_path), bot, renderer,
                 runtime_config=settings,
             )
             workers = [bot.run, delivery.publish_signals, delivery.macro_reminders,
-                       lambda: dispatch_outbox(bot, repo)]
+                       lambda: dispatch_outbox(bot, repo, settings)]
             if settings.telegram_trade_followup_enabled:
                 workers.append(delivery.followups)
             tasks = [asyncio.create_task(worker()) for worker in workers]
