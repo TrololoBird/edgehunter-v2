@@ -196,7 +196,7 @@ def render_macro_rebound_card(event) -> str:
         f"ΔOI flush/bounce: {_signed_pct(get('oi_flush_chg_pct'))} / {_signed_pct(get('oi_bounce_chg_pct'))}"
     )
 
-    spread = f"{get('spread_bps'):.1f} bps" if get("spread_bps") is not None else "—"
+    spread = f"{get('spread_bps'):.2f} bps" if get("spread_bps") is not None else "—"
     line_book = (
         f"OBI bin/bx: {_signed_num(get('obi_binance'))} / {_signed_num(get('obi_bingx'))} · "
         f"Spread {spread}"
@@ -219,6 +219,9 @@ def render_macro_rebound_card(event) -> str:
     if tags:
         lines.append("Теги: " + escape(", ".join(str(t) for t in tags[:6])))
     lines.append("Наблюдение V_REBOUND · ручной контекст (без авто-торговли)")
+    link = terminal_link(str(get("symbol") or ""), direction="LONG")
+    if link:
+        return TelegramBot.trim_caption("\n".join(lines), limit=750 - len(link) - 1) + "\n" + link
     return TelegramBot.trim_caption("\n".join(lines), limit=750)
 
 
@@ -342,7 +345,7 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
 
     meta_parts = []
     if isinstance(score, int) and score > 0:
-        meta_parts.append(f"Сила сигнала: {score} / 5")
+        meta_parts.append(f"Подтверждений: {score}")
     if win_label:
         meta_parts.append(win_label)
     human_tags = [_PUMP_DUMP_TAG_LABELS[t] for t in all_tags if t in _PUMP_DUMP_TAG_LABELS and not (unsupported and t == "UNSUPPORTED_PUMP")]
@@ -424,8 +427,11 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
             elif plan.get("status") == "INFO_LOW_RR":
                 lines.append("Инфо-план: RR ниже порога, без триггера входа")
                 action_line = None
-        if (f8_raw is not None and f8_raw <= -0.003) or squeeze_active:
-            lines.append("Риск сквиза: высокий (отрицательный фандинг / топливо сквиза)")
+    if sig_type in {"LOCAL_IMPULSE_INVALIDATION", "PUMP_EXHAUSTION", "CLIMAX_WARNING", "CLIMAX_SHORT_WATCH",
+                    "DUMP_CONFIRMATION", "DUMP_START", "CONTINUATION_LONG", "MARKET_DUMP_BREAKDOWN"} and (
+        (f8_raw is not None and f8_raw <= -0.003) or squeeze_active
+    ):
+        lines.append("Риск сквиза: высокий (отрицательный фандинг / топливо сквиза)")
     if action_line:
         lines.append(action_line)
     if meta_parts:

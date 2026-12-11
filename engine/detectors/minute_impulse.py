@@ -157,10 +157,17 @@ def detect_creeping_impulse(
     baseline_turnover: float,
     *,
     btc_return_15m: float | None = None,
+    trades_1m: int | None = None,
 ) -> MinuteImpulse | None:
     """Detect gradual multi-minute dumps/pumps via winsorized CUSUM + Kaufman ER."""
     bars = (*history, bar)
     if len(bars) < 30 or baseline_turnover <= 0 or bar.close <= 0:
+        return None
+    if trades_1m is None or trades_1m < 250 or min(bars[-2].close, bars[-6].close) <= 0:
+        return None
+    ret_1m = bar.close / bars[-2].close - 1
+    ret_5m = bar.close / bars[-6].close - 1
+    if abs(ret_1m) > 0.05:
         return None
     w15 = bars[-15:]
     q15 = 0.0
@@ -228,7 +235,7 @@ def detect_creeping_impulse(
         ratio30 = sum(sign * (b.close - b.open) > 0 for b in w30) / len(w30)
         impulse = (fast >= 7.5 and er15 >= .42 and ratio15 >= .65
                    or slow >= 9.5 and er30 >= .35 and ratio30 >= .60)
-        if (impulse and extreme > 0 and sign * (bar.close / extreme - 1) >= threshold
+        if (impulse and sign * ret_5m > 0 and extreme > 0 and sign * (bar.close / extreme - 1) >= threshold
                 and sign * di15 >= .06 and (relative is None or sign * relative >= .02)):
             choices.append((max(fast, slow), direction))
     if not choices:

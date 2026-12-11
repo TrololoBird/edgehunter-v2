@@ -218,7 +218,7 @@ class CardRenderer:
                 ax.axhline(zone_low, color=color, linewidth=1.5, alpha=.85, zorder=2.5)
             else:
                 ax.axhspan(zone_low, zone_high, color=color, alpha=.13)
-            zone_labels.append(((zone_low + zone_high) / 2, 0, f"ПЛАН {tf}", color))
+            zone_labels.append(((zone_low + zone_high) / 2, 0, f"ПЛАН {tf}", color, 0))
         times = [bar.ts_ms for bar in candles]
         for zone in zones:
             first = bisect_left(times, zone.structure.started_at_ms)
@@ -242,7 +242,7 @@ class CardRenderer:
             for wick in (zone.structure.wick_low, zone.structure.wick_high):
                 if wick is not None and bottom <= wick <= top:
                     ax.hlines(wick, first, len(candles), color=color, linewidth=.65, linestyle=":", alpha=.7)
-            zone_labels.append(((lower + upper) / 2, 2, f"{'SUP' if support else 'RES'} {zone.structure.timeframe}", color))
+            zone_labels.append(((lower + upper) / 2, 2, f"{'SUP' if support else 'RES'} {zone.structure.timeframe}", color, first))
         for low, high, label in targets:
             bounds = visible((low, high))
             if bounds is None:
@@ -253,7 +253,7 @@ class CardRenderer:
                 ax.axhline(low, color=color, linewidth=1.2, linestyle=":", alpha=.8)
             else:
                 ax.axhspan(low, high, color=color, alpha=.12, hatch="//")
-            zone_labels.append(((low + high) / 2, 1, label, color))
+            zone_labels.append(((low + high) / 2, 1, label, color, 0))
         for i, bar in enumerate(candles):
             color = c["green"] if bar.close >= bar.open else c["red"]
             ax.vlines(i, bar.low, bar.high, color=color, linewidth=.8)
@@ -262,13 +262,13 @@ class CardRenderer:
         font_size = 9
         axes_height_pt = fig.get_figheight() * .60 * 72
         min_sep = 2 * font_size / axes_height_pt * (top - bottom)
-        badges: list[tuple[float, int, str, str]] = []
+        badges: list[tuple[float, int, str, str, int]] = []
         last_price_by_label: dict[str, float] = {}
-        for price, priority, label, color in sorted(zone_labels):
+        for price, priority, label, color, first in sorted(zone_labels):
             previous_price = last_price_by_label.get(label)
             if previous_price is not None and price - previous_price < min_sep:
                 continue
-            badges.append((price, priority, label, color))
+            badges.append((price, priority, label, color, first))
             last_price_by_label[label] = price
 
         y_min, y_max = bottom + min_sep / 2, top - min_sep / 2
@@ -278,10 +278,11 @@ class CardRenderer:
 
         # Reserve room above each badge so a cluster near the top also fits.
         y = y_min - min_sep
-        for index, (price, _, label, color) in enumerate(badges):
+        for index, (price, _, label, color, first) in enumerate(badges):
             ceiling = y_max - (len(badges) - index - 1) * min_sep
             y = min(max(price, y + min_sep), ceiling)
-            ax.text(.012, y, label, transform=ax.get_yaxis_transform(),
+            near_right_edge = first > 0.86 * len(candles)
+            ax.text(first, y, label, ha="right" if near_right_edge else "left", clip_on=True,
                     color=color, fontsize=font_size, va="center",
                     bbox={"facecolor": c["card"], "edgecolor": "none", "alpha": .85, "pad": 1.8})
         last = 0.0

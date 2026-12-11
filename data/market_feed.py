@@ -1365,7 +1365,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 if btc_ret is not None:
                     creep = detect_creeping_impulse(
                         symbol, prior_history, candle, stamp, base.turnover,
-                        btc_return_15m=btc_ret,
+                        btc_return_15m=btc_ret, trades_1m=trades,
                     )
                     if creep is not None:
                         raw_candidates.append(

@@ -239,7 +239,7 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_o
             link_lines.append(line)
         else:
             body_lines.append(line)
-    lines = [f"{chr(10).join(body_lines)}\n<b>Рыночный фон</b>"]
+    lines = []
     if parts:
         lines.append(" · ".join(parts))
     if has_cvd:
@@ -252,8 +252,7 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_o
         lines.append(escape(" · ".join(regime_parts)))
     if event_line:
         lines.append(event_line.lstrip("\n"))
-    lines.extend(link_lines)
-    return "\n".join(lines)
+    return "\n".join([*body_lines, *(["<b>Рыночный фон</b>", *lines] if lines else []), *link_lines])
 
 
 def render_course_card(

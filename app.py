@@ -1648,6 +1648,7 @@ class EdgeHunterApp:
         self.pump_dump_engine.states[symbol] = working_state
         state = working_state
         if (pd_sig is not None or state.phase != previous_phase
+                or state.last_bse_reject_ts_ms != previous_state.get("last_bse_reject_ts_ms")
                 or state.local_hl_5m != previous_state.get("local_hl_5m")
                 or state.last_5m_bar_ts_ms != previous_state.get("last_5m_bar_ts_ms")
                 or state.pump_trade_plan != previous_state.get("pump_trade_plan")
