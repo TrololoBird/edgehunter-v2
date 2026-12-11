@@ -909,6 +909,8 @@ class PumpDumpEngine:
         bar = feat.last_closed_15m
         if bar is None or bar.ts_ms <= st.last_bar_ts_ms:
             return None
+        if st.observation_base is not None and bar.ts_ms - st.last_bar_ts_ms > 12 * 3_600_000:
+            self._reset_pump_observation(st)
         st.last_bar_ts_ms = bar.ts_ms
         st.last_close = bar.close
         prev_state = st.phase
@@ -979,7 +981,7 @@ class PumpDumpEngine:
                 self.reset_phase(st)
 
         if prev_state == "DUMP" or st.phase == "DUMP":
-            st.observation_base = st.observation_high = st.observation_vwap = st.observation_exhaustion_high = None
+            self._reset_pump_observation(st)
             return None
         return self._evaluate_pump_observations(st, feat, bar)
 
@@ -992,7 +994,7 @@ class PumpDumpEngine:
             st.observation_high = high
             drawdown = (high - bar.close) / high
             if bar.close <= base or drawdown >= 0.25:
-                st.observation_base = st.observation_high = st.observation_vwap = st.observation_exhaustion_high = None
+                self._reset_pump_observation(st)
                 return None
             if (
                 (high - base) / base > 0.25
@@ -1042,6 +1044,10 @@ class PumpDumpEngine:
                 st, feat, "EARLY_IGNITION", "LONG", "NEUTRAL", ("EARLY_IGNITION", "RVOL_3X", "OI_RISE", "POS_CVD"),
             )
         return None
+
+    @staticmethod
+    def _reset_pump_observation(st: SymbolPumpDumpState) -> None:
+        st.observation_base = st.observation_high = st.observation_vwap = st.observation_exhaustion_high = None
 
     def _emit_pump_observation(
         self, st: SymbolPumpDumpState, feat: PumpDumpFeatures, kind: str,
