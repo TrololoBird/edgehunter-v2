@@ -49,6 +49,10 @@ from snapshot.store import TIMEFRAME_MS, SnapshotStore, venues_mask
 logger = logging.getLogger(__name__)
 FLOW_FRESH_MAX_AGE_MS = 180_000
 TRADE_SHARD_SIZE = 20
+BYBIT_LIQUIDATION_PRIORITY = (
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "BNBUSDT",
+    "SUIUSDT", "AVAXUSDT", "LINKUSDT", "LTCUSDT",
+)
 DIRECT_CANDLE_MAX_AGE_S = 15.0
 SPOT_HEALTH_ANCHORS = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
 EVENT_QUEUE_MAXSIZE = 5_000
@@ -462,7 +466,8 @@ class MarketFeed(UniverseManager, GapRecovery):
         result = {}
         for name, instruments in self.transport.instruments.items():
             client = self.transport.clients[name]
-            liq_supported = name == BINANCE or bool(client.has.get("watchLiquidationsForSymbols"))
+            liq_supported = (name == BINANCE or bool(client.has.get("watchLiquidationsForSymbols"))
+                             or (name == "bybit" and bool(client.has.get("watchLiquidations"))))
             result[name] = {
                 "markets": len(instruments),
                 "received": {key: value for (venue, key), value in self.received.items() if venue == name},
@@ -2813,6 +2818,15 @@ class MarketFeed(UniverseManager, GapRecovery):
                         for chunk in chunks:
                             start(venue, "liquidations", client.watch_liquidations_for_symbols, (chunk,),
                                   lambda rows, v=venue, n=names: self._liquidations(v, rows, n))
+                    elif venue == "bybit" and client.has.get("watchLiquidations"):
+                        by_core = {ref: market for market, ref in names.items()}
+                        priority = dict.fromkeys((*BYBIT_LIQUIDATION_PRIORITY, *self.symbols))
+                        selected = [by_core[ref] for ref in priority if ref in by_core][:12]
+                        logger.info("WS Bybit allLiquidation symbols=%d", len(selected))
+                        for market in selected:
+                            start(venue, "liquidations", client.watch_liquidations,
+                                  (market, None, None, {"method": "allLiquidation"}),
+                                  lambda rows, n=names: self._liquidations("bybit", rows, n))
                     if client.has.get("watchTickers"):
                         chunk_size = len(symbols) if venue == "hyperliquid" else (10 if venue == "bybit" else 25)
                         chunks = _symbol_chunks(symbols, max(1, chunk_size))
