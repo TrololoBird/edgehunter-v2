@@ -2535,15 +2535,26 @@ class EdgeHunterApp:
                 except Exception as exc:
                     self._record_error("pump_dump_outcome_candles", exc, symbol=row["symbol"])
                     continue
-                outcome = evaluate_outcome_horizon(
+                args = dict(
                     direction=row["direction"], entry_price=row["entry_price"],
                     candles_1m=candles, ts_ms=ts_ms, horizon_ms=h_ms,
                     sl_price=row["sl_price"], tp1_price=row["tp1_price"], legacy_window=legacy,
                     require_entry=require_entry,
                 )
+                outcome = evaluate_outcome_horizon(**args)
                 if outcome is not None:
+                    variants = {}
+                    if row["signal_type"] == "BSE_SHORT":
+                        distances = row["vwap_dist_pct"]
+                        for rule, options in (
+                            ("be_after_1r", {"be_after_1r": True}),
+                            ("vwap_reclaim_exit", {"reclaim_vwap": row["entry_price"] / (1 + distances / 100)}
+                             if distances is not None and distances > -100 else None),
+                        ):
+                            if options is not None and (variant := evaluate_outcome_horizon(**args, **options)) is not None:
+                                variants[f"{label}:{rule}"] = variant
                     await self.repo.record_pump_dump_outcome(
-                        row["signal_id"], label, now_ms, row["entry_price"], *outcome,
+                        row["signal_id"], label, now_ms, row["entry_price"], *outcome, variants=variants,
                     )
 
     async def _bingx_vst_loop(self) -> None:

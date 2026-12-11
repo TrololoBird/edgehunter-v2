@@ -1122,6 +1122,7 @@ def create_app(
                         "symbol": row["symbol"], **{key: state.get(key) for key in (
                             "phase", "base_price", "range_low", "range_high", "impulse_high",
                             "imp_vwap", "imp_poc", "last_bar_ts_ms", "fuel_state", "pump_character",
+                            "last_bse_reject_reason", "last_bse_reject_ts_ms",
                         )}, "tags": state.get("tags") or [],
                         "pump_pct": _pump_move_pct(state),
                         "mss_level": state.get("macro_invalidation") or state.get("last_protected_hl"),

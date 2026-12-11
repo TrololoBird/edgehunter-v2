@@ -93,6 +93,7 @@ class PumpDumpFeatures:
     closed_1h: tuple[Candle, ...]
     last_closed_5m: Optional[Candle]
     closed_5m: tuple[Candle, ...]
+    closed_1m: tuple[Candle, ...]
     rvol_15m: float
     vol_z_15m: float
     eff_ratio: float
@@ -217,6 +218,8 @@ class SymbolPumpDumpState:
     cum_v: float = 0.0
     imp_vwap: Optional[float] = None
     imp_poc: Optional[float] = None
+    last_bse_reject_reason: str | None = None
+    last_bse_reject_ts_ms: int | None = None
     last_bar_ts_ms: int = 0
     last_close: Optional[float] = None
     peak_oi_coin: Optional[float] = None
@@ -236,6 +239,8 @@ class SymbolPumpDumpState:
     pump_trade_plan: Optional[dict[str, Any]] = None
     cooldowns: dict[str, int] = field(default_factory=dict)
     bid_depth_history: list[float] = field(default_factory=list)
+    observation_start_ms: int | None = None
+    observation_poc: float | None = None
     observation_base: float | None = None
     observation_high: float | None = None
     observation_vwap: float | None = None
@@ -378,6 +383,23 @@ def _spot_volume_window(spot_flow: Sequence[tuple[int, float, float]], as_of_ms:
         return None
     dv = end_turn - ref[2]
     return dv if dv > 0 else None
+
+
+def volume_profile_poc(bars: Sequence[Candle], start_ms: int = 0) -> float | None:
+    prices = [((bar.high + bar.low + bar.close) / 3, bar.quote_volume) for bar in bars
+              if bar.ts_ms >= start_ms and bar.quote_volume is not None
+              and math.isfinite(bar.quote_volume) and bar.quote_volume > 0]
+    prices = [(price, volume) for price, volume in prices if math.isfinite(price) and price > 0]
+    if not prices:
+        return None
+    low, high = min(price for price, _ in prices), max(price for price, _ in prices)
+    width = (high - low) / 48
+    if not width:
+        return low
+    bins = [0.0] * 48
+    for price, volume in prices:
+        bins[min(47, int((price - low) / width))] += volume
+    return low + (bins.index(max(bins)) + 0.5) * width
 
 
 def _anchored_vwap(bars_5m: Sequence[Candle], start_ms: int) -> Optional[float]:
@@ -530,6 +552,7 @@ def compute_pump_dump_features(
         closed_1h=closed_1h,
         last_closed_5m=last_5m,
         closed_5m=closed_5m,
+        closed_1m=tuple(_closed_bars(snapshot.candles_1m or (), TIMEFRAME_MS["1m"], as_of_ms)),
         rvol_15m=rvol_15m,
         vol_z_15m=vol_z_15m,
         eff_ratio=eff_ratio,
@@ -749,6 +772,15 @@ class PumpDumpEngine:
 
         # Refresh Anchored VWAP from pump start
         st.imp_vwap = _anchored_vwap(feat.closed_5m, st.pump_start_ms)
+        if is_new_bar or st.imp_poc is None:
+            st.imp_poc = volume_profile_poc(feat.closed_1m, st.pump_start_ms)
+
+        def reject(reason: str) -> None:
+            price = breakout_price if is_intrabar_breakout and breakout_price is not None else bar.close
+            if st.imp_vwap is not None and price < st.imp_vwap:
+                st.last_bse_reject_reason = reason
+                st.last_bse_reject_ts_ms = feat.as_of_ms
+
         if is_new_bar and (st.impulse_high is None or bar.high > st.impulse_high):
             st.impulse_high = bar.high
             st.impulse_high_ts_ms = bar.ts_ms
@@ -801,17 +833,17 @@ class PumpDumpEngine:
         cfg = self.config
         # Anti-squeeze veto
         if feat.funding_raw is not None and feat.funding_raw < cfg.bse_funding_veto:
-            return None
+            return reject("funding_raw")
         if feat.funding_8h_norm is not None and feat.funding_8h_norm < cfg.bse_funding_veto:
-            return None
+            return reject("funding_8h")
         if int(round(feat.funding_interval_h)) == 1 and (feat.funding_raw or 0.0) < 0.0:
-            return None
+            return reject("funding_negative_1h")
         # Deathline breakdown below L_1 and below Anchored VWAP
         entry_px = ref_close
         if st.imp_vwap is None or entry_px >= st.imp_vwap:
-            return None
+            return reject("above_vwap")
         if bar.close >= st.bse_l1 and entry_px >= st.bse_l1:
-            return None
+            return reject("above_l1")
 
         # Microstructure flow confirmation:
         # 1) coin_oi plateau/exit (Δcoin_oi_30m <= 0) OR new shorts (Δcoin_oi_15m > 0 & Delta_Perp_15m < 0)
@@ -821,7 +853,7 @@ class PumpDumpEngine:
             and feat.perp_norm_delta_15m is not None and feat.perp_norm_delta_15m < 0.0
         )
         if not (oi_exit or new_shorts):
-            return None
+            return reject("oi_flow")
 
         # 2) Basis compression (< 0.5 * peak basis or negative slope)
         basis_compressed = (
@@ -831,32 +863,32 @@ class PumpDumpEngine:
             )
         )
         if not basis_compressed:
-            return None
+            return reject("basis")
 
         # 3) Orderbook imbalance OBI_top5 < -0.25
         if feat.obi_top5 is None or feat.obi_top5 >= cfg.bse_obi_entry_max:
-            return None
+            return reject("obi")
 
         # Stop-loss & target geometry
         atr15 = feat.atr_15m
         if atr15 is None or atr15 <= 0:
-            return None
+            return reject("atr")
         raw_sl = max(st.bse_lh + cfg.bse_sl_lh_atr_mult * atr15, entry_px + cfg.bse_sl_min_atr_mult * atr15)
         sl_dist = raw_sl - entry_px
         if sl_dist <= 0 or sl_dist > cfg.bse_sl_max_atr_mult * atr15:
-            return None
+            return reject("sl_width")
 
         tick = feat.tick_size or 0.0
         sl_px = round_to_tick(raw_sl, tick, "ceil") if tick > 0 else raw_sl
         risk = sl_px - entry_px
         if risk <= 0:
-            return None
+            return reject("sl_geometry")
 
         tp_r_px = entry_px - cfg.bse_tp_r * risk
         retrace_50 = st.impulse_high - 0.5 * (st.impulse_high - st.base_price)
         raw_tp = max(tp_r_px, retrace_50) if retrace_50 < entry_px else tp_r_px
         if raw_tp <= 0 or raw_tp >= entry_px:
-            return None
+            return reject("tp_geometry")
         tp1_px = round_to_tick(raw_tp, tick, "floor") if tick > 0 else raw_tp
         est_cost = 0.001 + (feat.spread_bps / 10_000.0 if feat.spread_bps is not None else 0.0005)
         net_risk = risk / entry_px + est_cost
@@ -864,7 +896,7 @@ class PumpDumpEngine:
         rr_net = net_reward / net_risk if net_risk > 0 else 0.0
 
         if not self._cooldown_ok(st, "BSE_SHORT", feat.as_of_ms, cfg.cooldown_bse_short_ms):
-            return None
+            return reject("cooldown")
 
         plan = {
             "model": "BSE_SHORT",
@@ -889,6 +921,7 @@ class PumpDumpEngine:
         }
         prev_state = st.phase
         st.phase = "DUMP"
+        st.last_bse_reject_reason = st.last_bse_reject_ts_ms = None
         st.pump_trade_plan = plan
         st.backside_short_plan = plan
         st.tags = ["BSE_SHORT_SHADOW"]
@@ -990,6 +1023,9 @@ class PumpDumpEngine:
         self, st: SymbolPumpDumpState, feat: PumpDumpFeatures, bar: Candle,
     ) -> PumpDumpSignal | None:
         base = st.observation_base
+        if st.observation_start_ms is not None:
+            st.observation_poc = volume_profile_poc(feat.closed_1m, st.observation_start_ms)
+            st.observation_vwap = _anchored_vwap(feat.closed_5m, st.observation_start_ms) or st.observation_vwap
         if base is not None and st.observation_high is not None:
             high = max(st.observation_high, bar.high)
             st.observation_high = high
@@ -1037,6 +1073,8 @@ class PumpDumpEngine:
         )
         if not (early or mature):
             return None
+        st.observation_start_ms = impulse[0].ts_ms
+        st.observation_poc = volume_profile_poc(feat.closed_1m, st.observation_start_ms)
         st.observation_base = low
         st.observation_high = max(item.high for item in impulse)
         st.observation_vwap = vwap
@@ -1048,6 +1086,7 @@ class PumpDumpEngine:
 
     @staticmethod
     def _reset_pump_observation(st: SymbolPumpDumpState) -> None:
+        st.observation_start_ms = st.observation_poc = None
         st.observation_base = st.observation_high = st.observation_vwap = st.observation_exhaustion_high = None
 
     def _emit_pump_observation(
@@ -1058,7 +1097,7 @@ class PumpDumpEngine:
         # Share the delivery cooldowns, but do not overwrite the current BSE geometry.
         context = replace(
             st, phase="EXPANSION", base_price=st.observation_base, impulse_high=high,
-            imp_vwap=st.observation_vwap, bse_l1=None, local_hl_5m=None,
+            imp_vwap=st.observation_vwap, imp_poc=st.observation_poc, bse_l1=None, local_hl_5m=None,
             drawdown_from_high_pct=(high - feat.price_last) / high * 100 if high else None,
         )
         return self._emit(context, feat, kind, direction, previous, len(rules), rules)
@@ -1090,7 +1129,7 @@ class PumpDumpEngine:
             "local_hl_5m", "backside_short_plan", "continuation_long_plan",
             "pump_trade_plan", "cum_pv", "cum_v", "imp_vwap", "imp_poc",
             "dump_bars", "last_dump_signal_id", "peak_oi_coin", "tags",
-            "drawdown_from_high_pct",
+            "drawdown_from_high_pct", "last_bse_reject_reason", "last_bse_reject_ts_ms",
         ):
             setattr(st, name, getattr(fresh, name))
 
@@ -1144,7 +1183,7 @@ class PumpDumpEngine:
             is_perp_only=feat.is_perp_only,
             pump_pct_from_base=pump_pct,
             vwap_dist_pct=vwap_dist,
-            poc_dist_pct=None,
+            poc_dist_pct=(feat.price_last / st.imp_poc - 1) * 100 if st.imp_poc else None,
             mss_level=st.bse_l1,
             rvol_15m=feat.rvol_15m,
             vol_z_15m=feat.vol_z_15m,
@@ -1206,6 +1245,8 @@ def evaluate_outcome_horizon(
     tp1_price: Optional[float] = None,
     legacy_window: bool = False,
     require_entry: bool = False,
+    be_after_1r: bool = False,
+    reclaim_vwap: float | None = None,
 ) -> Optional[tuple[Optional[float], Optional[float], Optional[float], str]]:
     """Use all complete one-minute bars strictly inside the evaluation window."""
     minute = TIMEFRAME_MS["1m"]
@@ -1244,6 +1285,7 @@ def evaluate_outcome_horizon(
     exit_idx = len(window) - 1
     exit_px = window[-1].close
     if sl_price is not None and tp1_price is not None:
+        be_trigger = entry_price - (sl_price - entry_price)
         for idx, bar in enumerate(window):
             open_past_sl = bar.open <= sl_price if long else bar.open >= sl_price
             open_past_tp1 = bar.open >= tp1_price if long else bar.open <= tp1_price
@@ -1271,9 +1313,17 @@ def evaluate_outcome_horizon(
                 tag = "TP1_FIRST"
                 exit_idx = idx
                 exit_px = tp1_price
+            elif (reclaim_vwap is not None and (bar.ts_ms + minute) % TIMEFRAME_MS["15m"] == 0
+                  and bar.ts_ms + minute - TIMEFRAME_MS["15m"] >= window[0].ts_ms
+                  and bar.close > reclaim_vwap):
+                tag, exit_idx, exit_px = "VWAP_RECLAIM_EXIT", idx, bar.close
             else:
+                if be_after_1r and bar.low <= be_trigger and (entry_bar is not bar or bar.open == entry_price):
+                    sl_price = entry_price
                 continue
             break
+        if be_after_1r and sl_price == entry_price and tag == "SL_FIRST":
+            tag = "BE_AFTER_1R"
     eval_bars = window[:exit_idx + 1]
     metric_bars = eval_bars[1:] if (entry_bar is not None and entry_bar.open != entry_price) else eval_bars
     closes = [entry_bar.close] if entry_bar is not None and entry_bar.open != entry_price else []

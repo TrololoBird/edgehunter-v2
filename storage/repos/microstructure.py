@@ -438,7 +438,8 @@ class MicrostructureRepository:
     def _pending_pump_dump_signals_sync(self, since_ms: int) -> list[dict[str, Any]]:
         with self._read_connection() as connection:
             rows = connection.execute(
-                """SELECT s.signal_id,s.ts_ms,s.symbol,s.direction,s.entry_price,s.sl_price,s.tp1_price,s.config_hash,
+                """SELECT s.signal_id,s.ts_ms,s.symbol,s.direction,s.entry_price,s.sl_price,s.tp1_price,
+                          s.config_hash,s.signal_type,s.vwap_dist_pct,
                           json_extract(m.context_json, '$.outcome_method') AS outcome_method,
                           GROUP_CONCAT(o.horizon) AS done_horizons
                    FROM pump_dump_signals s
@@ -455,27 +456,27 @@ class MicrostructureRepository:
         self, signal_id: str, horizon: str, evaluated_at_ms: int,
         entry_price: float, mfe_pct: Optional[float], mae_pct: Optional[float],
         ret_close_pct: Optional[float], failure_tag: str,
+        variants: dict[str, tuple[float | None, float | None, float | None, str]] | None = None,
     ) -> None:
         await self._run_write(
             self._record_pump_dump_outcome_sync,
-            signal_id, horizon, evaluated_at_ms, entry_price, mfe_pct, mae_pct, ret_close_pct, failure_tag,
+            signal_id, horizon, evaluated_at_ms, entry_price, mfe_pct, mae_pct, ret_close_pct, failure_tag, variants,
         )
 
     def _record_pump_dump_outcome_sync(
         self, signal_id: str, horizon: str, evaluated_at_ms: int,
         entry_price: float, mfe_pct: Optional[float], mae_pct: Optional[float],
         ret_close_pct: Optional[float], failure_tag: str,
+        variants: dict[str, tuple[float | None, float | None, float | None, str]] | None = None,
     ) -> None:
         with self._connection() as connection:
-            connection.execute(
+            connection.executemany(
                 """INSERT OR IGNORE INTO pump_dump_outcomes (
                     signal_id,horizon,evaluated_at_ms,entry_price,mfe_pct,mae_pct,ret_close_pct,failure_tag
                 ) VALUES (?,?,?,?,?,?,?,?)""",
-                (signal_id, horizon, int(evaluated_at_ms), float(entry_price),
-                 float(mfe_pct) if mfe_pct is not None else None,
-                 float(mae_pct) if mae_pct is not None else None,
-                 float(ret_close_pct) if ret_close_pct is not None else None,
-                 failure_tag),
+                [(signal_id, label, int(evaluated_at_ms), float(entry_price), *outcome)
+                 for label, outcome in {horizon: (mfe_pct, mae_pct, ret_close_pct, failure_tag),
+                                        **(variants or {})}.items()],
             )
 
     async def save_macro_rebound_event(self, event: Any) -> None:
