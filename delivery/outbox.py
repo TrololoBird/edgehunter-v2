@@ -51,11 +51,7 @@ async def dispatch_outbox(bot, repo, settings):
         try:
             payload = json.loads(row["payload_json"])
             zone_keys = payload.pop("_zone_alert_keys", ())
-            if (
-                zone_keys and not settings.tg_send_raw_zone_alerts
-                or not settings.tg_send_grid_alerts and payload.get("topic") == "Демо / Сервис"
-                and payload.get("text", "").startswith(("🛑 Стоп-сигнал Grid ·", "⚠️ Предупреждение Grid ·"))
-            ):
+            if zone_keys and not settings.tg_send_raw_zone_alerts:
                 await repo.finish_delivery(row["id"], "telegram_muted")
                 continue
             ttl_ms = payload.pop("_transport_ttl_ms", None)

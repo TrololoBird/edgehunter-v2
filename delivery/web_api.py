@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from core.math_utils import round_to_tick
-from core.instruments import binance_usdm_symbol, canonical_asset_key
+from core.instruments import binance_usdm_symbol
 from core.types import MarketSnapshot
 from delivery.runtime_view import coin_view, distance_to_zone, read_snapshot, recent_snapshot_cutoff
 from snapshot.history_provider import CandleHistoryProvider
@@ -226,7 +226,6 @@ def create_app(
     reject_diagnostics: Any = None,
     runtime_errors: Optional[dict[str, int]] = None,
     integrations: Optional[dict[str, Any]] = None,
-    screener_snapshot_max_age_ms: int | None = None,
     pump_dump_engine: Any = None,
     initialize_db: bool = True,
     projections_only: bool = False,
@@ -319,7 +318,6 @@ def create_app(
     app.state.started_at_ms = _now_ms()
     app.state.repository = repository
     app.state.read_pool = pool
-    app.state.screener_snapshot_max_age_ms = screener_snapshot_max_age_ms
     app.state.feed = feed
     app.state.external_snapshot = external_snapshot
     app.state.started_monotonic = started
@@ -337,8 +335,6 @@ def create_app(
     app.state.health_resources = {"rss_bytes": None, "wal_bytes": None}
     app.state.health_parquet = {"available": None, "files": None, "counted_at_ms": None}
     app.mount("/static", StaticFiles(directory=STATIC, check_dir=False), name="static")
-    from delivery.screener_api import router as screener_router
-    app.include_router(screener_router)
 
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:
@@ -1811,26 +1807,16 @@ async def _on_demand_coin_fallback(
         "SELECT state_json FROM pump_dump_state WHERE symbol=?", (symbol,),
     )
     pd_state = json.loads(pd_rows[0]["state_json"]) if pd_rows else None
-    try:
-        asset_key = canonical_asset_key(symbol)
-    except ValueError:
-        asset_key = symbol.removesuffix("USDT")
-    sc_rows = await pool.fetch_all(
-        "SELECT classification,direction,metrics_json FROM screener_grid_dca_latest WHERE symbol=?",
-        (asset_key,),
-    )
-    sc_row = sc_rows[0] if sc_rows else None
-    sc_metrics = json.loads(sc_row["metrics_json"]) if sc_row and sc_row.get("metrics_json") else {}
     candles = await _fetch_binance_klines(symbol, timeframe, session=session, sem=sem)
-    if not candles and pd_state is None and sc_row is None:
+    if not candles and pd_state is None:
         return None
     price = candles[-1]["close"] if candles else (
-        pd_state.get("last_close") if pd_state else sc_metrics.get("close")
+        pd_state.get("last_close") if pd_state else None
     )
     as_of_ms = _now_ms()
-    phase = (pd_state or {}).get("phase") or sc_metrics.get("phase") or "NEUTRAL"
+    phase = (pd_state or {}).get("phase") or "NEUTRAL"
     pump_pct = _pump_move_pct(pd_state or {})
-    tags = list((pd_state or {}).get("tags") or sc_metrics.get("pump_dump_tags") or [])
+    tags = list((pd_state or {}).get("tags") or [])
     return _safe({
         "symbol": symbol,
         "timeframe": timeframe,

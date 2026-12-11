@@ -41,7 +41,6 @@ class RuntimeConfig:
     course_adverse_flush_oi_pct: float = 1.5
     send_minute_alerts_to_main: bool = True
     tg_send_raw_zone_alerts: bool = False
-    tg_send_grid_alerts: bool = False
     tg_send_early_watch: bool = False
     tg_send_sol_major_moves: bool = False
     bingx_api_key: Optional[str] = field(default=None, repr=False)
@@ -54,14 +53,6 @@ class RuntimeConfig:
     bingx_vst_max_same_side: int = 4
     bingx_vst_symbol_allowlist: tuple[str, ...] = ()
     macro_endpoints: Mapping[str, str] = field(default_factory=dict)
-    grid_dca_enabled: bool = False
-    grid_dca_interval_minutes: int = 20
-    grid_dca_min_volume_usdt: float = 30_000_000.0
-    grid_dca_max_spread_pct: float = 0.05
-    grid_dca_history_hours: int = 72
-    grid_dca_max_symbols_per_cycle: int = 100
-    grid_dca_http_concurrency: int = 4
-    grid_dca_base_order_usdt: float = 10.0
 
 
 def load_runtime_config(
@@ -87,8 +78,6 @@ def load_runtime_config(
     v2 = v2 if isinstance(v2, dict) else {}
     external = v2.get("external_feeds")
     external = external if isinstance(external, dict) else {}
-    grid_dca = v2.get("grid_dca_screener")
-    grid_dca = grid_dca if isinstance(grid_dca, dict) else {}
     bingx_vst = v2.get("bingx_vst")
     if not isinstance(bingx_vst, dict):
         raw_vst = config.get("bingx_vst")
@@ -140,31 +129,6 @@ def load_runtime_config(
         item.strip().upper().replace("-", "") for item in
         (env.get("EDGEHUNTER_BINGX_VST_SYMBOL_ALLOWLIST") or "").split(",") if item.strip()
     ))
-    enabled = _boolean(_env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_ENABLED", "enabled"), False)
-    interval = _integer(_env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_INTERVAL_MINUTES", "interval_minutes"), 20)
-    if not 15 <= interval <= 30:
-        raise ValueError("EDGEHUNTER_GRID_DCA_INTERVAL_MINUTES должен быть от 15 до 30")
-    min_volume = _positive_float(
-        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_MIN_VOLUME_USDT", "min_volume_24h_usdt"),
-        30_000_000.0, allow_zero=False,
-    )
-    max_spread = _positive_float(
-        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_MAX_SPREAD_PCT", "max_spread_pct"),
-        0.05, allow_zero=False,
-    )
-    history_hours = _positive_integer(
-        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_HISTORY_HOURS", "history_hours"), 72,
-    )
-    max_symbols = _positive_integer(
-        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_MAX_SYMBOLS_PER_CYCLE", "max_symbols_per_cycle"), 100,
-    )
-    http_concurrency = _positive_integer(
-        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_HTTP_CONCURRENCY", "http_concurrency"), 4,
-    )
-    base_order = _positive_float(
-        _env_or_toml(env, grid_dca, "EDGEHUNTER_GRID_DCA_BASE_ORDER_USDT", "base_order_usdt"),
-        10.0, allow_zero=False,
-    )
     return RuntimeConfig(
         telegram_token=token, telegram_chat_id=chat_id, telegram_topic_ids=topic_ids,
         telegram_system_chat_id=system_chat_id, telegram_system_topic_id=system_topic_id,
@@ -180,9 +144,6 @@ def load_runtime_config(
         send_minute_alerts_to_main=_boolean(env.get("SEND_MINUTE_ALERTS_TO_MAIN"), True),
         tg_send_raw_zone_alerts=_boolean(
             _env_or_toml(env, notify, "EDGEHUNTER_TG_SEND_RAW_ZONE_ALERTS", "send_raw_zone_alerts"), False,
-        ),
-        tg_send_grid_alerts=_boolean(
-            _env_or_toml(env, notify, "EDGEHUNTER_TG_SEND_GRID_ALERTS", "send_grid_alerts"), False,
         ),
         tg_send_early_watch=_boolean(env.get("EDGEHUNTER_TG_SEND_EARLY_WATCH"), False),
         tg_send_sol_major_moves=_boolean(env.get("EDGEHUNTER_TG_SEND_SOL_MAJOR_MOVES"), False),
@@ -210,11 +171,7 @@ def load_runtime_config(
             _env_or_toml(env, bingx_vst, "EDGEHUNTER_BINGX_VST_MAX_SAME_SIDE", "max_same_side"), 4,
         ),
         bingx_vst_symbol_allowlist=vst_allowlist,
-        macro_endpoints=endpoints, grid_dca_enabled=enabled,
-        grid_dca_interval_minutes=interval, grid_dca_min_volume_usdt=min_volume,
-        grid_dca_max_spread_pct=max_spread, grid_dca_history_hours=history_hours,
-        grid_dca_max_symbols_per_cycle=max_symbols, grid_dca_http_concurrency=http_concurrency,
-        grid_dca_base_order_usdt=base_order,
+        macro_endpoints=endpoints,
     )
 
 

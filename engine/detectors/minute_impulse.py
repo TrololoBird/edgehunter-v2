@@ -49,7 +49,9 @@ class MinuteAlertConfig:
 
 
 def minute_delivery_channel(kind, config: MinuteAlertConfig):
-    if kind == "WATCH" and not config.send_raw_volume_spike_to_telegram:
+    if kind in {"CREEPING_PUMP", "CREEPING_DUMP"} or (
+        kind == "WATCH" and not config.send_raw_volume_spike_to_telegram
+    ):
         return "internal_trigger"
     return "telegram"
 

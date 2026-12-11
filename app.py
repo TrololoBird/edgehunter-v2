@@ -12,8 +12,6 @@ import os
 import random
 import re
 import signal
-import sqlite3
-import sys
 import time
 from bisect import bisect_right
 from collections import Counter, deque
@@ -33,8 +31,6 @@ os.environ.setdefault("_RJEM_MALLOC_CONF", "dirty_decay_ms:500,muzzy_decay_ms:0"
 
 
 from config import TOPICS, VST_BASE_URL, load_runtime_config
-from core.instruments import canonical_asset_key
-from screener.grid_dca import detect_grid_kill_switches, format_grid_kill_switch_alert
 from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
 from data.ccxt_transport import IncompleteTradePagination
 from data.feed_values import now_ms as _exchange_now_ms
@@ -211,24 +207,6 @@ class EdgeHunterApp:
         self._signal_archive_until: dict[str, int] = {}
         from engine.watchdog import WatchdogAlertMonitor
         self._watchdog_monitor = WatchdogAlertMonitor(started_at_ms=self._process_start_ms)
-        self._prev_grid_rows: list[dict[str, Any]] = []
-        self._ready_grid_assets: dict[str, dict[str, Any]] = {}
-        self._last_screener_seen_ms: int = 0
-
-    async def _record_grid_alert(self, event: dict[str, Any], now_ms: int) -> None:
-        symbol = str(event.get("symbol") or "")
-        if not symbol:
-            return
-        key = f"{symbol}:{event['level']}"
-        if not await self.repo.save_grid_alert(key, now_ms, orjson.dumps(event).decode()):
-            return
-        if self.bot is None or not self.settings.tg_send_grid_alerts:
-            return
-        try:
-            await self.bot.send(format_grid_kill_switch_alert(event), topic="Демо / Сервис")
-        except Exception as exc:
-            self._record_error("grid_kill_switch_alert", exc, symbol=symbol)
-
     def _record_error(self, source: str, exc: Exception, *, symbol: str = "—",
                       as_of_ms: int | None = None, signal_id: str = "—") -> None:
         self._runtime_errors[source] = self._runtime_errors.get(source, 0) + 1
@@ -344,7 +322,6 @@ class EdgeHunterApp:
             web = create_app(db_path=self.db_path, parquet_dir=self.parquet_path, feed=self.feed, external_snapshot=self.external_snapshot,
                              initialize_db=False, reject_diagnostics=self.reject_diagnostics,
                              runtime_errors=self._runtime_errors, integrations=self.integrations,
-                             screener_snapshot_max_age_ms=2 * self.settings.grid_dca_interval_minutes * 60_000,
                              pump_dump_engine=self.pump_dump_engine, archive_status=self.recorder.status,
                              coin_states=self.coin_states)
             self.web_app = web
@@ -414,8 +391,6 @@ class EdgeHunterApp:
         self._tasks.append(self._start_supervised(
             lambda: watchdog_loop(self._stop, interval_s=15.0), "v2-sd-watchdog",
         ))
-        if self.settings.grid_dca_enabled:
-            self._tasks.append(self._start_supervised(self._grid_dca_after_history, "v2-grid-dca-worker"))
         sd_notify("READY=1")
         await self._stop.wait()
         sd_notify("STOPPING=1")
@@ -498,64 +473,6 @@ class EdgeHunterApp:
             await self.repo.close()
         except Exception as exc:
             self._record_error("repo_close", exc)
-
-    async def _grid_dca_after_history(self) -> None:
-        assert self.feed is not None
-        await self._history_ready.wait()
-        stale_after = self.settings.grid_dca_interval_minutes * 3 * 60
-        while not self._stop.is_set():
-            started_ms = _exchange_now_ms()
-            core = self.feed.symbols
-            child = await asyncio.create_subprocess_exec(
-                sys.executable, "-m", "screener.worker", "--db", str(self.db_path),
-                "--parquet", str(self.parquet_path), *core,
-            )
-            try:
-                logger.info("Grid/DCA worker started, pid=%s", child.pid)
-                async with asyncio.TaskGroup() as tasks:
-                    stopping = tasks.create_task(self._stop.wait())
-                    exited = tasks.create_task(child.wait())
-                    stale = tasks.create_task(self._wait_for_stale_grid_dca(started_ms, stale_after, core))
-                    done, pending = await asyncio.wait((stopping, exited, stale), return_when=asyncio.FIRST_COMPLETED)
-                    for task in pending:
-                        task.cancel()
-                if exited in done and not self._stop.is_set():
-                    logger.warning("Grid/DCA worker exited, status=%s", exited.result())
-                elif stale in done and not self._stop.is_set():
-                    if stale.result() == "universe_rotated":
-                        logger.info("Grid/DCA worker refreshing rotated COURSE_CORE")
-                    else:
-                        logger.warning("Grid/DCA worker pid=%s has no fresh snapshot for %ss; restarting",
-                                       child.pid, stale_after)
-            finally:
-                if child.returncode is None:
-                    try:
-                        child.terminate()
-                        await asyncio.wait_for(child.wait(), timeout=2.0)
-                    except ProcessLookupError:
-                        pass
-                    except TimeoutError:
-                        child.kill()
-                        await child.wait()
-            if not self._stop.is_set():
-                try:
-                    await asyncio.wait_for(self._stop.wait(), timeout=15)
-                except TimeoutError:
-                    pass
-
-    async def _wait_for_stale_grid_dca(self, started_ms: int, stale_after: int, core: tuple[str, ...]) -> str:
-        while True:
-            await asyncio.sleep(min(30, stale_after))
-            if set(self.feed.symbols) != set(core):
-                return "universe_rotated"
-            try:
-                updated_ms = await self.repo.latest_screener_update_ms()
-            except (OSError, sqlite3.Error) as exc:
-                self._record_error("grid_dca_watchdog", exc)
-                continue
-            now_ms = _exchange_now_ms()
-            if now_ms - max(started_ms, updated_ms or 0) >= stale_after * 1000:
-                return "stale"
 
     async def _seed_parquet(self) -> None:
         assert self.feed is not None
@@ -1836,29 +1753,6 @@ class EdgeHunterApp:
                         )
                     else:
                         logger.info("Pump/Dump delivery expired signal=%s age_ms=%d", pd_sig.signal_id, delivery_age)
-                if (
-                    state.phase in {"IGNITION", "EXPANSION", "PREP", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP", "POST_PUMP_BLEED"}
-                    or "RE_IGNITION_WATCH" in state.tags
-                ):
-                    try:
-                        asset = canonical_asset_key(symbol)
-                    except ValueError:
-                        asset = symbol
-                    previous = self._ready_grid_assets.get(asset)
-                    if previous is not None:
-                        reasons = [r for r in (state.phase, *(state.tags or ())) if r]
-                        await self._record_grid_alert({
-                            "symbol": asset,
-                            "previous_classification": previous["classification"],
-                            "current_classification": "PUMP_DUMP_REGIME", "level": "KILL_SWITCH",
-                            "direction": previous["direction"],
-                            "price": pd_sig.price_last if pd_sig is not None else None,
-                            "range_pos_pct": previous["range_pos_pct"],
-                            "range_pos_from_scan": True,
-                            "reasons": list(dict.fromkeys(reasons)),
-                            "as_of_ms": now_ms,
-                        }, now_ms)
-                        self._ready_grid_assets.pop(asset, None)
             except Exception as exc:
                 self._record_error("pump_dump_eval", exc, symbol=symbol)
             await asyncio.sleep(0)
@@ -2435,30 +2329,6 @@ class EdgeHunterApp:
                             )
                         except Exception as exc:
                             self._record_error(f"watchdog_alert_{alert_key}", exc)
-                try:
-                    scan = await pool.fetch_all("""
-                        WITH scan AS (SELECT COALESCE(
-                            (SELECT CAST(value AS INTEGER) FROM service_state WHERE key='grid_scan_completed_ms'),
-                            MAX(as_of_ms),0) AS completed_ms FROM screener_grid_dca_latest)
-                        SELECT scan.completed_ms,grid.symbol,grid.classification,grid.direction,
-                               grid.reject_reasons_json,grid.as_of_ms,grid.metrics_json,
-                               json_extract(grid.metrics_json,'$.range_pos_pct') AS range_pos_pct
-                        FROM scan LEFT JOIN screener_grid_dca_latest grid ON 1=1
-                    """)
-                except Exception as exc:
-                    self._record_error("grid_kill_switch_poll", exc)
-                else:
-                    completed = scan[0]["completed_ms"]
-                    if completed > self._last_screener_seen_ms:
-                        grid_rows = [row for row in scan if row["symbol"]]
-                        for event in detect_grid_kill_switches(self._prev_grid_rows, grid_rows):
-                            await self._record_grid_alert(event, stamp)
-                        self._prev_grid_rows = grid_rows
-                        self._last_screener_seen_ms = completed
-                        self._ready_grid_assets = {
-                            row["symbol"]: row for row in grid_rows
-                            if row["classification"] in {"GRID_READY", "BOTH_READY"}
-                        }
                 macro = self.external_snapshot
                 if macro is not None:
                     payload = {"as_of_ms": macro.as_of_ms, "metrics": macro.macro, "freshness": macro.macro_freshness}
@@ -2607,7 +2477,6 @@ class EdgeHunterApp:
                 "trade_followup_enabled": self.settings.telegram_trade_followup_enabled,
                 "minute_alerts_enabled": self.bot is not None and self.bot.minute_alerts_enabled(),
                 "raw_zone_alerts_enabled": self.bot is not None and self.settings.tg_send_raw_zone_alerts,
-                "grid_alerts_enabled": self.bot is not None and self.settings.tg_send_grid_alerts,
             },
             "bingx_vst": {key: self._vst_status.get(key) for key in (
                 "enabled", "authenticated", "last_reconcile_ms", "open_positions_count", "open_orders_count",

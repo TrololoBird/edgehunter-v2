@@ -20,7 +20,6 @@ from snapshot.store import LiquidationPoint
 from storage.repos.signals import SignalsRepository
 from storage.repos.journal import JournalRepository
 from storage.repos.vst import VstRepository
-from storage.repos.screener import ScreenerRepository
 from storage.repos.microstructure import MicrostructureRepository
 
 
@@ -191,56 +190,6 @@ CREATE TABLE IF NOT EXISTS macro_events (
     notified_at_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_macro_events_ts ON macro_events(ts_ms);
-CREATE TABLE IF NOT EXISTS screener_grid_dca_latest (
-    symbol TEXT PRIMARY KEY,
-    as_of_ms INTEGER NOT NULL,
-    classification TEXT NOT NULL CHECK (classification IN
-        ('GRID_READY','DCA_READY','BOTH_READY','SKIP','DATA_INSUFFICIENT')),
-    direction TEXT,
-    warning_flags_json TEXT NOT NULL,
-    reject_reasons_json TEXT NOT NULL,
-    metrics_json TEXT NOT NULL,
-    grid_preset_json TEXT,
-    dca_preset_json TEXT,
-    hours_in_regime REAL,
-    updated_at_ms INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_grid_dca_latest_asof ON screener_grid_dca_latest(as_of_ms);
-CREATE TABLE IF NOT EXISTS screener_grid_dca_history (
-    id INTEGER PRIMARY KEY,
-    symbol TEXT NOT NULL,
-    as_of_ms INTEGER NOT NULL,
-    classification TEXT NOT NULL CHECK (classification IN
-        ('GRID_READY','DCA_READY','BOTH_READY','SKIP','DATA_INSUFFICIENT')),
-    direction TEXT,
-    warning_flags_json TEXT NOT NULL,
-    reject_reasons_json TEXT NOT NULL,
-    metrics_json TEXT NOT NULL,
-    grid_preset_json TEXT,
-    dca_preset_json TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_grid_dca_history_symbol_asof
-    ON screener_grid_dca_history(symbol, as_of_ms);
-CREATE INDEX IF NOT EXISTS idx_grid_dca_history_asof
-    ON screener_grid_dca_history(as_of_ms);
-CREATE TABLE IF NOT EXISTS active_manual_bots (
-    bot_id INTEGER PRIMARY KEY,
-    symbol TEXT NOT NULL,
-    exchange TEXT NOT NULL DEFAULT 'BingX',
-    bot_type TEXT NOT NULL CHECK (bot_type IN ('GRID','DCA')),
-    side TEXT NOT NULL CHECK (side IN ('LONG','SHORT','NEUTRAL')),
-    grid_lower REAL,
-    grid_upper REAL,
-    dca_entry REAL,
-    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
-    created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
-    last_alert_code TEXT,
-    last_alert_at_ms INTEGER,
-    CHECK (bot_type != 'GRID' OR (grid_lower IS NOT NULL AND grid_upper IS NOT NULL
-                                  AND grid_lower < grid_upper)),
-    CHECK (bot_type != 'DCA' OR dca_entry IS NOT NULL)
-);
 CREATE TABLE IF NOT EXISTS pump_dump_state (
     symbol TEXT PRIMARY KEY,
     config_hash TEXT NOT NULL,
@@ -257,18 +206,10 @@ CREATE TABLE IF NOT EXISTS pump_dump_outcomes (
     failure_tag TEXT NOT NULL,
     PRIMARY KEY (signal_id, horizon)
 );
-CREATE INDEX IF NOT EXISTS idx_manual_bots_active_symbol
-    ON active_manual_bots(active, symbol);
-CREATE TABLE IF NOT EXISTS active_manual_bot_alerts (
-    bot_id INTEGER NOT NULL REFERENCES active_manual_bots(bot_id) ON DELETE CASCADE,
-    alert_code TEXT NOT NULL,
-    last_alert_at_ms INTEGER NOT NULL,
-    PRIMARY KEY(bot_id, alert_code)
-);
 """
 
 
-class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRepository, MicrostructureRepository):
+class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, MicrostructureRepository):
     """SQLite repository whose public methods await blocking sqlite work in threads."""
 
     def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
@@ -385,12 +326,6 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
             if progress is not None:
                 self._liquidation_history_progress[key] = progress
         await self._run_write(write)
-
-    async def save_grid_alert(self, key: str, as_of_ms: int, payload_json: str) -> bool:
-        def write() -> bool:
-            with self._connection() as db:
-                return runtime.save_grid_alert(db, key, as_of_ms, payload_json)
-        return await self._run_write(write)
 
     async def enqueue_delivery(
         self,
@@ -747,7 +682,6 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, ScreenerRe
                 WHERE s.strategy_id IN ('SFP_REVERSAL','TREND_BREAKOUT')
                   AND s.entered_at_ms IS NOT NULL
             """)
-            self._migrate_grid_screener(connection)
             trade_journal.backfill_model(connection)
             trade_journal.backfill_vst(connection)
             connection.execute("CREATE INDEX IF NOT EXISTS idx_vst_demo_order_id ON vst_demo_orders(order_id)")
@@ -999,7 +933,6 @@ CREATE TABLE IF NOT EXISTS macro_rebound_outcomes (
     @staticmethod
     def _migrate_indexes(connection: sqlite3.Connection) -> None:
         for stmt in (
-            "CREATE INDEX IF NOT EXISTS idx_grid_history_as_of_ms ON screener_grid_dca_history(as_of_ms, symbol, id)",
             "CREATE INDEX IF NOT EXISTS idx_signals_state_formed ON signals(state, formed_at_ms)",
             "CREATE INDEX IF NOT EXISTS idx_working_trades_signal_source ON working_trades(signal_id, source)",
             "CREATE INDEX IF NOT EXISTS idx_trade_events_signal_ts ON trade_events(signal_id, event_ts_ms)",
@@ -1017,39 +950,6 @@ CREATE TABLE IF NOT EXISTS macro_rebound_outcomes (
             for name, dtype in definitions:
                 if name not in existing:
                     connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {dtype}")
-
-    @staticmethod
-    def _migrate_grid_screener(connection: sqlite3.Connection) -> None:
-        """Additive migrations for installations with an earlier screener schema."""
-        required_columns = {
-            "screener_grid_dca_latest": {
-                "direction": "TEXT",
-                "warning_flags_json": "TEXT NOT NULL DEFAULT '[]'",
-                "reject_reasons_json": "TEXT NOT NULL DEFAULT '[]'",
-                "metrics_json": "TEXT NOT NULL DEFAULT '{}'",
-                "grid_preset_json": "TEXT", "dca_preset_json": "TEXT",
-                "hours_in_regime": "REAL", "updated_at_ms": "INTEGER NOT NULL DEFAULT 0",
-            },
-            "screener_grid_dca_history": {
-                "direction": "TEXT",
-                "warning_flags_json": "TEXT NOT NULL DEFAULT '[]'",
-                "reject_reasons_json": "TEXT NOT NULL DEFAULT '[]'",
-                "metrics_json": "TEXT NOT NULL DEFAULT '{}'",
-                "grid_preset_json": "TEXT", "dca_preset_json": "TEXT",
-            },
-            "active_manual_bots": {
-                "exchange": "TEXT NOT NULL DEFAULT 'BingX'", "bot_type": "TEXT NOT NULL DEFAULT 'GRID'",
-                "side": "TEXT NOT NULL DEFAULT 'NEUTRAL'", "grid_lower": "REAL",
-                "grid_upper": "REAL", "dca_entry": "REAL", "active": "INTEGER NOT NULL DEFAULT 1",
-                "created_at_ms": "INTEGER NOT NULL DEFAULT 0", "updated_at_ms": "INTEGER NOT NULL DEFAULT 0",
-                "last_alert_code": "TEXT", "last_alert_at_ms": "INTEGER",
-            },
-        }
-        for table, columns in required_columns.items():
-            present = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
-            for name, definition in columns.items():
-                if name not in present:
-                    connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
     async def upsert_asset_meta(
         self,

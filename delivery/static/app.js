@@ -1746,33 +1746,7 @@
       const byType = table([['Тип события','signal_type'],['Горизонт','horizon'],['Методика','outcome_method'],['Рассчитано','evaluated'],['В средних','samples'],['Без входа','without_entry'],['Неоднозначно','ambiguous'],
         ['MFE','mfe'],['MAE','mae'],['К закрытию','ret']], cohorts);
       $('pump-dump-content').innerHTML = '<h2>Движение по типам событий</h2>' + byType + table([['Время','ts'],['Символ','symbol'],['Сигнал','type'],['Цена','price'],['План','plan'],['Движение от базы','pump'],['RVOL','rvol'],['ΔOI 15m¹','oi15'],['OI/ADV','oi_adv'],['Funding 8h','f8h'],['Правила','score'],['Telegram','telegram'],['MFE / MAE / закрытие','outcome']], rows, new Set(['symbol','outcome'])) + '<p class="muted">¹ Binance для сигналов новой методики.</p>';
-      const [epRes, vrRes] = await Promise.all([
-        api('screener/grid-dca/episodes?limit=20').catch(() => null),
-        api('macro-rebound').catch(() => null),
-      ]);
-      if ($('bots-episodes')) {
-        const epStatus = {
-          OBSERVING: 'Активен',
-          EXIT_OBSERVED: 'Выход из диапазона',
-          WINDOW_COMPLETE: 'Окно завершено',
-          DATA_GAP: 'Разрыв данных',
-        };
-        const epRows = (epRes?.items || []).map(e => ({
-          symbol: symBtn(e.symbol),
-          regime: `${e.classification} (${e.direction || 'NEUTRAL'})`,
-          started: dateTime(e.started_at_ms),
-          ended: e.first_observed_range_exit_ms
-            ? dateTime(e.first_observed_range_exit_ms)
-            : e.status === 'OBSERVING'
-              ? 'Активен'
-              : e.last_observed_at_ms ? dateTime(e.last_observed_at_ms) : '—',
-          dur: e.minutes_to_range_exit != null ? `${fmt(e.minutes_to_range_exit, 1)} мин` : '—',
-          reason: epStatus[e.status] || e.status || '—',
-        }));
-        $('bots-episodes').innerHTML = epRows.length
-          ? table([['Символ','symbol'],['Режим','regime'],['Начало','started'],['Завершён / Выход','ended'],['Длит.','dur'],['Статус','reason']], epRows, new Set(['symbol']))
-          : '<div class="empty">Эпизодов Grid/DCA пока нет</div>';
-      }
+      const vrRes = await api('macro-rebound').catch(() => null);
       if ($('bots-v-rebound')) {
         const vrRows = (vrRes?.events || vrRes?.items || []).map(v => ({
           ts: dateTime(v.ts_ms),
@@ -2083,80 +2057,6 @@
     ]);
     $('venues-content').innerHTML = table([['Биржа','venue'],['Рынки','markets'],['Данные с запуска','data'],['Срезы OI','oi'],['События ликвидации','liquidations'],['HTTP 429','limited']], venues);
   }
-  function renderGridPreset(p) {
-    if(!p) return '—';
-    const side = p.side || 'NEUTRAL';
-    const slTp = side === 'LONG'
-      ? `SL ${fmtPrice(p.grid_sl_lower)} · TP ${fmtPrice(p.grid_sl_upper)}`
-      : side === 'SHORT'
-        ? `SL ${fmtPrice(p.grid_sl_upper)} · TP ${fmtPrice(p.grid_sl_lower)}`
-        : `SL ${fmtPrice(p.grid_sl_lower)}–${fmtPrice(p.grid_sl_upper)}`;
-    const interval = Number(p.grid_interval_usdt);
-    const intervalLabel = Number.isFinite(interval) && interval > 0
-      ? ` · Интервал ${interval.toLocaleString('ru-RU', { maximumSignificantDigits: 8 })} USDT` : '';
-    return `${esc(side)} · Lower–Upper ${fmtPrice(p.grid_lower)}–${fmtPrice(p.grid_upper)} · ${slTp}${intervalLabel} · Относительный шаг ${fmt(p.step_pct,2)}% · ${fmt(p.levels,0)} levels · Lev ${fmt(p.recommended_max_leverage,0)}x · Min ${fmt(p.grid_min_deposit_usdt,2)} USDT`;
-  }
-  function renderDcaPreset(p) {
-    if(!p) return '—';
-    const roi = p.tp_roi_pct ? ` (ROI ${fmt(p.tp_roi_pct,2)}%)` : '';
-    const sl = p.sl_price ? ` · SL ${fmtPrice(p.sl_price)}` : '';
-    return `${esc(p.side || 'LONG')} · Step ${fmt(p.step_pct,2)}% · TP ${fmt(p.tp_price_pct ?? p.tp_pct,2)}%${roi}${sl} · Mult ${fmt(p.multiplier,2)}x · Adds ${fmt(p.max_additions,0)} · Lev ${fmt(p.recommended_max_leverage,0)}x · Min ${fmt(p.dca_min_deposit_usdt,2)} USDT`;
-  }
-  let screenerRequest = 0;
-  async function loadGridDca() {
-    const mode=$('screener-mode').value;
-    const request = ++screenerRequest;
-    try {
-      const data=await fetchJson(`/api/screener/grid-dca?mode=${encodeURIComponent(mode)}`);
-      if (request !== screenerRequest) return;
-      const alerts = (data.recent_alerts || []).map(event => ({
-        time: dateTime(event.observed_at_ms),
-        symbol: event.symbol,
-        level: event.level === 'KILL_SWITCH' ? 'Стоп-сигнал' : 'Предупреждение',
-        status: `${event.previous_classification} → ${event.current_classification}`,
-        reasons: event.reasons?.join(', ') || '—',
-      }));
-      updateHtml($('grid-alerts'), alerts.length
-        ? table([['Время','time'], ['Символ','symbol'], ['Событие','level'],
-          ['Смена режима','status'], ['Причины','reasons']], alerts)
-        : '<div class="empty">Событий за 24 часа нет</div>');
-      const expanded = new Set([...$('screener-content').querySelectorAll('details[open]')].map(x => x.dataset.symbol));
-      const rows=data.items||[];
-      $('screener-meta').textContent = `${data.count} из ${data.total_count} пар · обновлено ${dateTime(data.latest_as_of_ms)}`;
-      if (!rows.length) {
-        const message = data.total_count > 0 && mode !== 'all'
-          ? 'Нет подходящих пар для выбранного режима'
-          : 'Нет срезов. Скринер выключен или цикл ещё не записывал результаты.';
-        $('screener-content').innerHTML = `<div class="empty">${message}</div>`;
-        return;
-      }
-      const headers = [['Symbol','symbol'],['Status','status'],['Direction','direction'],['Hours','hours'],['NATR','natr'],['ER','er'],['ADX','adx'],['OI 24h%','oi'],['Funding','funding'],['Range Pos%','range'],['Фаза','phase'],['Warnings / Data','warnings'],['Presets','preset']];
-      const displayRows = rows.map(x => {
-        const statusClass=x.data_status==='STALE'?'insufficient':({BOTH_READY:'ready',GRID_READY:'ready',DCA_READY:'ready',SKIP:'skip',DATA_INSUFFICIENT:'insufficient'})[x.classification]||'skip';
-        const dir=x.direction||'NEUTRAL';
-        const dirClass=({LONG:'long',SHORT:'short',NEUTRAL:'neutral'})[dir]||'neutral';
-        const tierTag = x.grid_tier ? `${x.grid_tier}${x.size_mult != null ? ` (${fmt(x.size_mult, 1)}x)` : ''}` : null;
-        const flags=[...(tierTag ? [tierTag] : []), ...(x.warning_flags||[]),...(x.data_status&&x.data_status!=='OK'?[x.data_status]:[])];
-        const hasPresets=x.classification!=='SKIP'&&(x.grid_preset||x.dca_preset);
-        const preset=hasPresets?`<details data-symbol="${esc(x.symbol)}"${expanded.has(x.symbol) ? ' open' : ''}><summary>Показать</summary><div class="preset-lines">${x.grid_preset?`<div><b>Grid</b> ${esc(renderGridPreset(x.grid_preset))}</div>`:''}${x.dca_preset?`<div><b>DCA</b> ${esc(renderDcaPreset(x.dca_preset))}</div>`:''}</div></details>`:'—';
-        return {
-          symbol: symBtn(x.binance_symbol || x.symbol, x.symbol),
-          status: `<span class="screener-status ${statusClass}">${esc(x.data_status==='STALE'?'STALE':x.classification)}</span>`,
-          direction: `<span class="dir-badge ${dirClass}">${esc(dir)}</span>`,
-          hours: fmt(x.hours_in_regime,1), natr: fmt(x.natr,2), er: fmt(x.er,3), adx: fmt(x.adx,1),
-          oi: x.oi_change_24h_pct == null ? '—' : `${fmt(x.oi_change_24h_pct,2)}${x.oi_basis === 'legacy_notional' ? ' · USD' : ''}`, funding: x.funding_rate == null ? '—' : percent(x.funding_rate * 100, 3),
-          range: fmt(x.range_pos_pct,1), phase: x.metrics?.phase ?? x.phase ?? '—', preset,
-          warnings: `${flags.length ? flags.map(flag => `<span class="warning-tag">${esc(flag)}</span>`).join(' ') : '—'}${x.reject_reasons?.length ? `<small class="reject-line">${esc(x.reject_reasons.join(', '))}</small>` : ''}`,
-        };
-      });
-      $('screener-content').innerHTML = table(headers, displayRows, new Set(['symbol','status','direction','warnings','preset']));
-    } catch (error) {
-      if (request !== screenerRequest) return;
-      $('screener-meta').textContent = 'Срез недоступен';
-      updateHtml($('grid-alerts'), '<div class="empty">События недоступны</div>');
-      $('screener-content').innerHTML = `<div class="empty screener-error"><span class="red" role="alert">Не удалось загрузить скринер: ${esc(error.message)}</span><button type="button" id="screener-retry">Повторить</button></div>`;
-    }
-  }
   async function loadMacro() {
     const data=await api('macro');const m=data.metrics||{};
     const metrics = ['US10Y', 'DXY', 'USDJPY', 'Gold', 'Oil', 'Nasdaq', 'VIX'];
@@ -2178,7 +2078,7 @@
     try {
       if(tab==='terminal') await loadCoin();
       if(tab==='scanner') await Promise.all([loadScalp(), loadFunnel(), loadAnomalies()]);
-      if(tab==='bots') await Promise.all([loadPumpDump(), loadGridDca()]);
+      if(tab==='bots') await loadPumpDump();
       if(tab==='diagnostics') await loadStats();
       if(tab==='system') await loadHealth();
     } catch(error) { console.error(error); }
@@ -2401,10 +2301,6 @@
     syncVersionSwitch('funnel-version-switch', 'data-funnel-version', state.funnelVersion);
     loadFunnel();
   });
-  $('screener-mode').addEventListener('change', loadGridDca);
-  $('screener-content').addEventListener('click', event => {
-    if (event.target.closest('#screener-retry')) loadGridDca();
-  });
   $('scalp-setup').addEventListener('change', drawScalp);
   $('scalp-distance').addEventListener('change', drawScalp);
   $('scalp-search').addEventListener('input', drawScalp);
@@ -2446,7 +2342,7 @@
     if (state.tab === 'terminal' && !document.hidden && !coinPending) {
       loadCoin({ silent: true, preserveViewport: true });
     }
-    if(state.tab==='bots') Promise.allSettled([loadPumpDump(), loadGridDca()]);
+    if(state.tab==='bots') Promise.allSettled([loadPumpDump()]);
     if(state.tab==='scanner') Promise.allSettled([loadScalp(), loadFunnel(), loadAnomalies()]);
     loadHealth().catch(()=>{});
     refreshCountdown();

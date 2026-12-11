@@ -4,16 +4,9 @@ import sqlite3
 from delivery import web_api
 
 
-def test_sqlite_indexes_and_explain_query_plan_grid_history(repo):
+def test_sqlite_indexes_and_explain_query_plans(repo):
     with sqlite3.connect(repo.db_path) as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == 14
-        eqp = db.execute(
-            "EXPLAIN QUERY PLAN SELECT symbol,as_of_ms FROM screener_grid_dca_history "
-            "WHERE as_of_ms >= 1000 ORDER BY symbol,as_of_ms,id"
-        ).fetchall()
-        plan_text = " ".join(str(row) for row in eqp)
-        assert "idx_grid_history_as_of_ms" in plan_text or "idx_grid_dca_history" in plan_text
-
         eqp_signals = db.execute(
             "EXPLAIN QUERY PLAN SELECT signal_id FROM signals WHERE logic_version=15 ORDER BY formed_at_ms DESC"
         ).fetchall()
@@ -29,7 +22,6 @@ def test_sqlite_indexes_and_explain_query_plan_grid_history(repo):
 
         indexes = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         for expected in (
-            "idx_grid_history_as_of_ms",
             "idx_signals_state_formed",
             "idx_signals_version_formed",
             "idx_working_trades_signal_source",
@@ -174,58 +166,6 @@ def test_delivery_app_exposes_only_read_only_http_routes(tmp_path):
     for route in app.routes:
         methods = getattr(route, "methods", None) or set()
         assert not (methods & mutating_methods), f"Unexpected mutating route: {getattr(route, 'path', route)} {methods}"
-
-
-def test_grid_dca_episodes_respects_limit_query_param(tmp_path, repo):
-    import json
-    import time
-
-    import httpx
-
-    now_ms = int(time.time() * 1000)
-
-    async def exercise():
-        with repo._connection() as db:
-            for idx, sym in enumerate(("BTCUSDT", "ETHUSDT", "SOLUSDT")):
-                ts = now_ms - idx * 60_000
-                db.execute(
-                    """INSERT INTO screener_grid_dca_history (
-                        symbol, as_of_ms, classification, warning_flags_json, reject_reasons_json,
-                        metrics_json, grid_preset_json
-                    ) VALUES (?, ?, 'SKIP', '[]', '[]', ?, NULL)""",
-                    (sym, ts - 300_000, json.dumps({"close": "105"})),
-                )
-                db.execute(
-                    """INSERT INTO screener_grid_dca_history (
-                        symbol, as_of_ms, classification, warning_flags_json, reject_reasons_json,
-                        metrics_json, grid_preset_json
-                    ) VALUES (?, ?, 'GRID_READY', '[]', '[]', ?, ?)""",
-                    (
-                        sym,
-                        ts,
-                        json.dumps({"range_low": "100", "range_high": "110"}),
-                        json.dumps({"grid_lower": "100", "grid_upper": "110"}),
-                    ),
-                )
-        app = web_api.create_app(
-            db_path=repo.db_path, parquet_dir=tmp_path,
-            initialize_db=False, projections_only=True,
-        )
-        async with app.router.lifespan_context(app):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                resp = await client.get("/api/screener/grid-dca/episodes", params={"hours": 24, "limit": 2})
-                assert resp.status_code == 200, resp.text
-                body = resp.json()
-                assert body["limit"] == 2
-                assert body["count"] == 2
-                assert body["total_count"] == 3
-                assert len(body["items"]) == 2
-                assert [item["symbol"] for item in body["items"]] == ["BTCUSDT", "ETHUSDT"]
-
-                bad = await client.get("/api/screener/grid-dca/episodes", params={"limit": 0})
-                assert bad.status_code == 422
-
-    asyncio.run(exercise())
 
 
 def test_sqlite_wal_noop_and_empty_outbox_skips_writer(repo):
