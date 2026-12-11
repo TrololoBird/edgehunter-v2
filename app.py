@@ -797,9 +797,13 @@ class EdgeHunterApp:
         if self._core_data_gaps(plan.symbol):
             return "DATA_DEGRADED"
         available = self._vst_client.cached_contract_available(plan.symbol) if self._vst_client else None
-        if available is not None:
-            context = {**(context or {}), "vst_available": available}
-        reason = await self.repo.admit_signal(zone, plan, as_of_ms, context)
+        def admission_context():
+            resolved = context() if callable(context) else context
+            return {**(resolved or {}), "vst_available": available}
+
+        reason = await self.repo.admit_signal(
+            zone, plan, as_of_ms, admission_context if available is not None else context,
+        )
         if reason is None:
             self.feed.trade_touches.activate(plan.symbol)
             row = await self.repo.get_signal(plan.signal_id)
