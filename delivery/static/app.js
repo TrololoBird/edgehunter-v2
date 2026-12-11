@@ -177,7 +177,7 @@
   function syncVersionSwitch(containerId, attr, value) {
     const box = $(containerId);
     if (!box) return;
-    const norm = value === '' ? '22' : String(value);
+    const norm = value === '' ? '23' : String(value);
     for (const btn of box.querySelectorAll(`[${attr}]`)) {
       btn.classList.toggle('selected', btn.getAttribute(attr) === norm);
     }
@@ -280,8 +280,8 @@
       }
     };
     setField('period', params.get('period') ?? params.get('scope') ?? 'all');
-    setField('logic_version', params.get('logic_version') ?? params.get('version') ?? '22');
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', form.elements.logic_version?.value || '22');
+    setField('logic_version', params.get('logic_version') ?? params.get('version') ?? '23');
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', form.elements.logic_version?.value || '23');
     setField('strategy_id', params.get('strategy_id') ?? '');
     setField('tf', params.get('stats_tf') ?? '');
     setField('symbol', params.get('stats_symbol') ?? '');
@@ -1586,7 +1586,7 @@
 
   async function loadFunnel() {
     try {
-      const fVer = state.funnelVersion ?? '22';
+      const fVer = state.funnelVersion ?? '23';
       const fQuery = fVer && fVer !== 'all' ? `?logic_version=${encodeURIComponent(fVer)}` : '';
       const data = await api(`funnel${fQuery}`);
       const d = data.diagnostics || {};
@@ -2378,17 +2378,17 @@
   $('anomaly-filter').addEventListener('change',loadAnomalies);
   $('stats-filters').addEventListener('submit', event => {
     event.preventDefault();
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '22');
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '23');
     loadStats().catch(error => { $('stats-content').textContent = error.message; });
   });
   $('stats-filters').addEventListener('change', () => {
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '22');
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '23');
     loadStats().catch(error => { $('stats-content').textContent = error.message; });
   });
   $('stats-version-switch')?.addEventListener('click', event => {
     const btn = event.target.closest('[data-stats-version]');
     if (!btn) return;
-    const ver = btn.getAttribute('data-stats-version') || '22';
+    const ver = btn.getAttribute('data-stats-version') || '23';
     const sel = $('stats-filters')?.elements.logic_version;
     if (sel) sel.value = ver;
     syncVersionSwitch('stats-version-switch', 'data-stats-version', ver);
@@ -2397,7 +2397,7 @@
   $('funnel-version-switch')?.addEventListener('click', event => {
     const btn = event.target.closest('[data-funnel-version]');
     if (!btn) return;
-    state.funnelVersion = btn.getAttribute('data-funnel-version') || '22';
+    state.funnelVersion = btn.getAttribute('data-funnel-version') || '23';
     syncVersionSwitch('funnel-version-switch', 'data-funnel-version', state.funnelVersion);
     loadFunnel();
   });

@@ -246,6 +246,7 @@ def _build_plan_context(
         **structure_telemetry(snapshot, zone.structure, flipped_from),
         "base_interval_extreme": ((zone.structure.wick_low if long else zone.structure.wick_high)
                                   if zone.structure.profile_method == "pivot_wick" else None),
+        "pre_base_swing_extreme": geometry.get("pre_base_swing_extreme"),
         "geometry": geometry,
         "target_zones": target_zones,
         "liquidity": plan_liquidity(snapshot, plan, state),

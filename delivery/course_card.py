@@ -397,7 +397,7 @@ def render_course_card(
     risks = [label for label, active in (
         ("Контртренд", geometry.get("counter_trend")),
         ("1D Wick Trap", geometry.get("wick_trap_1d")),
-        ("ADVERSE_FLUSH_CONTEXT", geometry.get("adverse_flush_context")),
+        ("ADVERSE_FLUSH_WARN" if logic_ver >= 23 else "ADVERSE_FLUSH_CONTEXT", geometry.get("adverse_flush_context")),
         ("Wall", geometry.get("opposing_wall_warning")),
         ("Funding " + str(tags["funding_window"]) if tags.get("funding_window") in {"PRE_30M", "POST_15M"}
          else "Funding", tags.get("funding_window")),

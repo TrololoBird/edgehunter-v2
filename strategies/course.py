@@ -7,6 +7,7 @@ from decimal import Decimal
 
 from core.math_utils import round_to_tick
 from core.types import MarketSnapshot, SignalPlan, Zone
+from engine.volume_profile import hybrid_profile_nodes
 from engine.liq_map import stop_liquidation_magnet
 from engine.course_structure import (
     TF_RANK,
@@ -22,7 +23,7 @@ from engine.course_structure import (
 from snapshot.store import TIMEFRAME_MS
 from strategies.course_context import cme_weekend, session_tag_utc
 
-SIGNAL_LOGIC_VERSION = 22
+SIGNAL_LOGIC_VERSION = 23
 TRADE_TFS = ("15m", "1h", "4h")
 MTF_OF = {"15m": "5m", "1h": "15m", "4h": "1h"}
 ENTRY_DIST_ATR_LIMIT = {"15m": 2.0, "1h": 4.0, "4h": 5.0}
@@ -200,7 +201,7 @@ def _fallback_target(zone, bars, entry, sign, atr, *, viable):
     return min(pool, key=lambda candidate: abs(candidate[0] - entry), default=None)
 
 
-def _targets(zone, levels, entry, sign, bars, atr, *, stop, cost, tick, counter_trend: bool = False):
+def _targets(zone, levels, entry, sign, bars, atr, *, stop, cost, tick, counter_trend: bool = False, profile=None):
     meta = zone.structure
     intermediate, same_tf_main, htf_main = [], [], []
     for other in levels:
@@ -215,6 +216,7 @@ def _targets(zone, levels, entry, sign, bars, atr, *, stop, cost, tick, counter_
         is_fresh = t.freshness in (None, "FRESH", "DOUBLE_TRAP")
         if gap == 0:
             same_tf_main.append((price, t.timeframe, "zone", is_fresh))
+            intermediate.append((price, t.timeframe, "zone"))
         elif gap == 1:
             htf_main.append((price, t.timeframe, "zone", is_fresh))
         elif gap == -1:
@@ -245,6 +247,16 @@ def _targets(zone, levels, entry, sign, bars, atr, *, stop, cost, tick, counter_
         target = min((c for c in htf_pool if viable(c[0], c[2])), key=distance, default=None)
     if target is None:
         target = _fallback_target(zone, bars, entry, sign, atr, viable=lambda p: viable(p, "fallback"))
+    if profile is not None:
+        if target is None:
+            senior = CONTEXT_TFS[meta.timeframe][0]
+            for tf in (senior, meta.timeframe):
+                target = next(((p, tf, "hvn_profile") for p in profile(tf)
+                               if sign * (p - entry) > 0 and viable(p, "hvn_profile")), None)
+                if target is not None:
+                    break
+        if target is not None:
+            intermediate.extend((p, meta.timeframe, "hvn_profile") for p in profile(meta.timeframe))
     if target is None:
         # Keep the rejected geometry available for diagnostics.
         all_pool = same_pool or htf_pool
@@ -286,6 +298,17 @@ def _cap_htf_targets(entry, stop, tp1, tp2, edge, atr, tick, sign, cost, minimum
 
 
 def _select_tp1(meta, intermediate, entry, stop, tp2, risk, reward, sign, cost, tick, rounding, *, counter_trend: bool):
+    hvns = [item for item in intermediate if item[2] == "hvn_profile"]
+    intermediate = [item for item in intermediate if item[2] != "hvn_profile"]
+
+    def profile_target():
+        for price, tf1, kind1 in hvns:
+            rounded = round_to_tick(price, tick, rounding)
+            distance = sign * (rounded - entry)
+            if risk <= distance <= 1.6 * risk and distance < reward:
+                return rounded, tf1, kind1
+        return None
+
     if counter_trend:
         candidates = []
         for price, tf1, kind1 in intermediate:
@@ -307,12 +330,14 @@ def _select_tp1(meta, intermediate, entry, stop, tp2, risk, reward, sign, cost, 
         ]
         if inter_ct:
             return min(inter_ct, key=lambda item: abs(item[0] - entry))
+        if hvn := profile_target():
+            return hvn
         fallback_dist = max(1.0 * risk, 0.50 * reward)
         tp1 = round_to_tick(entry + sign * fallback_dist, tick, rounding)
         if not (0 < sign * (tp1 - entry) < sign * (tp2 - entry)):
             tp1 = round_to_tick(entry + sign * (0.50 * reward), tick, rounding)
         return tp1, None, "struct_mid"
-    upper = min(1.6 * risk, 0.70 * reward)
+    upper = min(1.6 * risk, reward - tick)
     inter = [
         item for item in intermediate
         if risk <= sign * (round_to_tick(item[0], tick, rounding) - entry) <= upper
@@ -324,6 +349,8 @@ def _select_tp1(meta, intermediate, entry, stop, tp2, risk, reward, sign, cost, 
         mid = round_to_tick((meta.base_low + meta.base_high) / 2, tick, rounding)
         if risk <= sign * (mid - entry) <= upper:
             return mid, meta.timeframe, "range_mid"
+    if hvn := profile_target():
+        return hvn
     fallback_dist = min(1.6 * risk, max(1.0 * risk, 0.50 * reward))
     tp1 = round_to_tick(entry + sign * fallback_dist, tick, rounding)
     return tp1, None, "struct_mid"
@@ -357,8 +384,7 @@ def _has_htf_conflict(tf, htf, direction):
     hour1 = directions.get("1h")
     hour4 = directions.get("4h")
     if tf == "15m":
-        aligned = hour1 == direction or hour4 == direction
-        return (not aligned) or hour1 == opposite or hour4 == opposite
+        return hour1 == opposite or hour4 == opposite
     if tf == "1h":
         return hour4 == opposite or (hour4 is None and directions.get("1d") == opposite)
     return directions.get("1d") == opposite
@@ -502,6 +528,24 @@ def price_admission(snapshot: MarketSnapshot, plan: SignalPlan, *, min_rr: float
     return None
 
 
+def flush_blocks_entry(mode: str, freshness: str, price_z: bool, oi_cvd: bool, btc: bool) -> bool:
+    return btc or ((price_z or oi_cvd) and (mode == "next_open" or freshness == "WEAKENED"))
+
+
+def pre_base_swing_extreme(bars, started_at_ms, entry, boundary, atr, sign):
+    prior = tuple(bar for bar in bars if bar.ts_ms < started_at_ms)[-12:]
+    candidates = []
+    for i in range(1, len(prior) - 1):
+        wing = prior[i - 1:i + 2]
+        values = [bar.low if sign > 0 else bar.high for bar in wing]
+        extreme = values[1]
+        if (sign * extreme < min(sign * values[0], sign * values[2])
+                and 0 < sign * (boundary - extreme) <= 1.5 * atr
+                and abs(extreme - entry) <= .025 * entry):
+            candidates.append(extreme)
+    return min(candidates, key=lambda value: sign * value, default=None)
+
+
 def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[str, int], *,
                      diagnostics: dict | None = None, phase_context: dict | None = None,
                      recent_breakouts=(), recent_anomalies=(),
@@ -532,8 +576,12 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
     spot = snapshot.spot_cvd_15m if spot_cvd_15m is None else spot_cvd_15m
     futures = snapshot.futures_cvd_15m if futures_cvd_15m is None else futures_cvd_15m
     oi_threshold = max(0.1, float(regime.get("adverse_flush_oi_pct", 1.5)))
-    short_oi_flush = oi_chg_15m is not None and oi_chg_15m >= oi_threshold and futures is not None and futures > 0
-    long_oi_flush = oi_chg_15m is not None and oi_chg_15m <= -oi_threshold and futures is not None and futures < 0
+    profiles: dict[str, tuple[float, ...]] = {}
+
+    def profile(tf):
+        if tf not in profiles:
+            profiles[tf] = hybrid_profile_nodes(grouped[tf] if tf in grouped else closed_series(snapshot, tf))
+        return profiles[tf]
 
     def limit_entry_rejection(meta, entry, atr, sign, bars, freshness):
         distance = abs(price - entry)
@@ -569,8 +617,6 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 or not 0 <= snapshot.as_of_ms - snapshot.price_ts_ms <= 60_000):
             return None, "COURSE_STALE_PRICE"
         sign = 1 if meta.direction == "LONG" else -1
-        if meta.kind == "PP_EARLY" and tf == "4h":
-            return None, "COURSE_PP_EARLY_4H_DISABLED"
         if ("SHORT" if sign > 0 else "LONG") in fresh_htf_directions:
             return None, "COURSE_HTF_REJECTION"
         close = bars[-1].ts_ms + TIMEFRAME_MS[tf]
@@ -597,8 +643,8 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         dominant_pz = max(matching_pz or price_z_events, key=lambda e: (abs(e["z_score"]), e["ts_ms"]), default=None)
         price_z_age_s = round((snapshot.as_of_ms - dominant_pz["ts_ms"]) / 1000.0, 1) if dominant_pz else None
         adverse_oi_cvd = (
-            long_oi_flush if sign > 0
-            else (short_oi_flush and (not is_pp or regime.get("reversal_short_oi_gate", True)))
+            oi_chg_15m is not None and sign * oi_chg_15m <= -oi_threshold
+            and futures is not None and sign * futures < 0
         )
         adverse_btc = tf in {"15m", "1h"} and (
             (btc_dp15 is not None and sign * btc_dp15 <= -0.8)
@@ -621,11 +667,8 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         metrics.update(poc_flips=poc_flips, zone_touches=zone.touches)
         if sawed:
             return None, "COURSE_LEVEL_SAWED"
-        soft_flush_allowed = mode == "limit" and meta.direction != "LONG" and (
-            tf == "4h" or (tf == "1h" and freshness in {"FRESH", "DOUBLE_TRAP"})
-        )
-        adverse_flush_context = bool(adverse_flush_flags) and soft_flush_allowed
-        if adverse_flush_flags and not soft_flush_allowed:
+        adverse_flush_context = bool(adverse_flush_flags)
+        if flush_blocks_entry(mode, freshness, adverse_price_z, adverse_oi_cvd, adverse_btc):
             return None, "COURSE_ADVERSE_FLUSH"
         move_24h, funding_8h = regime.get("move_24h_pct"), regime.get("funding_8h")
         if (regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP"}
@@ -659,30 +702,17 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         boundary = low if sign > 0 else high
         boundary, protection_source = _structural_stop_anchor(zone, levels, sign, entry, boundary)
         rounding = "floor" if sign > 0 else "ceil"
-        protected_range_retest = False
         if meta.kind == "RANGE":
             wick = _range_trap_wick(meta, bars, sign)
-            if wick is None or not math.isfinite(wick):
+            outer = meta.base_low if sign > 0 else meta.base_high
+            if not math.isfinite(outer) or meta.base_high <= meta.base_low:
                 return None, "COURSE_INVALID_GEOMETRY"
-            if freshness == "DOUBLE_TRAP" and sign * (entry - wick) > 0:
-                boundary = min(boundary, wick) if sign > 0 else max(boundary, wick)
-                low, high = (boundary, high) if sign > 0 else (low, boundary)
-            elif sign * (entry - wick) < 0.25 * atr:
-                same_level = round_to_tick(wick, tick, "nearest") == entry
-                protected_range_retest = same_level and (
-                    meta.retest_at_ms is not None or (zone.touches >= 1 and range_wick_intact(meta, bars))
-                )
-                if not protected_range_retest:
-                    return None, "COURSE_INVALID_GEOMETRY"
-                retest_bound = round_to_tick(entry - sign * 0.50 * atr, tick, rounding)
-                boundary = min(boundary, retest_bound) if sign > 0 else max(boundary, retest_bound)
-                low, high = (boundary, high) if sign > 0 else (low, boundary)
-            outer_base = meta.base_low if sign > 0 else meta.base_high
-            if outer_base is not None and math.isfinite(outer_base):
-                boundary = min(boundary, outer_base) if sign > 0 else max(boundary, outer_base)
-                low, high = (boundary, high) if sign > 0 else (low, boundary)
-            if round_to_tick(boundary, tick, "nearest") == entry:
-                return None, "COURSE_INVALID_GEOMETRY"
+            boundary = min((value for value in (boundary, wick, outer)
+                            if value is not None and math.isfinite(value)), key=lambda value: sign * value)
+        pre_base = pre_base_swing_extreme(bars, meta.started_at_ms, entry, boundary, atr, sign)
+        if pre_base is not None:
+            boundary = pre_base
+            protection_source = "pre_base_swing"
         metrics["entry_dist_atr"] = abs(price - entry) / atr
         if freshness == "USED":
             return None, "COURSE_USED_LEVEL"
@@ -699,6 +729,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 return None, reason
         buffer = _stop_buffer(meta, buffer_fraction, bars, entry)
         stop = round_to_tick(boundary - sign * buffer, tick, rounding)
+        if meta.kind == "RANGE" and meta.base_high - meta.base_low >= atr:
+            minimum = max(MIN_STOP_ATR * atr, MIN_STOP_PCT[tf] * entry)
+            if sign * (entry - stop) < minimum:
+                stop = round_to_tick(entry - sign * minimum, tick, rounding)
         risk = sign * (entry - stop)
         if min(entry, stop) <= 0 or risk <= 0:
             return None, "COURSE_INVALID_GEOMETRY"
@@ -707,12 +741,12 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if risk < max(MIN_STOP_ATR * atr, MIN_STOP_PCT[tf] * entry):
             return None, "COURSE_STOP_TOO_TIGHT"
         if risk > min(max_stop_atr * atr, MAX_STOP_PCT[tf] * entry):
-            return None, "COURSE_SL_TOO_WIDE" if meta.profile_method == "pivot_wick" else "STOP_TOO_WIDE"
+            return None, "COURSE_SL_TOO_WIDE" if meta.profile_method == "pivot_wick" or pre_base is not None else "STOP_TOO_WIDE"
         cost = _estimated_cost(snapshot, mode)
         if cost is None:
             return None, "COURSE_COST_UNAVAILABLE"
         intermediate, target = _targets(
-            zone, levels, entry, sign, bars, atr, stop=stop, cost=cost, tick=tick, counter_trend=counter_trend,
+            zone, levels, entry, sign, bars, atr, stop=stop, cost=cost, tick=tick, counter_trend=counter_trend, profile=profile,
         )
         if target is None:
             return None, "NO_VIABLE_TARGET"
@@ -889,6 +923,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             "opposing_wall_warning": wall_warning, "wall_age_s": metrics.get("wall_age_s"),
             "weekend_formed": weekend_formed, "weekend_cme_warning": weekend_cme_warning,
             "adverse_flush_context": adverse_flush_context, "adverse_flush_flags": adverse_flush_flags,
+            "pre_base_swing_extreme": pre_base,
             "session_tag": session_tag,
             "value_low": zone.low, "value_high": zone.high, "protective_boundary": boundary,
             "protection_source": protection_source, "stop_buffer_atr": buffer / atr, "stop_buffer": buffer,

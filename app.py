@@ -2370,6 +2370,7 @@ class EdgeHunterApp:
                             )
                 health = {
                     **self._loop_lag.metrics(lag_now),
+                    "signal_logic_version": SIGNAL_LOGIC_VERSION,
                     "course_readiness_skips": {tf: dict(counts) for tf, counts in self._course_readiness_skips.items()},
                     "rest_circuit_breaker_openings": {
                         venue: breaker.openings for venue, breaker in self.feed.transport.rest_breakers.items()

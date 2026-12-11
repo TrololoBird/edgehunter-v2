@@ -253,8 +253,7 @@ def telegram_course_eligible(setup, *, direction, strategy_id, include_scalp=Tru
         return False
     if timeframe != "15m":
         return True
-    # The 15m trend-following setup requires hidden divergence; squeeze alone
-    # can qualify the other 15m setups.
+    # Trend-following setups accept hidden divergence or a BB squeeze.
     expected = "bullish" if direction == "LONG" else "bearish"
     for field in ("rsi_divergence", "macd_line_divergence", "macd_hist_divergence"):
         divergence = context.get(field)
@@ -263,4 +262,4 @@ def telegram_course_eligible(setup, *, direction, strategy_id, include_scalp=Tru
         eligible = {f"hidden_{expected}"} if strategy_id == "TREND_BREAKOUT" else {expected, f"hidden_{expected}"}
         if divergence.lower().removeprefix("regular_") in eligible:
             return True
-    return strategy_id != "TREND_BREAKOUT" and context.get("bb_squeeze") == 1
+    return context.get("bb_squeeze") == 1

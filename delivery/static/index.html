@@ -109,7 +109,7 @@
       <button type="button" data-setup-chip="SNIPER" aria-pressed="false">SNIPER</button>
       <button type="button" data-setup-chip="NEAR" aria-pressed="false">≤1 ATR</button>
     </div><div id="scalp-content"></div></div>
-      <details class="panel"><summary>Воронка</summary><div class="funnel-toolbar"><span class="muted">Версия логики</span><div id="funnel-version-switch" class="segmented version-switch" role="group" aria-label="Версия воронки"><button type="button" data-funnel-version="22" class="selected">v22</button><button type="button" data-funnel-version="21">v21</button><button type="button" data-funnel-version="20">v20</button><button type="button" data-funnel-version="all">All</button></div></div><div id="funnel-diagnostics" class="panel"></div><div id="funnel-content" class="stage-grid"></div></details>
+      <details class="panel"><summary>Воронка</summary><div class="funnel-toolbar"><span class="muted">Версия логики</span><div id="funnel-version-switch" class="segmented version-switch" role="group" aria-label="Версия воронки"><button type="button" data-funnel-version="23" class="selected">v23</button><button type="button" data-funnel-version="22">v22</button><button type="button" data-funnel-version="21">v21</button><button type="button" data-funnel-version="20">v20</button><button type="button" data-funnel-version="all">All</button></div></div><div id="funnel-diagnostics" class="panel"></div><div id="funnel-content" class="stage-grid"></div></details>
       <details class="panel" id="scanner-anomalies"><summary>Аномалии</summary><div class="panel"><div class="panel-head"><h1>Потоковые аномалии</h1><select id="anomaly-filter"><option value="AT_ZONE">У зоны</option><option value="ALL">Все</option><option value="VACUUM">В пустоте</option></select></div><div id="anomaly-content" class="table-wrap"></div></div></details>
     </section>
     <section id="view-bots" class="view">
@@ -129,14 +129,14 @@
       <div class="panel-head">
         <h1>Статистика сделок</h1>
         <div id="stats-version-switch" class="segmented version-switch" role="group" aria-label="Версия логики">
-          <button type="button" data-stats-version="22" class="selected">v22</button><button type="button" data-stats-version="21">v21</button>
+          <button type="button" data-stats-version="23" class="selected">v23</button><button type="button" data-stats-version="22">v22</button><button type="button" data-stats-version="21">v21</button>
           <button type="button" data-stats-version="20">v20</button>
           <button type="button" data-stats-version="all">All</button>
         </div>
       </div>
       <form id="stats-filters" class="stats-filters">
         <label>Период <select name="period"><option value="all">Все</option><option value="start">Текущий запуск</option><option value="24">24ч</option><option value="168">7д</option></select></label>
-        <label>Логика <select name="logic_version"><option value="22">v22 (текущая)</option><option value="21">v21</option><option value="20">v20</option><option value="all">Все версии</option></select></label>
+        <label>Логика <select name="logic_version"><option value="23">v23 (текущая)</option><option value="22">v22</option><option value="21">v21</option><option value="20">v20</option><option value="all">Все версии</option></select></label>
         <label>Стратегия <select name="strategy_id"><option value="">Все</option><option value="SFP_REVERSAL">Разворот после ложного пробоя</option><option value="TREND_BREAKOUT">Структурный пробой</option><option value="ABSORPTION_BOUNCE">Структурный отбой от границы диапазона</option><option>PATTERN_EXPANSION</option></select></label>
         <label>ТФ <select name="tf"><option value="">Все</option><option>15m</option><option>1h</option><option>4h</option></select></label>
         <label>Профиль <select name="profile_method"><option value="">Все</option><option value="typical_price_1m_quote_volume">Минутный профиль</option><option value="body70_wicks30">Профиль по свечам</option><option value="range_boundary">Граница диапазона</option><option value="pivot_wick">Экстремум свинга</option></select></label>
