@@ -330,7 +330,7 @@
       grid: { vertLines: { color: C.border }, horzLines: { color: C.border } },
       rightPriceScale: { borderColor: C.border, minimumWidth: 74,
         scaleMargins: { top: 0.08, bottom: 0.12 }, alignLabels: true, entireTextOnly: true },
-      timeScale: { borderColor: C.border, visible: showTime, timeVisible: true, secondsVisible: showSeconds, fixLeftEdge: true, fixRightEdge: true, rightOffsetPixels: 80,
+      timeScale: { borderColor: C.border, visible: showTime, timeVisible: true, secondsVisible: showSeconds, fixLeftEdge: true, fixRightEdge: false, rightOffsetPixels: CHART_RIGHT_GUTTER,
         tickMarkFormatter: (time, type) => type === LightweightCharts.TickMarkType.TimeWithSeconds
           ? timeWithSeconds.format(time * 1000) : null },
       crosshair: { vertLine: { color: C.muted }, horzLine: { color: C.muted } },
@@ -675,6 +675,7 @@
     $('quote-meta').textContent = `${priceText} · ${label} ${timeWithSeconds.format(stamp)} UTC · ${state.tf}`;
   }
 
+  const CHART_RIGHT_GUTTER = 80;
   const initialBars = { '1m': 120, '5m': 100, '15m': 96, '1h': 84, '4h': 72, '1d': 62, '1w': 52 };
   function resetChartRange(ch, tf) {
     const scale = ch.price.timeScale();
@@ -682,8 +683,12 @@
     const range = scale.getVisibleLogicalRange();
     if (!range) return;
     const count = (initialBars[tf] || 96) * (matchMedia('(max-width: 700px)').matches ? 0.65 : 1);
-    const right = range.to + 6;
-    scale.setVisibleLogicalRange({ from: Math.max(range.from, right - count), to: right });
+    const last = ch.barTimes.length - 1;
+    if (last < 0 || scale.width() <= CHART_RIGHT_GUTTER) return;
+    const visible = Math.min(count, last + 1);
+    const spacing = (scale.width() - CHART_RIGHT_GUTTER) / visible;
+    const right = last + CHART_RIGHT_GUTTER / spacing;
+    scale.setVisibleLogicalRange({ from: right - visible - CHART_RIGHT_GUTTER / spacing + 1, to: right });
   }
 
   function drawCoin(data, { preserveViewport = false } = {}) {
@@ -1202,7 +1207,6 @@
         price, color, lineStyle: style, lineWidth: 1, axisLabelVisible: false,
       }));
     };
-    const source = data.source_venue === 'binanceusdm' ? 'Binance' : (data.source_venue || 'Рыночный срез');
     if (mode === 'structure') {
       for (const [price, label, color] of [
         [data.imp_vwap, 'Pump VWAP', C.blue], [data.imp_poc, 'Pump POC', C.amber],
