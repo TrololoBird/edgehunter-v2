@@ -261,6 +261,11 @@ class BingXVSTClient:
                 raise VSTRejected(code)
             return result.get("data")
 
+    def cached_contract_available(self, symbol: str) -> bool | None:
+        if not self._contracts or now_ms() - self._contracts_at >= 3_600_000:
+            return None
+        return resolve_contract(symbol, self._contracts) is not None
+
     async def contracts(self):
         if self._contracts and now_ms() - self._contracts_at < 3_600_000:
             return self._contracts
@@ -659,11 +664,11 @@ class BingXVSTAdapter:
         self.status["trade_issues"] = issues
         self.status["submission_enabled"] = contracts is not None and not self.settings.bingx_vst_readonly_only
 
-    async def _skip_candidate(self, row, stamp, reason, contract=None, *, mark=None):
+    async def _skip_candidate(self, row, stamp, reason, contract=None, *, mark=None, details=None):
         symbol = contract.symbol if contract else row["symbol"].removesuffix("USDT") + "-USDT"
         await self.repo.skip_vst_trade(
             row["signal_id"], stamp, reason, client_id=entry_client_id(row["signal_id"]),
-            symbol=symbol, mark_price=float(mark) if mark is not None else None,
+            symbol=symbol, mark_price=float(mark) if mark is not None else None, details=details,
         )
         logger.info("BingX VST entry skipped: symbol=%s reason=%s", row["symbol"], reason)
 
@@ -817,7 +822,19 @@ class BingXVSTAdapter:
                 and await self._try_replace_junior_limit(row, cand_rank, contract, view, active_by_symbol)
             )
             if not replaced:
-                await self._skip_candidate(row, stamp, "VST_SYMBOL_BUSY", contract, mark=mark)
+                position = next((p for p in view.positions if p.get("symbol") == contract.symbol), None)
+                order = next((o for o in view.open_orders if o.get("symbol") == contract.symbol), None)
+                local = next(iter((active_by_symbol or {}).get(contract.symbol, ())), {})
+                if position is not None:
+                    blocker = {"type": "position", "id": identifier(position, "positionId"),
+                               "size": float(self._position_qty(position))}
+                elif order is not None:
+                    blocker = {"type": "order", "id": order_id(order), "size": numeric(order.get("origQty"))}
+                else:
+                    blocker = {"type": "order", "id": local.get("entry_order_id") or local.get("client_order_id"),
+                               "size": local.get("filled_qty")}
+                await self._skip_candidate(row, stamp, "VST_SYMBOL_BUSY", contract, mark=mark,
+                                           details={"blocker": blocker})
                 return
             busy.discard(contract.symbol)
         elif max_same_side > 0 and same_side_count >= max_same_side:
@@ -1103,7 +1120,15 @@ class BingXVSTAdapter:
             closed = int(entry.get("updateTime") or stamp)
             updates.update(state="NO_FILL_CLOSED", closed_at_ms=closed, reason=reason)
             kind = "ORDER_REJECTED" if status in {"FAILED", "REJECTED"} else "ORDER_CANCELLED"
-            events.append(_price_event(kind, closed, reason=reason))
+            cancellation = execution.get("entry_cancellation")
+            if status in {"CANCELLED", "EXPIRED"}:
+                cancellation = {
+                    **(cancellation or {"cancel_reason": "exchange_cancelled" if status == "CANCELLED" else "expired",
+                                        "mark_price": None, "threshold_price": None}),
+                    "exchange_status": status,
+                }
+                execution["entry_cancellation"] = cancellation
+            events.append(_price_event(kind, closed, reason=reason, details=cancellation))
             if kind == "ORDER_REJECTED":
                 logger.warning("BingX VST entry rejected: symbol=%s reason=%s", symbol, reason)
                 events.append(_price_event("NO_FILL_CLOSED", closed, reason=reason))
@@ -1334,8 +1359,9 @@ class BingXVSTAdapter:
         if self.settings.bingx_vst_readonly_only:
             return None
         if status in ORDER_ACTIVE:
-            cancel_active = expired
-            if not cancel_active and not executed and not position_qty:
+            cancel_reason = "expired" if expired else None
+            threshold = None
+            if cancel_reason is None and not executed and not position_qty:
                 setup_mode = json.loads(row["setup_json"] or "{}").get("entry_mode", "limit")
                 if setup_mode == "limit":
                     if mark is None:
@@ -1350,9 +1376,24 @@ class BingXVSTAdapter:
                         if sign_act * (mark - tp1_px) >= 0 or beyond_tp1_progress_limit(
                             mark, entry_px, tp1_px, sign_act, ratio=Decimal("0.35"),
                         ):
-                            cancel_active = True
-            if cancel_active:
-                await self._cancel_owned(symbol, eid)
+                            cancel_reason = "tp1_35pct_away"
+                            threshold = entry_px + (tp1_px - entry_px) * Decimal("0.35")
+            if cancel_reason is not None and eid:
+                try:
+                    response = await self.client.request("DELETE", ORDER, {"symbol": symbol, "orderId": eid})
+                except VSTRejected as exc:
+                    exchange_status = f"rejected:{exc.code}"
+                except VSTUnavailable:
+                    exchange_status = "unavailable"
+                else:
+                    exchange_status = order_status(response) if isinstance(response, dict) else None
+                    exchange_status = exchange_status or "accepted"
+                execution["entry_cancellation"] = {
+                    "cancel_reason": cancel_reason, "mark_price": float(mark) if mark is not None else None,
+                    "threshold_price": float(threshold) if threshold is not None else None,
+                    "exchange_status": exchange_status,
+                }
+                await self.repo.save_vst_trade(signal_id, stamp, {"execution_json": execution})
         if is_flat or no_fill:
             for oid in remaining:
                 await self._cancel_owned(symbol, oid)

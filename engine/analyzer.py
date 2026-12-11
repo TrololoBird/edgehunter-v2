@@ -243,6 +243,8 @@ def _build_plan_context(
         **state.market_context(),
         **indicator_context(snapshot, plan, zone.structure),
         **structure_telemetry(snapshot, zone.structure, flipped_from),
+        "base_interval_extreme": ((zone.structure.wick_low if long else zone.structure.wick_high)
+                                  if zone.structure.profile_method == "pivot_wick" else None),
         "geometry": geometry,
         "target_zones": target_zones,
         "liquidity": plan_liquidity(snapshot, plan, state),
@@ -493,6 +495,7 @@ async def analyze_market(
             "zone_count": len(selection.zones),
             "structure_levels": selection.structure_levels,
             "anomaly_count": len(anomalies),
+            "course_data_gaps": state.data_gaps if in_core and snapshot.has_spot_market is True else (),
             "strategy_results": {"DATA_DEGRADED": len(strategies)},
             "strategy_results_by_strategy": {strategy: {"DATA_DEGRADED": 1} for strategy in strategies},
             "degraded_fields_by_strategy": {

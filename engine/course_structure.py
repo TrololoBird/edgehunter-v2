@@ -561,9 +561,12 @@ def reversal_levels(symbol: str, tf: str, bars: tuple[Candle, ...], pivots: tupl
                 continue
             base_low = max(min(low, endpoint.bar.low), edge - 2.5 * atr) if sign > 0 else low
             base_high = min(max(high, endpoint.bar.high), edge + 2.5 * atr) if sign < 0 else high
+            interval = bars[reference.index:j + 1]
             meta = StructureLevel(tf, kind, "LONG" if sign > 0 else "SHORT", wick.ts_ms,
                                   bars[j].ts_ms + width, base_low, base_high,
-                                  edge, max(low, base_low), min(high, base_high), 0, 0.0, "pivot_wick")
+                                  edge, max(low, base_low), min(high, base_high), 0, 0.0, "pivot_wick",
+                                  wick_low=min(bar.low for bar in interval),
+                                  wick_high=max(bar.high for bar in interval))
             levels.append(_zone(symbol, meta, bars[j+1:], sign))
             break
     return levels

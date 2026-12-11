@@ -264,6 +264,7 @@ def render_course_card(
     market_price=None,
     stop_magnet=None,
     vst_risk_usdt: float | None = None,
+    vst_available: bool | None = None,
 ):
     setup = row.get("setup") or {}
     context = setup.get("context_snapshot") or {}
@@ -384,7 +385,9 @@ def render_course_card(
         meta_parts.append("MTF_REFINED")
     if backup.get("applied"):
         meta_parts.append("BASE_ON_BASE")
-    if vst_risk_usdt is not None and isfinite(vst_risk_usdt) and vst_risk_usdt > 0:
+    if vst_available is False:
+        meta_parts.append("Модель · нет на BingX VST")
+    elif vst_risk_usdt is not None and isfinite(vst_risk_usdt) and vst_risk_usdt > 0:
         risk_num = (
             f"{vst_risk_usdt:.0f}"
             if vst_risk_usdt == int(vst_risk_usdt)

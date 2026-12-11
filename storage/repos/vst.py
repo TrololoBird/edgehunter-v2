@@ -102,7 +102,7 @@ class VstRepository:
 
     async def skip_vst_trade(
         self, signal_id: str, stamp: int, reason: str, *, client_id: str, symbol: str,
-        mark_price: float | None = None,
+        mark_price: float | None = None, details: dict | None = None,
     ) -> None:
         def write():
             with self._connection() as db:
@@ -124,9 +124,9 @@ class VstRepository:
                     db.execute("""
                         INSERT INTO vst_demo_orders (signal_id,client_order_id,exchange_symbol,state,completion_json)
                         VALUES (?,?,?,?,?) ON CONFLICT(signal_id) DO NOTHING
-                    """, (signal_id, client_id, symbol, state, json.dumps({"reason": reason})))
+                    """, (signal_id, client_id, symbol, state, json.dumps({"reason": reason, **(details or {})})))
                     trade_journal.write_events(db, signal_id, trade_journal.VST, (
-                        {"kind": "NO_FILL_CLOSED", "event_ts_ms": stamp, "reason": reason},
+                        {"kind": "NO_FILL_CLOSED", "event_ts_ms": stamp, "reason": reason, "details": details},
                     ))
         await self._run_write(write)
 
@@ -352,7 +352,8 @@ class VstRepository:
                             completion_json=COALESCE(?,completion_json)
                         WHERE signal_id=?
                     """, (state, updates.get("entry_order_id"), updates.get("vst_fill_px"), updates.get("filled_qty"),
-                          json.dumps({"reason": updates["reason"]}) if updates.get("reason") else
+                          json.dumps({"reason": updates["reason"], **(json.loads(updates.get("execution_json") or "{}")
+                                      .get("entry_cancellation") or {})}) if updates.get("reason") else
                           updates.get("execution_json"), signal_id))
         await self._run_write(write)
 

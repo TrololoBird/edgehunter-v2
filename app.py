@@ -16,7 +16,7 @@ import sqlite3
 import sys
 import time
 from bisect import bisect_right
-from collections import deque
+from collections import Counter, deque
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from html import escape
@@ -156,6 +156,8 @@ class EdgeHunterApp:
         self.bot: Optional[TelegramBot] = None
         self.integrations: dict[str, Any] = {}
         vst_credentials = bool(self.settings.bingx_api_key and self.settings.bingx_api_secret)
+        self._course_readiness_skips: dict[str, Counter[str]] = {tf: Counter() for tf in ("15m", "1h", "4h")}
+        self._vst_client: BingXVSTClient | None = None
         self._vst_status = {
             "enabled": self.settings.bingx_vst_enabled and vst_credentials,
             "configured_enabled": self.settings.bingx_vst_enabled,
@@ -993,12 +995,14 @@ class EdgeHunterApp:
                             or self.feed.incomplete_signal_data(row["symbol"], _exchange_now_ms())):
                         continue
                     row["setup"] = json.loads(row["setup_json"] or "{}")
+                    vst_available = self._vst_client.cached_contract_available(row["symbol"]) if self._vst_client else None
                     await self.bot.publish_trade_event(
                         row["signal_id"],
                         render_course_card(
                             row, anomalies=anomalies, tick_size=metadata.tick_size if metadata else None,
                             market_price=snapshot.price if snapshot is not None else None,
                             vst_risk_usdt=self.runtime_config.bingx_vst_risk_usdt,
+                            vst_available=vst_available,
                         ),
                         first=True, photo=photo,
                     )
@@ -1018,6 +1022,9 @@ class EdgeHunterApp:
                 siblings = await self.repo.claim_simultaneous_track_close(row)
                 claimed_ids = (row["id"], *(s["id"] for s in siblings)) if siblings else row["id"]
                 if not siblings and not await self.repo.claim_trade_followup(row["id"]):
+                    continue
+                if row["reason"] == "VST_CONTRACT_UNAVAILABLE":
+                    await self.repo.finish_trade_followup(claimed_ids, "SKIPPED_INFO")
                     continue
                 text = render_trade_event_reply(row, sibling=siblings)
                 result = await self.bot.send_trade_followup(
@@ -2149,6 +2156,8 @@ class EdgeHunterApp:
                             admit_course=self._admit_course, retire_pending=self._retire_course_pending,
                             coin_states=self.coin_states, level_engine=self._level_engine,
                             publish_snapshot=self._publish_coin_snapshot)
+                        for skips in self._course_readiness_skips.values():
+                            skips.update(result.get("course_data_gaps", ()))
                         strategy_counts = result.get("strategy_results_by_strategy", {})
                         self.reject_diagnostics.record(
                             snapshot.as_of_ms, strategy_counts,
@@ -2351,6 +2360,7 @@ class EdgeHunterApp:
                             )
                 health = {
                     **self._loop_lag.metrics(lag_now),
+                    "course_readiness_skips": {tf: dict(counts) for tf, counts in self._course_readiness_skips.items()},
                     "rest_circuit_breaker_openings": {
                         venue: breaker.openings for venue, breaker in self.feed.transport.rest_breakers.items()
                     },
@@ -2541,6 +2551,7 @@ class EdgeHunterApp:
         assert key and secret
         watermark = await self.repo.get_or_init_vst_watermark(_exchange_now_ms())
         async with BingXVSTClient(key, secret) as client:
+            self._vst_client = client
             adapter = BingXVSTAdapter(
                 client, self.repo, self.settings, self._vst_status,
                 signal_data_complete=lambda symbol: not self._core_data_gaps(symbol),

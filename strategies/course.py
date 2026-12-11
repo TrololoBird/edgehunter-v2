@@ -22,7 +22,7 @@ from engine.course_structure import (
 from snapshot.store import TIMEFRAME_MS
 from strategies.course_context import cme_weekend, session_tag_utc
 
-SIGNAL_LOGIC_VERSION = 21
+SIGNAL_LOGIC_VERSION = 22
 TRADE_TFS = ("15m", "1h", "4h")
 MTF_OF = {"15m": "5m", "1h": "15m", "4h": "1h"}
 ENTRY_DIST_ATR_LIMIT = {"15m": 2.0, "1h": 4.0, "4h": 5.0}
@@ -707,7 +707,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if risk < max(MIN_STOP_ATR * atr, MIN_STOP_PCT[tf] * entry):
             return None, "COURSE_STOP_TOO_TIGHT"
         if risk > min(max_stop_atr * atr, MAX_STOP_PCT[tf] * entry):
-            return None, "STOP_TOO_WIDE"
+            return None, "COURSE_SL_TOO_WIDE" if meta.profile_method == "pivot_wick" else "STOP_TOO_WIDE"
         cost = _estimated_cost(snapshot, mode)
         if cost is None:
             return None, "COURSE_COST_UNAVAILABLE"
