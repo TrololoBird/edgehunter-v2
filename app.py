@@ -54,6 +54,7 @@ from delivery.minute_card import (
 from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot
 from engine.coin_state import CoinStates, build_coin_state
 from engine.course_structure import atr14, closed_series, structure_bounds
+from engine.detectors.pump_dump import daily_volume_reference
 from engine.detectors.macro_rebound import (
     MACRO_REBOUND_HORIZONS,
     MACRO_REBOUND_SYMBOLS,
@@ -2071,6 +2072,7 @@ class EdgeHunterApp:
             orderbook_ok, wide_spread = primary_book_checklist(snap_local.bids, snap_local.asks)
             market = {
                 **thin_book,
+                **daily_volume_reference(snap_local),
                 "orderbook_wide_spread": wide_spread,
                 "risk_tags": ["THIN_BOOK_RISK"] if thin_book["thin_book_risk"] else [],
                 "stop_liquidation_magnets": {},

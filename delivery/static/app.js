@@ -54,6 +54,8 @@
   const zoneColor = zone => zone.legacy || zone.structure?.freshness === 'USED' ? C.muted
     : zone.side === 'support' ? C.green : C.red;
 
+  const venuePlural = new Intl.PluralRules('ru-RU');
+  const venueCount = n => `${n} ${{ one: 'биржа', few: 'биржи' }[venuePlural.select(n)] || 'бирж'}`;
   const fmtPrice = (value) => {
     if (value === null || value === undefined || !Number.isFinite(Number(value))) return '—';
     const n = Number(value), a = Math.abs(n);
@@ -326,7 +328,8 @@
       height, autoSize: true, attributionLogo: true,
       layout: { background: { type: 'solid', color: C.card }, textColor: C.muted, fontFamily: 'Inter,system-ui,sans-serif' },
       grid: { vertLines: { color: C.border }, horzLines: { color: C.border } },
-      rightPriceScale: { borderColor: C.border, minimumWidth: 74 },
+      rightPriceScale: { borderColor: C.border, minimumWidth: 74,
+        scaleMargins: { top: 0.08, bottom: 0.12 }, alignLabels: true, entireTextOnly: true },
       timeScale: { borderColor: C.border, visible: showTime, timeVisible: true, secondsVisible: showSeconds, fixLeftEdge: true, fixRightEdge: true,
         tickMarkFormatter: (time, type) => type === LightweightCharts.TickMarkType.TimeWithSeconds
           ? timeWithSeconds.format(time * 1000) : null },
@@ -469,11 +472,14 @@
       option.title = option.disabled ? 'В проекции нет ряда' : '';
     }
     $('flow-source').textContent = active.length ? `${selected.source} · ${data.timeframe}` : '';
+    updateHtml($('flow-series-legend'), state.flowMode === 'cvd' ? active.map(row =>
+      `<span style="color:${row.color}">${esc(row.title)}</span>`).join('') : '');
     const earliest = Math.min(...active.map(row => row.points[0].time));
     const latest = Math.max(...active.map(row => row.points.at(-1).time));
     ch.historyStart = Number.isFinite(earliest) ? earliest : null;
     $('cvd-window').textContent = ch.historyStart == null
-      ? 'Нет данных для выбранного ряда'
+      ? (state.flowMode === 'cvd' && data.universe?.symbol_contour !== 'COURSE_CORE'
+          ? 'История CVD на графике доступна для CORE' : 'Нет данных для выбранного ряда')
       : `с ${dateTime(earliest * 1000, { timeZone: 'UTC', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} UTC · до ${timeWithMinutes.format(latest * 1000)} UTC`;
     for (const [key, series] of Object.entries(ch.flowSeries || {})) {
       if (!active.some(row => row.key === key)) {
@@ -485,8 +491,9 @@
     for (const row of active) {
       const series = ch.flowSeries[row.key] ??= ch.price.addSeries(
         row.histogram ? LightweightCharts.HistogramSeries : LightweightCharts.LineSeries,
-        { title: row.title, color: row.color, lineWidth: 2, priceLineVisible: false,
+        { color: row.color, lineWidth: 2, priceLineVisible: false,
           lastValueVisible: false, priceFormat: { type: 'custom', formatter: fmtUsd } }, 1);
+      series.priceScale().applyOptions({ scaleMargins: { top: 0.16, bottom: 0.12 }, alignLabels: true, entireTextOnly: true });
       series.setData(row.points);
     }
     ch.price.panes().forEach((pane, index) => pane.setStretchFactor(index ? 1 : 4));
@@ -762,7 +769,7 @@
     const showIncomplete = market?.data_complete === false && visibleGaps.length > 0;
     updateHtml($('coin-telemetry'), [
       `<span class="tele-pill">Цена <b id="coin-telemetry-price">${fmtTickPrice(data.price, data.tick_size)}</b></span>`,
-      `<span class="tele-pill">OI <b>${fmtUsd(deriv.oi_usd)}</b> (${(deriv.oi_venues || []).length} бирж)</span>`,
+      `<span class="tele-pill">OI <b>${fmtUsd(deriv.oi_usd)}</b> (${venueCount((deriv.oi_venues || []).length)})</span>`,
       `<span class="tele-pill">Funding 8h <b>${f8}</b></span>`,
       `<span class="tele-pill">Spread <b>${spreadBps}</b></span>`,
       `<span class="tele-pill">ΔCVD 15m <b>${fmtDeltaUsd(data.spot_cvd_15m)} / ${fmtDeltaUsd(data.futures_cvd_15m)}</b></span>`,
@@ -821,7 +828,7 @@
     const geometry = planGeometry(plan);
     const tags = data.coin_state?.context_tags || plan?.context_snapshot?.context_tags || {};
     const trend = tags.course_htf ?? data.course_htf ?? data.structure_trends ?? {};
-    const htf = ['1h', '4h', '1d'].map(tf => `${tf} ${trend[tf] === 1 ? '↑' : trend[tf] === -1 ? '↓' : '—'}`).join(' / ');
+    const htf = ['1h', '4h', '1d'].map(tf => `${tf} ${trend[tf] === 1 ? '↑' : trend[tf] === -1 ? '↓' : trend[tf] === 0 ? '•' : 'н/д'}`).join(' / ');
     const gap = plan?.entry > 0 && data.price != null ? Math.abs(data.price - plan.entry) : null;
     const atr = plan?.structure_atr || geometry.structure_atr;
     const distance = gap == null ? '—' : `${percent(100 * gap / plan.entry)}${atr ? ` / ${fmt(gap / atr, 2)} ATR` : ''}`;
@@ -885,7 +892,7 @@
     const microRows = [
       ['Absorption', fmt(tags.absorption_ratio, 2), ''],
       ['Amihud · 5m / база', fmt(data.illiq_ratio, 2), ''],
-      ['Kyle λ · 15m', data.kyle_lambda == null ? '—' : Number(data.kyle_lambda).toExponential(2), ''],
+      ['Kyle λ · 15m', data.kyle_lambda == null ? '—' : Number(data.kyle_lambda).toExponential(2).replace('.', ','), ''],
       ['OBI · Binance / BingX', `${fmt(data.obi_binance, 2)} / ${fmt(data.obi_bingx, 2)}`, ''],
       ...((data.orderbook_wide_spread || data.book_checks?.binance === 'wide_spread') ? [['Стакан Binance', 'Широкий спред', 'amber-text']] : []),
       ...(data.book_checks?.bingx && data.book_checks.bingx !== 'ok' ? [[
@@ -1175,6 +1182,15 @@
         source, stamp: data.as_of_ms,
       }, 0, false);
     }
+    if (mode === 'structure') {
+      for (const [price, label, color] of [
+        [data.imp_vwap, 'Pump VWAP', C.blue], [data.imp_poc, 'Pump POC', C.amber],
+        [data.ppoc_1d ?? data.dpoc_1d, data.ppoc_1d != null ? 'pPOC 1d' : 'dPOC 1d', C.muted],
+      ]) {
+        add(price, label, color, 3, { source: 'Объёмный ориентир', stamp: data.as_of_ms },
+          LightweightCharts.LineStyle.Dotted);
+      }
+    }
     const geometry = planGeometry(plan || {});
     const planLevels = plan ? [
       [plan.entry ?? plan.entry_price, 'Entry', C.blue], [plan.sl ?? plan.sl_price, 'SL', C.red],
@@ -1266,7 +1282,7 @@
           bars.push(`<button type="button" class="profile-bar" style="left:${width - maximum}px;top:${y - 5}px;width:${maximum}px;--level:${level.color}" data-level-tip="${tip}" aria-label="${tip}">${level.profile.fact ? `<i class="fact" style="width:${level.profile.fact * 100}%"></i>` : ''}${level.profile.estimate ? `<i class="estimate" style="width:${level.profile.estimate * 100}%"></i>` : ''}</button>`);
         }
         const origin = Math.round(Math.min(height - 11, Math.max(11, y)));
-        const candidates = level.priority <= 2
+        const candidates = level.priority <= 2 || level.source === 'Объёмный ориентир'
           ? [origin, ...occupied.flatMap(position => [position - spacing, position + spacing])]
           : [origin];
         const position = candidates
@@ -1606,11 +1622,11 @@
       const allPhases = data.phases || [];
       const activePhases = allPhases.filter(p => p.phase !== 'COMPRESSION');
       const compPhases = allPhases.filter(p => p.phase === 'COMPRESSION');
-      $('pump-dump-meta').textContent = `Активных движений: ${activePhases.length} · Сжатие: ${compPhases.length} · Показано ${(data.signals||[]).length} из ${data.total_signals ?? (data.signals||[]).length}`;
+      $('pump-dump-meta').textContent = `Активных движений: ${activePhases.length} · Сжатие: ${compPhases.length} · Сигналов в ленте: ${(data.signals||[]).length} из ${data.total_signals ?? (data.signals||[]).length}`;
       const cardsHtml = activePhases.length
         ? `<div class="stats-grid" style="margin-bottom:12px">${activePhases.map(p => {
             const tags = [...new Set([...(p.tags || []), ...(p.fuel_state ? [p.fuel_state] : []), ...(p.pump_character ? [p.pump_character] : [])])];
-            return `<div class="metric-card"><small>${symBtn(p.symbol)} · ${esc(p.phase)}</small><strong>${percent(p.pump_pct,1)}</strong><div class="muted">VWAP ≈ ${fmtPrice(p.imp_vwap)} · POC ≈ ${fmtPrice(p.imp_poc)}</div>${tags.length ? `<div class="muted">${tags.map(t => `<span class="warning-tag">${esc(t)}</span>`).join(' ')}</div>` : ''}</div>`;
+            return `<div class="metric-card"><small>${symBtn(p.symbol)} · ${esc(p.phase)}</small><strong>${percent(p.pump_pct,1)}</strong><div class="muted">VWAP ≈ ${fmtPrice(p.imp_vwap)}${p.imp_poc == null ? '' : ` · POC ≈ ${fmtPrice(p.imp_poc)}`}</div>${tags.length ? `<div class="muted">${tags.map(t => `<span class="warning-tag">${esc(t)}</span>`).join(' ')}</div>` : ''}</div>`;
           }).join('')}</div>`
         : '';
       const compHtml = compPhases.length
@@ -2018,7 +2034,8 @@
       ['Пропущенные события',data.queue_drops_total], ['Возраст Parquet, с',fmt(data.watchdog?.parquet_flush_age_ms / 1000,1)], ['VST snapshots',data.watchdog?.vst_snapshots],['Данные',data.data_quality_ok == null?'нет фида':data.data_quality_ok?'OK':'проверить'],['Аптайм, ч',fmt(data.uptime_sec/3600,2)],['Свежие тикеры',`${data.fresh_tickers ?? data.ready_core_count ?? 0} / ${data.symbols_loaded ?? 0}`],['Последняя сделка Binance, с',data.binance_trade_age_ms == null ? '—' : fmt(data.binance_trade_age_ms/1000,1)],['WS lag, ms',fmt(data.ws_lag_ms ?? data.ws_latency_ms ?? data.latest_ws_delay_ms,0)],['WS decode errors',fmt(data.ws_decode_errors ?? data.decode_errors,0)],['SQLite WAL',data.sqlite_wal?.mode],['WAL bytes',fmt(data.sqlite_wal?.wal_bytes,0)],['Parquet files',fmt(data.parquet?.files,0)],['WS reconnects',fmt(data.ws_reconnects,0)]];
     const bingxBooks = data.bingx_books;
     if (bingxBooks) {
-      entries.push(['Стаканы BingX · покрытие CORE', `${bingxBooks.subscribed} / ${bingxBooks.core}`],
+      entries.push(['Стаканы BingX (канарейка)', `${bingxBooks.canary_subscribed ?? bingxBooks.subscribed} / ${bingxBooks.canary_target ?? 3}`],
+        ['Стаканы BingX · покрытие CORE', `${bingxBooks.subscribed} / ${bingxBooks.core}`],
         ['Стаканы BingX · исправные подписки', `${bingxBooks.healthy} / ${bingxBooks.subscribed}`]);
     }
     for (const [queue, count] of Object.entries(data.queue_drops_by_queue || {})) {
@@ -2129,9 +2146,13 @@
   async function loadMacro() {
     const data=await api('macro');const m=data.metrics||{};
     const metrics = ['US10Y', 'DXY', 'USDJPY', 'Gold', 'Oil', 'Nasdaq', 'VIX'];
+    const event = data.calendar;
+    const label = event?.event_name
+      ? [event.event_name, event.ts_ms && `${timeWithMinutes.format(event.ts_ms)} UTC`, event.impact].filter(Boolean).join(' · ')
+      : 'календарь —';
     $('macro-line').innerHTML = metrics.map(key => `<span>${key} ${fmt(m[key], 2)}</span>`).join('')
-      + `<span>${esc(data.calendar?.event_name || 'календарь —')}</span>`;
-    $('macro-line').classList.toggle('amber-text',Boolean(data.macro_window));
+      + `<span>${esc(label)}</span>`;
+    $('macro-line').classList.toggle('amber-text', Boolean(data.macro_window && ['High', 'Medium'].includes(event?.impact)));
   }
 
   async function activateTab(tab, { push = true } = {}) {

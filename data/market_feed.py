@@ -1966,6 +1966,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 _, _, status = book_imbalance(frame["bids"], frame["asks"])
             statuses[status] += 1
         return {"core": len(self.symbols), "subscribed": len(self._bingx_book_symbols.intersection(self.symbols)),
+                "canary_target": 3, "canary_subscribed": len(self._bingx_book_symbols),
                 "healthy": statuses["ok"], "statuses": dict(statuses)}
 
     def diagnostic_market_inputs(self, symbol: str, stamp: int, *, include_trades: bool = True) -> tuple[dict, dict]:

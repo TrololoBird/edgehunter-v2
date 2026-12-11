@@ -12,6 +12,7 @@ from typing import Any
 from core.math_utils import round_to_tick
 from core.types import AnomalyEvent, MarketSnapshot
 from data.market_feed import MarketFeed
+from engine.detectors.pump_dump import daily_volume_reference
 from engine.coin_state import CoinStates, build_coin_state, plan_liquidity
 from engine.levels import LevelEngine
 from engine.liq_map import stop_liquidation_magnet
@@ -290,6 +291,7 @@ def _build_coin_snapshot_payload(
     )
     market: dict[str, Any] = {
         **thin_book,
+        **daily_volume_reference(snapshot),
         "orderbook_wide_spread": wide_spread,
         "risk_tags": ["THIN_BOOK_RISK"] if thin_book["thin_book_risk"] else [],
         "stop_liquidation_magnets": stop_risks,

@@ -332,3 +332,8 @@ summary { cursor: pointer; }
 .flow-controls[hidden] { display: none; }
 .heat-hl { color: #37d6c6; }
 .heat-cex { color: #f7bc49; }
+
+.terminal-chart { min-height: 0; overflow: visible; }
+#flow-legend { min-height: 32px; margin-bottom: 4px; }
+#flow-series-legend { display: inline-flex; gap: 8px; }
+#flow-series-legend:empty { display: none; }

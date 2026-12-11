@@ -205,6 +205,17 @@ def _scenario_rejection_priority(decision: dict[str, Any]) -> int:
     return 0 if decision.get("zone_tier") == "WATCH_BY_FACT" else 1
 
 
+def _watch_priority(decision: dict, zone: dict, price: float | None) -> tuple:
+    structure = zone.get("structure") or {}
+    level = structure.get("poc")
+    distance = abs(level / price - 1) if level is not None and price and price > 0 else math.inf
+    freshness = structure.get("freshness")
+    current = freshness not in {"USED", "INVALIDATED", "EXPIRED"}
+    cohort = 0 if distance < 0.12 and current else 2 if distance > 0.15 else 1
+    return (cohort, _scenario_rejection_priority(decision), not current, distance,
+            -(structure.get("freshness_at_ms") or structure.get("breakout_at_ms") or 0))
+
+
 def create_app(
     *,
     db_path: str | Path = "data/edgehunter_v2_clean.db",
@@ -629,7 +640,10 @@ def create_app(
             if scenario is None:
                 rejected = (item for item in payload["structure_decisions"]
                             if item["direction"] == direction and item["reject_reason"])
-                decision = min(rejected, key=_scenario_rejection_priority, default=None)
+                zones_by_id = {zone["zone_id"]: zone for zone in payload.get("zones", ())}
+                decision = min(rejected, key=lambda item: _watch_priority(
+                    item, zones_by_id.get(item.get("zone_id"), {}), payload.get("price"),
+                ), default=None)
                 if decision:
                     linked_zone = next((z for z in payload.get("zones", ()) if z.get("zone_id") == decision.get("zone_id")), None)
                     scenario = {**decision, "zone": linked_zone, "reject_reason_ru": _reject_ru(decision)}
@@ -959,6 +973,25 @@ def create_app(
             coin_cache[(symbol, timeframe, direction, signal_id)] = (time.monotonic(), payload_out)
         return payload_out
 
+    @app.get("/api/chart")
+    async def chart(symbol: str = Query("BTCUSDT", min_length=2, max_length=40),
+                    tf: str = "15m", direction: str = "LONG",
+                    signal_id: str | None = Query(None, min_length=1, max_length=256)) -> dict[str, Any]:
+        return await coin(symbol, tf, direction, signal_id)
+
+    async def pump_references(payload: dict[str, Any], symbol: str) -> dict[str, Any]:
+        rows = await pool.fetch_all("SELECT state_json FROM pump_dump_state WHERE symbol=?", (symbol,))
+        if not rows:
+            return payload
+        state = json.loads(rows[0]["state_json"])
+        now = _now_ms()
+        if (state.get("phase") not in {"NEUTRAL", "COMPRESSION", None}
+                and max(state.get("last_bar_ts_ms", 0), state.get("last_5m_bar_ts_ms", 0)) >= now - 30 * 60_000):
+            return {**payload, "imp_vwap": state.get("imp_vwap"), "imp_poc": state.get("imp_poc")}
+        if state.get("observation_start_ms") and state.get("last_bar_ts_ms", 0) >= now - 30 * 60_000:
+            return {**payload, "imp_vwap": state.get("observation_vwap"), "imp_poc": state.get("observation_poc")}
+        return payload
+
     @app.get("/api/coin")
     async def coin(symbol: str = Query("BTCUSDT", min_length=2, max_length=40),
                    tf: str = "15m", direction: str = "LONG",
@@ -980,8 +1013,8 @@ def create_app(
                 event["plan"] = context.get("plan")
                 event["local_hl_5m"] = context.get("local_hl_5m")
                 payload = await make_coin(norm_symbol, tf, direction, None)
-                return {**payload, "selected_pump_event": event}
-        return await make_coin(norm_symbol, tf, direction, signal_id)
+                return {**await pump_references(payload, norm_symbol), "selected_pump_event": event}
+        return await pump_references(await make_coin(norm_symbol, tf, direction, signal_id), norm_symbol)
 
     @app.get("/api/funnel")
     async def funnel(

@@ -402,6 +402,26 @@ def volume_profile_poc(bars: Sequence[Candle], start_ms: int = 0) -> float | Non
     return low + (bins.index(max(bins)) + 0.5) * width
 
 
+def daily_volume_reference(snapshot: MarketSnapshot) -> dict[str, float]:
+    day = TIMEFRAME_MS["1d"]
+    today = snapshot.as_of_ms // day * day
+    # Pick the finest resolution with a complete prior UTC session.
+    for start, end, key in ((today - day, today, "ppoc_1d"), (today, snapshot.as_of_ms, "dpoc_1d")):
+        for tf in ("1m", "15m", "1h"):
+            width = TIMEFRAME_MS[tf]
+            count = (end - start) // width
+            if not count:
+                continue
+            bars = [bar for bar in (getattr(snapshot, f"candles_{tf}") or ())
+                    if start <= bar.ts_ms and bar.ts_ms + width <= end]
+            starts = {bar.ts_ms for bar in bars if bar.quote_volume is not None}
+            if len(starts) == count and all(start + i * width in starts for i in range(count)):
+                poc = volume_profile_poc(bars)
+                if poc is not None:
+                    return {key: poc}
+    return {}
+
+
 def _anchored_vwap(bars_5m: Sequence[Candle], start_ms: int) -> Optional[float]:
     pv = vol = 0.0
     for b in bars_5m:
