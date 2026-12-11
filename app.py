@@ -1046,28 +1046,33 @@ class EdgeHunterApp:
                                     minute_alert_id: int | None = None,
                                     zone_alert_keys: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
                                     breakout_item: dict | None = None,
-                                    show_oi: bool = True) -> bool:
+                                    show_oi: bool = True,
+                                    allow_base_card: bool = False) -> bool:
         assert self.feed is not None and self.bot is not None
         now = _exchange_now_ms()
         if self.feed.incomplete_signal_data(symbol, now, allow_hot=allow_hot):
-            return False
-        snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now)
-        phase_ctx = self._fresh_phase_context(symbol, snapshot.price, breakout_item=breakout_item)
-        previous = self.coin_states.get(symbol, now, max_age_ms=180_000)
-        market = build_coin_state(
-            snapshot, feed=self.feed, samples=self.feed.pump_dump_oi(symbol),
-            positions=getattr(self.external_snapshot, "hyperliquid_positions", None),
-            hl_wallet_coverage=getattr(self.external_snapshot, "hl_wallet_coverage", None),
-            phase=phase_ctx,
-            trends=previous.structure_trends if previous else None,
-            zones=previous.active_zones if previous else (), coin_states=self.coin_states,
-        )
-        self.coin_states.publish(market)
-        anomalies = await self.repo.recent_card_anomalies(symbol, now)
-        text = with_market_context(
-            body, market.market_context(), anomalies=anomalies,
-            show_oi=show_oi, market_price=snapshot.price, as_of_ms=now,
-        )
+            if not allow_base_card:
+                return False
+            # A confirmed observation can be delivered from its frozen signal fields.
+            text = body
+        else:
+            snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now)
+            phase_ctx = self._fresh_phase_context(symbol, snapshot.price, breakout_item=breakout_item)
+            previous = self.coin_states.get(symbol, now, max_age_ms=180_000)
+            market = build_coin_state(
+                snapshot, feed=self.feed, samples=self.feed.pump_dump_oi(symbol),
+                positions=getattr(self.external_snapshot, "hyperliquid_positions", None),
+                hl_wallet_coverage=getattr(self.external_snapshot, "hl_wallet_coverage", None),
+                phase=phase_ctx,
+                trends=previous.structure_trends if previous else None,
+                zones=previous.active_zones if previous else (), coin_states=self.coin_states,
+            )
+            self.coin_states.publish(market)
+            anomalies = await self.repo.recent_card_anomalies(symbol, now)
+            text = with_market_context(
+                body, market.market_context(), anomalies=anomalies,
+                show_oi=show_oi, market_price=snapshot.price, as_of_ms=now,
+            )
         if isinstance(self.bot, TelegramOutbox):
             await self.bot.send(
                 text, topic=topic, phase_signal_id=phase_signal_id,
@@ -1777,17 +1782,19 @@ class EdgeHunterApp:
                     self._phase_waiting_oi[symbol] = (anchor, previous, coverage)
                 else:
                     self._phase_waiting_oi.pop(symbol, None)
-                if (pd_sig is not None and pd_sig.send_to_telegram and self.bot is not None
-                        and not batch_pending
-                        and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
-                        and not self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True)):
-                    meta = self.feed.store.asset_metadata(symbol)
-                    await self._deliver_market_event(
-                        symbol,
-                        render_pump_dump_card(pd_sig, state, tick_size=meta.tick_size if meta else None),
-                        topic=self.bot.zone_alert_topic(),
-                        allow_hot=True, phase_signal_id=pd_sig.signal_id, show_oi=False,
-                    )
+                if pd_sig is not None and pd_sig.send_to_telegram and self.bot is not None and not batch_pending:
+                    delivery_age = _exchange_now_ms() - pd_sig.ts_ms
+                    if delivery_age < self.minute_alert_config.delivery_ttl_ms:
+                        meta = self.feed.store.asset_metadata(symbol)
+                        await self._deliver_market_event(
+                            symbol,
+                            render_pump_dump_card(pd_sig, state, tick_size=meta.tick_size if meta else None),
+                            topic=self.bot.zone_alert_topic(),
+                            allow_hot=True, phase_signal_id=pd_sig.signal_id, show_oi=False,
+                            allow_base_card=pd_sig.signal_type in {"EARLY_IGNITION", "PUMP_EXHAUSTION"},
+                        )
+                    else:
+                        logger.info("Pump/Dump delivery expired signal=%s age_ms=%d", pd_sig.signal_id, delivery_age)
                 if (
                     state.phase in {"IGNITION", "EXPANSION", "PREP", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP", "POST_PUMP_BLEED"}
                     or "RE_IGNITION_WATCH" in state.tags
