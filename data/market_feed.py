@@ -48,6 +48,7 @@ from snapshot.store import TIMEFRAME_MS, SnapshotStore, venues_mask
 
 logger = logging.getLogger(__name__)
 FLOW_FRESH_MAX_AGE_MS = 180_000
+TRADE_SHARD_SIZE = 20
 DIRECT_CANDLE_MAX_AGE_S = 15.0
 SPOT_HEALTH_ANCHORS = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
 EVENT_QUEUE_MAXSIZE = 5_000
@@ -134,6 +135,10 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._spot_cvd_trade_ts: dict[str, int] = {}
         self._spot_turnover: dict[str, float] = {}
         self._spot_trade_streams: dict[str, str] = {}
+        self._spot_trade_codes: dict[str, str] = {}
+        self._trade_shards: dict[
+            str, tuple[dict[str, str], BinanceFuturesHotStream | BinanceSpotTradesStream, asyncio.Task]
+        ] = {}
         self._stream_updates: dict[str, int] = {}
         self.binance_oi_cycle_ms: int | None = None
         self._spot_seed_cutoffs: dict[str, int] = {}
@@ -260,6 +265,7 @@ class MarketFeed(UniverseManager, GapRecovery):
     @property
     def stats(self) -> FeedStats:
         streams = self._direct_streams if self._radar_stream is None else (*self._direct_streams, self._radar_stream)
+        streams = (*streams, *(stream for _, stream, _ in self._trade_shards.values()))
         reconnects = self._direct_reconnects + sum(stream.errors for stream in streams)
         stream_errors = self._direct_errors + sum(stream.errors + stream.message_errors for stream in streams)
         decode_errors = self._direct_decode_errors + sum(stream.decode_errors for stream in streams)
@@ -327,7 +333,9 @@ class MarketFeed(UniverseManager, GapRecovery):
     def _spot_shard_live(self, symbol: str, as_of_ms: int) -> bool:
         shard = self._spot_trade_streams.get(symbol)
         key = ("binance-spot", symbol)
-        if shard is None or not self._stream_conn_counts[shard] or key in self._agg_trade_waiting:
+        if (shard is None or not self._stream_conn_counts[shard] or key in self._agg_trade_waiting
+                or key in self._cvd_reseed_after
+                or self._spot_trade_codes.get(symbol) != self.spot_market_symbols.get(symbol)):
             return False
         shard_stamp = self._stream_updates.get(shard)
         return shard_stamp is not None and 0 <= as_of_ms - shard_stamp <= FLOW_FRESH_MAX_AGE_MS
@@ -356,11 +364,16 @@ class MarketFeed(UniverseManager, GapRecovery):
         return sorted(stale.union(anchors))
 
     def _trade_stream_live(self, venue: str, symbol: str, as_of_ms: int) -> bool:
-        streams = self._spot_trade_streams if venue == "binance-spot" else self._futures_trade_streams
-        shard = streams.get(symbol)
+        if venue == "binance-spot":
+            if not self._spot_shard_live(symbol, as_of_ms):
+                return False
+        else:
+            shard = self._futures_trade_streams.get(symbol)
+            key = (venue, symbol)
+            if (shard is None or not self._stream_conn_counts[shard] or key in self._agg_trade_waiting
+                    or key in self._cvd_reseed_after):
+                return False
         key = (venue, symbol)
-        if shard is None or not self._stream_conn_counts[shard] or key in self._agg_trade_waiting:
-            return False
         latest = self._trade_cursors.get(key, (None, None))[0]
         return latest is not None and 0 <= as_of_ms - latest <= FLOW_FRESH_MAX_AGE_MS
 
@@ -1181,7 +1194,8 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     async def _seed_spot_cvd_from_1m(self, symbol: str, spot_code: str, *, as_of_ms: int) -> None:
         spot = self.transport._spot
-        if spot is None:
+        mapped_code = self.spot_market_symbols.get(symbol)
+        if spot is None or (mapped_code is not None and mapped_code != spot_code):
             return
         try:
             market = spot.market(spot_code)
@@ -1190,7 +1204,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         except Exception as exc:
             logger.debug("Spot 1m seed %s failed: %s", symbol, exc)
             return
-        if symbol in self._spot_seed_cutoffs:
+        if symbol in self._spot_seed_cutoffs or self.spot_market_symbols.get(symbol) != mapped_code:
             return
         values = {}
         for row in rows or ():
@@ -1982,7 +1996,8 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._stream_keys.discard(key)
             venue = "binance-spot" if key.startswith("binance-spot:") else BINANCE
             streams = self._spot_trade_streams if venue == "binance-spot" else self._futures_trade_streams
-            self._agg_trade_waiting.update((venue, symbol) for symbol, shard in streams.items() if shard == key)
+            self._agg_trade_waiting.update((venue, symbol) for symbol, shard in streams.items()
+                                           if shard == key and (venue, symbol) in self._trade_cursors)
 
     def _picows_heartbeat(self, key: str) -> None:
         self._stream_keys.add(key)
@@ -2498,7 +2513,21 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._started = time.monotonic()
         deadline = self._started + duration_s if duration_s is not None else math.inf
         rotate_at = self._started + rotation_interval_s
+        flow = self._start_task(self._supervise_flow())
+        recovery = self._start_task(self._recover_trade_cvd())
+        try:
+            await self._run_market_subscriptions(deadline, rotate_at, rotation_interval_s)
+        finally:
+            flow.cancel()
+            recovery.cancel()
+            await asyncio.gather(flow, recovery, return_exceptions=True)
+            await self._retire_trade_shards(tuple(self._trade_shards))
+            self._futures_trade_streams.clear()
+            self._spot_trade_streams.clear()
+
+    async def _run_market_subscriptions(self, deadline, rotate_at, rotation_interval_s):
         added = ()
+        await self._reconcile_trade_shards()
         while not self._stop.is_set() and time.monotonic() < deadline:
             current = (self.symbols, frozenset(self.minute_symbols), self.spot_market_symbols.copy())
             refresh = self._start_task(self._rotate_universe(rotate_at, current, rotation_interval_s))
@@ -2507,7 +2536,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             catalog = self._start_task(self.transport.catalog_updated.wait())
             try:
                 done, _ = await asyncio.wait((streams, refresh, catalog), return_when=asyncio.FIRST_COMPLETED,
-                                             timeout=max(0, deadline - time.monotonic()) if duration_s is not None else None)
+                                             timeout=max(0, deadline - time.monotonic()) if math.isfinite(deadline) else None)
                 if streams in done:
                     streams.result()
                 if refresh in done:
@@ -2521,6 +2550,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 for task in (refresh, streams, catalog):
                     task.cancel()
                 await asyncio.gather(refresh, streams, catalog, return_exceptions=True)
+            await self._reconcile_trade_shards()
             clients = (*self.transport.clients.values(), await self.transport.binance_spot())
             try:
                 async with asyncio.timeout(10.0):
@@ -2530,16 +2560,6 @@ class MarketFeed(UniverseManager, GapRecovery):
             for client in clients:
                 client.orderbooks.clear()
             retained = set(self.symbols) | self.hot_symbols.keys() | self.minute_symbols.keys()
-            self._agg_trade_ids.clear()
-            self._agg_trade_waiting.clear()
-            recovering = tuple(self._cvd_reseed_after)
-            self._cvd_reseed_after.clear()
-            # Seed interrupted recoveries at a closed-minute boundary on replacement sockets.
-            for key in recovering:
-                venue, symbol = key
-                if symbol in (self.symbols if venue == BINANCE else self.spot_market_symbols):
-                    last_trade = self._trade_cursors.get(key, (now_ms(), None))[0]
-                    self._cvd_reseed_after[key] = (last_trade // MINUTE_MS + 1) * MINUTE_MS
             self._derivative_funding.clear()
             self._direct_live_candles.clear()
             for cache in (
@@ -2560,29 +2580,121 @@ class MarketFeed(UniverseManager, GapRecovery):
                 for key in tuple(cache):
                     if key[0] not in retained:
                         cache.pop(key, None)
-            self._futures_trade_streams.clear()
-            self._spot_trade_streams.clear()
-            self._stream_keys.clear()
-            self._stream_conn_counts.clear()
-            self._stream_updates.clear()
+            self._stream_keys.intersection_update(self._trade_shards)
+            for cache in (self._stream_conn_counts, self._stream_updates):
+                for key in cache.keys() - self._trade_shards.keys():
+                    cache.pop(key)
             self._last_book.clear()
             self._bingx_book_symbols.clear()
-            for symbol in added:
-                self._reset_cvd_seed(symbol)
 
-    def _reset_cvd_seed(self, symbol: str) -> None:
-        for cache in (self._spot_seed_cutoffs, self._cvd_seed_cutoffs, self._spot_cvd, self._futures_cvd,
-                      self._unseeded_spot_minutes, self._unseeded_trade_minutes, self._spot_turnover,
-                      self._spot_flow, self._spot_cvd_trade_ts, self._futures_cvd_trade_ts):
-            cache.pop(symbol, None)
-        for venue in (BINANCE, "binance-spot"):
-            key = venue, symbol
+    def _reset_cvd_seed(self, symbol: str, *, venue: str | None = None) -> None:
+        for channel in (BINANCE, "binance-spot") if venue is None else (venue,):
+            if channel == BINANCE:
+                caches = (self._cvd_seed_cutoffs, self._futures_cvd, self._unseeded_trade_minutes,
+                          self._futures_cvd_trade_ts)
+                field = "futures_cvd"
+            else:
+                caches = (self._spot_seed_cutoffs, self._spot_cvd, self._unseeded_spot_minutes,
+                          self._spot_turnover, self._spot_flow, self._spot_cvd_trade_ts)
+                field = "spot_cvd"
+            for cache in caches:
+                cache.pop(symbol, None)
+            key = channel, symbol
             self._trade_cursors.pop(key, None)
             self._agg_trade_ids.pop(key, None)
             self._agg_trade_waiting.discard(key)
             self._cvd_reseed_after.pop(key, None)
             self._diagnostic_trade_minutes.pop(key, None)
-        self.store.reset_cvd(symbol)
+            self.store.reset_cvd(symbol, field)
+
+    async def _retire_trade_shards(self, keys) -> None:
+        retired = [self._trade_shards.pop(key) for key in keys]
+        for _, stream, task in retired:
+            stream.stop()
+            task.cancel()
+        await asyncio.gather(*(task for _, _, task in retired), return_exceptions=True)
+        for key, (_, stream, _) in zip(keys, retired, strict=True):
+            self._scheduled_stream_keys.discard(key)
+            self._stream_keys.discard(key)
+            self._stream_conn_counts.pop(key, None)
+            self._stream_updates.pop(key, None)
+            self._direct_reconnects += stream.errors
+            self._direct_errors += stream.errors + stream.message_errors
+            self._direct_decode_errors += stream.decode_errors
+
+    async def _reconcile_trade_shards(self) -> None:
+        spot_codes = self.spot_market_symbols.copy()
+        spot = await self.transport.binance_spot() if spot_codes else None
+        spot_symbols = {symbol: str(spot.market(code)["id"]).upper()
+                        for symbol, code in spot_codes.items()}
+        for venue, prefix, desired, routes in (
+            (BINANCE, "binanceusdm:hot", {symbol: symbol for symbol in self.symbols}, self._futures_trade_streams),
+            ("binance-spot", "binance-spot:trades", spot_symbols, self._spot_trade_streams),
+        ):
+            previous = {key: members for key, (members, _, _) in self._trade_shards.items()
+                        if key.startswith(prefix + ":")}
+            planned = {key: {symbol: desired[symbol] for symbol in members if symbol in desired}
+                       for key, members in previous.items()}
+            assigned = {symbol for members in planned.values() for symbol in members}
+            unassigned = deque(symbol for symbol in dict.fromkeys((*SPOT_HEALTH_ANCHORS, *desired))
+                               if symbol in desired and symbol not in assigned)
+            if not previous and unassigned:
+                shard_count = math.ceil(len(unassigned) / TRADE_SHARD_SIZE)
+                for index, symbol in enumerate(unassigned):
+                    key = f"{prefix}:{index % shard_count}"
+                    planned.setdefault(key, {})[symbol] = desired[symbol]
+            else:
+                # Reuse vacancies in changed shards before modifying an intact subscription.
+                for key in sorted(planned, key=lambda key: planned[key] == previous[key]):
+                    while unassigned and len(planned[key]) < TRADE_SHARD_SIZE:
+                        symbol = unassigned.popleft()
+                        planned[key][symbol] = desired[symbol]
+                index = 0
+                while unassigned:
+                    key = f"{prefix}:{index}"
+                    index += 1
+                    if key in planned:
+                        continue
+                    planned[key] = {}
+                    while unassigned and len(planned[key]) < TRADE_SHARD_SIZE:
+                        symbol = unassigned.popleft()
+                        planned[key][symbol] = desired[symbol]
+
+            planned = {key: members for key, members in planned.items() if members}
+            changed = tuple(key for key, members in previous.items() if members != planned.get(key))
+            await self._retire_trade_shards(changed)
+            for key in changed:
+                for symbol, instrument in previous[key].items():
+                    routes.pop(symbol, None)
+                    if desired.get(symbol) != instrument:
+                        self._reset_cvd_seed(symbol, venue=venue)
+            if venue == "binance-spot":
+                self._spot_trade_codes = spot_codes
+            started = 0
+            for key, members in planned.items():
+                if key in self._trade_shards:
+                    continue
+                options = dict(
+                    shard_keys=(key,),
+                    on_connected=self._picows_connected, on_disconnected=self._picows_disconnected,
+                    on_heartbeat=self._picows_heartbeat, chunk_size=TRADE_SHARD_SIZE,
+                )
+                stream: BinanceFuturesHotStream | BinanceSpotTradesStream
+                if venue == BINANCE:
+                    stream = BinanceFuturesHotStream(tuple(members), on_agg_trade=self._on_picows_futures_trade,
+                                                     **options)
+                else:
+                    stream = BinanceSpotTradesStream({spot_id: symbol for symbol, spot_id in members.items()},
+                                                     on_agg_trade=self._on_picows_spot_trade, **options)
+                self._agg_trade_waiting.update((venue, symbol) for symbol in members
+                                               if (venue, symbol) in self._trade_cursors)
+                routes.update((symbol, key) for symbol in members)
+                self._scheduled_stream_keys.add(key)
+                self._trade_shards[key] = members, stream, self._start_task(stream.run())
+                started += 1
+            logger.info("Binance aggTrade shards venue=%s sizes=%s reused=%d started=%d retired=%d",
+                        venue, tuple(len(members) for members in planned.values()),
+                        len(planned) - started, started, len(changed))
 
 
     async def _maintain_secondary_ws(self) -> None:
@@ -2747,19 +2859,6 @@ class MarketFeed(UniverseManager, GapRecovery):
             for stream in (firehose, global_stream):
                 self._scheduled_stream_keys.update(stream.shard_keys)
                 direct_keys.extend(stream.shard_keys)
-            futures_hot = BinanceFuturesHotStream(
-                self.symbols,
-                on_agg_trade=self._on_picows_futures_trade,
-                on_connected=lambda k: self._picows_connected(k),
-                on_disconnected=self._picows_disconnected,
-                on_heartbeat=lambda k: self._picows_heartbeat(k),
-                chunk_size=180,
-            )
-            for key, shard in zip(futures_hot.shard_keys, futures_hot.shards):
-                self._scheduled_stream_keys.add(key)
-                direct_keys.append(key)
-                self._futures_trade_streams.update((sym, key) for sym in shard)
-
             futures_depth = BinanceFuturesDepthStream(
                 self.symbols,
                 on_depth20=self._on_picows_depth20,
@@ -2783,44 +2882,16 @@ class MarketFeed(UniverseManager, GapRecovery):
                 self._scheduled_stream_keys.add(key)
                 direct_keys.append(key)
 
-            spot = await self.transport.binance_spot() if self.spot_market_symbols else None
-            spot_id_to_native: dict[str, str] = {}
-            for native, code in self.spot_market_symbols.items():
-                spot_id = str(spot.market(code)["id"] if spot is not None and hasattr(spot, "market")
-                              else code.replace("/", "")).upper()
-                spot_id_to_native[spot_id] = native
-            spot_trades = BinanceSpotTradesStream(
-                spot_id_to_native,
-                on_agg_trade=self._on_picows_spot_trade,
-                on_connected=lambda k: self._picows_connected(k),
-                on_disconnected=self._picows_disconnected,
-                on_heartbeat=lambda k: self._picows_heartbeat(k),
-                chunk_size=180,
-            )
-            for key, shard in zip(spot_trades.shard_keys, spot_trades.shards):
-                self._scheduled_stream_keys.add(key)
-                direct_keys.append(key)
-                self._spot_trade_streams.update((spot_id_to_native[spot_id], key) for spot_id in shard)
-                # The replacement socket must accept a trade before publishing pre-rotation spot CVD.
-                self._agg_trade_waiting.update(
-                    trade_key for spot_id in shard
-                    if (trade_key := ("binance-spot", spot_id_to_native[spot_id])) in self._trade_cursors
-                )
-
-            self._direct_streams = (firehose, global_stream, futures_hot, futures_depth, macro_klines, spot_trades)
+            self._direct_streams = (firehose, global_stream, futures_depth, macro_klines)
             jobs.append(self._start_task(firehose.run()))
             jobs.append(self._start_task(global_stream.run()))
-            jobs.append(self._start_task(futures_hot.run()))
             jobs.append(self._start_task(futures_depth.run()))
             jobs.append(self._start_task(macro_klines.run()))
-            jobs.append(self._start_task(spot_trades.run()))
             jobs.append(self._start_task(self._gap_recovery_loop()))
             jobs.append(self._start_task(self._hot_refresh_loop()))
             jobs.append(self._start_task(self._refresh_public_context()))
             jobs.append(self._start_task(self._refresh_hyperliquid_public_info()))
             jobs.append(self._start_task(self._run_radar_minutes()))
-            jobs.append(self._start_task(self._supervise_flow()))
-            jobs.append(self._start_task(self._recover_trade_cvd()))
             await self._stop.wait()
         finally:
             for key in direct_keys:

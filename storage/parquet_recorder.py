@@ -19,9 +19,14 @@ from storage.parquet_compact import SEGMENT, compact, legacy_ingested_ns, partit
 from storage.parquet_schema import CANDLE_FIELDS, CANDLES, FLOW, FLOW_FIELDS, merge_rows, normalized
 
 
-def _market_rows(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms: int):
+def _market_rows(root: Path, symbol: str | Sequence[str], timeframe: str, start_ms: int, end_ms: int):
     if end_ms < start_ms:
         return None
+    symbols = (symbol,) if isinstance(symbol, str) else tuple(dict.fromkeys(symbol))
+    if not symbols:
+        return None
+    symbol_filter = pl.col("symbol") == symbols[0] if len(symbols) == 1 else pl.col("symbol").is_in(symbols)
+    predicate = symbol_filter & pl.col("ts_ms").is_between(start_ms, end_ms)
     candles = timeframe != "flow"
     schema = CANDLES if candles else FLOW
     first_day = time.strftime("%Y-%m-%d", time.gmtime(start_ms / 1000))
@@ -41,7 +46,7 @@ def _market_rows(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms:
                         extra_columns="ignore",
                         cast_options=pl.ScanCastOptions(integer_cast="upcast"),
                     )
-                    .filter((pl.col("symbol") == symbol) & pl.col("ts_ms").is_between(start_ms, end_ms))
+                    .filter(predicate)
                     .collect()
                 )
                 if frame.is_empty():
@@ -54,7 +59,7 @@ def _market_rows(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms:
         for path in paths:
             frame = (
                 pl.scan_parquet(path)
-                .filter((pl.col("symbol") == symbol) & pl.col("ts_ms").is_between(start_ms, end_ms))
+                .filter(predicate)
                 .collect()
             )
             if frame.is_empty():
@@ -64,13 +69,14 @@ def _market_rows(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms:
         return frames
 
     def legacy_files():
-        for path in (root / symbol / timeframe).glob("*.parquet"):
-            if not first_day[:7] <= path.name[:7] <= last_day[:7]:
-                continue
-            segment = SEGMENT.fullmatch(path.name)
-            if segment and (int(segment[3]) < start_ms or int(segment[2]) > end_ms):
-                continue
-            yield path
+        for name in symbols:
+            for path in (root / name / timeframe).glob("*.parquet"):
+                if not first_day[:7] <= path.name[:7] <= last_day[:7]:
+                    continue
+                segment = SEGMENT.fullmatch(path.name)
+                if segment and (int(segment[3]) < start_ms or int(segment[2]) > end_ms):
+                    continue
+                yield path
 
     try:
         frames = read_files(legacy_files())
@@ -111,6 +117,28 @@ def read_closed_candles(root: Path, symbol: str, timeframe: str, start_ms: int, 
 def read_flow(root: Path, symbol: str, start_ms: int, end_ms: int) -> tuple[FlowPoint, ...]:
     rows = _market_rows(root, symbol, "flow", start_ms, end_ms)
     return () if rows is None else tuple(FlowPoint(*row) for row in rows.select("ts_ms", *FLOW_FIELDS).iter_rows())
+
+
+def read_closed_candles_many(
+    root: Path, symbols: Sequence[str], timeframe: str, start_ms: int, end_ms: int,
+) -> dict[str, list[Candle]]:
+    rows = _market_rows(root, symbols, timeframe, start_ms, end_ms - TIMEFRAME_MS[timeframe])
+    grouped: dict[str, list[Candle]] = {}
+    if rows is not None:
+        for symbol, *row in rows.select("symbol", "ts_ms", *CANDLE_FIELDS).iter_rows():
+            grouped.setdefault(symbol, []).append(Candle(*row))
+    return grouped
+
+
+def read_flow_many(
+    root: Path, symbols: Sequence[str], start_ms: int, end_ms: int,
+) -> dict[str, list[FlowPoint]]:
+    rows = _market_rows(root, symbols, "flow", start_ms, end_ms)
+    grouped: dict[str, list[FlowPoint]] = {}
+    if rows is not None:
+        for symbol, *row in rows.select("symbol", "ts_ms", *FLOW_FIELDS).iter_rows():
+            grouped.setdefault(symbol, []).append(FlowPoint(*row))
+    return grouped
 
 
 def read_flow_bucketed(

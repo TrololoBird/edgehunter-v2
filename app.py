@@ -116,7 +116,13 @@ from engine.analyzer import (
     analyze_market,
 )
 from snapshot.history_provider import CandleHistoryProvider
-from storage.parquet_recorder import ParquetRecorder, read_closed_candles, read_flow
+from storage.parquet_recorder import (
+    ParquetRecorder,
+    read_closed_candles,
+    read_closed_candles_many,
+    read_flow,
+    read_flow_many,
+)
 from storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
 from strategies.diagnostics import StrategyRejectDiagnostics
 
@@ -572,28 +578,47 @@ class EdgeHunterApp:
         cutoff_ms = _exchange_now_ms()
         from snapshot.store import DEFAULT_CANDLE_CAPACITY
 
-        loaded = 0
-        for symbol in tuple(self.feed.symbols):
+        symbols = tuple(self.feed.symbols)
+
+        async def archive_rows(read_many, read_one, label, *window):
             try:
-                flows = await asyncio.to_thread(read_flow, root, symbol, cutoff_ms - 65 * MINUTE, cutoff_ms)
+                rows = await asyncio.to_thread(read_many, root, symbols, *window)
+            except Exception as exc:
+                logger.warning("Parquet hydrate bulk read failed for %s: %s", label, exc)
+                for symbol in symbols:
+                    try:
+                        yield symbol, await asyncio.to_thread(read_one, root, symbol, *window)
+                    except Exception as error:
+                        logger.warning("Parquet hydrate skipped %s/%s: %s", symbol, label, error)
+                return
+            for symbol, items in rows.items():
+                yield symbol, items
+                await asyncio.sleep(0)
+
+        async for symbol, flows in archive_rows(
+            read_flow_many, read_flow, "flow", cutoff_ms - 65 * MINUTE, cutoff_ms,
+        ):
+            try:
+                live = {point.ts_ms: point for point in self.feed.store.flow_points(symbol, as_of_ms=cutoff_ms)}
                 for point in flows:
-                    self.feed.store.append_flow(symbol, point.ts_ms, spot_cvd=point.spot_cvd,
-                                                futures_cvd=point.futures_cvd, oi_usd=point.oi_usd,
-                                                oi_agg_usd=point.oi_agg_usd,
-                                                oi_venues_mask=point.oi_venues_mask or 0,
-                                                from_archive=True)
+                    previous = live.get(point.ts_ms)
+                    oi_usd = point.oi_usd if previous is None or previous.oi_usd is None else None
+                    oi_agg_usd = point.oi_agg_usd if previous is None or previous.oi_agg_usd is None else None
+                    self.feed.store.append_flow(
+                        symbol, point.ts_ms, spot_cvd=point.spot_cvd, futures_cvd=point.futures_cvd,
+                        oi_usd=oi_usd, oi_agg_usd=oi_agg_usd,
+                        oi_venues_mask=point.oi_venues_mask or 0, from_archive=True,
+                    )
             except Exception as exc:
                 logger.warning("Parquet hydrate skipped %s/flow: %s", symbol, exc)
-            for timeframe, width in TIMEFRAME_MS.items():
-                cap = DEFAULT_CANDLE_CAPACITY.get(timeframe, 500)
-                try:
-                    rows = await asyncio.to_thread(
-                        read_closed_candles, root, symbol, timeframe,
-                        cutoff_ms - (cap + 1) * width, cutoff_ms,
-                    )
-                except Exception as exc:
-                    logger.warning("Parquet hydrate skipped %s/%s: %s", symbol, timeframe, exc)
-                    continue
+
+        loaded = 0
+        for timeframe, width in TIMEFRAME_MS.items():
+            cap = DEFAULT_CANDLE_CAPACITY.get(timeframe, 500)
+            async for symbol, rows in archive_rows(
+                read_closed_candles_many, read_closed_candles, timeframe,
+                timeframe, cutoff_ms - (cap + 1) * width, cutoff_ms,
+            ):
                 live = {bar.ts_ms for bar in self.feed.store.candles(
                     symbol, timeframe, as_of_ms=_exchange_now_ms(),
                     require_taker_buy_quote=False,
@@ -2210,7 +2235,7 @@ class EdgeHunterApp:
 
     async def _publish_runtime_system(self) -> None:
         from delivery.web_api import ReadOnlySQLitePool, scalp_projection
-        from engine.watchdog import audit_runtime
+        from engine.watchdog import MINUTE_BOUNDARY_GRACE_MS, audit_runtime
 
         pool = ReadOnlySQLitePool(self.db_path, size=1)
         await pool.open()
@@ -2275,15 +2300,22 @@ class EdgeHunterApp:
                 # Read mutable feed state before awaits can advance it beyond the sample timestamp.
                 market_coverage = self.feed.flow_coverage(stamp)
                 spot_stale_symbols = self.feed.spot_stale_symbols(stamp)[:5]
-                previous_btc = self.feed.store.latest_candle(
-                    "BTCUSDT", "1m", as_of_ms=stamp, require_taker_buy_quote=False,
-                ) if gaps.get("BTCUSDT") == ("1m",) else None
+                # Grant delivery grace only when the entire preceding candle tail is continuous.
+                btc_gaps = gaps.get("BTCUSDT", ())
+                pending_btc_closes = tuple(
+                    tf for tf in btc_gaps
+                    if tf in {"1m", "5m"}
+                    and stamp % TIMEFRAME_MS[tf] < MINUTE_BOUNDARY_GRACE_MS
+                    and self.feed.store.has_continuous_candles(
+                        "BTCUSDT", tf, as_of_ms=stamp - stamp % TIMEFRAME_MS[tf] - 1, min_bars=14,
+                    )
+                )
                 readiness = self._watchdog_monitor.record_readiness(
                     stamp, gaps,
                     other_ready=self._history_ready.is_set() and bool(self.feed.symbols)
                     and writer["worker_running"] and not writer["retrying"]
                     and spot_stale_count <= 10 and not spot_stale_anchors,
-                    just_closed_1m_pending=bool(previous_btc and previous_btc.ts_ms == stamp // MINUTE * MINUTE - 2 * MINUTE),
+                    pending_btc_closes=pending_btc_closes,
                     booting=not bool(self.feed.symbols),
                     warming=not self._history_ready.is_set(),
                 )

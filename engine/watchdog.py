@@ -78,7 +78,7 @@ class WatchdogAlertMonitor:
         gaps,
         *,
         other_ready,
-        just_closed_1m_pending,
+        pending_btc_closes: tuple[str, ...],
         booting: bool = False,
         warming: bool = False,
     ):
@@ -87,8 +87,8 @@ class WatchdogAlertMonitor:
         btc_gaps = gaps.get("BTCUSDT", ())
         grace = (
             now_ms % 60_000 < MINUTE_BOUNDARY_GRACE_MS
-            and just_closed_1m_pending
-            and btc_gaps == ("1m",)
+            and bool(btc_gaps)
+            and btc_gaps == pending_btc_closes
             and self._degraded_since_ms is None
         )
         ok = other_ready and (not btc_gaps or grace)
@@ -145,7 +145,7 @@ class WatchdogAlertMonitor:
         }
 
     @staticmethod
-    def _format_causes(health: dict) -> str:
+    def _format_causes(health: dict, *, include_spot_stale: bool = True) -> str:
         missing_by_type = (
             (health.get("watchdog") or {}).get("readiness", {}).get("missing_by_type")
             or health.get("missing_by_type")
@@ -153,7 +153,7 @@ class WatchdogAlertMonitor:
         )
         parts: list[str] = []
         spot_stale = health.get("spot_stale_count") or 0
-        if spot_stale > 0:
+        if include_spot_stale and spot_stale > 0:
             parts.append(f"spot_stale={spot_stale}")
         for kind, syms in sorted(missing_by_type.items(), key=lambda x: -len(x[1]))[:3]:
             parts.append(f"{kind}={len(syms)}")
@@ -211,12 +211,14 @@ class WatchdogAlertMonitor:
             if spot_stale > 0:
                 tickers = ", ".join(health.get("spot_stale_symbols") or spot_anchors or ())
                 ticker_txt = f" ({tickers})" if tickers else ""
-                title = "Инцидент: просрочка спота" if ok is False else "Просрочка спота"
-                cascade = f" → готовность CORE {ready}/{core}" if ready is not None and core is not None else ""
+                title = "Система degraded" if ok is False else "Просрочка спота"
+                coverage = f" · готовность CORE {ready}/{core}" if ready is not None and core is not None else ""
+                causes = self._format_causes(health, include_spot_stale=False)
+                cause_line = f"\nНедоступные данные: {causes}" if causes else ""
                 alerts.append((
                     "incident",
                     f"⚠️ <b>Watchdog · {title}</b>\n"
-                    f"Первопричина: spot_stale={spot_stale}/{core or spot_stale}{ticker_txt}{cascade}",
+                    f"spot_stale={spot_stale}/{core or spot_stale}{ticker_txt}{coverage}{cause_line}",
                 ))
             else:
                 causes = self._format_causes(health)
