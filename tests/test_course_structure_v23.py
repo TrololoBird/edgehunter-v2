@@ -1,0 +1,40 @@
+from dataclasses import replace
+
+from core.types import Candle, MarketSnapshot, StructureLevel, Zone
+from engine.course_structure import Pivot, is_level_sawed, range_levels, reversal_levels
+
+
+def bar(index, close, *, high=None, low=None, opening=None, volume=1):
+    return Candle(index * 900_000, close if opening is None else opening,
+                  close + .2 if high is None else high, close - .2 if low is None else low,
+                  close, volume, volume * close)
+
+
+def test_sawed_needs_alternating_closes_not_touches():
+    meta = StructureLevel("15m", "POC", "LONG", 0, 0, 95, 105, 100, 99, 101, 4, 1, "test")
+    zone = Zone("z", "TESTUSDT", 99, 101, "support", 0, (), (), 20, 0, 0, True, structure=meta)
+    assert is_level_sawed(zone, tuple(bar(i, 101) for i in range(16))) == (False, 0)
+    assert is_level_sawed(zone, tuple(bar(i, p) for i, p in enumerate((101, 99, 101, 99)))) == (True, 3)
+
+
+def test_neutral_envelope_produces_range_and_stop_volume():
+    history = tuple(bar(i, 100 + .2 * (i % 2), volume=3 if i in {35, 39} else 1) for i in range(45))
+    bars = (*history, bar(45, 101.3, opening=100.2), bar(46, 101.4))
+    snapshot = MarketSnapshot("TESTUSDT", 47 * 900_000)
+    result = range_levels(snapshot, "15m", bars, (), lambda _: 0)
+    assert {z.structure.kind for z in result if z.structure} >= {"RANGE", "STOP_VOLUME"}
+
+
+def test_reversal_uses_wider_context_for_continuation():
+    bars = [bar(i, 105) for i in range(24)]
+    pivots = []
+    for i, (side, price) in enumerate(((1, 120), (-1, 110), (1, 115), (-1, 100),
+                                        (1, 110), (-1, 103), (1, 115))):
+        idx = 2 * i
+        bars[idx] = replace(bars[idx], **({"high": price} if side > 0 else {"low": price}))
+        pivots.append(Pivot(idx, side, bars[idx]))
+    support = pivots[-2]
+    bars[15:17] = [bar(15, 101), bar(16, 100)]
+    result = reversal_levels("TESTUSDT", "15m", tuple(bars), tuple(pivots), lambda _: -1)
+    selected = next(z.structure for z in result if z.structure and z.structure.started_at_ms == support.bar.ts_ms)
+    assert selected.kind == "POC"

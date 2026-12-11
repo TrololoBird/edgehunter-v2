@@ -326,7 +326,6 @@ def is_level_sawed(
     bars: tuple[Candle, ...],
     *,
     window: int = 16,
-    min_touches: int = 3,
     min_flips: int = 3,
 ) -> tuple[bool, int]:
     """Detect a sawed/chopped level (PrizrakTrade Variant 7) for non-RANGE zones."""
@@ -334,7 +333,7 @@ def is_level_sawed(
     if meta is None or not (meta.kind in {"POC", "FLIP_POC", "STOP_VOLUME"} or meta.kind.startswith("PP_")):
         return False, 0
     flips = poc_close_flips(meta, bars, window=window)
-    return (zone.touches >= min_touches or flips >= min_flips), flips
+    return flips >= min_flips, flips
 
 
 def on_active_side(zone: Zone, price: float | None) -> bool:
@@ -468,12 +467,73 @@ def _poc_zones(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign
     return [parent, zone]
 
 
+def _atr_envelope_levels(symbol, tf, bars, minutes):
+    width = TIMEFRAME_MS[tf]
+    boxes = []
+    for end in range(15, len(bars) - 1):
+        impulse, follow = bars[end:end + 2]
+        atr = atr14(bars[max(0, end - 36):end])
+        if atr is None or abs(impulse.close - impulse.open) < 0.75 * atr:
+            continue
+        sign = 1 if impulse.close > impulse.open else -1
+        for size in range(min(36, end), 7, -1):
+            start = end - size
+            base = bars[start:end]
+            closes = sorted(bar.close for bar in base)
+            retained = math.ceil(0.8 * size)
+            low, high = min(zip(closes, closes[retained - 1:]), key=lambda p: p[1] - p[0])
+            if (high - low > 2.8 * atr
+                    or sign * (impulse.close - (high if sign > 0 else low)) < 0.35 * atr
+                    or sign * (follow.close - (high if sign > 0 else low)) <= 0):
+                continue
+            for i, (prior_start, prior_end, prior_sign, prior_low, prior_high, _) in enumerate(boxes):
+                if prior_sign == sign and start < prior_end and min(high, prior_high) >= max(low, prior_low):
+                    start = min(start, prior_start)
+                    low, high = min(low, prior_low), max(high, prior_high)
+                    boxes[i] = (start, end, sign, low, high, atr)
+                    break
+            else:
+                boxes.append((start, end, sign, low, high, atr))
+            break
+    for start, end, sign, low, high, atr in boxes:
+        base = bars[start:end]
+        wick_low, wick_high = min(b.low for b in base), max(b.high for b in base)
+        profile = base_profile(base, wick_low, wick_high, width, minutes)
+        if profile is None:
+            continue
+        (poc, _, _, share), _, coverage = profile
+        direction = "LONG" if sign > 0 else "SHORT"
+        confirmed = bars[end + 1].ts_ms + width
+        # The range retest trades the tested boundary. Keep its volume POC
+        # separately as a reference rather than changing the entry contract.
+        edge = low if sign > 0 else high
+        meta = StructureLevel(tf, "RANGE", direction, base[0].ts_ms, confirmed,
+                              low, high, edge, edge, edge, len(base), share, "range_boundary",
+                              wick_low=wick_low, wick_high=wick_high, setup_origin="atr_envelope",
+                              minute_coverage_pct=coverage, volume_poc=poc)
+        if high > low:
+            yield _zone(symbol, meta, bars[end + 2:], sign)
+        reference = median(b.volume for b in bars[max(0, start - 50):start]) if start >= 8 else 0
+        if reference > 0 and high - low <= 1.8 * atr and sum(b.volume >= 1.5 * reference for b in base) >= 2:
+            volume = replace(meta, kind="STOP_VOLUME", poc=poc, value_low=poc, value_high=poc,
+                             profile_method="atr_envelope_volume")
+            yield from _poc_zones(symbol, volume, bars[end + 2:], sign, bars[:end + 2])
+
+
 def range_levels(snapshot: MarketSnapshot, tf: str, bars: tuple[Candle, ...],
                  pivots: tuple[Pivot, ...], dominant, minutes=None) -> list[Zone]:
     levels = []
     ranges: list[Zone] = []
     used = set()
     width = TIMEFRAME_MS[tf]
+    alternating = []
+    for pivot in pivots:
+        if alternating and alternating[-1].side == pivot.side:
+            if pivot.side * pivot.price > pivot.side * alternating[-1].price:
+                alternating[-1] = pivot
+        else:
+            alternating.append(pivot)
+    pivots = tuple(alternating)
     for end in range(3, len(pivots)):
         for count in range(min(6, end + 1), 3, -1):
             points = pivots[end-count+1:end+1]
@@ -491,8 +551,8 @@ def range_levels(snapshot: MarketSnapshot, tf: str, bars: tuple[Candle, ...],
             if any(not low <= b.close <= high for b in base):
                 continue
             wick_low, wick_high = min(b.low for b in base), max(b.high for b in base)
-            sign = dominant(bars[ready].ts_ms + width)
-            if sign:
+            trend = dominant(bars[ready].ts_ms + width)
+            for sign in ((trend,) if trend else (1, -1)):
                 entry = low if sign > 0 else high
                 meta = StructureLevel(tf, "RANGE", "LONG" if sign > 0 else "SHORT",
                                       base[0].ts_ms, bars[ready].ts_ms + width, low, high,
@@ -506,13 +566,17 @@ def range_levels(snapshot: MarketSnapshot, tf: str, bars: tuple[Candle, ...],
                     span = max(wick_high, prior_high) - min(wick_low, prior_low)
                     invalidated = prior.invalidated_at_ms
                     if (prior.direction != meta.direction
+                            or prior.breakout_at_ms < meta.started_at_ms
                             or invalidated is not None and invalidated <= meta.breakout_at_ms
                             or not (intersection > 0.5 * span or abs(prior.poc - entry) <= LEVEL_CLUSTER_ATR * atr)):
                         continue
-                    first_index = (prior.breakout_at_ms - bars[0].ts_ms) // width
-                    updated = replace(meta, started_at_ms=prior.started_at_ms, breakout_at_ms=prior.breakout_at_ms,
+                    merged_low, merged_high = min(low, prior.base_low), max(high, prior.base_high)
+                    edge = merged_low if sign > 0 else merged_high
+                    updated = replace(meta, started_at_ms=prior.started_at_ms,
+                                      base_low=merged_low, base_high=merged_high,
+                                      poc=edge, value_low=edge, value_high=edge,
                                       wick_low=min(wick_low, prior_low), wick_high=max(wick_high, prior_high))
-                    ranges[index] = _zone(snapshot.symbol, updated, bars[first_index:], sign)
+                    ranges[index] = _zone(snapshot.symbol, updated, bars[ready+1:], sign)
                     break
                 else:
                     ranges.append(_zone(snapshot.symbol, meta, bars[ready+1:], sign))
@@ -534,10 +598,20 @@ def range_levels(snapshot: MarketSnapshot, tf: str, bars: tuple[Candle, ...],
                     levels.extend(_poc_zones(snapshot.symbol, meta, bars[j+1:], sign, bars[:j+1]))
                 break
             break
+    for zone in _atr_envelope_levels(snapshot.symbol, tf, bars, minutes or {}):
+        meta = zone.structure
+        peers = ranges if meta.kind == "RANGE" else levels
+        if any(other.structure.direction == meta.direction and other.structure.kind == meta.kind
+               and max(other.structure.started_at_ms, meta.started_at_ms)
+               < min(other.structure.breakout_at_ms, meta.breakout_at_ms)
+               and min(other.structure.base_high, meta.base_high) > max(other.structure.base_low, meta.base_low)
+               for other in peers):
+            continue
+        peers.append(zone)
     return levels + ranges
 
 
-def reversal_levels(symbol: str, tf: str, bars: tuple[Candle, ...], pivots: tuple[Pivot, ...]) -> list[Zone]:
+def reversal_levels(symbol: str, tf: str, bars: tuple[Candle, ...], pivots: tuple[Pivot, ...], senior_trend=None) -> list[Zone]:
     levels = []
     width = TIMEFRAME_MS[tf]
     for i in range(2, len(pivots)):
@@ -551,7 +625,7 @@ def reversal_levels(symbol: str, tf: str, bars: tuple[Candle, ...], pivots: tupl
         wick = reference.bar
         low, high = (max(wick.open, wick.close), wick.high) if sign > 0 else (wick.low, min(wick.open, wick.close))
         edge = high if sign > 0 else low
-        kind = "PP_TRUE" if true_reversal else "PP_EARLY"
+
         ready = endpoint.index + PIVOT_RIGHT
         for j in range(ready + 1, min(len(bars), ready + 25)):
             if not _two_bodies(bars[j-1], bars[j], edge, sign):
@@ -562,6 +636,11 @@ def reversal_levels(symbol: str, tf: str, bars: tuple[Candle, ...], pivots: tupl
             base_low = max(min(low, endpoint.bar.low), edge - 2.5 * atr) if sign > 0 else low
             base_high = min(max(high, endpoint.bar.high), edge + 2.5 * atr) if sign < 0 else high
             interval = bars[reference.index:j + 1]
+            broad = [p for p in pivots[:i + 1] if endpoint.index - p.index <= 48]
+            broad_trend = structural_trend(tuple(broad[:-2]))
+            senior = senior_trend(bars[j].ts_ms + width) if senior_trend else 0
+            kind = ("POC" if broad_trend == sign and senior == sign else
+                    "PP_TRUE" if true_reversal and broad_trend == -sign else "PP_EARLY")
             meta = StructureLevel(tf, kind, "LONG" if sign > 0 else "SHORT", wick.ts_ms,
                                   bars[j].ts_ms + width, base_low, base_high,
                                   edge, max(low, base_low), min(high, base_high), 0, 0.0, "pivot_wick",
@@ -769,7 +848,7 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None) -> tuple[lis
                              if (trend := historical_trend(other, stamp))), 0)
 
             yield from range_levels(snapshot, tf, bars, pivots[tf], dominant, minutes)
-            yield from reversal_levels(snapshot.symbol, tf, bars, pivots[tf])
+            yield from reversal_levels(snapshot.symbol, tf, bars, pivots[tf], dominant)
 
         levels.extend(cached(tf, "structure", (bars[-1].ts_ms, bars, senior), structures))
     parents = sorted(levels, key=lambda z: (z.structure.breakout_at_ms, z.zone_id), reverse=True)
