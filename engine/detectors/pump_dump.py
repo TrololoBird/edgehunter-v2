@@ -954,6 +954,7 @@ class PumpDumpEngine:
             ]
             if not failed and self._cooldown_ok(st, "MARKET_DUMP_BREAKDOWN", feat.as_of_ms, cfg.cooldown_dump_ms):
                 self.reset_phase(st)
+                self._reset_pump_observation(st)
                 st.phase = "DUMP"
                 st.base_price = hi_1h if hi_1h > bar.close else bar.open
                 st.peak_oi_coin = feat.oi_coin
@@ -1070,6 +1071,7 @@ class PumpDumpEngine:
             last_ts = max(st.last_bar_ts_ms, st.last_5m_bar_ts_ms)
             if last_ts <= 0 or now_ms - last_ts > ttl_ms:
                 self.reset_phase(st)
+                self._reset_pump_observation(st)
                 reset_symbols.append(sym)
         return reset_symbols
 
@@ -1088,8 +1090,7 @@ class PumpDumpEngine:
             "local_hl_5m", "backside_short_plan", "continuation_long_plan",
             "pump_trade_plan", "cum_pv", "cum_v", "imp_vwap", "imp_poc",
             "dump_bars", "last_dump_signal_id", "peak_oi_coin", "tags",
-            "drawdown_from_high_pct", "observation_base", "observation_high",
-            "observation_vwap", "observation_exhaustion_high",
+            "drawdown_from_high_pct",
         ):
             setattr(st, name, getattr(fresh, name))
 

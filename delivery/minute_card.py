@@ -248,6 +248,9 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
     """Render human-readable Pump/Dump radar card with zero raw enums and single OI source."""
     symbol = escape(str(getattr(pd_sig, "symbol", "")))
     sig_type = str(getattr(pd_sig, "signal_type", ""))
+    if sig_type in {"EARLY_IGNITION", "PUMP_EXHAUSTION"}:
+        # These observations do not confirm a break in the separate BSE geometry.
+        state = None
     rules = tuple(getattr(pd_sig, "rules_matched", ()) or ())
     state_tags = tuple(getattr(state, "tags", ()) or ()) if state is not None else ()
     all_tags = tuple(dict.fromkeys((*rules, *state_tags)))
