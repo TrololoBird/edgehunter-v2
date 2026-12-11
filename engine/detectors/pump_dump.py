@@ -1,4 +1,4 @@
-"""Deterministic pump/dump detector: BSE-SHORT (shadow/telemetry) and MARKET_DUMP_BREAKDOWN."""
+"""Pump/dump observations, standalone breakdowns and shadow BSE-SHORT."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import math
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Any, Optional, Sequence
 
 import numpy as np
@@ -128,6 +128,7 @@ class PumpDumpFeatures:
     atr_1h: Optional[float]
     tick_size: Optional[float] = None
     oi_to_adv_24h: Optional[float] = None
+    adv_24h: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +236,10 @@ class SymbolPumpDumpState:
     pump_trade_plan: Optional[dict[str, Any]] = None
     cooldowns: dict[str, int] = field(default_factory=dict)
     bid_depth_history: list[float] = field(default_factory=list)
+    observation_base: float | None = None
+    observation_high: float | None = None
+    observation_vwap: float | None = None
+    observation_exhaustion_high: float | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> SymbolPumpDumpState:
@@ -506,6 +511,13 @@ def compute_pump_dump_features(
         if oi_usd is not None and snapshot.adv_24h is not None and snapshot.adv_24h > 0
         else None
     )
+    adv_24h = snapshot.adv_24h
+    if adv_24h is None or not math.isfinite(adv_24h) or adv_24h <= 0:
+        ticker_adv = (derivatives or {}).get("quote_volume_24h")
+        if isinstance(ticker_adv, (float, int)) and math.isfinite(ticker_adv) and ticker_adv > 0:
+            adv_24h = float(ticker_adv)
+        elif len(closed_15m) >= 48:
+            adv_24h = sum(b.quote_volume for b in closed_15m[-96:] if b.quote_volume and b.quote_volume > 0)
     return PumpDumpFeatures(
         symbol=snapshot.symbol,
         as_of_ms=as_of_ms,
@@ -553,11 +565,12 @@ def compute_pump_dump_features(
         atr_1h=_atr(closed_1h, 14),
         tick_size=snapshot.tick_size,
         oi_to_adv_24h=oi_to_adv,
+        adv_24h=adv_24h,
     )
 
 
 class PumpDumpEngine:
-    """BSE-SHORT shadow/telemetry state machine + MARKET_DUMP_BREAKDOWN."""
+    """Evaluate independent pump observations and the BSE-SHORT state machine."""
 
     def __init__(self, config: PumpDumpConfig = PumpDumpConfig()) -> None:
         self.config = config
@@ -965,7 +978,83 @@ class PumpDumpEngine:
             if feat.as_of_ms - st.pump_start_ms > int(cfg.bleed_timeout_hours * 3_600_000):
                 self.reset_phase(st)
 
+        if prev_state == "DUMP" or st.phase == "DUMP":
+            st.observation_base = st.observation_high = st.observation_vwap = st.observation_exhaustion_high = None
+            return None
+        return self._evaluate_pump_observations(st, feat, bar)
+
+    def _evaluate_pump_observations(
+        self, st: SymbolPumpDumpState, feat: PumpDumpFeatures, bar: Candle,
+    ) -> PumpDumpSignal | None:
+        base = st.observation_base
+        if base is not None and st.observation_high is not None:
+            high = max(st.observation_high, bar.high)
+            st.observation_high = high
+            drawdown = (high - bar.close) / high
+            if bar.close <= base or drawdown >= 0.25:
+                st.observation_base = st.observation_high = st.observation_vwap = st.observation_exhaustion_high = None
+                return None
+            if (
+                (high - base) / base > 0.25
+                and feat.oi_chg_15m is not None and feat.oi_chg_15m < -0.5
+                and feat.perp_norm_delta_15m is not None and feat.perp_norm_delta_15m < 0
+                and (feat.spot_norm_delta_15m is None or feat.spot_norm_delta_15m < 0)
+                and feat.rvol_15m >= 1.5
+                and (st.observation_exhaustion_high is None or high > st.observation_exhaustion_high)
+                and self._cooldown_ok(st, "PUMP_EXHAUSTION", feat.as_of_ms, 1_800_000)
+            ):
+                st.observation_exhaustion_high = high
+                return self._emit_pump_observation(
+                    st, feat, "PUMP_EXHAUSTION", "SHORT", "EXPANSION", ("OI_DROP", "NEG_CVD", "ACTIVE_RVOL"),
+                )
+            return None
+
+        window = feat.closed_15m[-96:]
+        trough = min(range(len(window)), key=lambda i: window[i].low)
+        impulse = window[trough:]
+        low = impulse[0].low
+        volume = sum(item.volume for item in impulse)
+        if low <= 0 or volume <= 0:
+            return None
+        vwap = sum(_bar_notional(item) for item in impulse) / volume
+        if feat.price_last <= vwap:
+            return None
+        move_pct = (feat.price_last / low - 1.0) * 100.0
+        early = (
+            5.0 <= move_pct < 25.0 and feat.rvol_15m >= 3.0
+            and ((feat.oi_chg_15m or 0.0) > 1.5 or (feat.oi_chg_1h or 0.0) > 5.0)
+            and (feat.perp_norm_delta_15m or 0.0) > 0
+            and (feat.spot_norm_delta_15m is None or feat.spot_norm_delta_15m > 0)
+            and self._cooldown_ok(st, "EARLY_IGNITION", feat.as_of_ms, 7_200_000)
+        )
+        # An already extended move also seeded the legacy exhaustion episode.
+        mature = (
+            move_pct >= (18.0 if (feat.adv_24h or 0.0) >= 200_000_000 else 25.0)
+            and (feat.rvol_15m >= 2.0 or (feat.oi_chg_4h or 0.0) >= 10.0)
+        )
+        if not (early or mature):
+            return None
+        st.observation_base = low
+        st.observation_high = max(item.high for item in impulse)
+        st.observation_vwap = vwap
+        if early:
+            return self._emit_pump_observation(
+                st, feat, "EARLY_IGNITION", "LONG", "NEUTRAL", ("EARLY_IGNITION", "RVOL_3X", "OI_RISE", "POS_CVD"),
+            )
         return None
+
+    def _emit_pump_observation(
+        self, st: SymbolPumpDumpState, feat: PumpDumpFeatures, kind: str,
+        direction: str, previous: str, rules: tuple[str, ...],
+    ) -> PumpDumpSignal:
+        high = st.observation_high
+        # Share the delivery cooldowns, but do not overwrite the current BSE geometry.
+        context = replace(
+            st, phase="EXPANSION", base_price=st.observation_base, impulse_high=high,
+            imp_vwap=st.observation_vwap, bse_l1=None, local_hl_5m=None,
+            drawdown_from_high_pct=(high - feat.price_last) / high * 100 if high else None,
+        )
+        return self._emit(context, feat, kind, direction, previous, len(rules), rules)
 
     def prune_stale_states(self, now_ms: int, ttl_ms: int = 12 * 3_600_000) -> list[str]:
         reset_symbols: list[str] = []
@@ -993,7 +1082,8 @@ class PumpDumpEngine:
             "local_hl_5m", "backside_short_plan", "continuation_long_plan",
             "pump_trade_plan", "cum_pv", "cum_v", "imp_vwap", "imp_poc",
             "dump_bars", "last_dump_signal_id", "peak_oi_coin", "tags",
-            "drawdown_from_high_pct",
+            "drawdown_from_high_pct", "observation_base", "observation_high",
+            "observation_vwap", "observation_exhaustion_high",
         ):
             setattr(st, name, getattr(fresh, name))
 
@@ -1079,7 +1169,9 @@ class PumpDumpEngine:
             bar_close_ms=bar_close,
             oi_to_adv_24h=feat.oi_to_adv_24h,
             oi_adv_available=feat.oi_to_adv_24h is not None,
-            observation_kind="SHADOW_BSE_SHORT" if signal_type == "BSE_SHORT" else "MARKET_DUMP",
+            observation_kind={"BSE_SHORT": "SHADOW_BSE_SHORT", "MARKET_DUMP_BREAKDOWN": "MARKET_DUMP"}.get(
+                signal_type, signal_type,
+            ),
             is_trade_entry=False,
             send_to_telegram=signal_type not in _TG_MUTED_SIGNAL_TYPES,
             local_hl_5m=st.local_hl_5m,
