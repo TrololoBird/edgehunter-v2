@@ -64,7 +64,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STATIC = Path(__file__).resolve().parent / "static"
 STAGES = ("FORMING", "PENDING", "IN_TRADE", "OUTCOME", "MISSED", "EXPIRED", "INVALIDATED")
 SCALP_SIGNAL_SELECT = """
-    SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.formed_at_ms,s.triggered_at_ms,s.snapshot_ref,
+    SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.formed_at_ms,s.triggered_at_ms,s.snapshot_ref,s.logic_version,
            s.entry_price AS entry,s.sl_price AS sl,s.tp1_price AS tp1,s.tp2_price AS tp2,
            s.zone_id,s.setup_json,s.entry_fill_px,s.cost_pct,s.rr_net,z.low_price,z.high_price,z.side,z.score,
            z.sources_json,z.is_active,z.structure_json
@@ -616,9 +616,9 @@ def create_app(
                     raise HTTPException(404, detail="Связанный сетап не найден для этой пары")
             else:
                 rows = await pool.fetch_all(SCALP_SIGNAL_SELECT + """
-                    WHERE s.symbol=? AND s.direction=? AND s.logic_version=?
+                    WHERE s.symbol=? AND s.direction=? AND s.logic_version IN (21,?)
                       AND s.state IN ('PENDING','IN_TRADE')
-                    ORDER BY s.formed_at_ms DESC LIMIT 1
+                    ORDER BY s.logic_version DESC,s.formed_at_ms DESC LIMIT 1
                 """, (symbol, direction, SIGNAL_LOGIC_VERSION))
             trends_map = payload.get("structure_trends") or {}
 
@@ -854,9 +854,9 @@ def create_app(
                                   "missing_fields": []})
             active = await pool.fetch_all(
                 SCALP_SIGNAL_SELECT + """
-                    WHERE s.symbol=? AND s.direction=? AND s.logic_version=?
+                    WHERE s.symbol=? AND s.direction=? AND s.logic_version IN (21,?)
                       AND s.state IN ('PENDING','IN_TRADE')
-                    ORDER BY s.formed_at_ms DESC LIMIT 1
+                    ORDER BY s.logic_version DESC,s.formed_at_ms DESC LIMIT 1
                 """, (symbol, direction, SIGNAL_LOGIC_VERSION),
             )
             if active:
@@ -1959,6 +1959,7 @@ def _scalp_setup(row):
     expires = _replay_limits(row)[0] if setup.get("entry_mode") and setup.get("structure_tf") else None
     return {
         "signal_id": row["signal_id"], "strategy_id": row["strategy_id"],
+        "logic_version": row["logic_version"],
         "direction": row["direction"], "state": row["state"], "expires_at_ms": expires,
         "zone": {"zone_id": row["zone_id"], "low": row["low_price"], "high": row["high_price"],
                  "side": row["side"], "score": row["score"], "sources": json.loads(row["sources_json"]),

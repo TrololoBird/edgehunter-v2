@@ -330,7 +330,7 @@
       grid: { vertLines: { color: C.border }, horzLines: { color: C.border } },
       rightPriceScale: { borderColor: C.border, minimumWidth: 74,
         scaleMargins: { top: 0.08, bottom: 0.12 }, alignLabels: true, entireTextOnly: true },
-      timeScale: { borderColor: C.border, visible: showTime, timeVisible: true, secondsVisible: showSeconds, fixLeftEdge: true, fixRightEdge: true,
+      timeScale: { borderColor: C.border, visible: showTime, timeVisible: true, secondsVisible: showSeconds, fixLeftEdge: true, fixRightEdge: true, rightOffsetPixels: 80,
         tickMarkFormatter: (time, type) => type === LightweightCharts.TickMarkType.TimeWithSeconds
           ? timeWithSeconds.format(time * 1000) : null },
       crosshair: { vertLine: { color: C.muted }, horzLine: { color: C.muted } },
@@ -509,10 +509,11 @@
     }
     attached(param) { this.requestUpdate = param.requestUpdate; }
     paneViews() { return [this.view]; }
-    setZones(zones, barTimes, selectedZoneId = null) {
+    setZones(zones, barTimes, selectedZoneId = null, labelledIds = new Set()) {
       this.zones = zones;
       this.barTimes = barTimes || [];
       this.selectedZoneId = selectedZoneId;
+      this.labelledIds = labelledIds;
       this.requestUpdate?.();
     }
     drawHistory(ctx, size) {
@@ -596,10 +597,20 @@
           occupied.push((hi + lo) / 2);
           context.fillStyle = color + (selected ? '33' : '1c');
           context.fillRect(left, top, length, height);
-          context.strokeStyle = color + (selected ? 'ff' : 'b0');
+          context.strokeStyle = color + (selected ? 'ff' : meta.freshness === 'WEAKENED' ? '55' : 'b0');
           context.lineWidth = 1;
           context.setLineDash(meta.freshness === 'WEAKENED' ? [4, 4] : []);
           context.strokeRect(left, top, length, height);
+          if (this.labelledIds?.has(zone.zone_id) && height > 0 && length > 55) {
+            const label = formatZoneLabel(zone);
+            const y = Math.max(7, Math.min(mediaSize.height - 7, top + height / 2));
+            if (Math.abs(y - (top + height / 2)) <= 12) {
+              context.font = '10px Inter, system-ui, sans-serif';
+              context.textBaseline = 'middle';
+              context.fillStyle = color;
+              context.fillText(label, left + 4, y, length - 8);
+            }
+          }
           if (selected && Number.isFinite(meta.poc)) {
             const y = this.series.priceToCoordinate(meta.poc);
             if (y != null && y > top + 3 && y < top + height - 3) {
@@ -1062,7 +1073,7 @@
     if (Number.isFinite(price)) {
       if (ch.quoteLine) ch.quoteLine.applyOptions({ price });
       else ch.quoteLine = ch.main.createPriceLine({
-        price, color: C.blue, lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, axisLabelVisible: false,
+        price, color: C.blue, lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, axisLabelVisible: true,
       });
     } else if (ch.quoteLine) {
       ch.main.removePriceLine(ch.quoteLine);
@@ -1167,7 +1178,23 @@
     ch.zonePrimitive.history = heatEnabled() ? liquidationArchive.get(data.symbol)?.data : null;
     ch.zonePrimitive.historyTfSeconds = widths[data.timeframe];
     ch.zonePrimitive.historyLayers = [$('heat-hl').checked, $('heat-cex').checked];
-    ch.zonePrimitive.setZones([...shown.values(), ...additional], ch.barTimes, linkedId);
+    if (mode === 'structure' && plan) {
+      for (const [id, zone] of shown) {
+        if (id !== linkedId && zone.structure?.freshness === 'WEAKENED') shown.delete(id);
+      }
+    }
+    const extraZones = additional.filter(zone => !plan || zone.structure?.freshness !== 'WEAKENED');
+    ch.zonePrimitive.setZones([...shown.values(), ...extraZones], ch.barTimes, linkedId, new Set(shown.keys()));
+    const version = chartScenario?.logic_version;
+    const badge = $('chart-plan-version');
+    badge.hidden = !plan || !version || Boolean(reviewedPumpEvent);
+    badge.textContent = badge.hidden ? '' : `План v${version}`;
+    const nativePrices = [];
+    const nativeLine = (price, title, color, lineStyle) => {
+      if (!Number.isFinite(price) || price <= 0) return;
+      nativePrices.push(price);
+      ch.zoneLines.push(ch.main.createPriceLine({price, title, color, lineStyle, lineWidth: 1, axisLabelVisible: true}));
+    };
     const add = (price, title, color, priority, details, style = 0, line = true) => {
       if (!Number.isFinite(price) || price <= 0) return;
       ch.levels.push({ price, title, color, priority, ...details });
@@ -1176,19 +1203,12 @@
       }));
     };
     const source = data.source_venue === 'binanceusdm' ? 'Binance' : (data.source_venue || 'Рыночный срез');
-    for (const zone of [...shown.values()].slice(0, 12)) {
-      add(zoneLinePrice(zone, data.price), formatZoneLabel(zone), zoneColor(zone), 2, {
-        side: zone.side === 'support' ? 'Поддержка' : zone.side === 'resistance' ? 'Сопротивление' : 'Зона',
-        source, stamp: data.as_of_ms,
-      }, 0, false);
-    }
     if (mode === 'structure') {
       for (const [price, label, color] of [
         [data.imp_vwap, 'Pump VWAP', C.blue], [data.imp_poc, 'Pump POC', C.amber],
         [data.ppoc_1d ?? data.dpoc_1d, data.ppoc_1d != null ? 'pPOC 1d' : 'dPOC 1d', C.muted],
       ]) {
-        add(price, label, color, 3, { source: 'Объёмный ориентир', stamp: data.as_of_ms },
-          LightweightCharts.LineStyle.Dotted);
+        nativeLine(price, label, color, LightweightCharts.LineStyle.Dotted);
       }
     }
     const geometry = planGeometry(plan || {});
@@ -1202,7 +1222,7 @@
       planLevels.splice(3, 1);
     }
     for (const [price, title, color] of planLevels) {
-      add(price, title, color, 1, { side: plan.direction || data.scenario_direction, source: 'План EdgeHunter', stamp: data.as_of_ms }, title === 'Cancel' ? 2 : 0);
+      nativeLine(price, title, color, title === 'Cancel' ? 2 : 0);
     }
     const status = $('chart-layer-status');
     status.hidden = mode === 'structure' && !state.structureMagnets;
@@ -1236,10 +1256,10 @@
           wall.side === 'bid' ? C.green : C.red, 3, { side, source: wall.venue || source, stamp: data.as_of_ms, usd: wall.notional_usd });
       }
     }
-    const prices = planLevels.map(row => row[0]).filter(price => Number.isFinite(price) && price > 0);
+    const prices = plan || ch.fitPlan ? nativePrices : [];
     ch.main.applyOptions({ autoscaleInfoProvider: original => {
       const info = original();
-      if (!ch.fitPlan || !info?.priceRange || !prices.length) return info;
+      if (!info?.priceRange || !prices.length) return info;
       return { ...info, priceRange: {
         minValue: Math.min(info.priceRange.minValue, ...prices),
         maxValue: Math.max(info.priceRange.maxValue, ...prices),
@@ -1263,12 +1283,7 @@
       const height = ch.price.panes()[0].getHeight();
       const width = ch.price.timeScale().width();
       const data = ch.chartData || {};
-      const spot = {
-        price: ch.currentPrice, title: 'Цена', color: C.blue, priority: 0,
-        source: data.source_venue === 'binanceusdm' ? 'Binance' : (data.source_venue || 'Рыночный срез'),
-        stamp: data.price_ts_ms ?? data.as_of_ms,
-      };
-      const levels = [spot, ...ch.levels].sort((a, b) => a.priority - b.priority);
+      const levels = ch.levels;
       const labels = [], bars = [], occupied = [], occupiedBars = [];
       const spacing = 24;
       for (const level of levels) {
@@ -1282,13 +1297,8 @@
           bars.push(`<button type="button" class="profile-bar" style="left:${width - maximum}px;top:${y - 5}px;width:${maximum}px;--level:${level.color}" data-level-tip="${tip}" aria-label="${tip}">${level.profile.fact ? `<i class="fact" style="width:${level.profile.fact * 100}%"></i>` : ''}${level.profile.estimate ? `<i class="estimate" style="width:${level.profile.estimate * 100}%"></i>` : ''}</button>`);
         }
         const origin = Math.round(Math.min(height - 11, Math.max(11, y)));
-        const candidates = level.priority <= 2 || level.source === 'Объёмный ориентир'
-          ? [origin, ...occupied.flatMap(position => [position - spacing, position + spacing])]
-          : [origin];
-        const position = candidates
-          .filter(p => p >= 11 && p <= height - 11 && occupied.every(other => Math.abs(p - other) >= spacing))
-          .sort((a, b) => Math.abs(a - origin) - Math.abs(b - origin))[0];
-        if (position == null) continue;
+        if (occupied.some(other => Math.abs(origin - other) < spacing)) continue;
+        const position = origin;
         occupied.push(position);
         const name = esc(level.title), price = esc(fmtTickPrice(level.price, data.tick_size));
         const off = Math.round(y - position);
