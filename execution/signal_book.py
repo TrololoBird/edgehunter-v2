@@ -568,7 +568,18 @@ class SignalBook:
             del self._trades[signal_id]
             return result
         if events and self.repository is not None:
-            await self.repository.record_trade_events(signal_id, events)
+            just_closed = {event["track"] for event in events if event["kind"] == "TRACK_CLOSED"}
+            if just_closed:
+                outcomes = {
+                    key: track.outcome.as_repository_dict() if key in just_closed and track.outcome else None
+                    for key, track in trade.tracks.items()
+                }
+                await self.repository.record_ab_outcomes(
+                    signal_id=signal_id, track_a=outcomes["TRACK_A_BE"],
+                    track_b=outcomes["TRACK_B_HOLD"], track_c=outcomes["TRACK_C_BE_1R"], events=events,
+                )
+            else:
+                await self.repository.record_trade_events(signal_id, events)
         return None
 
     def _update_excursions(self, trade: _Trade, candle: Candle) -> None:

@@ -162,7 +162,8 @@ class TelegramDelivery:
         vst_risk = self.runtime_config.bingx_vst_risk_usdt if self.runtime_config is not None else None
         text = render_course_card(latest, anomalies=anomalies, tick_size=coin["tick_size"],
                                   market_price=coin["price"], stop_magnet=magnet,
-                                  vst_risk_usdt=vst_risk)
+                                  vst_risk_usdt=vst_risk,
+                                  vst_available=(latest["setup"].get("context_snapshot") or {}).get("vst_available"))
         await self.bot.publish_trade_event(latest["signal_id"], text, first=True, photo=photo)
 
     async def macro_reminders(self):
@@ -195,6 +196,9 @@ class TelegramDelivery:
                 siblings = await self.repo.claim_simultaneous_track_close(row)
                 claimed_ids = (row["id"], *(s["id"] for s in siblings)) if siblings else row["id"]
                 if not siblings and not await self.repo.claim_trade_followup(row["id"]):
+                    continue
+                if row["kind"] == "NO_FILL_CLOSED" and row["reason"] == "VST_CONTRACT_UNAVAILABLE":
+                    await self.repo.finish_trade_followup(claimed_ids, "SKIPPED_INFO")
                     continue
                 result = await self.bot.send_trade_followup(
                     chat_id=row["tg_chat_id"], topic_id=row["tg_topic_id"], reply_to=row["tg_root_msg_id"],

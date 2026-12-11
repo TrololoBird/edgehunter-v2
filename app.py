@@ -796,6 +796,9 @@ class EdgeHunterApp:
     async def _admit_course(self, zone, plan, as_of_ms, context):
         if self._core_data_gaps(plan.symbol):
             return "DATA_DEGRADED"
+        available = self._vst_client.cached_contract_available(plan.symbol) if self._vst_client else None
+        if available is not None:
+            context = {**(context or {}), "vst_available": available}
         reason = await self.repo.admit_signal(zone, plan, as_of_ms, context)
         if reason is None:
             self.feed.trade_touches.activate(plan.symbol)

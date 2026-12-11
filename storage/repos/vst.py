@@ -253,13 +253,15 @@ class VstRepository:
                             fill_ts_ms,price,quantity,realized_pnl_usdt,fee_usdt,raw_json)
                         VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(fill_id) DO UPDATE SET
                             signal_id=COALESCE(vst_fills.signal_id,excluded.signal_id),
-                            realized_pnl_usdt=COALESCE(excluded.realized_pnl_usdt,vst_fills.realized_pnl_usdt),
+                            realized_pnl_usdt=COALESCE(NULLIF(excluded.realized_pnl_usdt,0),vst_fills.realized_pnl_usdt),
+                            raw_json=CASE WHEN excluded.realized_pnl_usdt != 0 THEN excluded.raw_json
+                                          ELSE vst_fills.raw_json END,
                             fee_usdt=COALESCE(excluded.fee_usdt,vst_fills.fee_usdt)
                     """, (fill["fill_id"], signal_id, fill["symbol"], fill["order_id"], fill["side"], fill["ts_ms"],
                           fill["price"], fill["qty"], fill["pnl"], fill["fee"], json.dumps(fill["raw"])))
                     if owner and owner["is_entry"]:
                         entries.add((signal_id, fill["order_id"]))
-                    elif owner and signal_id and fill["pnl"] is None:
+                    elif owner and signal_id and not fill["pnl"]:
                         closing_without_pnl.append((fill["fill_id"], signal_id, float(fill["price"]), float(fill["qty"])))
                 for signal_id, order_id in sorted(entries):
                     self._record_vst_entry_fill(db, signal_id, order_id, stamp)
@@ -283,8 +285,12 @@ class VstRepository:
                         sign = 1.0 if trade_row["direction"] == "LONG" else -1.0
                         calc_pnl = sign * (exit_px - entry_px) * exit_qty
                         db.execute(
-                            "UPDATE vst_fills SET realized_pnl_usdt=COALESCE(realized_pnl_usdt,?) WHERE fill_id=?",
-                            (calc_pnl, fill_id),
+                            """UPDATE vst_fills
+                               SET realized_pnl_usdt=? + COALESCE(fee_usdt,0),
+                                   raw_json=json_set(raw_json,'$.edgehunter_pnl_source','estimated_exit_fee',
+                                                     '$.edgehunter_pnl_gross',?)
+                               WHERE fill_id=? AND COALESCE(realized_pnl_usdt,0)=0""",
+                            (calc_pnl, calc_pnl, fill_id),
                         )
         await self._run_write(write)
 
@@ -336,8 +342,12 @@ class VstRepository:
                     for fid, fpnl in fill_pnls.items():
                         if fpnl is not None and math.isfinite(fpnl):
                             db.execute(
-                                "UPDATE vst_fills SET realized_pnl_usdt=COALESCE(realized_pnl_usdt,?) WHERE fill_id=?",
-                                (float(fpnl), fid),
+                                """UPDATE vst_fills
+                                   SET realized_pnl_usdt=? + COALESCE(fee_usdt,0),
+                                       raw_json=json_set(raw_json,'$.edgehunter_pnl_source','estimated_exit_fee',
+                                                         '$.edgehunter_pnl_gross',?)
+                                   WHERE fill_id=? AND COALESCE(realized_pnl_usdt,0)=0""",
+                                (float(fpnl), float(fpnl), fid),
                             )
                 trade_journal.write_events(db, signal_id, trade_journal.VST, events)
                 if "entry_order_status" in updates:

@@ -129,8 +129,11 @@ def trade_fill(row, orders, *, seen_hashes: dict[str, int] | None = None) -> dic
     if fee is not None and fee > 0:
         logger.warning("BingX VST returned a positive fee; treating it as a debit")
         fee = -fee
+    pnl = numeric(row.get("realizedPnl"))
+    if not pnl:
+        pnl = numeric(row.get("profit")) or pnl
     return {"fill_id": fill_id, "order_id": oid, "symbol": symbol, "ts_ms": stamp, "price": price,
-            "qty": qty, "pnl": numeric(row.get("realizedPnl", row.get("profit"))),
+            "qty": qty, "pnl": pnl,
             "fee": fee,
             "client_order_id": (identifier(row, "clientOrderId", "clientOrderID") or
                                 identifier(parent, "clientOrderId", "clientOrderID")),
@@ -1185,7 +1188,10 @@ class BingXVSTAdapter:
             sign_pnl = 1 if row["direction"] == "LONG" else -1
             avg_dec = Decimal(str(average))
             for fill in exit_fills:
-                if fill["realized_pnl_usdt"] is None and fill.get("price") and fill.get("quantity"):
+                gross_estimate = json.loads(fill["raw_json"]).get("edgehunter_pnl_gross")
+                if gross_estimate is not None:
+                    fill["realized_pnl_usdt"] = gross_estimate
+                elif not fill["realized_pnl_usdt"] and fill.get("price") and fill.get("quantity"):
                     calc_pnl = float(sign_pnl * (Decimal(str(fill["price"])) - avg_dec) * Decimal(str(fill["quantity"])))
                     fill["realized_pnl_usdt"] = calc_pnl
                     fill_pnls[fill["fill_id"]] = calc_pnl

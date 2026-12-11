@@ -180,8 +180,8 @@ class JournalRepository:
         self,
         *,
         signal_id: str,
-        track_a: dict[str, Any],
-        track_b: dict[str, Any],
+        track_a: dict[str, Any] | None,
+        track_b: dict[str, Any] | None,
         track_c: dict[str, Any] | None = None,
         close_signal: bool = False,
         events=(),
@@ -190,7 +190,7 @@ class JournalRepository:
         await self._run_write(self._record_ab_outcomes_sync, signal_id, track_a, track_b, track_c, close_signal, events)
 
     def _record_ab_outcomes_sync(
-        self, signal_id: str, track_a: dict[str, Any], track_b: dict[str, Any],
+        self, signal_id: str, track_a: dict[str, Any] | None, track_b: dict[str, Any] | None,
         track_c: dict[str, Any] | None, close_signal: bool, events,
     ) -> None:
         with self._connection() as connection:
@@ -202,6 +202,7 @@ class JournalRepository:
             trade_journal.sync_model(connection, signal_id, state_event=False)
             trade_journal.write_events(connection, signal_id, trade_journal.MODEL, events)
             if close_signal:
+                assert track_a is not None and track_b is not None
                 exits = [track_a["exit_ts_ms"], track_b["exit_ts_ms"]]
                 if track_c is not None:
                     exits.append(track_c["exit_ts_ms"])
@@ -234,6 +235,8 @@ class JournalRepository:
                     slip, vst_row["realized_pnl_usdt"],
                 )
             for track_type, outcome in tracks_to_save:
+                if outcome is None:
+                    continue
                 vst_fields = vst_exec if track_type == "TRACK_B_HOLD" and vst_exec is not None else (None, None, None, None)
                 connection.execute(
                     """INSERT INTO trades_outcomes (
