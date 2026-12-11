@@ -14,6 +14,7 @@ from html import escape
 from typing import Optional, Sequence
 
 import polars as pl
+from ccxt.base.errors import ExchangeError
 
 from screener.indicators import FOUR_HOURS_MS, calculate_indicators
 from screener.presets import DcaPreset, GridPreset, build_dca_preset, evaluate_grid_preset
@@ -377,7 +378,7 @@ async def fetch_candidate_open_interest(
         if isinstance(response, BaseException):
             logger.warning("Binance OI unavailable for %s (%s)",
                            candidate.binance_symbol, type(response).__name__)
-            if callable(on_error):
+            if callable(on_error) and not isinstance(response, ExchangeError):
                 on_error("oi_history", response)
             continue
         asset_key, points = response

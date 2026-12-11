@@ -357,7 +357,7 @@ class EdgeHunterApp:
             self.server = uvicorn.Server(config)
             self.server.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
         self._tasks = [
-            self._start_supervised(self._loop_lag.run, "v2-loop-lag"),
+            self._start_supervised(self._loop_lag.run_with_stall_diagnostics, "v2-loop-lag"),
             self._start_supervised(self._publish_runtime_system, "v2-runtime-system"),
             self._start_supervised(self.feed.run, "v2-binance-streams", fatal=True),
             self._start_supervised(self._prime_history, "v2-history-prime", restart_on_return=False),
