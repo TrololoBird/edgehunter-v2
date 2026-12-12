@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from core.math_utils import round_to_tick
 from core.instruments import binance_usdm_symbol
 from core.types import Candle, MarketSnapshot
-from delivery.runtime_view import coin_view, distance_to_zone, load_daily_reference, read_snapshot, recent_snapshot_cutoff
+from delivery.runtime_view import coin_view, contiguous_candle_tail, distance_to_zone, load_daily_reference, read_snapshot, recent_snapshot_cutoff
 from snapshot.history_provider import CandleHistoryProvider
 from delivery.working_trades import (
     LIFECYCLE_FIELDS, SIGNALS, cohort_filter, lifecycle_summary, model_summary, read_working_trades, vst_summary,
@@ -684,15 +684,17 @@ def create_app(
             if not in_core_now:
                 width = TIMEFRAME_MS[timeframe]
                 bars = payload.get("candles") or []
-                contiguous = all(next_bar["ts_ms"] - bar["ts_ms"] == width for bar, next_bar in zip(bars, bars[1:]))
-                if len(bars) < 200 or not contiguous or now_cur - bars[-1]["ts_ms"] >= 2 * width:
+                tail = contiguous_candle_tail(bars, timeframe)
+                flows = payload.get("flows") or []
+                earliest_flow = min((flow["ts_ms"] for flow in flows), default=now_cur)
+                if len(tail) < 200 or tail[0]["ts_ms"] > earliest_flow or now_cur - tail[-1]["ts_ms"] >= 2 * width:
                     fallback = await _singleflight_fallback(symbol, timeframe, direction)
                     if fallback:
                         by_ts = {bar["ts_ms"]: bar for bar in fallback["candles"]}
                         for bar in bars:
                             by_ts.setdefault(bar["ts_ms"], bar)
-                        payload["candles"] = [by_ts[ts] for ts in sorted(by_ts)[-500:]]
-                flows = payload.get("flows") or []
+                        tail = contiguous_candle_tail([by_ts[ts] for ts in sorted(by_ts)[-500:]], timeframe)
+                payload["candles"] = tail
                 if payload["candles"]:
                     first, last = payload["candles"][0]["ts_ms"], payload["candles"][-1]["ts_ms"]
                     payload["flows"] = [flow for flow in flows if first <= flow["ts_ms"] < last + width]
@@ -1858,7 +1860,7 @@ async def _on_demand_coin_fallback(
         "SELECT state_json FROM pump_dump_state WHERE symbol=?", (symbol,),
     )
     pd_state = json.loads(pd_rows[0]["state_json"]) if pd_rows else None
-    candles = await _fetch_binance_klines(symbol, timeframe, session=session, sem=sem)
+    candles = await _fetch_binance_klines(symbol, timeframe, limit=500, session=session, sem=sem)
     if not candles and pd_state is None:
         return None
     price = candles[-1]["close"] if candles else (

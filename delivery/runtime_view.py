@@ -93,6 +93,14 @@ def _load_coin_candles(
     return rows[-500:]
 
 
+def contiguous_candle_tail(candles: list[dict], timeframe: str) -> list[dict]:
+    width = TIMEFRAME_MS[timeframe]
+    for index in range(len(candles) - 1, 0, -1):
+        if candles[index]["ts_ms"] - candles[index - 1]["ts_ms"] != width:
+            return candles[index:]
+    return candles
+
+
 def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, live_flows) -> tuple[list[dict], str | None]:
     width = TIMEFRAME_MS[timeframe]
     origin = 4 * 86_400_000 if width == 7 * 86_400_000 else 0

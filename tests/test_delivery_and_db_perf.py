@@ -178,3 +178,11 @@ def test_sqlite_wal_noop_and_empty_outbox_skips_writer(repo):
         assert repo.pending_writes == 0
 
     asyncio.run(exercise())
+
+
+def test_mixed_candle_history_selects_the_latest_continuous_window():
+    from delivery.runtime_view import contiguous_candle_tail
+
+    width = 900_000
+    mixed_archive = [{"ts_ms": index * width} for index in (0, 1, 4, 5, 6)]
+    assert contiguous_candle_tail(mixed_archive, "15m") == mixed_archive[2:]
