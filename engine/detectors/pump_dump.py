@@ -7,7 +7,7 @@ import json
 import logging
 import math
 from dataclasses import asdict, dataclass, field, fields, replace
-from typing import Any, Optional, Sequence
+from typing import Callable, Any, Optional, Sequence
 
 import numpy as np
 
@@ -24,6 +24,8 @@ OUTCOME_HORIZONS = {
     "4h": 14_400_000,
     "24h": 86_400_000,
 }
+
+SHADOW_EPISODE_COOLDOWN_MS = 6 * 3_600_000
 
 SHADOW_SIGNAL_TYPES = frozenset({
     "PUMP_EXHAUSTION_SHORT", "PUMP_CONTINUATION_LONG", "DUMP_REBOUND_LONG", "DUMP_CONTINUATION_SHORT",
@@ -239,6 +241,8 @@ class SymbolPumpDumpState:
     continuation_long_plan: Optional[dict[str, Any]] = None
     pump_trade_plan: Optional[dict[str, Any]] = None
     cooldowns: dict[str, int] = field(default_factory=dict)
+    shadow_rejections: dict[str, dict[str, str | int]] = field(default_factory=dict)
+    shadow_episode_cooldowns: dict[str, tuple[int | None, int]] = field(default_factory=dict)
     bid_depth_history: list[float] = field(default_factory=list)
     observation_start_ms: int | None = None
     observation_poc: float | None = None
@@ -622,7 +626,9 @@ def compute_pump_dump_features(
 class PumpDumpEngine:
     """Evaluate independent pump observations and the BSE-SHORT state machine."""
 
-    def __init__(self, config: PumpDumpConfig = PumpDumpConfig()) -> None:
+    def __init__(self, config: PumpDumpConfig = PumpDumpConfig(),
+                 *, rejection_sink: Callable[[str, str, str, int], None] | None = None) -> None:
+        self._rejection_sink = rejection_sink
         self.config = config
         self.states: dict[str, SymbolPumpDumpState] = {}
 
@@ -890,24 +896,40 @@ class PumpDumpEngine:
         atr, vwap, poc = feat.atr_15m, st.imp_vwap, st.imp_poc
         origin = st.impulse_origin_price or st.base_price
         if not atr or not vwap or not poc or not origin or bar.close <= 0:
+            prefix = "PUMP_" if st.phase == "PUMP_QUALIFIED" else "DUMP_"
+            for kind in sorted(SHADOW_SIGNAL_TYPES):
+                if kind.startswith(prefix):
+                    self._reject_shadow(st, feat, kind, "missing_profile")
             return None
         close = bar.close
         funding = feat.funding_8h_norm
         oi = feat.oi_chg_15m
         perp, spot = feat.perp_norm_delta_15m or 0.0, feat.spot_norm_delta_15m or 0.0
+        def reject(kind: str, reason: str) -> None:
+            self._reject_shadow(st, feat, kind, reason)
+
         if st.phase == "PUMP_QUALIFIED" and st.impulse_high:
             high = st.impulse_high
+            kind = "PUMP_EXHAUSTION_SHORT"
+            continuation = "PUMP_CONTINUATION_LONG"
+            cooling = oi is not None and (oi <= 0 or (
+                feat.oi_chg_30m is not None and oi < feat.oi_chg_30m / 2
+            ))
+            selling = perp < 0 and (close < poc or funding is not None and funding >= 0.0003)
             if high - close < 1.5 * atr:
+                reject(kind, "pullback_atr")
+                reject(continuation, "pullback_atr")
                 return None
             if close < vwap:
-                kind = "PUMP_EXHAUSTION_SHORT"
-                if (st.impulse_high_ts_ms is None or st.impulse_high_ts_ms >= bar.ts_ms - TIMEFRAME_MS["15m"]
-                        or not ((oi is not None and (oi <= 0 or (
-                            feat.oi_chg_30m is not None and oi < feat.oi_chg_30m / 2
-                        ))) or (perp < 0 and funding is not None and funding >= 0.0003))):
+                reject(continuation, "vwap_hold")
+                if st.impulse_high_ts_ms is None or st.impulse_high_ts_ms >= bar.ts_ms - TIMEFRAME_MS["15m"]:
+                    reject(kind, "recent_high")
                     return None
                 if funding is not None and funding <= self.config.bse_funding_veto:
-                    self._reject_shadow(st, feat, "SQUEEZE_FUEL_VETO")
+                    reject(kind, "SQUEEZE_FUEL_VETO")
+                    return None
+                if not (cooling or selling):
+                    reject(kind, "oi_cooling" if perp >= 0 else "funding_or_poc")
                     return None
                 stop = high + max(0.35 * atr, 0.008 * close)
                 risk = stop - close
@@ -917,55 +939,82 @@ class PumpDumpEngine:
                     target = midpoint
                 return self._shadow_plan(st, feat, prev_state, kind, "SHORT", stop, target, origin,
                                          0.015, 0.12, ("OI_OR_SELLING_COOLS_PUMP",))
+            reject(kind, "vwap_break")
             pullback = [item.low for item in feat.closed_15m[-8:]
                         if st.impulse_high_ts_ms is not None and item.ts_ms > st.impulse_high_ts_ms]
-            if (not pullback or min(pullback) < origin or bar.low > max(vwap, poc)
-                    or close <= bar.open or oi is None or oi < 0 or perp <= 0):
+            if not pullback or min(pullback) < origin or bar.low > max(vwap, poc) or close <= bar.open:
+                reject(continuation, "pullback_structure")
+                return None
+            if oi is None or oi < 0:
+                reject(continuation, "oi_hold")
+                return None
+            if perp <= 0:
+                reject(continuation, "cvd")
                 return None
             if funding is not None and (funding >= 0.0008 or feat.funding_interval_h <= 1 and funding > 0):
-                self._reject_shadow(st, feat, "LONG_CROWDING_VETO")
+                reject(continuation, "CROWDED_LONGS_VETO")
                 return None
             stop = min(*pullback, vwap, poc) - max(0.35 * atr, 0.007 * close)
             target2 = max(high + 0.618 * (high - close), close + 2.2 * (close - stop))
-            return self._shadow_plan(st, feat, prev_state, "PUMP_CONTINUATION_LONG", "LONG",
+            return self._shadow_plan(st, feat, prev_state, continuation, "LONG",
                                      stop, high, target2, 0.012, 0.075, ("VWAP_HOLD", "OI_HELD", "BUY_DELTA"))
 
         if st.phase != "DUMP_QUALIFIED" or not st.impulse_low:
             return None
         low = st.impulse_low
         buffer = max(0.35 * atr, 0.007 * close)
-        if st.oi_flushed and close > bar.open and max(perp, spot) > 0:
-            lower_wick = min(close, bar.open) - bar.low
-            prev_bar = feat.closed_15m[-2] if len(feat.closed_15m) > 1 else None
-            if lower_wick >= 0.4 * (bar.high - bar.low) or (prev_bar is not None and close > prev_bar.high):
-                stop = low - buffer
-                candidates = [target for target in (poc, vwap) if target - close >= close - stop]
-                if not candidates:
-                    self._reject_shadow(st, feat, "NO_TARGET")
-                    return None
+        rebound = "DUMP_REBOUND_LONG"
+        continuation = "DUMP_CONTINUATION_SHORT"
+        lower_wick = min(close, bar.open) - bar.low
+        prev_bar = feat.closed_15m[-2] if len(feat.closed_15m) > 1 else None
+        if not st.oi_flushed:
+            reject(rebound, "oi_flushed")
+        elif max(perp, spot) <= 0:
+            reject(rebound, "cvd")
+        elif close <= bar.open or not (
+            lower_wick >= 0.4 * (bar.high - bar.low) or prev_bar is not None and close > prev_bar.high
+        ):
+            reject(rebound, "rebound_structure")
+        elif funding is not None and funding >= 0.0005:
+            reject(rebound, "CROWDED_LONGS_VETO")
+        else:
+            stop = low - buffer
+            candidates = [target for target in (poc, vwap) if target - close >= close - stop]
+            if not candidates:
+                reject(rebound, "NO_TARGET")
+            else:
                 tags = ("OI_FLUSHED", "BUY_ABSORPTION")
                 if (funding is not None and funding < 0) or (feat.basis_pct is not None and feat.basis_pct < 0):
                     tags += ("SHORT_SQUEEZE_FUEL",)
-                return self._shadow_plan(st, feat, prev_state, "DUMP_REBOUND_LONG", "LONG",
-                                         stop, min(candidates), low + 0.618 * (origin - low), 0.012, 0.08, tags)
+                signal = self._shadow_plan(st, feat, prev_state, rebound, "LONG",
+                                           stop, min(candidates), low + 0.618 * (origin - low), 0.012, 0.08, tags)
+                if signal is not None:
+                    return signal
         bounce = [item for item in feat.closed_15m[-8:] if st.impulse_low_ts_ms is not None
                   and st.impulse_low_ts_ms < item.ts_ms <= bar.ts_ms]
-        if (not bounce or max(item.high for item in bounce) < min(vwap, poc)
-                or close >= min(bar.open, vwap) or perp >= 0 or oi is None or oi < -0.5
-                or sum(_bar_notional(item) for item in bounce) >= len(bounce) * st.dump_peak_volume):
+        if not bounce or max(item.high for item in bounce) < min(vwap, poc) or close >= min(bar.open, vwap):
+            reject(continuation, "vwap_break")
+            return None
+        if perp >= 0 or oi is None or oi < -0.5:
+            reject(continuation, "cvd" if perp >= 0 else "oi_hold")
+            return None
+        if sum(_bar_notional(item) for item in bounce) >= len(bounce) * st.dump_peak_volume:
+            reject(continuation, "bounce_volume")
             return None
         if funding is not None and funding <= self.config.bse_funding_veto:
-            self._reject_shadow(st, feat, "SQUEEZE_FUEL_VETO")
+            reject(continuation, "SQUEEZE_FUEL_VETO")
             return None
         stop = max(vwap, poc, *(item.high for item in bounce)) + buffer
-        return self._shadow_plan(st, feat, prev_state, "DUMP_CONTINUATION_SHORT", "SHORT",
+        return self._shadow_plan(st, feat, prev_state, continuation, "SHORT",
                                  stop, low, min(low - 0.618 * (close - low), close - 2.2 * (stop - close)),
                                  0.012, 0.075, ("VWAP_REJECT", "LOW_VOLUME_BOUNCE", "SELL_DELTA"))
 
-    @staticmethod
-    def _reject_shadow(st: SymbolPumpDumpState, feat: PumpDumpFeatures, reason: str) -> None:
+    def _reject_shadow(self, st: SymbolPumpDumpState, feat: PumpDumpFeatures, kind: str, reason: str) -> None:
         st.last_bse_reject_reason = reason
         st.last_bse_reject_ts_ms = feat.as_of_ms
+        st.shadow_rejections[kind] = {"reason": reason, "ts_ms": feat.as_of_ms}
+        if self._rejection_sink is not None:
+            self._rejection_sink(st.symbol, kind, reason, feat.as_of_ms)
 
     def _shadow_plan(self, st: SymbolPumpDumpState, feat: PumpDumpFeatures, prev_state: str, kind: str,
                      direction: str, stop: float, tp1: float, tp2: float, min_risk: float,
@@ -976,15 +1025,23 @@ class PumpDumpEngine:
         side = 1 if direction == "LONG" else -1
         risk = side * (entry - stop)
         if not min_risk <= risk / entry <= max_risk or stop <= 0:
-            self._reject_shadow(st, feat, "SL_OUT_OF_RANGE")
+            self._reject_shadow(st, feat, kind, "SL_OUT_OF_RANGE")
             return None
         cost = entry * (0.001 + (feat.spread_bps / 10_000 if feat.spread_bps is not None else 0.0005))
+        tp2 = entry + side * min(side * (tp2 - entry), 5.0 * risk, 0.25 * entry)
         rr_net = (side * (tp2 - entry) - cost) / (risk + cost)
         if min(tp1, tp2) <= 0 or side * (tp1 - entry) < risk or side * (tp2 - tp1) <= 0 or rr_net < 1.8:
-            self._reject_shadow(st, feat, "NO_TARGET")
+            self._reject_shadow(st, feat, kind, "NO_TARGET")
             return None
-        if not self._cooldown_ok(st, kind, feat.as_of_ms, self.config.cooldown_bse_short_ms):
+        anchor = st.pump_start_ms
+        old_anchor, emitted = st.shadow_episode_cooldowns.get(kind, (None, st.cooldowns.get(kind, 0)))
+        if (old_anchor == anchor or kind not in st.shadow_episode_cooldowns) and (
+            feat.as_of_ms - emitted < SHADOW_EPISODE_COOLDOWN_MS
+        ):
+            self._reject_shadow(st, feat, kind, "episode_cooldown")
             return None
+        st.shadow_episode_cooldowns[kind] = (anchor, feat.as_of_ms)
+        st.shadow_rejections.pop(kind, None)
         plan = {"subtype": kind, "shadow": True, "entry_price": entry, "sl_price": stop,
                 "tp1_price": tp1, "tp2_price": tp2, "rr_net": rr_net, "risk_pct": risk / entry * 100,
                 "imp_vwap": st.imp_vwap, "imp_poc": st.imp_poc}

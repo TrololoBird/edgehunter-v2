@@ -184,3 +184,31 @@ def record_course_rejection(snapshot, zone, strategy, reason, metrics):
             "pre_base_swing_extreme", "risk_pct_before_pre_base", "tp1_hvn_candidates", "tp1_hvn_reject_reason",
         )},
     }))
+
+
+def pump_rejection_logger(path):
+    import json
+    import logging
+    import threading
+    from logging.handlers import RotatingFileHandler
+
+    logger = logging.getLogger("edgehunter.pump_dump_rejections")
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        logger.addHandler(RotatingFileHandler(path, maxBytes=8 * 1024 * 1024, backupCount=3, delay=True))
+    seen: OrderedDict[tuple[str, str, str], int] = OrderedDict()
+    lock = threading.Lock()
+
+    def record(symbol: str, regime: str, reason: str, ts_ms: int) -> None:
+        key = (symbol, regime, reason)
+        with lock:
+            if ts_ms - seen.get(key, 0) < 1_800_000:
+                return
+            seen[key] = ts_ms
+            seen.move_to_end(key)
+            if len(seen) > 20_000:
+                seen.popitem(last=False)
+            logger.info(json.dumps({"symbol": symbol, "regime": regime, "reason": reason, "ts_ms": ts_ms}))
+
+    return record

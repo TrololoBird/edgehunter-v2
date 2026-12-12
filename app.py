@@ -124,7 +124,7 @@ from storage.parquet_recorder import (
     read_flow_many,
 )
 from storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
-from strategies.diagnostics import StrategyRejectDiagnostics
+from strategies.diagnostics import StrategyRejectDiagnostics, pump_rejection_logger
 
 logger = logging.getLogger(__name__)
 BREAKOUT_TELEGRAM_PRIORITY = {"4h": 0, "1h": 1}
@@ -202,7 +202,9 @@ class EdgeHunterApp:
         self._fatal_error: Exception | None = None
         self._history_ready = asyncio.Event()
         self._external_first_refresh = asyncio.Event()
-        self.pump_dump_engine = PumpDumpEngine(PumpDumpConfig())
+        self.pump_dump_engine = PumpDumpEngine(
+            PumpDumpConfig(), rejection_sink=pump_rejection_logger(self.db_path.parent / "pump_dump_rejections.jsonl"),
+        )
         self._market_dump_last_batch_ms: int = 0
         self._market_dump_pending = asyncio.Event()
         self.macro_rebound_engine = MacroReboundEngine()

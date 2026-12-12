@@ -1,4 +1,4 @@
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import pytest
 
@@ -39,6 +39,15 @@ def test_public_pump_dump_evaluation_emits_ordered_shadow_levels(kind, phase, or
                                   candles_1m=(minute,), candles_15m=quarter)
         assert engine.evaluate_state(rejected, squeezed, oi_samples=oi) is None
         assert rejected.last_bse_reject_reason == "SQUEEZE_FUEL_VETO"
+    if kind == "PUMP_EXHAUSTION_SHORT":
+        # Positive OI and flat funding require the dual VWAP/POC breakdown.
+        oi = (*oi[:-1], (now, 1_010))
+    if kind == "DUMP_REBOUND_LONG":
+        rejected = SymbolPumpDumpState.from_dict(asdict(state))
+        assert engine.evaluate_state(rejected, replace(snapshot, funding_rate=.0005), oi_samples=oi) is None
+        assert rejected.shadow_rejections[kind]["reason"] == "CROWDED_LONGS_VETO"
+        assert rejected.shadow_rejections["DUMP_CONTINUATION_SHORT"]["reason"] == "vwap_break"
+    initial = asdict(state)
     signal = engine.evaluate_state(state, snapshot, oi_samples=oi)
     assert signal is not None and signal.signal_type == kind
     assert signal.send_to_telegram and not signal.is_trade_entry
@@ -47,6 +56,16 @@ def test_public_pump_dump_evaluation_emits_ordered_shadow_levels(kind, phase, or
     assert signal.sl_price is not None and signal.tp1_price is not None and signal.tp2_price is not None
     levels = (signal.sl_price, signal.entry_price, signal.tp1_price, signal.tp2_price)
     assert levels == tuple(sorted(levels, reverse=signal.direction == "SHORT"))
+    assert abs(signal.tp2_price - signal.entry_price) <= min(
+        5 * abs(signal.sl_price - signal.entry_price), .25 * signal.entry_price,
+    ) + 1e-12
+    delayed = 3 * HOUR
+    later = replace(snapshot, as_of_ms=now + delayed,
+                    candles_1m=(replace(minute, ts_ms=minute.ts_ms + delayed),),
+                    candles_15m=tuple(replace(bar, ts_ms=bar.ts_ms + delayed) for bar in quarter))
+    repeat = SymbolPumpDumpState.from_dict({**initial, "shadow_episode_cooldowns": state.shadow_episode_cooldowns})
+    assert engine.evaluate_state(repeat, later, oi_samples=tuple((ts + delayed, value) for ts, value in oi)) is None
+    assert repeat.shadow_rejections[kind]["reason"] == "episode_cooldown"
 
 
 @pytest.mark.parametrize("direction,stop,target", [("LONG", 98, 105), ("SHORT", 102, 95)])
