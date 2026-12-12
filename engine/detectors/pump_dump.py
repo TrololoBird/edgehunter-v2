@@ -416,7 +416,12 @@ def daily_volume_reference(snapshot: MarketSnapshot) -> dict[str, float]:
             bars = [bar for bar in (getattr(snapshot, f"candles_{tf}") or ())
                     if start <= bar.ts_ms and bar.ts_ms + width <= end]
             starts = {bar.ts_ms for bar in bars if bar.quote_volume is not None}
-            if len(starts) == count and all(start + i * width in starts for i in range(count)):
+            if key == "dpoc_1d" and starts:
+                first = min(starts)
+                count = (end - first) // width
+            else:
+                first = start
+            if len(starts) == count and all(first + i * width in starts for i in range(count)):
                 poc = volume_profile_poc(bars)
                 if poc is not None:
                     return {key: poc}

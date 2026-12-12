@@ -337,3 +337,6 @@ summary { cursor: pointer; }
 #flow-legend { min-height: 32px; margin-bottom: 4px; }
 #flow-series-legend { display: inline-flex; gap: 8px; }
 #flow-series-legend:empty { display: none; }
+
+.terminal-chart .chart-layer-status,
+.terminal-chart .flow-controls { flex-shrink: 0; }

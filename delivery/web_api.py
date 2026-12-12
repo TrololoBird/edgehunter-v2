@@ -23,8 +23,8 @@ from fastapi.staticfiles import StaticFiles
 
 from core.math_utils import round_to_tick
 from core.instruments import binance_usdm_symbol
-from core.types import MarketSnapshot
-from delivery.runtime_view import coin_view, distance_to_zone, read_snapshot, recent_snapshot_cutoff
+from core.types import Candle, MarketSnapshot
+from delivery.runtime_view import coin_view, distance_to_zone, load_daily_reference, read_snapshot, recent_snapshot_cutoff
 from snapshot.history_provider import CandleHistoryProvider
 from delivery.working_trades import (
     LIFECYCLE_FIELDS, SIGNALS, cohort_filter, lifecycle_summary, model_summary, read_working_trades, vst_summary,
@@ -34,6 +34,7 @@ from data.feed_values import now_ms as _shared_now_ms, set_clock_offset_ms
 from engine.coin_state import CoinStates, build_coin_state, liquidity_pools
 from engine.course_structure import STRUCTURE_TFS
 from engine.levels import LevelEngine
+from engine.detectors.pump_dump import daily_volume_reference
 from engine.liq_map import (
     LiquidationMapEngine, cex_input_from_binance_quantity, last_binance_oi_delta_usd, stop_liquidation_magnet,
 )
@@ -683,13 +684,18 @@ def create_app(
             if not in_core_now:
                 width = TIMEFRAME_MS[timeframe]
                 bars = payload.get("candles") or []
-                if not bars or len(bars) < 30 or now_cur - bars[-1]["ts_ms"] >= 2 * width:
-                    fresh_bars = await _fetch_binance_klines(symbol, timeframe, limit=300)
-                    if fresh_bars:
-                        by_ts = {b["ts_ms"]: b for b in bars}
-                        for b in fresh_bars:
-                            by_ts[b["ts_ms"]] = b
+                contiguous = all(next_bar["ts_ms"] - bar["ts_ms"] == width for bar, next_bar in zip(bars, bars[1:]))
+                if len(bars) < 200 or not contiguous or now_cur - bars[-1]["ts_ms"] >= 2 * width:
+                    fallback = await _singleflight_fallback(symbol, timeframe, direction)
+                    if fallback:
+                        by_ts = {bar["ts_ms"]: bar for bar in fallback["candles"]}
+                        for bar in bars:
+                            by_ts.setdefault(bar["ts_ms"], bar)
                         payload["candles"] = [by_ts[ts] for ts in sorted(by_ts)[-500:]]
+                flows = payload.get("flows") or []
+                if payload["candles"]:
+                    first, last = payload["candles"][0]["ts_ms"], payload["candles"][-1]["ts_ms"]
+                    payload["flows"] = [flow for flow in flows if first <= flow["ts_ms"] < last + width]
             bars_now = payload.get("candles") or []
             if bars_now:
                 candles_as_of = min(now_cur, bars_now[-1]["ts_ms"] + TIMEFRAME_MS[timeframe])
@@ -975,18 +981,63 @@ def create_app(
                     signal_id: str | None = Query(None, min_length=1, max_length=256)) -> dict[str, Any]:
         return await coin(symbol, tf, direction, signal_id)
 
-    async def pump_references(payload: dict[str, Any], symbol: str) -> dict[str, Any]:
+    references_cache: dict[tuple[str, int], tuple[float, dict[str, float]]] = {}
+
+    async def chart_references(payload: dict[str, Any], symbol: str) -> dict[str, Any]:
         rows = await pool.fetch_all("SELECT state_json FROM pump_dump_state WHERE symbol=?", (symbol,))
-        if not rows:
-            return payload
-        state = json.loads(rows[0]["state_json"])
+        state = json.loads(rows[0]["state_json"]) if rows else {}
         now = _now_ms()
+        result = dict(payload)
         if (state.get("phase") not in {"NEUTRAL", "COMPRESSION", None}
                 and max(state.get("last_bar_ts_ms", 0), state.get("last_5m_bar_ts_ms", 0)) >= now - 30 * 60_000):
-            return {**payload, "imp_vwap": state.get("imp_vwap"), "imp_poc": state.get("imp_poc")}
-        if state.get("observation_start_ms") and state.get("last_bar_ts_ms", 0) >= now - 30 * 60_000:
-            return {**payload, "imp_vwap": state.get("observation_vwap"), "imp_poc": state.get("observation_poc")}
-        return payload
+            result.update(imp_vwap=state.get("imp_vwap"), imp_poc=state.get("imp_poc"), impulse_phase=state["phase"])
+        elif state.get("observation_start_ms") and state.get("last_bar_ts_ms", 0) >= now - 30 * 60_000:
+            result.update(imp_vwap=state.get("observation_vwap"), imp_poc=state.get("observation_poc"))
+
+        if not projections_only:
+            return result
+        market = result.get("coin_state") or {}
+        tags = dict(market.get("context_tags") or {})
+        if tags.get("btc_change_15m") is None:
+            btc = await read_snapshot(pool, "coin", "BTCUSDT") or {}
+            btc_tags = (btc.get("coin_state") or {}).get("context_tags") or {}
+            btc_move = btc_tags.get("btc_change_15m")
+            if btc_move is None and symbol != "BTCUSDT":
+                minute = await asyncio.to_thread(history.candles, "BTCUSDT", "1m", as_of_ms=now, max_items=16)
+                if len(minute) == 16 and minute[-1].ts_ms - minute[0].ts_ms == 900_000 and minute[0].close > 0:
+                    btc_move = (minute[-1].close / minute[0].close - 1) * 100
+            tags["btc_change_15m"] = btc_move
+        result["coin_state"] = {**market, "context_tags": tags}
+        same_session = int(result.get("as_of_ms") or now) // TIMEFRAME_MS["1d"] == now // TIMEFRAME_MS["1d"]
+        if not same_session:
+            result.pop("ppoc_1d", None)
+            result.pop("dpoc_1d", None)
+        reference = result.get("ppoc_1d")
+        cache_key = (symbol, now // TIMEFRAME_MS["1d"])
+        if reference is None:
+            cached_ref = references_cache.get(cache_key)
+            if cached_ref and time.monotonic() - cached_ref[0] < 90:
+                daily = cached_ref[1]
+            else:
+                daily = await asyncio.to_thread(
+                    load_daily_reference, history, symbol, now, result["timeframe"], result.get("candles") or (),
+                )
+                if not daily.get("ppoc_1d") and not result.get("in_core") and result["timeframe"] != "15m":
+                    fetched = await _fetch_binance_klines(
+                        symbol, "15m", session=app.state.http_session, sem=app.state.on_demand_sem,
+                    )
+                    if fetched:
+                        daily = daily_volume_reference(MarketSnapshot(
+                            symbol, now, candles_15m=tuple(Candle(**bar) for bar in fetched),
+                        )) or daily
+                if daily:
+                    if len(references_cache) >= 128:
+                        references_cache.clear()
+                    references_cache[cache_key] = (time.monotonic(), daily)
+            if daily:
+                result.pop("dpoc_1d", None)
+                result.update(daily)
+        return result
 
     @app.get("/api/coin")
     async def coin(symbol: str = Query("BTCUSDT", min_length=2, max_length=40),
@@ -1009,8 +1060,8 @@ def create_app(
                 event["plan"] = context.get("plan")
                 event["local_hl_5m"] = context.get("local_hl_5m")
                 payload = await make_coin(norm_symbol, tf, direction, None)
-                return {**await pump_references(payload, norm_symbol), "selected_pump_event": event}
-        return await pump_references(await make_coin(norm_symbol, tf, direction, signal_id), norm_symbol)
+                return {**await chart_references(payload, norm_symbol), "selected_pump_event": event}
+        return await chart_references(await make_coin(norm_symbol, tf, direction, signal_id), norm_symbol)
 
     @app.get("/api/funnel")
     async def funnel(
@@ -1791,7 +1842,7 @@ def _pump_move_pct(state: Mapping[str, Any]) -> float | None:
     if isinstance(stored, (int, float)) and math.isfinite(stored):
         return stored
     base = state.get("base_price")
-    reference = state.get("impulse_high") or state.get("last_close")
+    reference = state.get("impulse_high") or state.get("impulse_low") or state.get("last_close")
     if not (isinstance(base, (int, float)) and math.isfinite(base) and base > 0
             and isinstance(reference, (int, float)) and math.isfinite(reference) and reference > 0):
         return None
@@ -1980,7 +2031,9 @@ def _build_scalp_projection(rows, snapshots, now_ms):
                         reason = decision.get("reject_reason")
                         watch = {"direction": decision["direction"], "zone": zone,
                                  "reject_reason": reason, "reject_reason_ru": REJECT_REASONS_RU.get(reason, reason),
-                                 "watch_confirmation": decision.get("watch_confirmation")}
+                                 "watch_confirmation": decision.get("watch_confirmation"),
+                                 "course_score": decision.get("course_score"),
+                                 "score_breakdown": decision.get("score_breakdown")}
                         break
         zone = setup["zone"] if setup else (watch or {}).get("zone")
         oi_delta = market.get("oi_delta_15m_usd")

@@ -4,6 +4,8 @@ import asyncio
 import json
 import logging
 
+from core.types import Candle, MarketSnapshot
+from engine.detectors.pump_dump import daily_volume_reference
 from snapshot.store import TIMEFRAME_MS
 
 logger = logging.getLogger(__name__)
@@ -36,11 +38,13 @@ def _rollup_from_1m(history, symbol: str, timeframe: str, start_ms: int, end_ms:
     buckets: dict[int, list] = {}
     for bar in bars_1m:
         bucket_ts = (bar.ts_ms // width) * width
-        if bucket_ts >= scan_start:
+        if bucket_ts >= scan_start and bucket_ts + width <= end_ms:
             buckets.setdefault(bucket_ts, []).append(bar)
     rolled: list[dict] = []
     for bucket_ts in sorted(buckets):
         group = buckets[bucket_ts]
+        if len(group) != width // TIMEFRAME_MS["1m"]:
+            continue
         qvs = [b.quote_volume for b in group if b.quote_volume is not None]
         tbqs = [b.taker_buy_quote for b in group if b.taker_buy_quote is not None]
         rolled.append({
@@ -151,6 +155,20 @@ def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, 
     return [buckets[k] for k in sorted(buckets)[-600:]], archive_error
 
 
+def load_daily_reference(history, symbol: str, now_ms: int, timeframe: str, candles) -> dict[str, float]:
+    width = TIMEFRAME_MS["1d"]
+    start = now_ms // width * width - width
+    series = {}
+    for tf in ("1m", "15m", "1h"):
+        by_stamp = {bar.ts_ms: bar for bar in history.window(symbol, tf, start_ms=start, end_ms=now_ms)}
+        if tf == timeframe:
+            for row in candles:
+                if start <= row["ts_ms"] <= now_ms - TIMEFRAME_MS[tf] and row.get("quote_volume") is not None:
+                    by_stamp.setdefault(row["ts_ms"], Candle(**row))
+        series[f"candles_{tf}"] = tuple(by_stamp[ts] for ts in sorted(by_stamp))
+    return daily_volume_reference(MarketSnapshot(symbol, now_ms, **series))
+
+
 async def coin_view(pool, history, symbol, timeframe, *, now_ms: int | None = None):
     payload = await read_snapshot(pool, "coin", symbol)
     if payload is None:
@@ -168,7 +186,8 @@ async def coin_view(pool, history, symbol, timeframe, *, now_ms: int | None = No
     if rows:
         flows, flow_archive_error = await asyncio.to_thread(
             _load_coin_flows, history, symbol, timeframe,
-            start_ms=rows[0]["ts_ms"], end_ms=rows[-1]["ts_ms"] + width, live_flows=live_flows,
+            start_ms=(rows[0]["ts_ms"] if payload.get("in_core") else candle_end_ms - 500 * width),
+            end_ms=rows[-1]["ts_ms"] + width, live_flows=live_flows,
         )
     else:
         flows = live_flows

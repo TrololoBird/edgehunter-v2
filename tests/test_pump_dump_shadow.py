@@ -80,3 +80,16 @@ def test_stair_step_pump_without_fourfold_hourly_spike():
     assert state.impulse_origin_price == 100
     assert state.impulse_high == 131
     assert state.imp_vwap and state.imp_poc
+
+
+def test_daily_poc_uses_prior_complete_session_or_current_listing():
+    from engine.detectors.pump_dump import daily_volume_reference
+
+    today = 48 * HOUR
+    prior = tuple(Candle(today - (24 - i) * HOUR, 100, 101, 99, 100, 1, 100) for i in range(24))
+    current = (Candle(today + HOUR, 200, 201, 199, 200, 1, 120),)
+    snapshot = MarketSnapshot("TESTUSDT", today + 2 * HOUR, candles_1h=prior + current)
+    prev = daily_volume_reference(snapshot)
+    assert 99 <= prev["ppoc_1d"] <= 101
+    fresh = daily_volume_reference(MarketSnapshot("TESTUSDT", snapshot.as_of_ms, candles_1h=current))
+    assert 199 <= fresh["dpoc_1d"] <= 201
