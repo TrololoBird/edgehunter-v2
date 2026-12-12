@@ -269,6 +269,16 @@ def hide_course_followup(event) -> bool:
     return event.get("kind") == "NO_FILL_CLOSED" and event.get("reason") == "VST_CONTRACT_UNAVAILABLE"
 
 
+def render_course_score(score: int, breakdown: dict[str, int]) -> str:
+    labels = {"base": "база", "htf": "HTF", "structure": "структура", "flow": "поток",
+              "oi_context": "OI базы", "indicators": "индикаторы", "tp1": "цель",
+              "context_penalties": "контекст", "clamp": "лимит"}
+    factors = [(key, value) for key, value in breakdown.items() if value]
+    if adjustment := score - sum(value for _, value in factors):
+        factors.append(("clamp", adjustment))
+    return " · ".join([f"Скор: {score}/100", *(f"{labels.get(key, key)} {value:+}" for key, value in factors)])
+
+
 def render_course_card(
     row,
     *,
@@ -394,15 +404,8 @@ def render_course_card(
     metadata = course_metadata or course_delivery_metadata(setup)
     vst_available = metadata["vst_available"]
     meta_parts = [f"v{logic_ver}"]
-    score_line = None
-    if (score := metadata["course_score"]) is not None:
-        labels = {"base": "база", "htf": "HTF", "structure": "структура", "flow": "поток",
-                  "indicators": "индикаторы", "tp1": "цель", "context_penalties": "контекст"}
-        factors = [(key, value) for key, value in metadata["score_breakdown"].items() if key in labels and value]
-        if (clamp := score - sum(value for _, value in factors)):
-            labels["clamp"] = "лимит"
-            factors.append(("clamp", clamp))
-        score_line = " · ".join([f"Скор: {score}/100", *(f"{labels[key]} {value:+}" for key, value in factors)])
+    score = metadata["course_score"]
+    score_line = render_course_score(score, metadata["score_breakdown"]) if score is not None else None
     if geometry.get("counter_trend"):
         meta_parts.append("COUNTER_TREND")
     if refined.get("applied"):

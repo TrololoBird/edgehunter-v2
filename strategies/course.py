@@ -9,7 +9,8 @@ from decimal import Decimal
 from core.math_utils import round_to_tick
 from core.types import MarketSnapshot, SignalPlan, Zone
 from engine.volume_profile import hybrid_profile_nodes
-from engine.liq_map import stop_liquidation_magnet
+from engine.liq_map import LiquidationMagnet, stop_liquidation_magnet
+from engine.detectors.pump_dump import daily_volume_reference
 from engine.course_structure import (
     TF_RANK,
     atr14,
@@ -299,71 +300,58 @@ def _cap_htf_targets(entry, stop, tp1, tp2, edge, atr, tick, sign, cost, minimum
     return near, far, rr
 
 
-def _select_tp1(meta, intermediate, entry, stop, tp2, risk, reward, sign, cost, tick, rounding, *, counter_trend: bool, telemetry: dict | None = None):
+def select_course_tp1(meta, intermediate, entry, stop, tp2, risk, reward, sign, cost, tick, rounding, *,
+                      counter_trend: bool = False, telemetry: dict | None = None, atr: float = 0,
+                      magnet: LiquidationMagnet | None = None, turnover: float = 0):
     hvns = [item for item in intermediate if item[2] == "hvn_profile"]
-    intermediate = [item for item in intermediate if item[2] != "hvn_profile"]
+    upper = min(1.85 * risk, reward - max(tick, .15 * atr))
+    tolerance = tick * 1e-8
+
+    def viable(px):
+        return px > 0 and risk - tolerance <= sign * (px - entry) <= upper + tolerance
 
     if telemetry is not None:
-        telemetry["tp1_hvn_candidates"] = [item[0] for item in hvns]
-        telemetry["tp1_hvn_reject_reason"] = "no_nodes" if not hvns else "structural_target_selected"
-
-    def profile_target():
+        telemetry.update(tp1_hvn_candidates=[item[0] for item in hvns],
+                         tp1_hvn_reject_reason="no_nodes" if not hvns else "outside_corridor")
+    zones = [(round_to_tick(px, tick, rounding), tf, kind) for px, tf, kind in intermediate if kind == "zone"]
+    zones = [item for item in zones if viable(item[0])]
+    if zones:
         if telemetry is not None and hvns:
-            telemetry["tp1_hvn_reject_reason"] = "outside_corridor"
-        for price, tf1, kind1 in hvns:
-            rounded = round_to_tick(price, tick, rounding)
-            distance = sign * (rounded - entry)
-            if risk <= distance <= 1.6 * risk and distance < reward:
-                if telemetry is not None:
-                    telemetry["tp1_hvn_reject_reason"] = None
-                return rounded, tf1, kind1
-        return None
+            telemetry["tp1_hvn_reject_reason"] = "structural_target_selected"
+        return min(zones, key=lambda item: (
+            counter_trend and net_reward_risk(entry, stop, item[0], sign, cost) < TARGET_NET_R_COUNTER_TREND,
+            abs(item[0] - entry),
+        ))
+    if magnet is not None and magnet.notional_usd >= max(15_000, .05 * turnover):
+        buffer = min(.05 * atr, .001 * magnet.price) if atr > 0 else .001 * magnet.price
+        px = round_to_tick(magnet.price - sign * max(tick, buffer), tick, rounding)
+        if viable(px):
+            if telemetry is not None and hvns:
+                telemetry["tp1_hvn_reject_reason"] = "liquidation_target_selected"
+            return px, meta.timeframe, "liq_magnet"
+    for price, tf, kind in hvns:
+        px = round_to_tick(price, tick, rounding)
+        if viable(px):
+            if telemetry is not None:
+                telemetry["tp1_hvn_reject_reason"] = None
+            return px, tf, kind
+    fallback = round_to_tick(entry + sign * min(upper, max(risk, .50 * reward)), tick, rounding)
+    if not viable(fallback):
+        fallback = round_to_tick(entry + sign * risk, tick, "ceil" if sign > 0 else "floor")
+    return (fallback if viable(fallback) else entry), None, "struct_mid"
 
-    if counter_trend:
-        candidates = []
-        for price, tf1, kind1 in intermediate:
-            px = round_to_tick(price, tick, rounding)
-            if 0 < sign * (px - entry) < sign * (tp2 - entry):
-                if net_reward_risk(entry, stop, px, sign, cost) >= TARGET_NET_R_COUNTER_TREND:
-                    candidates.append((px, tf1, kind1))
-        if meta.kind == "RANGE":
-            mid = round_to_tick((meta.base_low + meta.base_high) / 2, tick, rounding)
-            if (0 < sign * (mid - entry) < sign * (tp2 - entry)
-                    and net_reward_risk(entry, stop, mid, sign, cost) >= TARGET_NET_R_COUNTER_TREND):
-                candidates.append((mid, meta.timeframe, "range_mid"))
-        if candidates:
-            return min(candidates, key=lambda item: abs(item[0] - entry))
-        inter_ct = [
-            (round_to_tick(price, tick, rounding), tf1, kind1)
-            for price, tf1, kind1 in intermediate
-            if risk <= sign * (round_to_tick(price, tick, rounding) - entry) < sign * (tp2 - entry)
-        ]
-        if inter_ct:
-            return min(inter_ct, key=lambda item: abs(item[0] - entry))
-        if hvn := profile_target():
-            return hvn
-        fallback_dist = max(1.0 * risk, 0.50 * reward)
-        tp1 = round_to_tick(entry + sign * fallback_dist, tick, rounding)
-        if not (0 < sign * (tp1 - entry) < sign * (tp2 - entry)):
-            tp1 = round_to_tick(entry + sign * (0.50 * reward), tick, rounding)
-        return tp1, None, "struct_mid"
-    upper = min(1.6 * risk, reward - tick)
-    inter = [
-        item for item in intermediate
-        if risk <= sign * (round_to_tick(item[0], tick, rounding) - entry) <= upper
-    ]
-    if inter:
-        t1, tf1, kind1 = min(inter, key=lambda item: abs(item[0] - entry))
-        return round_to_tick(t1, tick, rounding), tf1, kind1
-    if meta.kind == "RANGE":
-        mid = round_to_tick((meta.base_low + meta.base_high) / 2, tick, rounding)
-        if risk <= sign * (mid - entry) <= upper:
-            return mid, meta.timeframe, "range_mid"
-    if hvn := profile_target():
-        return hvn
-    fallback_dist = min(1.6 * risk, max(1.0 * risk, 0.50 * reward))
-    tp1 = round_to_tick(entry + sign * fallback_dist, tick, rounding)
-    return tp1, None, "struct_mid"
+
+def internal_entry_nodes(nodes, low, high, raw_entry, market, stop, tick, sign, atr, min_stop_pct):
+    edge = high if sign > 0 else low
+    result = []
+    for source, level in nodes:
+        refined = round_to_tick(level, tick, "nearest")
+        depth = sign * (edge - refined)
+        if (0 < depth <= .40 * (high - low)
+                and sign * (raw_entry - refined) > 0 and sign * (market - refined) > 0
+                and sign * (refined - stop) >= max(MIN_STOP_ATR * atr, min_stop_pct * refined)):
+            result.append((refined, source))
+    return result
 
 
 def course_zone_tier(reason: str | None, *, risk_atr: float | None = None, risk_pct: float | None = None, tf: str = "15m") -> str | None:
@@ -578,6 +566,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                      spot_cvd_15m: float | None = None, futures_cvd_15m: float | None = None,
                      oi_chg_15m: float | None = None, btc_dp15: float | None = None, btc_dp30: float | None = None,
                      orderbook_walls=(), macro_window: bool = False, liquidation_bins=(),
+                     top_magnet: LiquidationMagnet | None = None, bottom_magnet: LiquidationMagnet | None = None,
                      oi_quantities: tuple[tuple[int, float], ...] = (), spot_quote_vol_15m: float = 0,
                      bar_decisions: CourseBarDecisions | None = None,
                      ) -> list[tuple[Zone, SignalPlan | None, str | None]]:
@@ -603,11 +592,14 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
     bars_15m = grouped["15m"]
     minute_bars = closed_series(snapshot, "1m")[-15:]
     minute_complete = len(minute_bars) == 15 and all(
-        bar.ts_ms == minute_bars[-1].ts_ms - (14 - i) * 60_000 and bar.quote_volume is not None
+        bar.ts_ms == minute_bars[-1].ts_ms - (14 - i) * 60_000
+        and bar.quote_volume is not None and math.isfinite(bar.quote_volume) and bar.quote_volume >= 0
         for i, bar in enumerate(minute_bars)
     )
     turnover = (sum(bar.quote_volume or 0 for bar in minute_bars) if minute_complete else
                 (bars_15m[-1].quote_volume or 0) if bars_15m else 0.0)
+    if not math.isfinite(turnover) or turnover < 0:
+        turnover = 0.0
     bar_stamp = bars_15m[-1].ts_ms if bars_15m else None
     cache = bar_decisions.for_bar(snapshot.symbol, bar_stamp) if bar_decisions is not None and bar_stamp is not None else None
     profiles: dict[str, tuple[float, ...]] = {}
@@ -648,7 +640,11 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         mode = "next_open" if (retest or confirmed) and abs(bars[-1].close - meta.poc) <= .35 * atr else "limit"
         return mode, close, retest, freshness, requires, confirmed
 
-    def _evaluate_inner(zone):
+    refinement_kinds = {"PP_EARLY", "PP_TRUE", "RANGE"}
+    daily_poc: dict[str, float] | None = None
+
+    def _evaluate_inner(zone, override_entry=None):
+
         meta = zone.structure
         tf = meta.timeframe
         bars, atr = grouped[tf], atrs[tf]
@@ -730,7 +726,8 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         htf = higher_context(zone, levels, trends, price)
         counter_trend = _is_counter_trend(tf, htf, trends, meta.direction) or _has_htf_conflict(tf, htf, meta.direction)
         rsi_div = None
-        entry = round_to_tick(bars[-1].close if mode == "next_open" else meta.poc, tick, "nearest")
+        entry = (override_entry if override_entry is not None else
+                 round_to_tick(bars[-1].close if mode == "next_open" else meta.poc, tick, "nearest"))
         low, high = structure_bounds(meta)
         low = min(low, meta.wick_low) if meta.wick_low is not None else low
         high = max(high, meta.wick_high) if meta.wick_high is not None else high
@@ -773,6 +770,11 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         cost = _estimated_cost(snapshot, mode)
         if cost is None:
             return None, "COURSE_COST_UNAVAILABLE"
+        target_magnet = top_magnet if sign > 0 else bottom_magnet
+
+        def choose_tp1(*args, **kwargs):
+            return select_course_tp1(*args, **kwargs, atr=atr, magnet=target_magnet, turnover=turnover)
+
         intermediate, target = _targets(
             zone, levels, entry, sign, bars, atr, stop=stop, cost=cost, tick=tick, counter_trend=counter_trend, profile=profile,
         )
@@ -789,7 +791,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             return None, "COURSE_TP2_TOO_FAR"
         reward = sign * (tp2 - entry)
         tp1_diagnostics = {}
-        tp1, tf1, kind1 = _select_tp1(
+        tp1, tf1, kind1 = choose_tp1(
             meta, intermediate, entry, stop, tp2, risk, reward, sign, cost, tick, rounding,
             counter_trend=counter_trend, telemetry=tp1_diagnostics,
         )
@@ -819,7 +821,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                     or bob_risk < max(MIN_STOP_ATR * atr, MIN_STOP_PCT[tf] * entry)
                     or bob_risk > min(max_stop_atr * atr, MAX_STOP_PCT[tf] * entry)):
                 return None, "COURSE_UNDER_STRONG_BASE"
-            bob_tp1, bob_tf1, bob_kind1 = _select_tp1(
+            bob_tp1, bob_tf1, bob_kind1 = choose_tp1(
                 meta, intermediate, entry, bob_stop, tp2, bob_risk, reward, sign, cost, tick, rounding,
                 counter_trend=counter_trend,
             )
@@ -847,7 +849,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                     or enc_risk < max(MIN_STOP_ATR * atr, MIN_STOP_PCT[tf] * entry)
                     or enc_risk > min(max_stop_atr * atr, MAX_STOP_PCT[tf] * entry)):
                 return None, "COURSE_SL_INSIDE_HTF_ZONE"
-            enc_tp1, enc_tf1, enc_kind1 = _select_tp1(
+            enc_tp1, enc_tf1, enc_kind1 = choose_tp1(
                 meta, intermediate, entry, enc_stop, tp2, enc_risk, reward, sign, cost, tick, rounding,
                 counter_trend=counter_trend,
             )
@@ -864,7 +866,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             metrics.update(risk_pct=100 * risk / entry, risk_atr=risk / atr,
                            rr_gross=sign * (tp2 - entry) / risk, rr_net=rr)
             nested["enclosing_htf_zone"] = {**enc, "applied": True, "risk_pct": metrics["risk_pct"], "rr_net": rr}
-        if mode == "limit" and (refined := nested.get("mtf_refined_entry")):
+        if mode == "limit" and meta.kind not in refinement_kinds and (refined := nested.get("mtf_refined_entry")):
             ref_entry = refined["entry"]
             ref_stop = min((refined["sl"], stop), key=lambda px: sign * px)
             ref_risk = sign * (ref_entry - ref_stop)
@@ -874,7 +876,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                     and max(MIN_STOP_ATR * atr, MIN_STOP_PCT[tf] * ref_entry) <= ref_risk <= min(max_stop_atr * atr, MAX_STOP_PCT[tf] * ref_entry)
                     and abs(tp2 - ref_entry) / ref_entry <= TP2_MAX_FRACTION[tf]
                     and abs(tp2 - ref_entry) <= TP2_MAX_ATR[tf] * atr):
-                ref_tp1, ref_tf1, ref_kind1 = _select_tp1(
+                ref_tp1, ref_tf1, ref_kind1 = choose_tp1(
                     meta, intermediate, ref_entry, ref_stop, tp2, ref_risk, ref_reward, sign, cost, tick, rounding,
                     counter_trend=counter_trend,
                 )
@@ -900,7 +902,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                             or mag_risk < max(MIN_STOP_ATR * atr, MIN_STOP_PCT[tf] * entry)
                             or mag_risk > min(max_stop_atr * atr, MAX_STOP_PCT[tf] * entry)):
                         return None, "COURSE_SL_BEFORE_LIQ_MAGNET"
-                    mag_tp1, mag_tf1, mag_kind1 = _select_tp1(
+                    mag_tp1, mag_tf1, mag_kind1 = choose_tp1(
                         meta, intermediate, entry, mag_stop, tp2, mag_risk, reward, sign, cost, tick, rounding,
                         counter_trend=counter_trend,
                     )
@@ -928,6 +930,20 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             target_tf, target_kind = barrier_tf, "htf_barrier"
             distance_fraction = abs(tp2 - entry) / entry
             metrics.update(rr_gross=sign * (tp2 - entry) / risk, rr_net=rr)
+        # Re-select using the final risk and capped TP2. Keep the existing HTF barrier's
+        # countertrend net-R and compressed-target requirements.
+        final_tp1, final_tf, final_kind = choose_tp1(
+            meta, intermediate, entry, stop, tp2, risk, sign * (tp2 - entry), sign, cost, tick, rounding,
+            counter_trend=counter_trend, telemetry=tp1_diagnostics,
+        )
+        if (sign * (final_tp1 - entry) < risk - tick * 1e-8
+                or sign * (tp2 - final_tp1) < max(tick, .15 * atr) - tick * 1e-8):
+            return None, "COURSE_INVALID_TP1"
+        if barrier and (kind1 == "htf_barrier" or counter_trend):
+            if net_reward_risk(entry, stop, final_tp1, sign, cost) < (1.8 if counter_trend else 1.5):
+                return None, "COURSE_HTF_TARGET_BLOCKED"
+        tp1, tf1, kind1 = final_tp1, final_tf, final_kind
+        metrics.update(tp1_diagnostics)
         opposing_wall = "ask" if sign > 0 else "bid"
         blocking_walls = [wall for wall in orderbook_walls
                           if (wall.get("role") == "target_obstacle"
@@ -1022,10 +1038,44 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         )}, course_score=score, score_breakdown=breakdown, rsi_divergence=rsi_div,
                                    adverse_flush_warn=mode == "limit" and adverse_flush_context)
         route = course_score_route(tf, score)
-        return (None if route == "COURSE_SCORE_BELOW_THRESHOLD" else plan), route
+        return plan, route
 
     def evaluate(zone):
+        nonlocal daily_poc
         plan, reason = _evaluate_inner(zone)
+        if (plan is not None and plan.entry_mode == "limit" and zone.structure.kind in refinement_kinds
+                and price is not None and tick):
+            if daily_poc is None:
+                daily_poc = daily_volume_reference(snapshot)
+            meta = zone.structure
+            options = [("hvn_profile", node) for node in profile(meta.timeframe)]
+            if ppoc := daily_poc.get("ppoc_1d"):
+                options.append(("ppoc_1d", ppoc))
+            sign = 1 if plan.direction == "LONG" else -1
+            raw = plan
+            raw_metrics = dict(diagnostics[zone.zone_id]) if diagnostics is not None else {}
+            for entry, source in internal_entry_nodes(
+                options, meta.base_low, meta.base_high, raw.entry, price, raw.sl, tick,
+                sign, raw.structure_atr, MIN_STOP_PCT[meta.timeframe],
+            ):
+                if diagnostics is not None:
+                    diagnostics[zone.zone_id] = {}
+                candidate, candidate_reason = _evaluate_inner(zone, entry)
+                if (candidate is not None and candidate.rr_net >= raw.rr_net
+                        and sign * (candidate.sl - raw.sl) <= 0
+                        and not (reason is None and candidate_reason is not None)):
+                    plan, reason = candidate, candidate_reason
+                    if diagnostics is not None:
+                        diagnostics[zone.zone_id]["geometry"]["entry_refinement"] = {
+                            "applied": True, "source": source, "raw_entry": raw.entry,
+                            "refined_entry": candidate.entry,
+                        }
+                    break
+            else:
+                if diagnostics is not None:
+                    diagnostics[zone.zone_id] = raw_metrics
+        if reason == "COURSE_SCORE_BELOW_THRESHOLD":
+            plan = None
         meta = zone.structure
         tf = meta.timeframe
         bars, atr = grouped[tf], atrs[tf]
@@ -1091,7 +1141,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             else:
                 plan, reason = evaluate(zone)
                 if limit_gated and cache is not None:
-                    cache[key] = (plan, reason, diagnostics[zone.zone_id] if diagnostics is not None else {})
+                    saved = diagnostics[zone.zone_id] if diagnostics is not None else {}
+                    if bar_stamp is not None:
+                        saved["limit_bar_close_ms"] = bar_stamp + TIMEFRAME_MS["15m"]
+                    cache[key] = (plan, reason, saved)
             decisions.append((zone, plan, reason))
     return sorted(decisions, key=lambda item: (
         item[2] is not None, -TF_RANK[item[0].structure.timeframe],

@@ -181,7 +181,7 @@ def record_course_rejection(snapshot, zone, strategy, reason, metrics):
             "btc_dp15", "btc_dp30", "session_tag", "decision_price",
             "oi_delta_15m", "perp_cvd_15m", "spot_cvd_15m", "rr_net", "wall_age_s",
             "course_score", "score_breakdown", "risk_pct", "risk_atr",
-            "flow_perp_ratio", "quote_vol_15m", "base_oi_build_pct", "trapped_oi_ratio", "oi_context",
+            "flow_perp_ratio", "quote_vol_15m", "base_oi_build_pct", "trapped_oi_ratio", "oi_context", "limit_bar_close_ms",
             "pre_base_swing_extreme", "risk_pct_before_pre_base", "tp1_hvn_candidates", "tp1_hvn_reject_reason",
         )},
     }))

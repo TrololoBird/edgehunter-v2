@@ -546,6 +546,8 @@ async def analyze_market(
             "orderbook_walls": state.orderbook_walls,
             "macro_window": bool(state.context_tags.get("macro_window")),
             "liquidation_bins": state.liquidation.bins,
+            "top_magnet": state.liquidation.top_magnet,
+            "bottom_magnet": state.liquidation.bottom_magnet,
         }
         evaluation, diagnostics = await asyncio.to_thread(
             _compute_course_stage, snapshot, selection, {

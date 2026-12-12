@@ -5,7 +5,7 @@ import pytest
 from core.types import Candle, MarketSnapshot, StructureLevel, Zone
 from engine.volume_profile import hybrid_profile_nodes
 from snapshot.store import TIMEFRAME_MS
-from strategies.course import _select_tp1, course_decisions, pre_base_swing_extreme
+from strategies.course import select_course_tp1, course_decisions, pre_base_swing_extreme
 from engine.course_structure import can_merge_ranges, compact_zone
 from strategies.course_context import course_score_route, score_course
 
@@ -54,9 +54,9 @@ def test_hybrid_hvn_supplies_tp1_after_structural_candidates():
     bars += (Candle(101, 104, 105, 103, 104, 1, 1),)
     hvns = [(level, "1h", "hvn_profile") for level in hybrid_profile_nodes(bars)]
     args = (100, 98.5, 105, 1.5, 5, 1, .001, .01, "floor")
-    result = _select_tp1(zone.structure, hvns, *args, counter_trend=False)
+    result = select_course_tp1(zone.structure, hvns, *args, counter_trend=False)
     assert 101.9 <= result[0] <= 102.1 and result[1:] == ("1h", "hvn_profile")
-    assert _select_tp1(zone.structure, [*hvns, (101.7, "15m", "zone")],
+    assert select_course_tp1(zone.structure, [*hvns, (101.7, "15m", "zone")],
                        *args, counter_trend=False) == (101.7, "15m", "zone")
 
 

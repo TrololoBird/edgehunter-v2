@@ -613,7 +613,7 @@ def create_app(
                     raise HTTPException(404, detail="Связанный сетап не найден для этой пары")
             else:
                 rows = await pool.fetch_all(SCALP_SIGNAL_SELECT + """
-                    WHERE s.symbol=? AND s.direction=? AND s.logic_version IN (21,22,23,?)
+                    WHERE s.symbol=? AND s.direction=? AND s.logic_version IN (21,22,23,24,?)
                       AND s.state IN ('PENDING','IN_TRADE')
                     ORDER BY s.logic_version DESC,s.formed_at_ms DESC LIMIT 1
                 """, (symbol, direction, SIGNAL_LOGIC_VERSION))
@@ -858,7 +858,7 @@ def create_app(
                                   "missing_fields": []})
             active = await pool.fetch_all(
                 SCALP_SIGNAL_SELECT + """
-                    WHERE s.symbol=? AND s.direction=? AND s.logic_version IN (21,22,23,?)
+                    WHERE s.symbol=? AND s.direction=? AND s.logic_version IN (21,22,23,24,?)
                       AND s.state IN ('PENDING','IN_TRADE')
                     ORDER BY s.logic_version DESC,s.formed_at_ms DESC LIMIT 1
                 """, (symbol, direction, SIGNAL_LOGIC_VERSION),

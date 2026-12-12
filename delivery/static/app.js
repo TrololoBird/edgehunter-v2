@@ -1376,10 +1376,12 @@
 
   function courseScoreText(score, breakdown) {
     if (!Number.isFinite(score)) return '';
-    const labels = { htf: 'HTF', structure: 'структура', flow: 'поток', indicators: 'индикаторы', tp1: 'цель' };
-    const factors = Object.entries(breakdown || {}).filter(([key, value]) => labels[key] && value)
-      .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1])).slice(0, 3)
-      .map(([key, value]) => `${labels[key]} ${value > 0 ? '+' : ''}${value}`);
+    const labels = { base: 'база', htf: 'HTF', structure: 'структура', flow: 'поток', oi_context: 'OI базы',
+      indicators: 'индикаторы', tp1: 'цель', context_penalties: 'контекст', clamp: 'лимит' };
+    const components = Object.entries(breakdown || {}).filter(([, value]) => Number.isFinite(value) && value);
+    const adjustment = score - components.reduce((total, [, value]) => total + value, 0);
+    if (components.length && adjustment) components.push(['clamp', adjustment]);
+    const factors = components.map(([key, value]) => `${labels[key] ?? key} ${value > 0 ? '+' : ''}${value}`);
     return [`Скор ${score}/100`, ...factors].join(' · ');
   }
 
@@ -1451,6 +1453,8 @@
     const tick = tickSize ?? plan.context_snapshot?.liquidity?.tick_size;
     const priceText = value => fmtTickPrice(value, tick);
     const tp1r = geometry.tp1_rr ?? priceRR(plan.entry, plan.sl, plan.tp1);
+    const tp1Source = {zone: 'зона', liq_magnet: 'магнит ликв.', hvn_profile: 'HVN', struct_mid: 'середина',
+      htf_barrier: 'граница HTF', range_mid: 'середина диапазона'}[geometry.tp1_source?.kind];
     const tp2r = plan.rr_net ?? geometry.rr ?? priceRR(plan.entry, plan.sl, plan.tp2);
     const rrLabel = plan.cost_pct > 0 ? 'Net R:R' : 'R:R';
     const riskText = geometry.risk_pct == null ? '' : `Риск <b>${percent(geometry.risk_pct)}${geometry.risk_atr == null ? '' : ' / ' + fmt(geometry.risk_atr, 2) + ' ATR'}</b> · `;
@@ -1461,7 +1465,7 @@
       plan.entry_mode === 'next_open' ? 'Вход по рынку / на открытии (next_open)' : 'Лимитный вход';
     const fields = [[entryLabel, plan.entry_fill_px ?? plan.entry, 'blue'], ['SL', plan.sl, 'red'],
       ...(plan.tp1 === plan.tp2 ? [['TP', plan.tp2, 'green']]
-        : [[`TP1 · ${fmt(tp1r, 2)}R`, plan.tp1, 'green'], [`TP2 · ${fmt(tp2r, 2)}R`, plan.tp2, 'green']])];
+        : [[`TP1 · ${fmt(tp1r, 2)}R${tp1Source ? ` · ${tp1Source}` : ''}`, plan.tp1, 'green'], [`TP2 · ${fmt(tp2r, 2)}R`, plan.tp2, 'green']])];
     const refined = geometry.mtf_refined_entry;
     if (refined) fields.push([`MTF Entry · ${fmt(refined.rr_net, 2)}R`, refined.entry, 'blue'],
                              ['MTF SL', refined.sl, 'red']);
