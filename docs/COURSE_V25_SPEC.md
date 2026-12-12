@@ -1,0 +1,20 @@
+# Course v25
+
+Version 25 applies to newly admitted Course plans. Versioned v21–v24 rows retain their original geometry and history. Existing v24 model and VST positions and orders keep their lifecycle. The previous rules are documented in [Course v24](COURSE_V24_SPEC.md).
+
+## Scoring and admission
+
+The score is the sum of the base, HTF alignment, structure, flow, base OI, indicators, TP1 and context penalties, clamped to 0–100. Admission requires 75 on 15m and 70 on 1h/4h. Scores from 50 to one point below the threshold become WATCH. Both the terminal and Telegram include all nonzero factors and the clamp adjustment when applicable.
+
+- **Flow.** Sign CVD in the trade direction and divide perpetual CVD by the greater of 15m quote turnover and 100,000 USDT. Turnover uses 15 consecutive closed 1m candles when available, with the latest closed 15m candle as fallback. The signed ratio is neutral at absolute values up to 0.02. Between 0.02 and 0.14, the magnitude rises linearly to 11 for positive flow or 10 for negative flow. When Binance Spot is available, a positive signed spot CVD ratio adds up to four points. It uses spot turnover or perpetual turnover with a 50,000 USDT floor and interpolates between 0.03 and 0.14. Round the result to an integer. An adverse-flush warning caps the result at −5.
+- **Base OI.** Use local Binance quantity samples, with local USD OI divided by contemporaneous mark price before direct quantity history begins. Require coverage near both ends of the base and a current observation, with a 20-minute tolerance. Measure buildup as peak minus initial OI, divided by initial OI. For buildup of at least 1.5%, retained OI is current minus initial divided by peak minus initial. At retention of at least 40%, add 2–8 points using the lesser of the two linear ramps towards 4% buildup and 65% retention. Fully unwound buildup or a net decline of at least 2% without meaningful buildup subtracts up to five points. On the decline path, the reported base change is the closing OI change. Neutral or insufficient data contributes zero.
+- **Cadence.** Higher-timeframe limits admit at most once per symbol, timeframe, zone and latest closed 15m bar. The engine reuses the result and WATCH geometry until the closed-bar key changes. Next-open entries and 15m setups retain their own cadence. Open-plan lifecycle and VST reconciliation still run independently.
+- **Diagnostics.** Course persists `flow_perp_ratio`, `quote_vol_15m`, `base_oi_build_pct`, `trapped_oi_ratio` and `oi_context` for decisions and rejections. The rejection log includes `limit_bar_close_ms` for cached-family limit evaluations.
+
+## Targets and limit entry
+
+TP1 must sit between 1.0R and 1.85R and precede TP2 by at least the greater of one tick and 0.15 ATR. Candidate order is the nearest opposing Course zone, the directional liquidation magnet, the most prominent eligible TAP+VAP HVN, then a structural midpoint constrained to the valid corridor. The magnet requires the greater of 15,000 USDT and 5% of 15m quote turnover, with a buffer before the magnet of at least one tick and otherwise the smaller of 0.05 ATR and 0.1% of its price. The final target selection uses the final stop and any HTF-capped TP2. HVN candidates and selection diagnostics remain available.
+
+For `PP_EARLY`, `PP_TRUE` and `RANGE` limits, consider working-timeframe HVNs in prominence order followed by the previous UTC day’s POC. A tick-rounded candidate must sit inside the first 40% of base depth from the breakout edge and improve the entry price while staying on the valid side of the live price. Re-evaluate the entire geometry and admission for the candidate, including stop bounds, TP1/TP2, HTF barrier and net reward/risk. Keep the original plan if the candidate fails, worsens net R or weakens the original stop protection. Persist applied refinement in `geometry.entry_refinement`.
+
+Zone compactness, funding vetoes, macro window, bidirectional LEVEL_SAWED, 70 CORE cap and the fixed $10 BingX VST demo risk retain the v24.1 rules.
