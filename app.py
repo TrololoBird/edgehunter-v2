@@ -50,7 +50,7 @@ from delivery.minute_card import (
 from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot
 from engine.coin_state import CoinStates, build_coin_state
 from engine.course_structure import atr14, closed_series, structure_bounds
-from engine.detectors.pump_dump import daily_volume_reference
+from engine.detectors.pump_dump import SHADOW_SIGNAL_TYPES, daily_volume_reference
 from engine.detectors.macro_rebound import (
     MACRO_REBOUND_HORIZONS,
     MACRO_REBOUND_SYMBOLS,
@@ -186,6 +186,7 @@ class EdgeHunterApp:
         self._zone_alert_acks: dict[tuple[str, str], int] = {}
         self._major_move_acks: dict[tuple[str, str], int] = {}
         self._recent_macro_rebound_ms: dict[str, int] = {}
+        self._last_rebound_delivery: dict[str, int] = {}
         self._macro_acks: dict[str, tuple[int, int]] = {}
         self._priority_symbols: dict[str, None] = {}
         self._strategy_pending = asyncio.Event()
@@ -1111,6 +1112,11 @@ class EdgeHunterApp:
                     self._recent_macro_rebound_ms[event.pair_symbol] = event.ts_ms
             if not event.send_to_telegram or self.bot is None:
                 continue
+            if event.subtype in {"SYNC_V_REBOUND", "SINGLE_V_REBOUND"}:
+                symbols = (event.symbol, event.pair_symbol) if event.pair_symbol else (event.symbol,)
+                if any(event.ts_ms - self._last_rebound_delivery.get(symbol, 0) < 3_600_000 for symbol in symbols):
+                    continue
+                self._last_rebound_delivery.update(dict.fromkeys(symbols, event.ts_ms))
             card = render_macro_rebound_card(event)
             topic = self.bot.zone_alert_topic()
             if isinstance(self.bot, TelegramOutbox):
@@ -1743,13 +1749,17 @@ class EdgeHunterApp:
                 if pd_sig is not None and pd_sig.send_to_telegram and self.bot is not None and not batch_pending:
                     delivery_age = _exchange_now_ms() - pd_sig.ts_ms
                     if delivery_age < self.minute_alert_config.delivery_ttl_ms:
+                        if pd_sig.signal_type == "DUMP_REBOUND_LONG":
+                            if pd_sig.ts_ms - self._last_rebound_delivery.get(symbol, 0) < 3_600_000:
+                                continue
+                            self._last_rebound_delivery[symbol] = pd_sig.ts_ms
                         meta = self.feed.store.asset_metadata(symbol)
                         await self._deliver_market_event(
                             symbol,
                             render_pump_dump_card(pd_sig, state, tick_size=meta.tick_size if meta else None),
                             topic=self.bot.zone_alert_topic(),
                             allow_hot=True, phase_signal_id=pd_sig.signal_id, show_oi=False,
-                            allow_base_card=pd_sig.signal_type in {"EARLY_IGNITION", "PUMP_EXHAUSTION"},
+                            allow_base_card=pd_sig.signal_type in SHADOW_SIGNAL_TYPES,
                         )
                     else:
                         logger.info("Pump/Dump delivery expired signal=%s age_ms=%d", pd_sig.signal_id, delivery_age)
@@ -1761,7 +1771,7 @@ class EdgeHunterApp:
         if phase in {"PUMP_QUALIFIED", "EXPANSION", "PREP"}:
             self.promote_to_core_hot(symbol, reason=f"phase:{phase}")
             self.feed.touch_pin(symbol, confirmed=(phase != previous_phase))
-        elif phase in {"COMPRESSION", "SHAKEOUT", "DUMP_START", "DUMP"}:
+        elif phase in {"COMPRESSION", "SHAKEOUT", "DUMP_START", "DUMP", "DUMP_QUALIFIED"}:
             self.promote_to_core_hot(symbol, reason=f"radar_phase:{phase}", score=1.0)
         elif phase == "NEUTRAL" and previous_phase != "NEUTRAL":
             task = self._warmup_tasks.pop(symbol, None)
@@ -2397,7 +2407,7 @@ class EdgeHunterApp:
             done = set((row.get("done_horizons") or "").split(","))
             ts_ms = row["ts_ms"]
             require_entry = row["outcome_method"] == "entry_touch_v2"
-            legacy = not require_entry and row["config_hash"] != self.pump_dump_engine.config.config_hash
+            legacy = row["outcome_method"] is None and row["config_hash"] != self.pump_dump_engine.config.config_hash
             for label, h_ms in OUTCOME_HORIZONS.items():
                 start, end = outcome_window(ts_ms, h_ms, legacy=legacy)
                 if label in done or now_ms < end:
@@ -2425,7 +2435,7 @@ class EdgeHunterApp:
                 outcome = evaluate_outcome_horizon(**args)
                 if outcome is not None:
                     variants = {}
-                    if row["signal_type"] == "BSE_SHORT":
+                    if row["signal_type"] in SHADOW_SIGNAL_TYPES or row["signal_type"] == "BSE_SHORT":
                         distances = row["vwap_dist_pct"]
                         for rule, options in (
                             ("be_after_1r", {"be_after_1r": True}),

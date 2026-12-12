@@ -280,6 +280,31 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
             lines.append("Контекст: " + escape(", ".join(human_tags[:3])))
         return TelegramBot.trim_caption("\n".join(lines), limit=750)
 
+    shadow_titles = {
+        "PUMP_EXHAUSTION_SHORT": "Истощение пампа · SHORT",
+        "PUMP_CONTINUATION_LONG": "Продолжение пампа · LONG",
+        "DUMP_REBOUND_LONG": "Отскок дампа · LONG",
+        "DUMP_CONTINUATION_SHORT": "Продолжение дампа · SHORT",
+    }
+    shadow = getattr(pd_sig, "pump_trade_plan", None)
+    if sig_type in shadow_titles and shadow and shadow.get("shadow"):
+        def level(key):
+            return _tick_price(shadow[key], tick_size)
+        funding = getattr(pd_sig, "funding_8h_norm", None)
+        funding_text = f"{funding * 100:+.3f}%" if funding is not None else "н/д"
+        oi_text = f"{oi_chg:+.2f}%" if oi_chg is not None else "н/д"
+        lines = [
+            f"<b>{symbol} · {shadow_titles[sig_type]}</b>",
+            "<b>SHADOW · без авто-входа VST</b>",
+            f"Entry {level('entry_price')} · SL {level('sl_price')}",
+            f"TP1 {level('tp1_price')} · TP2 {level('tp2_price')}",
+            f"Риск {shadow['risk_pct']:.2f}% · RR net {shadow['rr_net']:.2f}",
+            f"VWAP {level('imp_vwap')} · POC {level('imp_poc')}",
+            f"ΔOI 15m {oi_text} · Funding 8h {funding_text}",
+        ]
+        link = terminal_link(pd_sig.symbol, tf="15m", direction=pd_sig.direction, signal_id=pd_sig.signal_id)
+        return "\n".join([*lines, link] if link else lines)
+
     action_line = None
     squeeze_active = "SQUEEZE_FUEL_ACTIVE" in all_tags
     if sig_type == "IGNITION":
