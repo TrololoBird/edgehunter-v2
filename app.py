@@ -103,7 +103,7 @@ from engine.microstructure import (
 )
 from execution.bingx_vst_adapter import BingXVSTAdapter, BingXVSTClient, VSTRejected, VSTUnavailable
 from execution.signal_book import SignalBook, signal_replay_window
-from strategies.course import COURSE_ADMITTED_KINDS, SIGNAL_LOGIC_VERSION
+from strategies.course import COURSE_ADMITTED_KINDS, SIGNAL_LOGIC_VERSION, CourseBarDecisions
 from snapshot.store import TIMEFRAME_MS, FlowPoint
 from storage.repos.liquidation_history import SYMBOLS as LIQUIDATION_HISTORY_SYMBOLS
 from storage.repos.runtime import CoinAnalysisSnapshot
@@ -144,6 +144,7 @@ class EdgeHunterApp:
         self.settings = load_runtime_config()
         self.repo = SQLiteRepo(self.db_path)
         self.coin_states = CoinStates()
+        self._course_bar_decisions = CourseBarDecisions()
         self._level_engine = LevelEngine(geometry_cache_size=128)
         self.recorder = ParquetRecorder(
             self.parquet_path, batch_size=35_000, queue_size=60_000, flush_interval=90.0,
@@ -629,7 +630,7 @@ class EdgeHunterApp:
                 pass
 
     async def _replay_signal(self, row, now_ms, *, invalidate_reason=None):
-        needs_live_gate = row["logic_version"] == SIGNAL_LOGIC_VERSION and row["state"] == "PENDING"
+        needs_live_gate = (row["logic_version"] or 0) >= 24 and row["state"] == "PENDING"
         if needs_live_gate and self._core_data_gaps(row["symbol"]):
             return False
         start, end = signal_replay_window(row, now_ms)
@@ -2075,7 +2076,8 @@ class EdgeHunterApp:
                                            **self.feed.pump_regime(symbol)},
                             admit_course=self._admit_course, retire_pending=self._retire_course_pending,
                             coin_states=self.coin_states, level_engine=self._level_engine,
-                            publish_snapshot=self._publish_coin_snapshot)
+                            publish_snapshot=self._publish_coin_snapshot,
+                            bar_decisions=self._course_bar_decisions)
                         for skips in self._course_readiness_skips.values():
                             skips.update(result.get("course_data_gaps", ()))
                         strategy_counts = result.get("strategy_results_by_strategy", {})

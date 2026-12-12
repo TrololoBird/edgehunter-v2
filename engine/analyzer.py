@@ -247,6 +247,9 @@ def _build_plan_context(
         "base_interval_extreme": ((zone.structure.wick_low if long else zone.structure.wick_high)
                                   if zone.structure.profile_method == "pivot_wick" else None),
         "pre_base_swing_extreme": geometry.get("pre_base_swing_extreme"),
+        **{name: geometry[name] for name in (
+            "flow_perp_ratio", "quote_vol_15m", "base_oi_build_pct", "trapped_oi_ratio", "oi_context",
+        )},
         "geometry": geometry,
         "course_score": geometry["course_score"],
         "score_breakdown": geometry["score_breakdown"],
@@ -355,6 +358,7 @@ async def analyze_market(
     coin_states=None,
     level_engine=None,
     publish_snapshot=None,
+    bar_decisions=None,
 ) -> dict[str, Any]:
     # Copy all mutable deques/lists/dicts on the event loop before handing work to a background thread.
     snapshot = _freeze_snapshot(snapshot)
@@ -512,7 +516,26 @@ async def analyze_market(
     evaluation: list[Any] = []
     if in_core:
         recent_anom, recent_brk = await repo.recent_course_events(symbol, as_of_ms) if repo else ((), ())
+        flow_points = feed.store.flow_points(symbol, as_of_ms=as_of_ms)
+        spot_points = [p for p in flow_points if p.spot_quote_volume is not None]
+        spot_latest = spot_points[-1] if spot_points else None
+        spot_anchor = next((p for p in reversed(spot_points) if p.ts_ms <= as_of_ms - 900_000), None)
+        spot_turnover = 0.0
+        if (spot_latest and spot_anchor and as_of_ms - spot_latest.ts_ms <= 60_000
+                and as_of_ms - spot_anchor.ts_ms <= 960_000):
+            spot_turnover = max(0.0, (spot_latest.spot_quote_volume or 0) - (spot_anchor.spot_quote_volume or 0))
+        estimated_oi = {
+            p.ts_ms: p.oi_usd / p.mark_price for p in feed.store.chart_flow_points(symbol, as_of_ms=as_of_ms)
+            if p.oi_usd is not None and p.mark_price and p.mark_price > 0
+        }
+        # Prefer the direct quantity series throughout its coverage to avoid switching units inside a base.
+        if oi_samples:
+            estimated_oi = {ts: qty for ts, qty in estimated_oi.items() if ts < oi_samples[0][0]}
+        estimated_oi.update(oi_samples)
         admission_context = {
+            "bar_decisions": bar_decisions,
+            "oi_quantities": tuple(sorted(estimated_oi.items())),
+            "spot_quote_vol_15m": spot_turnover,
             "recent_anomalies": tuple(dict(a) if isinstance(a, dict) else a for a in (recent_anom or ())),
             "recent_breakouts": tuple(dict(b) if isinstance(b, dict) else b for b in (recent_brk or ())),
             "spot_cvd_15m": state.spot_cvd_15m,
@@ -541,20 +564,24 @@ async def analyze_market(
     for zone, plan, reason in evaluation:
         await asyncio.sleep(0)
         strategy = COURSE_STRATEGIES[zone.structure.kind]
-        if plan is not None and reason == "COURSE_SCORE_WATCH" and repo is not None:
+        metrics = diagnostics.get(zone.zone_id, {})
+        cached = metrics.get("cached_bar_decision", False)
+        if cached:
+            reason = metrics.get("bar_admission_reason", reason)
+        if not cached and plan is not None and reason == "COURSE_SCORE_WATCH" and repo is not None:
             reason = await repo.signal_blocker(zone, plan) or reason
-        if plan is not None and reason is None and repo is not None:
+        if not cached and plan is not None and reason is None and repo is not None:
             admit = admit_course or repo.admit_signal
             precomputed_ctx = await asyncio.to_thread(
                 _build_plan_context, snapshot, selection, state, derivatives, diagnostics, plan, zone,
             )
             reason = await admit(zone, plan, as_of_ms, lambda ctx=precomputed_ctx: ctx)
-        metrics = diagnostics.get(zone.zone_id, {})
+        metrics["bar_admission_reason"] = reason
         if plan is not None and reason:
             metrics["zone_tier"] = course_zone_tier(reason)
             if isinstance(metrics.get("geometry"), dict):
                 metrics["geometry"]["zone_tier"] = metrics["zone_tier"]
-        if reason:
+        if reason and not cached:
             record_course_rejection(snapshot, zone, strategy, reason, metrics)
         snapshot_decisions.append({
             "zone_id": zone.zone_id,

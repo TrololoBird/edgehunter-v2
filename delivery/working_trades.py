@@ -4,7 +4,6 @@ import json
 from collections import Counter, defaultdict
 from statistics import mean
 
-from strategies.course import SIGNAL_LOGIC_VERSION
 from strategies.fsm import REJECT_REASONS_RU
 
 ADMITTED = """COALESCE(s.admitted_at_ms, MAX(s.formed_at_ms, COALESCE(s.triggered_at_ms,0),
@@ -156,7 +155,7 @@ def model_summary(plans, outcomes, hits):
         n = len(track_rows)
         reasons = Counter(row[reason_field] for row in track_rows)
         event_field = "tp1_partial" if letter == "a" else "tp1_touch"
-        tp1_tracked = [row for row in track_rows if (row["logic_version"] or 0) >= SIGNAL_LOGIC_VERSION]
+        tp1_tracked = [row for row in track_rows if (row["logic_version"] or 0) >= 24]
         tp1 = sum(
             row[reason_field] in {"TP1", "AMBIGUOUS_TP1"}
             or (hits.get(row["signal_id"], {}).get(event_field) is not None

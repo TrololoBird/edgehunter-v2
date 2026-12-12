@@ -256,8 +256,51 @@ def course_score_route(timeframe: str, score: int) -> str | None:
     return "COURSE_SCORE_WATCH" if score >= 50 else "COURSE_SCORE_BELOW_THRESHOLD"
 
 
+def normalized_flow_score(perp: float | None, turnover: float, spot: float | None = None,
+                          spot_turnover: float = 0, *, adverse: bool = False) -> tuple[int, float | None]:
+    ratio = perp / max(turnover, 100_000.0) if perp is not None and isfinite(perp) else None
+    level = ratio or 0.0
+    strength = min(1.0, max(0.0, (abs(level) - .02) / .12))
+    spot_ratio = (spot or 0.0) / max(spot_turnover or turnover, 50_000.0)
+    bonus = 4 * min(1.0, max(0.0, (spot_ratio - .03) / .11)) if isfinite(spot_ratio) else 0.0
+    score = round((11 if level >= 0 else -10) * strength + bonus)
+    return (min(score, -5) if adverse else score), ratio
+
+
+def trapped_open_interest(series: tuple[tuple[int, float], ...], start: int, end: int,
+                          now: int) -> tuple[int, float | None, float | None]:
+    tolerance = 20 * 60_000
+    start_point = next(((t, q) for t, q in reversed(series) if t <= start), None)
+    current = next(((t, q) for t, q in reversed(series) if t <= now), None)
+    base = [(t, q) for t, q in series if start < t <= end]
+    if (not start_point or not base or not current or start - start_point[0] > tolerance
+            or end - base[-1][0] > tolerance or not max(end, now - tolerance) <= current[0] <= now):
+        return 0, None, None
+    points = [start_point, *base]
+    if any(not isfinite(q) or q <= 0 for _, q in [*points, current]):
+        return 0, None, None
+    if any(b[0] - a[0] > tolerance for a, b in zip(points, points[1:])):
+        return 0, None, None
+    initial = start_point[1]
+    peak = max(q for _, q in points)
+    increase = (peak - initial) / initial
+    if increase < .015:
+        decline = (base[-1][1] - initial) / initial
+        if decline <= -.02:
+            return -round(5 * min(1.0, -decline / .04)), decline, None
+        return 0, increase, None
+    trapped = (current[1] - initial) / (peak - initial)
+    if trapped <= 0:
+        return -round(5 * min(1.0, increase / .04 - trapped)), increase, trapped
+    if trapped < .40:
+        return 0, increase, trapped
+    build_strength = min(1.0, (increase - .015) / .025)
+    retained_strength = min(1.0, (trapped - .40) / .25)
+    return round(2 + 6 * min(build_strength, retained_strength)), increase, trapped
+
+
 def score_course(*, htf_trends: tuple[int, ...], sign: int, counter_trend: bool, confirmed_counter: bool,
-                 freshness: str, kind: str, confirmed: bool, adverse: bool, flow_aligned: bool,
+                 freshness: str, kind: str, confirmed: bool, flow: int, oi_context: int = 0,
                  indicator_confirmed: bool, structural_tp1: bool, context_penalties: int = 0) -> tuple[int, dict[str, int]]:
     htf = (-5 if confirmed_counter else -20) if counter_trend else (
         25 if htf_trends and all(trend == sign for trend in htf_trends) else
@@ -273,7 +316,7 @@ def score_course(*, htf_trends: tuple[int, ...], sign: int, counter_trend: bool,
         structure = 15 if freshness == "FRESH" else 0
     breakdown = {
         "base": 35, "htf": htf, "structure": structure,
-        "flow": -10 if adverse else 15 if flow_aligned else 0,
+        "flow": flow, "oi_context": oi_context,
         "indicators": 5 if indicator_confirmed else 0,
         "tp1": 5 if structural_tp1 else 0,
         "context_penalties": context_penalties,

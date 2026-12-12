@@ -72,7 +72,7 @@ def test_score_routing(tf, score, reason):
 def test_neutral_spot_flow_contributes_zero_without_penalty():
     score, factors = score_course(htf_trends=(0, 0), sign=1, counter_trend=False,
                                  confirmed_counter=False, freshness="FRESH", kind="RANGE",
-                                 confirmed=False, adverse=False, flow_aligned=False,
+                                 confirmed=False, flow=0,
                                  indicator_confirmed=False, structural_tp1=True)
     assert score == 65
     assert factors["flow"] == 0
@@ -103,7 +103,7 @@ def test_course_rejects_cumulative_funding_at_v24_1_boundary(funding):
 def test_partial_senior_alignment_and_context_penalties_are_accounted():
     score, factors = score_course(htf_trends=(0, 1), sign=1, counter_trend=False,
                                  confirmed_counter=False, freshness="FRESH", kind="RANGE",
-                                 confirmed=False, adverse=True, flow_aligned=False,
+                                 confirmed=False, flow=-10,
                                  indicator_confirmed=True, structural_tp1=True, context_penalties=-20)
     assert factors["htf"] == 15
     assert factors["flow"] == -10 and factors["context_penalties"] == -20
