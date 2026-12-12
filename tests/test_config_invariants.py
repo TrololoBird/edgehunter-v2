@@ -32,7 +32,7 @@ def test_pump_dump_config_invariants():
 
 
 def test_course_threshold_invariants():
-    assert SIGNAL_LOGIC_VERSION >= 17
+    assert SIGNAL_LOGIC_VERSION == 25
     assert TARGET_NET_R >= 2.0
     for tf in TRADE_TFS:
         assert 0 < MIN_STOP_ATR < MAX_STOP_ATR_BY_TF[tf]
@@ -48,3 +48,37 @@ def test_macro_rebound_config_invariants():
     assert cfg.bounce_max_ms > 0
     for sym, pct in cfg.bounce_min_pct.items():
         assert pct > 0, f"invalid bounce_min_pct for {sym}"
+
+
+def test_broken_toml_fails_and_missing_file_uses_defaults(tmp_path):
+    import tomllib
+    import pytest
+    from config import load_runtime_config
+
+    path = tmp_path / "local.toml"
+    assert load_runtime_config(environ={}, config_path=path).vst_execution_paused
+    path.write_text("[v2\n")
+    with pytest.raises(tomllib.TOMLDecodeError):
+        load_runtime_config(environ={}, config_path=path)
+
+
+def test_runtime_exact_requirements_match_constraints():
+    from pathlib import Path
+    import re
+    from importlib.metadata import version
+
+    root = Path(__file__).resolve().parents[1]
+
+    def exact(path):
+        pins = {}
+        for line in path.read_text().splitlines():
+            match = re.match(r"\s*([\w.-]+)==([^\s;#]+)", line)
+            if match:
+                name, pin = match.groups()
+                pins[re.sub(r"[-_.]+", "-", name).lower()] = pin
+        return pins
+
+    requirements = exact(root / "requirements.txt")
+    constraints = exact(root / "constraints.txt")
+    assert not {name for name in requirements.keys() & constraints if requirements[name] != constraints[name]}
+    assert requirements["ccxt"] == constraints["ccxt"] == version("ccxt")

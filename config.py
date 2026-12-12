@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -72,14 +73,16 @@ def load_runtime_config(
     env = os.environ if environ is None else environ
     configured_path = config_path or env.get("EDGEHUNTER_V2_CONFIG")
     legacy_path = Path(configured_path) if configured_path else Path("config.local.toml")
-    config: dict[str, object] = {}
-    if tomllib is not None and legacy_path.is_file():
-        try:
-            with legacy_path.open("rb") as handle:
-                raw = tomllib.load(handle)
-            config = raw if isinstance(raw, dict) else {}
-        except (OSError, ValueError, TypeError):
-            config = {}
+    try:
+        with legacy_path.open("rb") as handle:
+            if tomllib is None:
+                raise RuntimeError("TOML parser unavailable")
+            config = tomllib.load(handle)
+    except FileNotFoundError:
+        config = {}
+    except (OSError, ValueError, RuntimeError) as exc:
+        logging.getLogger(__name__).error("Unable to load runtime TOML configuration (%s)", type(exc).__name__)
+        raise
 
     notify = config.get("notify")
     notify = notify if isinstance(notify, dict) else {}

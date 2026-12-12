@@ -6,6 +6,9 @@ import contextlib
 import json
 import logging
 import signal
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from html import escape
@@ -220,6 +223,55 @@ class TelegramDelivery:
             await asyncio.sleep(1)
 
 
+async def serve_with_workers(
+    serve: Callable[[], Awaitable[None]],
+    workers: dict[str, Callable[[], Awaitable[None]]],
+    stop_event: asyncio.Event,
+    worker_health: dict[str, dict[str, Any]],
+) -> None:
+    async def supervise(name, worker):
+        state = worker_health.setdefault(name, {})
+        delay = 1.0
+        loop = asyncio.get_running_loop()
+        while not stop_event.is_set():
+            started = loop.time()
+            state.update(state="running", retry_in_s=None)
+            try:
+                await worker()
+                if stop_event.is_set():
+                    return
+                error_type = "UnexpectedReturn"
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                error_type = type(exc).__name__
+            if loop.time() - started >= 60:
+                delay = 1.0
+            state.update(
+                state="degraded", restarts=state.get("restarts", 0) + 1,
+                last_error_type=error_type, last_failure_ms=time.time_ns() // 1_000_000,
+                retry_in_s=delay,
+            )
+            logger.warning("Delivery worker %s failed (%s); retrying in %.1fs", name, error_type, delay)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+            except TimeoutError:
+                delay = min(60.0, delay * 2)
+        state.update(state="stopped", retry_in_s=None)
+
+    tasks = [asyncio.create_task(supervise(name, worker), name=f"delivery:{name}")
+             for name, worker in workers.items()]
+    try:
+        await serve()
+        if not stop_event.is_set():
+            raise RuntimeError("Delivery HTTP/WS server returned without a shutdown request")
+    finally:
+        stop_event.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def serve_delivery(db_path, parquet_path, port):
     settings = load_runtime_config()
     repo = SQLiteRepo(db_path)
@@ -235,16 +287,22 @@ async def serve_delivery(db_path, parquet_path, port):
     server.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
     loop = asyncio.get_running_loop()
     installed_signals: list[signal.Signals] = []
+    stop_event = asyncio.Event()
+
+    def stop():
+        stop_event.set()
+        server.should_exit = True
+
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(sig, setattr, server, "should_exit", True)
+            loop.add_signal_handler(sig, stop)
             installed_signals.append(sig)
         except (NotImplementedError, RuntimeError):
             pass
-    tasks = []
     bot = None
-    await pool.open()
     try:
+        await pool.open()
+        workers = {"watchdog": lambda: watchdog_loop(stop_event, interval_s=15.0)}
         if settings.telegram_token and settings.telegram_chat_id:
             bot = TelegramBot(token=settings.telegram_token, chat_id=settings.telegram_chat_id,
                               topic_ids=settings.telegram_topic_ids, repository=repo, queue_command_replies=True,
@@ -254,36 +312,43 @@ async def serve_delivery(db_path, parquet_path, port):
                 repo, pool, CandleHistoryProvider(parquet_path), bot, renderer,
                 runtime_config=settings,
             )
-            await repo.recover_delivery_claims()
-            workers = [bot.run, delivery.publish_signals, delivery.macro_reminders,
-                       lambda: dispatch_outbox(bot, repo, settings, recover_claims=False)]
+            claims_ready = asyncio.Event()
+
+            async def outbox_worker():
+                if not claims_ready.is_set():
+                    await repo.recover_delivery_claims()
+                    claims_ready.set()
+                await dispatch_outbox(bot, repo, settings, recover_claims=False)
+
+            async def followup_worker():
+                await claims_ready.wait()
+                await delivery.followups()
+
+            workers.update(telegram_polling=bot.run, signal_publication=delivery.publish_signals,
+                           macro_reminders=delivery.macro_reminders, outbox=outbox_worker)
             if settings.telegram_trade_followup_enabled:
-                workers.append(delivery.followups)
-            tasks = [asyncio.create_task(worker()) for worker in workers]
-        async def _notify_when_started() -> None:
-            while not server.started and not server.should_exit:
+                workers["trade_followups"] = followup_worker
+        for name in ("telegram_polling", "signal_publication", "macro_reminders", "outbox", "trade_followups", "watchdog"):
+            app.state.delivery_workers[name] = {
+                "state": "starting" if name in workers else "disabled", "restarts": 0,
+            }
+
+        async def notify_when_started():
+            while not server.started and not stop_event.is_set():
                 await asyncio.sleep(0.05)
-            if server.started:
+            if server.started and not stop_event.is_set():
                 sd_notify("READY=1")
 
-        tasks.append(asyncio.create_task(watchdog_loop(interval_s=15.0)))
-        ready_task = asyncio.create_task(_notify_when_started())
-        web = asyncio.create_task(server.serve())
+        ready_task = asyncio.create_task(notify_when_started())
         try:
-            done, _ = await asyncio.wait([web, *tasks], return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
+            await serve_with_workers(server.serve, workers, stop_event, app.state.delivery_workers)
         finally:
             sd_notify("STOPPING=1")
             ready_task.cancel()
-            server.should_exit = True
-            await web
+            await asyncio.gather(ready_task, return_exceptions=True)
     finally:
         for sig in installed_signals:
             loop.remove_signal_handler(sig)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
         if bot is not None:
             await bot.close()
         await renderer.close()

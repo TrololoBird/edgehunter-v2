@@ -1,6 +1,6 @@
 # eng-162 (audit EH-DEPLOY-004): the versions the deployed bot runs with (pip install -r requirements.txt -c constraints.txt)
 aiohttp==3.14.5
-ccxt==4.5.92
+ccxt==4.5.97
 numpy==2.5.4
 orjson==3.11.9
 picows==2.3.1

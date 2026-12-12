@@ -1,7 +1,6 @@
 # Runtime of the bot on the VPS (Ubuntu, Python 3.14, uvloop). Dev / research tools: requirements-dev.txt.
-# Upper bounds on every package whose next major version breaks APIs; ccxt pins its own uvloop / orjson / multidict /
-# certifi versions exactly, so those follow ccxt (upgrading them alone would break its declared dependencies).
-ccxt==4.5.97             # REST of every venue, the BingX demo (executor.py)
+# Apply constraints.txt alongside this file to reproduce the direct runtime pins.
+ccxt==4.5.97             # Exchange REST and market integrations
 polars>=2.0,<3           # batched indicator + scoring pass (2.0: joins keep no row order unless maintain_order)
 numpy>=2.5,<3            # order-flow ring buffers, levels, research
 picows>=2.3,<3           # WebSocket client: frames handled in the data callback
@@ -14,5 +13,5 @@ matplotlib>=3.10,<4      # briefing cards (briefing_chart.py, Agg backend)
 Pillow>=13.0,<14         # card rendering (PIL)
 yarl>=1.25,<2            # URL construction (delivery/bingx_vst)
 tomli>=2.0; python_version < '3.11'  # stdlib tomllib backport for the supported Python 3.10 runtime
-curl_cffi>=0.13,<0.17    # (0.17 needs cffi>=2.1.1, ccxt 4.5.90 pins cffi==2.0.0) tools/farside_flows.py only (Chrome TLS fingerprint for Farside's Cloudflare); not imported by the bot
+curl_cffi>=0.13,<0.17      # tools/farside_flows.py only
 exchange_calendars>=4.13,<5   # tools/farside_flows.py only (NYSE holidays -> us_calendar.json); pulls pandas, never imported by the bot

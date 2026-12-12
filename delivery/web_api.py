@@ -335,6 +335,7 @@ def create_app(
     app.state.health_journal = None
     app.state.health_resources = {"rss_bytes": None, "pss_bytes": None, "wal_bytes": None}
     app.state.telegram_poll_errors = None
+    app.state.delivery_workers = {}
     app.state.ws_health_cache = None
     app.state.health_parquet = {"available": None, "files": None, "counted_at_ms": None}
     app.mount("/static", StaticFiles(directory=STATIC, check_dir=False), name="static")
@@ -359,6 +360,8 @@ def create_app(
     async def health() -> dict[str, Any]:
         poll_counter = app.state.telegram_poll_errors
         poll_errors = poll_counter() if poll_counter is not None else None
+        worker_status = {name: dict(state) for name, state in app.state.delivery_workers.items()}
+        workers_degraded = any(state.get("state") == "degraded" for state in worker_status.values())
         if projections_only:
             payload = await read_snapshot(pool, "system", "health") or {}
             set_clock_offset_ms(
@@ -395,6 +398,7 @@ def create_app(
                 "delivery_rss_bytes": delivery_rss,
                 "delivery_pss_bytes": app.state.health_resources["pss_bytes"],
                 "tg_poll_errors": poll_errors,
+                "delivery_workers": worker_status, "delivery_degraded": workers_degraded,
                 "integrations": integration_status,
                 "delivery_pid": os.getpid(),
                 "uptime_sec": round(time.monotonic() - started, 3),
