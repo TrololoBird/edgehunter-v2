@@ -336,6 +336,8 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
         rebound_signal_id: str | None = None,
         minute_alert_id: int | None = None,
     ) -> int:
+        if "_followup_ids" in payload:
+            payload = {**payload, "_followup_ids": trade_journal.normalize_followup_ids(payload["_followup_ids"])}
         if sum((phase_signal_id is not None, bool(phase_signal_ids),
                 rebound_signal_id is not None, minute_alert_id is not None)) > 1:
             raise ValueError("Specify one type of outbox association")
@@ -454,7 +456,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                     UPDATE delivery_outbox SET state='SENDING',sending_started_at_ms=?
                     WHERE id=(
                         SELECT id FROM delivery_outbox WHERE state='PENDING'
-                        ORDER BY CASE WHEN json_extract(payload_json,'$._urgent')=1 THEN 0 ELSE 1 END, id
+                        ORDER BY CASE WHEN json_valid(payload_json) THEN 1 - (json_extract(payload_json,'$._urgent') IS 1) ELSE 1 END, id
                         LIMIT 1
                     )
                     RETURNING id,created_at_ms,payload_json,sending_started_at_ms,
@@ -497,7 +499,8 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                     self._update_linked_delivery(db, row["id"], "AMBIGUOUS")
                     if row["payload_json"]:
                         try:
-                            keys = json.loads(row["payload_json"]).get("_zone_alert_keys") or ()
+                            payload = json.loads(row["payload_json"])
+                            keys = (payload.get("_zone_alert_keys") or ()) if isinstance(payload, dict) else ()
                         except ValueError:
                             keys = ()
                         if keys:
@@ -508,18 +511,45 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                                 WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
                             """, [(k[0], k[1]) for k in keys if isinstance(k, list) and len(k) == 2])
                 if cutoff_ms is None:
-                    db.execute("""
-                        UPDATE trade_events SET tg_state='AMBIGUOUS_VERIFY'
-                        WHERE tg_state='SENDING' AND NOT EXISTS (
-                            SELECT 1 FROM delivery_outbox o, json_each(o.payload_json,'$._followup_ids') j
-                            WHERE o.state='PENDING' AND j.value=trade_events.id
-                        )
-                    """)
+                    self._recover_followups(db)
                 return len(rows)
         return await self._run_write(write)
 
+    @staticmethod
+    def _recover_followups(db):
+        pending = {row[0] for row in db.execute("SELECT id FROM trade_events WHERE tg_state='SENDING'")}
+        if not pending:
+            return
+        rows = db.execute("""
+            SELECT state,telegram_message_id,json_extract(payload_json,'$._followup_ids') AS ids
+            FROM delivery_outbox
+            WHERE CASE WHEN json_valid(payload_json) THEN json_type(payload_json,'$._followup_ids') IS NOT NULL END
+            ORDER BY CASE WHEN state='PENDING' THEN 0 ELSE 1 END,id DESC
+        """)
+        for row in rows:
+            ids = row["ids"]
+            if isinstance(ids, str):
+                try:
+                    ids = json.loads(ids)
+                except ValueError:
+                    continue
+            linked = pending.intersection(trade_journal.normalize_followup_ids(ids))
+            if row["state"] != "PENDING":
+                state = row["state"]
+                if state in {"AMBIGUOUS", "AMBIGUOUS_VERIFY", "RETRY", "SENDING"}:
+                    state = "SKIPPED_AMBIGUOUS"
+                db.executemany("""
+                    UPDATE trade_events SET tg_state=?,tg_message_id=?,tg_retry_at_ms=NULL WHERE id=?
+                """, [(state, row["telegram_message_id"], event_id) for event_id in linked])
+            pending.difference_update(linked)
+            if not pending:
+                break
+        db.executemany("""
+            UPDATE trade_events SET tg_state='AMBIGUOUS_VERIFY',tg_retry_at_ms=? WHERE id=?
+        """, [(time.time_ns() // 1_000_000 + 120_000, event_id) for event_id in pending])
+
     async def finish_delivery(self, row_id: int, state: str, *, ack_ms: int | None = None,
-                              message_id: int | None = None) -> None:
+                              message_id: int | None = None, retry_at_ms: int | None = None) -> None:
         def write():
             with self._connection() as db:
                 row = db.execute("SELECT payload_json FROM delivery_outbox WHERE id=?", (row_id,)).fetchone()
@@ -531,9 +561,20 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                     self._update_linked_delivery(db, row_id, state, ack_ms)
                     if row is not None and row["payload_json"]:
                         try:
-                            keys = json.loads(row["payload_json"]).get("_zone_alert_keys") or ()
+                            payload = json.loads(row["payload_json"])
                         except ValueError:
-                            keys = ()
+                            payload = {}
+                        if not isinstance(payload, dict):
+                            payload = {}
+                        keys = payload.get("_zone_alert_keys") or ()
+                        ids = trade_journal.normalize_followup_ids(payload.get("_followup_ids"))
+                        followup_state = "AMBIGUOUS_VERIFY" if state == "AMBIGUOUS" else state
+                        retry = (time.time_ns() // 1_000_000 + 120_000
+                                 if followup_state == "AMBIGUOUS_VERIFY" else retry_at_ms)
+                        db.executemany("""
+                            UPDATE trade_events SET tg_state=?,tg_message_id=?,tg_retry_at_ms=?
+                            WHERE id=? AND tg_state='SENDING'
+                        """, [(followup_state, message_id, retry, event_id) for event_id in ids])
                         if keys:
                             delivered = ack_ms if state == "SENT" else None
                             reason = None if state == "SENT" else state

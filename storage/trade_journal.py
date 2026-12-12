@@ -98,6 +98,14 @@ MODEL_INSERT = """
 """
 
 
+def normalize_followup_ids(value) -> list[int]:
+    if type(value) is int:
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    return list(dict.fromkeys(item for item in value if type(item) is int and item > 0))
+
+
 def write_events(db, signal_id, source, events, *, correct_track_close=False):
     db.executemany("""
         INSERT OR IGNORE INTO trade_events

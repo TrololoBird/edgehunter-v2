@@ -36,10 +36,6 @@ class JournalRepository:
                     WHERE kind NOT IN (SELECT value FROM json_each(?))
                       AND tg_state IN ('PENDING','RETRY','SENDING','AMBIGUOUS_VERIFY','ROOT_UNAVAILABLE')
                 """, (json.dumps(sorted(trade_journal.TELEGRAM_EVENT_KINDS)),))
-                connection.execute(
-                    "UPDATE trade_events SET tg_state='AMBIGUOUS_VERIFY',tg_retry_at_ms=? WHERE tg_state='SENDING'",
-                    (now_ms + 120_000,),
-                )
                 row = connection.execute("""
                     SELECT value FROM service_state WHERE key='trade_followup_watermark_ms'
                 """).fetchone()
@@ -158,7 +154,7 @@ class JournalRepository:
     ) -> None:
         if status == "AMBIGUOUS_VERIFY":
             retry_at_ms = time.time_ns() // 1_000_000 + 120_000
-        ids = (event_id,) if isinstance(event_id, int) else tuple(event_id)
+        ids = trade_journal.normalize_followup_ids(event_id)
         if not ids:
             return
         placeholders = ",".join("?" for _ in ids)

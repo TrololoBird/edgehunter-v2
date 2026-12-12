@@ -3,10 +3,13 @@
 import asyncio
 import base64
 import json
+from inspect import signature
 import logging
 import time
 
 from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot, TelegramPermanentError
+
+from storage.trade_journal import normalize_followup_ids
 
 logger = logging.getLogger(__name__)
 CLAIM_TIMEOUT_S = 300
@@ -34,27 +37,26 @@ class TelegramOutbox(TelegramBot):
         return {"queued": True, "outbox_id": outbox_id}
 
 
-async def _send_operation(bot, repo, payload):
+def prepare_operation(bot, payload):
     operation = payload.pop("_operation", None)
     payload.pop("_delivery_key", None)
+    event_id = None
     if operation == "course_root":
-        signal_id = payload.pop("signal_id")
-        photo = payload.pop("photo")
-        return await bot.publish_trade_event(
-            signal_id, payload["text"], first=True,
-            photo=base64.b64decode(photo) if photo else None,
-        )
-    if operation == "macro":
-        event_id = payload.pop("event_id")
-        message = await bot.send(**payload)
-        await repo.mark_macro_notified(event_id, time.time_ns() // 1_000_000, message["message_id"])
-        return message
-    if operation == "photo":
-        photo = base64.b64decode(payload.pop("photo"))
-        return await bot.send_card(photo, payload.pop("text"), **payload)
-    if operation == "followup":
-        return await bot.send_trade_followup(**payload)
-    return await bot.send(**payload)
+        sender = bot.publish_trade_event
+        payload["first"] = True
+        photo = payload.get("photo")
+        payload["photo"] = base64.b64decode(photo, validate=True) if photo else None
+        args = (payload.pop("signal_id"), payload.pop("text"))
+    elif operation == "photo":
+        sender = bot.send_card
+        args = (base64.b64decode(payload.pop("photo"), validate=True), payload.pop("text"))
+    else:
+        sender = bot.send_trade_followup if operation == "followup" else bot.send
+        args = ()
+        if operation == "macro":
+            event_id = payload.pop("event_id")
+    signature(sender).bind(*args, **payload)
+    return sender, args, event_id
 
 
 async def dispatch_outbox(bot, repo, settings, *, recover_claims: bool = True):
@@ -73,10 +75,13 @@ async def dispatch_outbox(bot, repo, settings, *, recover_claims: bool = True):
             continue
         idle_sleep = 0.1
         ttl_ms = None
-        followup_ids = ()
         try:
             payload = json.loads(row["payload_json"])
-            followup_ids = tuple(payload.pop("_followup_ids", ()))
+            if not isinstance(payload, dict):
+                raise ValueError("Outbox payload must be an object")
+            followup_ids = normalize_followup_ids(payload.pop("_followup_ids", None))
+            if payload.get("_operation") == "followup" and not followup_ids:
+                raise ValueError("Missing follow-up IDs")
             if payload.get("_operation") == "course_root":
                 signal = await repo.get_signal(payload["signal_id"])
                 if signal is None or signal["tg_root_msg_id"] or signal["state"] not in {"PENDING", "IN_TRADE"}:
@@ -101,8 +106,6 @@ async def dispatch_outbox(bot, repo, settings, *, recover_claims: bool = True):
                 await repo.finish_delivery(row["id"], "DISPATCH_SLA_BREACH")
                 continue
             if age_ms > 10 * 60_000:
-                if followup_ids:
-                    await repo.finish_trade_followup(followup_ids, "SKIPPED_AMBIGUOUS")
                 await repo.finish_delivery(row["id"], "TRANSPORT_EXPIRED")
                 continue
             reply_required = payload.pop("_reply_required", False)
@@ -118,18 +121,19 @@ async def dispatch_outbox(bot, repo, settings, *, recover_claims: bool = True):
                 send_kwargs["urgent"] = True
             if deadline_m is not None:
                 send_kwargs["deadline_monotonic"] = deadline_m
-            result = await asyncio.wait_for(_send_operation(bot, repo, send_kwargs), timeout_s)
+            sender, args, event_id = prepare_operation(bot, send_kwargs)
+        except Exception as exc:
+            await repo.finish_delivery(row["id"], "FAILED_PRE_SEND")
+            logger.warning("Telegram outbox preparation failed for row %s: %s", row["id"], type(exc).__name__)
+            continue
+        try:
+            result = await asyncio.wait_for(sender(*args, **send_kwargs), timeout_s)
+            if event_id is not None:
+                await repo.mark_macro_notified(event_id, time.time_ns() // 1_000_000, result["message_id"])
         except TelegramPermanentError as exc:
             await repo.finish_delivery(row["id"], "FAILED")
-            logger.warning("Telegram outbox permanent failure for row %s: %s", row["id"], exc)
-        except asyncio.TimeoutError:
-            if followup_ids:
-                await repo.finish_trade_followup(followup_ids, "AMBIGUOUS_VERIFY")
-            await repo.finish_delivery(row["id"], "AMBIGUOUS")
-            logger.warning("Telegram outbox send timed out (result ambiguous) for row %s", row["id"])
+            logger.warning("Telegram outbox permanent failure for row %s: %s", row["id"], type(exc).__name__)
         except (Exception, asyncio.CancelledError) as exc:
-            if followup_ids:
-                await repo.finish_trade_followup(followup_ids, "AMBIGUOUS_VERIFY")
             await repo.finish_delivery(row["id"], "AMBIGUOUS")
             if isinstance(exc, asyncio.CancelledError):
                 raise
@@ -138,9 +142,7 @@ async def dispatch_outbox(bot, repo, settings, *, recover_claims: bool = True):
             if followup_ids:
                 retry_at = (time.time_ns() // 1_000_000 + result.retry_after_s * 1000
                             if result.retry_after_s is not None else None)
-                await repo.finish_trade_followup(followup_ids, result.status,
-                                                  message_id=result.message_id, retry_at_ms=retry_at)
-                await repo.finish_delivery(row["id"], result.status, message_id=result.message_id)
+                await repo.finish_delivery(row["id"], result.status, message_id=result.message_id, retry_at_ms=retry_at)
                 continue
             message_id = result.get("message_id") if isinstance(result, dict) else None
             await repo.finish_delivery(row["id"], "SENT", ack_ms=time.time_ns() // 1_000_000,

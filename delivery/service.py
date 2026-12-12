@@ -201,7 +201,7 @@ class TelegramDelivery:
             await self.repo.skip_expired_ambiguous_followups(_shared_now_ms())
             for row in await self.repo.pending_trade_events_for_telegram(watermark):
                 siblings = await self.repo.claim_simultaneous_track_close(row)
-                claimed_ids = (row["id"], *(s["id"] for s in siblings)) if siblings else row["id"]
+                claimed_ids = [row["id"], *(s["id"] for s in siblings)]
                 if not siblings and not await self.repo.claim_trade_followup(row["id"]):
                     continue
                 if hide_course_followup(row):
