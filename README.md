@@ -4,7 +4,6 @@ EdgeHunter is a signal analytics bot for manual trade selection. In production i
 
 - `edgehunter-engine.service` (`python -m app --mode engine`): ingests market data, records Parquet history, evaluates Course signals and detectors, tracks model outcomes, reconciles BingX VST demo state, and queues Telegram notifications.
 - `edgehunter-delivery.service` (`python -m app --mode delivery`): serves the web terminal (`127.0.0.1:8765`) and delivers Telegram cards/alerts from SQLite projections and Parquet.
-- The Grid/DCA screener runs as a child process when enabled (`grid_dca_enabled`) and publishes classifications and presets.
 
 ## Python and verification
 
