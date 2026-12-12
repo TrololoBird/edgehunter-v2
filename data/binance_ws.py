@@ -49,12 +49,12 @@ class _WSListener(picows.WSListener):
         self._discard_fragments = False
         self._acknowledgements: dict[int, asyncio.Future] = {}
 
-    async def subscribe(self, transport, params: Sequence[str], request_id: int) -> None:
+    async def subscribe(self, transport, params: Sequence[str], request_id: int, method: str = "SUBSCRIBE") -> None:
         ack = asyncio.get_running_loop().create_future()
         self._acknowledgements[request_id] = ack
         try:
             transport.send(picows.WSMsgType.TEXT, orjson.dumps({
-                "method": "SUBSCRIBE", "params": list(params), "id": request_id,
+                "method": method, "params": list(params), "id": request_id,
             }))
             async with asyncio.timeout(30):
                 await ack
@@ -136,6 +136,7 @@ async def _run_socket(
     description: str,
     *,
     url: str,
+    shard_key: str | None = None,
     on_message: Callable[[object], None],
     on_heartbeat: Callable[[], None] | None = None,
     on_connected: Callable[[], None] | None = None,
@@ -156,16 +157,19 @@ async def _run_socket(
                     on_message, stream._message_failed, on_heartbeat=on_heartbeat,
                     timestamp_messages=isinstance(stream, BinanceMinuteFirehose),
                 )
+                updates = stream._subscription_updates.get(shard_key or "")
+                desired = stream._desired_params.get(shard_key or "", tuple(params))
+                connection_url = binance_ws_url(desired[0], market=stream._market) if updates is not None else url
                 async with asyncio.timeout(15):
                     transport, _ = await picows.ws_connect(
-                        lambda: listener, url, enable_auto_ping=True,
+                        lambda: listener, connection_url, enable_auto_ping=True,
                         auto_ping_idle_timeout=15.0, auto_ping_reply_timeout=10.0,
                         auto_ping_strategy=picows.WSAutoPingStrategy.PING_WHEN_IDLE,
                     )
                 stream.connections += 1
                 disconnect = asyncio.create_task(transport.wait_disconnected())
                 stop = asyncio.create_task(stream._stop.wait())
-                subscription = asyncio.create_task(_subscribe_batched(listener, transport, params))
+                subscription = asyncio.create_task(_subscribe_batched(listener, transport, desired))
                 tasks = (disconnect, stop, subscription)
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 if stop in done:
@@ -183,8 +187,27 @@ async def _run_socket(
                         task.add_done_callback(retiring.discard)
                         predecessor = None
                         predecessor_connected = False
+                    watchers = (disconnect, stop)
+                    if updates is not None:
+                        async def reconcile():
+                            current = set(desired)
+                            request_id = 1000
+                            while True:
+                                updates.clear()
+                                target = set(stream._desired_params[shard_key or ""])
+                                for method, delta in (("UNSUBSCRIBE", current - target), ("SUBSCRIBE", target - current)):
+                                    if delta:
+                                        request_id += 1
+                                        async with asyncio.timeout(10):
+                                            await listener.subscribe(transport, sorted(delta), request_id, method)
+                                current = target
+                                await updates.wait()
+
+                        update_task = asyncio.create_task(reconcile())
+                        tasks += (update_task,)
+                        watchers += (update_task,)
                     done, _ = await asyncio.wait(
-                        (disconnect, stop), timeout=stream._rotate_after_s,
+                        watchers, timeout=stream._rotate_after_s,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 if stop in done:
@@ -192,6 +215,8 @@ async def _run_socket(
                 if disconnect in done:
                     await disconnect
                     raise ConnectionError("Binance WebSocket closed")
+                if updates is not None and update_task in done:
+                    await update_task
                 predecessor = transport
                 predecessor_connected = connected
                 transport = None
@@ -258,6 +283,8 @@ class BinanceShardedWS:
             f"{stream_prefix}:{idx}" for idx in range(len(self.shards))
         )
         self._stop = asyncio.Event()
+        self._desired_params: dict[str, tuple[str, ...]] = {}
+        self._subscription_updates: dict[str, asyncio.Event] = {}
         self.messages = 0
         self.errors = 0
         self.connections = 0
@@ -277,6 +304,13 @@ class BinanceShardedWS:
     def stop(self) -> None:
         self._stop.set()
 
+    def update_trade_members(self, shard_key: str, members: dict[str, str]) -> None:
+        if isinstance(self, BinanceSpotTradesStream):
+            self.spot_id_to_native = {instrument: symbol for symbol, instrument in members.items()}
+        desired = tuple(self._build_params(tuple(members.values())))
+        self._desired_params[shard_key] = desired
+        self._subscription_updates.setdefault(shard_key, asyncio.Event()).set()
+
     def _build_params(self, shard: Sequence[str]) -> list[str]:
         return list(shard)
 
@@ -291,6 +325,7 @@ class BinanceShardedWS:
             params,
             f"{self._stream_prefix} shard {shard_key} ({len(params)} streams)",
             url=url,
+            shard_key=shard_key,
             on_message=lambda msg, k=shard_key: self._dispatch_message(k, msg),
             on_heartbeat=(lambda k=shard_key: self._on_heartbeat(k)) if self._on_heartbeat is not None else None,
             on_connected=(lambda k=shard_key: self._on_connected(k)) if self._on_connected is not None else None,

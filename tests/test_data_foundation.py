@@ -149,3 +149,20 @@ def test_parquet_append_only_staging_read_and_scheduled_compaction(tmp_path, can
             await recorder.close()
 
     asyncio.run(write_and_compact())
+
+
+def test_trade_shard_assignment_preserves_routes_on_three_pair_rotation():
+    from data.market_feed import assign_trade_shards
+
+    anchors = ("BTCUSDT", "ETHUSDT", "BNBUSDT")
+    original = {symbol: symbol for symbol in (*anchors, *(f"PAIR{i}USDT" for i in range(67)))}
+    for venue in ("binanceusdm:hot", "binance-spot:trades"):
+        before = assign_trade_shards({}, original, venue)
+        desired = {symbol: symbol for symbol in original if symbol not in {"PAIR5USDT", "PAIR17USDT", "PAIR65USDT"}}
+        desired.update({f"NEW{i}USDT": f"NEW{i}USDT" for i in range(3)})
+        after = assign_trade_shards(before, desired, venue)
+        before_routes = {symbol: shard for shard, members in before.items() for symbol in members}
+        after_routes = {symbol: shard for shard, members in after.items() for symbol in members}
+        assert set(after_routes) == set(desired)
+        assert len(after_routes) == 70
+        assert all(before_routes[symbol] == after_routes[symbol] for symbol in original.keys() & desired.keys())

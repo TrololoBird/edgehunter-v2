@@ -1269,7 +1269,7 @@ class EdgeHunterApp:
     async def _warm_one_hot_symbol(self, symbol: str) -> None:
         assert self.feed is not None
         try:
-            async with asyncio.timeout(3.0):
+            async with asyncio.timeout(45):
                 await self.feed.warm_hot_history(symbol)
                 while True:
                     if symbol not in self.feed.hot_symbols:

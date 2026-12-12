@@ -104,7 +104,13 @@ class UniverseManager:
             raise RuntimeError("Binance COURSE_CORE is empty")
         new_spot = {name: spot_markets[name] for name in core if name in spot_markets}
         self._core_warming.intersection_update(core)
-        self._core_warming.update(name for name in core if self.spot_market_symbols.get(name) != new_spot.get(name))
+        warming = {name for name in core if name not in incumbent
+                   or self.spot_market_symbols.get(name) != new_spot.get(name)}
+        self._core_warming.update(warming)
+        self._core_rotation_deadline = {name: deadline for name, deadline in self._core_rotation_deadline.items()
+                                        if name in core and name not in warming}
+        if incumbent:
+            self._core_rotation_deadline.update(dict.fromkeys(warming, time.monotonic() + 45))
         self.symbols = core
         self.minute_symbols = {
             name: unified for name, unified in catalog.items()

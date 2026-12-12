@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ccxt
 import logging
 import math
 import random
@@ -92,6 +93,38 @@ def alert_oi_deltas(history, stamp, current):
     return tuple(result)
 
 
+def assign_trade_shards(previous: dict[str, dict[str, str]], desired: dict[str, str],
+                        prefix: str) -> dict[str, dict[str, str]]:
+    planned = {key: {symbol: desired[symbol] for symbol in members if symbol in desired}
+               for key, members in previous.items()}
+    assigned = {symbol for members in planned.values() for symbol in members}
+    unassigned = deque(symbol for symbol in dict.fromkeys((*SPOT_HEALTH_ANCHORS, *desired))
+                       if symbol in desired and symbol not in assigned)
+    if not previous and unassigned:
+        shard_count = math.ceil(len(unassigned) / TRADE_SHARD_SIZE)
+        for index, symbol in enumerate(unassigned):
+            key = f"{prefix}:{index % shard_count}"
+            planned.setdefault(key, {})[symbol] = desired[symbol]
+    else:
+        # Reuse vacancies in changed shards before modifying an intact subscription.
+        for key in sorted(planned, key=lambda key: planned[key] == previous[key]):
+            while unassigned and len(planned[key]) < TRADE_SHARD_SIZE:
+                symbol = unassigned.popleft()
+                planned[key][symbol] = desired[symbol]
+        index = 0
+        while unassigned:
+            key = f"{prefix}:{index}"
+            index += 1
+            if key in planned:
+                continue
+            planned[key] = {}
+            while unassigned and len(planned[key]) < TRADE_SHARD_SIZE:
+                symbol = unassigned.popleft()
+                planned[key][symbol] = desired[symbol]
+
+    return {key: members for key, members in planned.items() if members}
+
+
 @dataclass(frozen=True, slots=True)
 class FeedStats:
     symbols_loaded: int
@@ -158,6 +191,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._hlp_positions: dict[str, float] = {}
         self._hlp_targets: tuple[str, ...] | None = None
         self._public_sem = asyncio.Semaphore(5)
+        self._binance_oi_warm_sem = asyncio.Semaphore(2)
         self._secondary_sem = asyncio.Semaphore(5)
         self._binance_fapi_sem = asyncio.Semaphore(5)
         self._messages = 0
@@ -234,6 +268,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._direct_errors = 0
         self._direct_decode_errors = 0
         self._core_warming: set[str] = set()
+        self._core_rotation_deadline: dict[str, float] = {}
         self.trade_touches = ActiveTradeTouchTracker()
         self._tracked_tasks: set[asyncio.Task] = set()
         self._outside_universe_since: dict[str, float] = {}
@@ -417,7 +452,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         if symbol not in self.symbols:
             return ("outside_core",)
         missing = []
-        if symbol in self._core_warming:
+        if symbol in self._core_warming and time.monotonic() < self._core_rotation_deadline.get(symbol, math.inf):
             missing.append("history_warmup")
         if not 0 <= stamp - self._ticker_updates.get(symbol, 0) <= 60_000:
             missing.append("last_price")
@@ -841,13 +876,24 @@ class MarketFeed(UniverseManager, GapRecovery):
         instrument = self.transport.instruments[BINANCE][symbol]
         # 26 hours includes the 24-hour impulse origin even between hourly closes.
         history_limit = 104
-        if interactive:
-            hist_15m = await self.transport.open_interest_history(instrument, "15m", history_limit, interactive=True)
-            hist_5m = await self.transport.open_interest_history(instrument, "5m", 4, interactive=True)
+        for attempt in range(3):
+            try:
+                async with self._binance_oi_warm_sem, asyncio.timeout(12):
+                    hist_15m = await self.transport.open_interest_history(
+                        instrument, "15m", history_limit, interactive=interactive,
+                    )
+                    await asyncio.sleep(0.15)
+                    hist_5m = await self.transport.open_interest_history(
+                        instrument, "5m", 4, interactive=interactive,
+                    )
+                    await asyncio.sleep(0.15)
+                break
+            except (TimeoutError, ccxt.NetworkError):
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(0.5 * 2**attempt)
         else:
-            async with self._public_sem:
-                hist_15m = await self.transport.open_interest_history(instrument, "15m", history_limit, interactive=False)
-                hist_5m = await self.transport.open_interest_history(instrument, "5m", 4, interactive=False)
+            return
         self._ingest_oi_rows(symbol, hist_15m, store_flow=True)
         self._ingest_oi_rows(symbol, hist_5m, store_flow=True)
         if not interactive:
@@ -1050,6 +1096,8 @@ class MarketFeed(UniverseManager, GapRecovery):
                         self._minute_history[symbol] = history
                         self._minute_baselines[symbol] = baseline
         self._core_warming.difference_update(symbols)
+        for symbol in symbols:
+            self._core_rotation_deadline.pop(symbol, None)
 
     def resolve_symbol(self, symbol: str) -> str:
         clean = symbol.upper().replace("/", "").replace(":USDT", "").replace("-", "").strip()
@@ -2060,6 +2108,8 @@ class MarketFeed(UniverseManager, GapRecovery):
     def _on_picows_futures_trade(
         self, shard_key: str, symbol: str, stamp: int, agg_id: int, price: float, qty: float, side: str,
     ) -> None:
+        if self._futures_trade_streams.get(symbol) != shard_key:
+            return
         self.trade_touches.observe(symbol, stamp, agg_id, price)
         if not self._accept_agg_trade(BINANCE, symbol, stamp, agg_id):
             return
@@ -2072,6 +2122,8 @@ class MarketFeed(UniverseManager, GapRecovery):
     def _on_picows_spot_trade(
         self, shard_key: str, symbol: str, stamp: int, agg_id: int, price: float, qty: float, side: str,
     ) -> None:
+        if self._spot_trade_streams.get(symbol) != shard_key:
+            return
         if not self._accept_agg_trade("binance-spot", symbol, stamp, agg_id):
             return
         self._messages += 1
@@ -2641,46 +2693,28 @@ class MarketFeed(UniverseManager, GapRecovery):
         ):
             previous = {key: members for key, (members, _, _) in self._trade_shards.items()
                         if key.startswith(prefix + ":")}
-            planned = {key: {symbol: desired[symbol] for symbol in members if symbol in desired}
-                       for key, members in previous.items()}
-            assigned = {symbol for members in planned.values() for symbol in members}
-            unassigned = deque(symbol for symbol in dict.fromkeys((*SPOT_HEALTH_ANCHORS, *desired))
-                               if symbol in desired and symbol not in assigned)
-            if not previous and unassigned:
-                shard_count = math.ceil(len(unassigned) / TRADE_SHARD_SIZE)
-                for index, symbol in enumerate(unassigned):
-                    key = f"{prefix}:{index % shard_count}"
-                    planned.setdefault(key, {})[symbol] = desired[symbol]
-            else:
-                # Reuse vacancies in changed shards before modifying an intact subscription.
-                for key in sorted(planned, key=lambda key: planned[key] == previous[key]):
-                    while unassigned and len(planned[key]) < TRADE_SHARD_SIZE:
-                        symbol = unassigned.popleft()
-                        planned[key][symbol] = desired[symbol]
-                index = 0
-                while unassigned:
-                    key = f"{prefix}:{index}"
-                    index += 1
-                    if key in planned:
-                        continue
-                    planned[key] = {}
-                    while unassigned and len(planned[key]) < TRADE_SHARD_SIZE:
-                        symbol = unassigned.popleft()
-                        planned[key][symbol] = desired[symbol]
-
-            planned = {key: members for key, members in planned.items() if members}
+            planned = assign_trade_shards(previous, desired, prefix)
             changed = tuple(key for key, members in previous.items() if members != planned.get(key))
-            await self._retire_trade_shards(changed)
+            retired = tuple(key for key in changed if key not in planned)
+            await self._retire_trade_shards(retired)
             for key in changed:
                 for symbol, instrument in previous[key].items():
-                    routes.pop(symbol, None)
                     if desired.get(symbol) != instrument:
+                        routes.pop(symbol, None)
                         self._reset_cvd_seed(symbol, venue=venue)
             if venue == "binance-spot":
                 self._spot_trade_codes = spot_codes
             started = 0
             for key, members in planned.items():
                 if key in self._trade_shards:
+                    if key in changed:
+                        old, stream, task = self._trade_shards[key]
+                        for symbol, instrument in members.items():
+                            routes[symbol] = key
+                            if old.get(symbol) != instrument and (venue, symbol) in self._trade_cursors:
+                                self._agg_trade_waiting.add((venue, symbol))
+                        stream.update_trade_members(key, members)
+                        self._trade_shards[key] = members, stream, task
                     continue
                 options = dict(
                     shard_keys=(key,),
@@ -2698,11 +2732,12 @@ class MarketFeed(UniverseManager, GapRecovery):
                                                if (venue, symbol) in self._trade_cursors)
                 routes.update((symbol, key) for symbol in members)
                 self._scheduled_stream_keys.add(key)
+                stream.update_trade_members(key, members)
                 self._trade_shards[key] = members, stream, self._start_task(stream.run())
                 started += 1
             logger.info("Binance aggTrade shards venue=%s sizes=%s reused=%d started=%d retired=%d",
                         venue, tuple(len(members) for members in planned.values()),
-                        len(planned) - started, started, len(changed))
+                        len(planned) - started, started, len(retired))
 
 
     async def _maintain_secondary_ws(self) -> None:
