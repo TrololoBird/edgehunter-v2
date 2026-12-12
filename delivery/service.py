@@ -248,6 +248,7 @@ async def serve_delivery(db_path, parquet_path, port):
             bot = TelegramBot(token=settings.telegram_token, chat_id=settings.telegram_chat_id,
                               topic_ids=settings.telegram_topic_ids, repository=repo, queue_command_replies=True,
                               send_minute_alerts_to_main=settings.send_minute_alerts_to_main)
+            app.state.telegram_poll_errors = lambda: bot.poll_errors if bot.polling_active else None
             delivery = TelegramDelivery(
                 repo, pool, CandleHistoryProvider(parquet_path), bot, renderer,
                 runtime_config=settings,

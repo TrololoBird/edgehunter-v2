@@ -168,11 +168,12 @@
     }
     return pills.length ? `<div class="v18-badges">${pills.join('')}</div>` : '';
   }
-  function setWsStatus(live) {
+  function setWsStatus(connected, marketOk = false) {
     const el = $('ws-status');
     if (!el) return;
-    el.textContent = live ? 'LIVE' : 'RECONNECTING';
-    el.className = `status-pill ${live ? 'ok' : 'warn'}`;
+    el.textContent = connected ? (marketOk ? 'WS подключён · LIVE' : 'WS подключён · свежесть не подтверждена')
+      : 'WS переподключается';
+    el.className = `status-pill ${connected && marketOk ? 'ok' : 'warn'}`;
   }
   function syncVersionSwitch(containerId, attr, value) {
     const box = $(containerId);
@@ -267,6 +268,28 @@
     if (state.tab === 'terminal') return loadCoin();
   }
 
+  let currentLogicVersion = '';
+  function renderLogicVersions({ current_logic_version, available_logic_versions }) {
+    currentLogicVersion = String(current_logic_version);
+    const versions = [...available_logic_versions.map(String), 'all'];
+    const label = version => version === 'all' ? 'Все версии'
+      : `v${version}${version === currentLogicVersion ? ' (текущая)' : ''}`;
+    const select = $('stats-filters').elements.logic_version;
+    select.replaceChildren(...versions.map(version => new Option(label(version), version)));
+    select.value = currentLogicVersion;
+    for (const panel of ['stats', 'funnel']) {
+      const attr = `data-${panel}-version`;
+      $(`${panel}-version-switch`).replaceChildren(...versions.map(version => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.setAttribute(attr, version);
+        button.textContent = label(version);
+        return button;
+      }));
+      syncVersionSwitch(`${panel}-version-switch`, attr, currentLogicVersion);
+    }
+  }
+
   function restoreStatsFilters(params) {
     const form = $('stats-filters');
     if (!form) return;
@@ -280,8 +303,8 @@
       }
     };
     setField('period', params.get('period') ?? params.get('scope') ?? 'all');
-    setField('logic_version', params.get('logic_version') ?? params.get('version') ?? '24');
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', form.elements.logic_version?.value || '24');
+    setField('logic_version', params.get('logic_version') ?? params.get('version') ?? currentLogicVersion);
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', form.elements.logic_version?.value || currentLogicVersion);
     setField('strategy_id', params.get('strategy_id') ?? '');
     setField('tf', params.get('stats_tf') ?? '');
     setField('symbol', params.get('stats_symbol') ?? '');
@@ -831,9 +854,10 @@
     drawLiquidation(data.liquidation, data.coin_state?.liquidation_empty_reason);
     drawRiskContext(data);
     const impulse = data.post_impulse;
+    $('post-impulse-panel').hidden = !impulse;
     $('post-impulse').textContent = impulse
       ? `Импульс ${impulse.direction === 'UP' ? 'вверх' : 'вниз'} ${percent(impulse.impulse_return * 100)} (${dateTime(impulse.impulse_ts_ms, { timeZone: 'UTC' })} UTC) · N_eff ${fmt(impulse.analog_count, 0)}${impulse.low_sample_warning ? ' (малая выборка)' : ''}`
-      : 'Недостаточно данных для аналогов';
+      : '';
   }
 
   function refreshCountdown() {
@@ -1626,7 +1650,7 @@
 
   async function loadFunnel() {
     try {
-      const fVer = state.funnelVersion ?? '24';
+      const fVer = state.funnelVersion ?? currentLogicVersion;
       const fQuery = fVer && fVer !== 'all' ? `?logic_version=${encodeURIComponent(fVer)}` : '';
       const data = await api(`funnel${fQuery}`);
       const d = data.diagnostics || {};
@@ -1921,7 +1945,7 @@
     ]);
     const trackRows = Object.entries(m.tracks || {}).map(([track, x]) => ({
       track: track.toUpperCase(), closed: x.closed_count,
-      mean_r: track.toLowerCase().includes('a') ? fmt(m.track_a_mean_r, 2) : fmt(m.track_b_mean_r, 2),
+      mean_r: fmt(x.expectancy_r, 2),
       tp1: rate(x.tp1_rate), tp2: rate(x.tp2_rate), sl: rate(x.sl_rate), be: rate(x.be_rate),
     }));
     const tc = data.track_c_be_1r || {};
@@ -1942,8 +1966,10 @@
     if ($('diagnostics-rejects')) {
       const rd = data.reject_summary || {};
       const topRej = (rd.top_rejections || []).slice(0, 8).map(r => `<span class="reject-chip"><b>${esc(r.code)}</b>: ${fmt(r.count, 0)} — ${esc(r.reason_ru || '')}</span>`).join('');
-      $('diagnostics-rejects').innerHTML = `<div class="stats-grid">${metricsGrid([
-        ['Оценок', rd.evaluations ?? 0], ['Совпадений', rd.matched ?? 0], ['Отклонено', rd.rejected ?? 0],
+      const scope = data.rejects_scope === 'global_unfiltered'
+        ? '<p class="muted">Общие отказы движка за скользящее окно. Фильтры сделок к ним не применяются.</p>' : '';
+      $('diagnostics-rejects').innerHTML = scope + `<div class="stats-grid">${metricsGrid([
+        ['Оценок', rd.evaluations], ['Совпадений', rd.matched], ['Отклонено', rd.rejected],
       ])}</div>${topRej ? `<div class="reject-chips">${topRej}</div>` : '<div class="empty">Нет данных об отклонениях</div>'}`;
     }
     const v = data.bingx_vst || {};
@@ -2088,7 +2114,7 @@
     const macro = integrations.macro || {}, hl = integrations.hyperliquid || {};
     const runtime = Object.entries(data.runtime_errors || {}).map(([name, count]) => `${name}: ${count}`).join(' · ');
     $('integration-health').innerHTML = table([['Проверка','name'],['Состояние','status']], [
-      {name:'Telegram',status:tg.enabled ? `Сопровождение ${tg.trade_followup_enabled ? 'включено' : 'выключено'} · ошибки опроса ${tg.poll_errors ?? 0}` : 'выключен'},
+      {name:'Telegram',status:tg.enabled ? `Сопровождение ${tg.trade_followup_enabled ? 'включено' : 'выключено'} · ошибки опроса ${data.tg_poll_errors ?? '—'}` : 'выключен'},
       {name:'BingX VST',status:vst.authenticated ? `Сверка ${dateTime(vst.last_reconcile_ms)} · позиции ${vst.open_positions_count ?? vst.open_positions ?? '—'} · открытые ордера ${vst.open_orders_count ?? vst.open_orders ?? '—'}` : vst.enabled ? 'Ожидание авторизации' : 'Ключи VST недоступны или интеграция выключена'},
       {name:'Universe',status:`Course ${data.universe?.course_core_count ?? 0} · Radar ${data.universe?.pump_dump_radar_count ?? 0} · Hot ${data.universe?.hot_tracked_count ?? 0}`},
       {name:'Макро',status:`Недоступно источников: ${(macro.unavailable_metrics || []).length} · ошибок: ${macro.feed_errors ?? 0}`},
@@ -2130,6 +2156,7 @@
     if (marketWs && marketSubscription === subscription && marketWs.readyState < WebSocket.CLOSING) return;
     const previous = marketWs;
     const ws = new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws/live?${subscription}`);
+    let freshnessTimer;
     marketWs = ws;
     marketSubscription = subscription;
     setWsStatus(false);
@@ -2145,10 +2172,15 @@
     ws.onmessage = event => {
       if (marketWs !== ws || state.tab !== 'terminal') return;
       const data=JSON.parse(event.data);
+      clearTimeout(freshnessTimer);
+      setWsStatus(true, data.market_data_ok === true && data.market_data_fresh !== false && data.symbol_data_fresh !== false);
+      freshnessTimer = setTimeout(() => {
+        if (marketWs === ws && ws.readyState === WebSocket.OPEN) setWsStatus(true);
+      }, 5000);
       if(data.type==='market_update' && state.charts && state.coin?.symbol === state.symbol && state.coin.source_venue === 'binanceusdm' && state.coin.timeframe === state.tf && data.candles) {
         const quote = (data.prices || []).find(x=>x.symbol===state.symbol);
         if (quote?.price != null && quote.price_ts_ms != null
-            && data.as_of_ms - quote.price_ts_ms <= 120000) {
+            && data.as_of_ms - quote.price_ts_ms >= 0 && data.as_of_ms - quote.price_ts_ms <= 120000) {
           const coin = state.coin;
           const oldPrice = coin.price;
           coin.price = quote.price;
@@ -2178,6 +2210,7 @@
       }
     };
     ws.onclose = () => {
+      clearTimeout(freshnessTimer);
       if (marketWs !== ws) return;
       marketWs = null;
       setWsStatus(false);
@@ -2318,17 +2351,17 @@
   $('anomaly-filter').addEventListener('change',loadAnomalies);
   $('stats-filters').addEventListener('submit', event => {
     event.preventDefault();
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '24');
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || currentLogicVersion);
     loadStats().catch(error => { $('stats-content').textContent = error.message; });
   });
   $('stats-filters').addEventListener('change', () => {
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || '24');
+    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || currentLogicVersion);
     loadStats().catch(error => { $('stats-content').textContent = error.message; });
   });
   $('stats-version-switch')?.addEventListener('click', event => {
     const btn = event.target.closest('[data-stats-version]');
     if (!btn) return;
-    const ver = btn.getAttribute('data-stats-version') || '24';
+    const ver = btn.getAttribute('data-stats-version') || currentLogicVersion;
     const sel = $('stats-filters')?.elements.logic_version;
     if (sel) sel.value = ver;
     syncVersionSwitch('stats-version-switch', 'data-stats-version', ver);
@@ -2337,7 +2370,7 @@
   $('funnel-version-switch')?.addEventListener('click', event => {
     const btn = event.target.closest('[data-funnel-version]');
     if (!btn) return;
-    state.funnelVersion = btn.getAttribute('data-funnel-version') || '24';
+    state.funnelVersion = btn.getAttribute('data-funnel-version') || currentLogicVersion;
     syncVersionSwitch('funnel-version-switch', 'data-funnel-version', state.funnelVersion);
     loadFunnel();
   });
@@ -2374,9 +2407,18 @@
       reviewTrade: Boolean(btn.closest('#funnel-content, #stats-content, #pump-dump-content')),
     });
   });
-  window.addEventListener('popstate', restoreUrl);
-  restoreUrl();
-  Promise.allSettled([loadMacro(), ...(state.tab === 'system' ? [] : [loadHealth()]), ...(state.tab === 'scanner' ? [] : [loadScalp()])]);
+  async function start() {
+    try {
+      renderLogicVersions(await api('logic-versions'));
+    } catch (error) {
+      $('stats-content').textContent = `Версии логики недоступны. ${error.message}`;
+    }
+    window.addEventListener('popstate', restoreUrl);
+    const view = restoreUrl();
+    await Promise.allSettled([view, loadMacro(), ...(state.tab === 'system' ? [] : [loadHealth()]),
+      ...(state.tab === 'scanner' ? [] : [loadScalp()])]);
+  }
+  start();
   setInterval(()=>loadMacro().catch(()=>{}),60000);
   setInterval(()=>{
     if (state.tab === 'terminal' && !document.hidden && !coinPending) {

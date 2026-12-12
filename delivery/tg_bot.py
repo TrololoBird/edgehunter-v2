@@ -78,6 +78,7 @@ class TelegramBot:
         self._update_offset: int | None = None
         self._stopping = asyncio.Event()
         self.poll_errors = 0
+        self.polling_active = False
         self.last_success_ms: Optional[int] = None
 
     @staticmethod
@@ -470,19 +471,23 @@ class TelegramBot:
     async def run(self) -> None:
         """Run a lightweight command poller until close() is requested."""
         self._stopping.clear()
-        while not self._stopping.is_set():
-            try:
-                await self.poll_once()
-            except asyncio.CancelledError:
-                raise
-            except TelegramConflictError as exc:
-                self.poll_errors += 1
-                logger.error("%s; backing off 30s", exc)
-                await asyncio.sleep(30.0)
-            except Exception as exc:
-                self.poll_errors += 1
-                logger.warning("Telegram polling failed (%s)", type(exc).__name__)
-                await asyncio.sleep(5.0)
+        self.polling_active = True
+        try:
+            while not self._stopping.is_set():
+                try:
+                    await self.poll_once()
+                except asyncio.CancelledError:
+                    raise
+                except TelegramConflictError as exc:
+                    self.poll_errors += 1
+                    logger.error("%s; backing off 30s", exc)
+                    await asyncio.sleep(30.0)
+                except Exception as exc:
+                    self.poll_errors += 1
+                    logger.warning("Telegram polling failed (%s)", type(exc).__name__)
+                    await asyncio.sleep(5.0)
+        finally:
+            self.polling_active = False
 
     async def close(self) -> None:
         self._stopping.set()

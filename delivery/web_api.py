@@ -246,7 +246,7 @@ def create_app(
     async def refresh_health_cache() -> None:
         while True:
             app.state.health_resources = await asyncio.to_thread(
-                lambda: {"rss_bytes": _rss_bytes(), "wal_bytes": _size(wal_path)}
+                lambda: {"rss_bytes": _rss_bytes(), "pss_bytes": _pss_bytes(), "wal_bytes": _size(wal_path)}
             )
             await asyncio.sleep(10)
 
@@ -333,7 +333,9 @@ def create_app(
     app.state.on_demand_sem = asyncio.Semaphore(2)
     app.state.on_demand_inflight = {}
     app.state.health_journal = None
-    app.state.health_resources = {"rss_bytes": None, "wal_bytes": None}
+    app.state.health_resources = {"rss_bytes": None, "pss_bytes": None, "wal_bytes": None}
+    app.state.telegram_poll_errors = None
+    app.state.ws_health_cache = None
     app.state.health_parquet = {"available": None, "files": None, "counted_at_ms": None}
     app.mount("/static", StaticFiles(directory=STATIC, check_dir=False), name="static")
 
@@ -345,8 +347,18 @@ def create_app(
     async def favicon() -> Response:
         return Response(status_code=204)
 
+    @app.get("/api/logic-versions")
+    async def logic_versions() -> dict[str, Any]:
+        rows = await pool.fetch_all("SELECT DISTINCT logic_version FROM signals WHERE logic_version IS NOT NULL")
+        return {
+            "current_logic_version": SIGNAL_LOGIC_VERSION,
+            "available_logic_versions": sorted({SIGNAL_LOGIC_VERSION, *(row["logic_version"] for row in rows)}, reverse=True),
+        }
+
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
+        poll_counter = app.state.telegram_poll_errors
+        poll_errors = poll_counter() if poll_counter is not None else None
         if projections_only:
             payload = await read_snapshot(pool, "system", "health") or {}
             set_clock_offset_ms(
@@ -354,7 +366,7 @@ def create_app(
                 if payload.get("clock_offset_ms") is not None
                 else (payload.get("market_coverage") or {}).get("clock_offset_ms")
             )
-            healthy = bool(payload.get("ok") and payload.get("as_of_ms", 0) >= recent_snapshot_cutoff(_now_ms()))
+            healthy = _projection_is_fresh(payload.get("as_of_ms"), _now_ms()) and payload.get("ok") is True
             fresh_tickers = payload.get("fresh_tickers")
             if fresh_tickers is None:
                 fresh_tickers = payload.get("ready_core_count", 0)
@@ -366,6 +378,8 @@ def create_app(
                 ws_decode_errors = payload.get("decode_errors")
             delivery_rss = app.state.health_resources["rss_bytes"] or _rss_bytes()
             engine_rss = payload.get("engine_rss_bytes")
+            integration_status = dict(payload.get("integrations") or {})
+            integration_status["telegram"] = {**(integration_status.get("telegram") or {}), "poll_errors": poll_errors}
             return {
                 **payload, "status": "ok" if healthy else "degraded", "ok": healthy,
                 "liquidation_history": True,
@@ -379,6 +393,9 @@ def create_app(
                 "engine_cpu_pct": payload.get("engine_cpu_pct"),
                 "engine_main_thread_cpu_pct": payload.get("engine_main_thread_cpu_pct"),
                 "delivery_rss_bytes": delivery_rss,
+                "delivery_pss_bytes": app.state.health_resources["pss_bytes"],
+                "tg_poll_errors": poll_errors,
+                "integrations": integration_status,
                 "delivery_pid": os.getpid(),
                 "uptime_sec": round(time.monotonic() - started, 3),
                 "fresh_tickers": fresh_tickers,
@@ -1109,7 +1126,7 @@ def create_app(
             diagnostics = (app.state.reject_diagnostics.snapshot(as_of_ms=_now_ms())
                            if app.state.reject_diagnostics is not None else await read_snapshot(pool, "system", "rejects"))
         return _safe({"items": rows, "stages": grouped, "stage_counts": stage_counts,
-                      "diagnostics": diagnostics, "reject_summary": diagnostics,
+                      "diagnostics": diagnostics, "reject_summary": diagnostics, **await logic_versions(),
                       **await lifecycle_summary(pool, where, params)})
 
     @app.get("/api/anomalies")
@@ -1520,7 +1537,7 @@ def create_app(
         vst = vst_summary(vst_rows)
         if source == "bingx_vst":
             return _safe({"source": source, "logic_version": version, "since_ms": cutoff,
-                          "cohort_summary": vst, "bingx_vst": vst, **lifecycle})
+                          "cohort_summary": vst, "bingx_vst": vst, **await logic_versions(), **lifecycle})
         plans, all_outcomes, track_c_rows, hit_rows, missed_gaps, failures = await asyncio.gather(
             pool.fetch_all(SIGNALS + f" WHERE {where}", params),
             pool.fetch_all(f"""
@@ -1680,7 +1697,8 @@ def create_app(
                                         "be_whipsaw_rate": sum(int(row.get("be_whipsaw_flag") or 0) for row in outcomes) / len(outcomes) if outcomes else None},
                       "track_c_be_1r": track_c_rows[0] if track_c_rows else {"n": 0, "mean_r": None, "be_exits": 0, "tp2_exits": 0, "sl_exits": 0},
                       "bingx_vst": vst, "recent_trades": recent_trades, "failure_matrix": list(failure_matrix.values()),
-                      "reject_summary": diagnostics, **lifecycle})
+                      "reject_summary": diagnostics, "rejects_scope": "global_unfiltered",
+                      **await logic_versions(), **lifecycle})
 
     MAX_WS_CLIENTS = 64
 
@@ -1714,6 +1732,19 @@ def create_app(
                                            "market_data_ok": market_ok,
                                            "ws_messages": count, "ws_lag_ms": stats.get("latest_ws_delay_ms")}
                 if projections_only:
+                    mono = time.monotonic()
+                    cached_health = app.state.ws_health_cache
+                    if cached_health is None or mono - cached_health[0] >= 0.9:
+                        projection = await read_snapshot(pool, "system", "health") or {}
+                        app.state.ws_health_cache = (mono, projection)
+                    else:
+                        projection = cached_health[1]
+                    market_stamp = projection.get("as_of_ms")
+                    market_fresh = _projection_is_fresh(market_stamp, now_ms)
+                    payload.update(market_as_of_ms=market_stamp, market_data_fresh=market_fresh,
+                                   market_data_ok=market_fresh and projection.get("ok") is True,
+                                   ws_messages=projection.get("ws_messages"),
+                                   ws_lag_ms=projection.get("ws_lag_ms", projection.get("latest_ws_delay_ms")))
                     cache = getattr(app.state, "ws_proj_cache", None)
                     if cache is None:
                         cache = {}
@@ -1733,7 +1764,9 @@ def create_app(
                         cache[cache_key] = (now_ms, coin)
                         if len(cache) > 512:
                             cache.clear()
-                    if coin is not None and coin["as_of_ms"] > previous_context_ms:
+                    symbol_fresh = coin is not None and _projection_is_fresh(coin["as_of_ms"], now_ms)
+                    payload["symbol_data_fresh"] = symbol_fresh
+                    if coin is not None and symbol_fresh and coin["as_of_ms"] > previous_context_ms:
                         previous_context_ms = coin["as_of_ms"]
                         payload.update(type="market_update", prices=[{
                             "symbol": symbol, "price": coin["price"], "price_ts_ms": coin["price_ts_ms"],
@@ -1918,6 +1951,10 @@ def _macro_event_distance(external: Any, as_of_ms: int) -> Optional[float]:
     return min(distances) if distances else None
 
 
+def _projection_is_fresh(stamp, now_ms: int) -> bool:
+    return isinstance(stamp, int) and recent_snapshot_cutoff(now_ms) <= stamp <= now_ms
+
+
 def _market_health(feed, stats, now_ms):
     if feed is None:
         return None, 0, None
@@ -1942,6 +1979,16 @@ def _rss_bytes() -> Optional[int]:
         return int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
     except (OSError, ValueError, IndexError):
         return None
+
+
+def _pss_bytes() -> int | None:
+    try:
+        for line in Path("/proc/self/smaps_rollup").read_text().splitlines():
+            if line.startswith("Pss:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
 
 
 def _parquet_stats(root: Path) -> dict[str, bool | int | None]:
