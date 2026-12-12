@@ -273,6 +273,11 @@ class SymbolPumpDumpState:
         return (reference / self.base_price - 1.0) * 100.0 if reference and self.base_price else None
 
 
+def phase_oi_retry_can_replay(current: SymbolPumpDumpState, baseline: dict) -> bool:
+    return (current.last_5m_bar_ts_ms == baseline.get("last_5m_bar_ts_ms", 0)
+            and current.cooldowns == baseline.get("cooldowns", {}))
+
+
 def _closed_bars(candles: Optional[Sequence[Candle]], tf_ms: int, as_of_ms: int) -> list[Candle]:
     if not candles:
         return []

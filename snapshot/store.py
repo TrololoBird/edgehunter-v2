@@ -22,6 +22,23 @@ TIMEFRAME_MS = {
     "1d": 86_400_000,
     "1w": 604_800_000,
 }
+def aggregate_closed_minutes(bars: Sequence[Candle], *, start_ms: int, end_ms: int) -> Candle | None:
+    minute = TIMEFRAME_MS["1m"]
+    if start_ms >= end_ms or start_ms % minute or end_ms % minute:
+        return None
+    if len(bars) != (end_ms - start_ms) // minute or any(
+        bar.ts_ms != start_ms + i * minute for i, bar in enumerate(bars)
+    ):
+        return None
+
+    def total(field):
+        values = [getattr(bar, field) for bar in bars]
+        return sum(values) if all(value is not None for value in values) else None
+
+    return Candle(start_ms, bars[0].open, max(bar.high for bar in bars), min(bar.low for bar in bars),
+                  bars[-1].close, sum(bar.volume for bar in bars), total("quote_volume"), total("taker_buy_quote"))
+
+
 DEFAULT_CANDLE_CAPACITY = {
     "1m": 1440, "5m": 864, "15m": 672, "1h": 720,
     "4h": 540, "1d": 365, "1w": 104,
@@ -605,17 +622,7 @@ class SnapshotStore:
         minute = TIMEFRAME_MS["1m"]
         expected = TIMEFRAME_MS[timeframe] // minute
         bars = self.candles(symbol, "1m", as_of_ms=end_ms, max_items=expected, require_taker_buy_quote=False)
-        start = end_ms - expected * minute
-        if len(bars) != expected or any(bar.ts_ms != start + i * minute for i, bar in enumerate(bars)):
-            return None
-        quote = [bar.quote_volume for bar in bars]
-        taker = [bar.taker_buy_quote for bar in bars]
-        return Candle(
-            start, bars[0].open, max(b.high for b in bars), min(b.low for b in bars),
-            bars[-1].close, sum(b.volume for b in bars),
-            sum(v for v in quote if v is not None) if all(v is not None for v in quote) else None,
-            sum(v for v in taker if v is not None) if all(v is not None for v in taker) else None,
-        )
+        return aggregate_closed_minutes(bars, start_ms=end_ms - expected * minute, end_ms=end_ms)
 
     def rollup_from_1m(self, symbol: str, candle_1m: Candle) -> list[str]:
         """Aggregate closed higher-timeframe bars when a minute bucket completes."""

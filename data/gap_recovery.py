@@ -41,7 +41,7 @@ class GapRecovery:
         if timeframe == "1m":
             self._queue_minute_gap(symbol, start_ms, end_ms)
             return
-        if timeframe not in ("5m", "15m", "1h", "4h") or start_ms >= end_ms:
+        if timeframe not in ("5m", "15m", "1h", "4h", "1d", "1w") or start_ms >= end_ms:
             return
         key = (symbol, timeframe)
         previous = self._macro_gaps.get(key)
@@ -58,7 +58,8 @@ class GapRecovery:
         rolled: list = []
         still_missing: list[int] = []
         for bucket_start in range(start_ms, end_ms, width):
-            bar = self.store._rollup_closed_bucket(symbol, timeframe, bucket_start + width)
+            bar = (self.store._rollup_closed_bucket(symbol, timeframe, bucket_start + width)
+                   if timeframe not in {"1d", "1w"} else None)
             if bar is not None:
                 rolled.append(bar)
             else:
@@ -80,7 +81,7 @@ class GapRecovery:
         )
         recovered = tuple(
             bar for bar in self._ingest_klines(symbol, timeframe, rows, as_of_ms=rest_end, install=False)
-            if rest_start <= bar.ts_ms < rest_end and bar.ts_ms % width == 0
+            if rest_start <= bar.ts_ms < rest_end and (bar.ts_ms - rest_start) % width == 0
         )
         if recovered:
             self.store.merge_candles(symbol, timeframe, recovered)
@@ -159,42 +160,44 @@ class GapRecovery:
                     pass
                 continue
             if symbol is not None:
-                start, end = self._minute_gaps.pop(symbol)
-                self._gap_inflight = symbol
-                try:
-                    advanced = await self._repair_minute_gap(symbol, start, end)
-                except Exception as exc:
-                    self._rest_errors += 1
-                    self.minute_counts["gap_retry_errors"] += 1
-                    logger.warning("1m gap recovery failed for %s: %s", symbol, exc)
-                    advanced = start
-                finally:
-                    self._gap_inflight = None
-                if advanced < end:
-                    count = retries.get((symbol, "1m"), (0, 0))[1] + 1 if advanced <= start else 0
-                    delay = min(60.0, 2 ** min(count, 6)) * random.uniform(0.85, 1.15) if count else 0.0
-                    retries[(symbol, "1m")] = (time.monotonic() + delay if count else 0.0, count)
-                    self._queue_minute_gap(symbol, advanced, end)
-                else:
-                    retries.pop((symbol, "1m"), None)
-                    self.minute_counts["gaps_recovered"] += 1
+                key = (symbol, "1m")
+                queue, queue_key = self._minute_gaps, symbol
             else:
                 assert macro_key is not None
-                m_sym, m_tf = macro_key
-                start, end = self._macro_gaps.pop(macro_key)
-                try:
-                    advanced = await self._repair_macro_gap(m_sym, m_tf, start, end)
-                except Exception as exc:
-                    self._rest_errors += 1
-                    self.minute_counts["gap_retry_errors"] += 1
-                    logger.warning("%s gap recovery failed for %s: %s", m_tf, m_sym, exc)
-                    advanced = start
-                if advanced < end:
-                    count = retries.get(macro_key, (0, 0))[1] + 1 if advanced <= start else 0
-                    delay = min(60.0, 2 ** min(count, 6)) * random.uniform(0.85, 1.15) if count else 0.0
-                    retries[macro_key] = (time.monotonic() + delay if count else 0.0, count)
-                    self._queue_macro_gap(m_sym, m_tf, advanced, end)
+                key = macro_key
+                queue, queue_key = self._macro_gaps, macro_key
+            name, timeframe = key
+            start, end = queue[queue_key]
+            if timeframe == "1m":
+                self._gap_inflight = name
+            try:
+                advanced = (await self._repair_minute_gap(name, start, end) if timeframe == "1m"
+                            else await self._repair_macro_gap(name, timeframe, start, end))
+            except asyncio.CancelledError:
+                self._gap_pending.set()
+                raise
+            except Exception as exc:
+                self._rest_errors += 1
+                self.minute_counts["gap_retry_errors"] += 1
+                logger.warning("%s gap recovery failed for %s: %s", timeframe, name, exc)
+                advanced = start
+            finally:
+                self._gap_inflight = None
+            current_start, current_end = queue[queue_key]
+            if current_start >= start:
+                if advanced >= current_end:
+                    del queue[queue_key]
                 else:
-                    retries.pop(macro_key, None)
-                    self.minute_counts["macro_gaps_recovered"] += 1
+                    queue[queue_key] = (max(current_start, advanced), current_end)
+            if key == (name, "1m"):
+                recovered_count = "gaps_recovered"
+            else:
+                recovered_count = "macro_gaps_recovered"
+            if queue_key not in queue:
+                retries.pop(key, None)
+                self.minute_counts[recovered_count] += 1
+            else:
+                count = retries.get(key, (0, 0))[1] + 1 if advanced <= start else 0
+                delay = min(60.0, 2 ** min(count, 6)) * random.uniform(0.85, 1.15) if count else 0.0
+                retries[key] = (time.monotonic() + delay, count)
             await asyncio.sleep(0.05)

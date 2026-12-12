@@ -139,7 +139,9 @@ def test_parquet_append_only_staging_read_and_scheduled_compaction(tmp_path, can
             assert len(list(folder.glob("stage-*.parquet"))) == 2
             assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 180_000) == (c1_dup, c2)
 
-            partitions, removed, _, rows_after = await recorder.compact_partitions(include_open_days=True)
+            result = await recorder.compact_partitions(include_open_days=True)
+            partitions, removed, rows_after = result.partitions, result.files_removed, result.rows_after
+            assert not result.errors
             assert partitions == 1
             assert removed == 1
             assert rows_after == 2

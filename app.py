@@ -55,13 +55,15 @@ from engine.coin_state import CoinStates, build_coin_state
 from engine.course_structure import atr14, closed_series, structure_bounds
 from engine.detectors.pump_dump import (
     HorizonOutcome, SHADOW_SIGNAL_TYPES, daily_volume_reference, evaluate_outcome_horizon,
-    pump_round_trip_cost_pct,
+    phase_oi_retry_can_replay, pump_round_trip_cost_pct,
 )
 from engine.detectors.macro_rebound import (
     MACRO_REBOUND_HORIZONS,
     MACRO_REBOUND_SYMBOLS,
     MacroReboundEngine,
     MacroReboundInput,
+    rebound_catchup_minutes,
+    rebound_catchup_start,
 )
 from engine.loop_lag import WINDOW_SECONDS, LoopLag
 from engine.liq_map import LiquidationMapEngine, _causal_oi_at, cex_input_from_binance_quantity
@@ -104,7 +106,7 @@ from engine.microstructure import (
     same_breakout_level,
 )
 from execution.bingx_vst_adapter import BingXVSTAdapter, BingXVSTClient, VSTRejected, VSTUnavailable
-from execution.signal_book import SignalBook, signal_replay_window
+from execution.signal_book import SignalBook, expire_pending_data_gap, signal_pending_deadline, signal_replay_window
 from strategies.course import COURSE_ADMITTED_KINDS, SIGNAL_LOGIC_VERSION, CourseBarDecisions
 from snapshot.store import TIMEFRAME_MS, FlowPoint
 from storage.repos.liquidation_history import SYMBOLS as LIQUIDATION_HISTORY_SYMBOLS
@@ -150,7 +152,7 @@ class EdgeHunterApp:
         self._level_engine = LevelEngine(geometry_cache_size=128)
         self.recorder = ParquetRecorder(
             self.parquet_path, batch_size=35_000, queue_size=60_000, flush_interval=90.0,
-            compact_interval_s=600.0, compact_on_close=False,
+            compact_interval_s=600.0 if self.settings.parquet_in_app_compaction else 0.0,
         )
         self.external_feeds = ExternalFeeds(macro=MacroFeed(self.settings.macro_endpoints or None))
         self.external_snapshot: Any = None
@@ -270,11 +272,6 @@ class EdgeHunterApp:
         retired_zones = await self.repo.retire_oversized_structural_zones()
         if retired_zones:
             logger.info("Retired %d oversized legacy structures", retired_zones)
-        closed_artifacts = await self.repo.invalidate_degraded_unpublished_course(
-            "QNTUSDT", _exchange_now_ms(),
-        )
-        if closed_artifacts:
-            logger.info("QNTUSDT COURSE data-degraded unpublished plans closed without fill: %d", closed_artifacts)
         self._followup_watermark_ms = await self.repo.get_or_init_followup_watermark(_exchange_now_ms())
         pruned_db_states = await self.repo.prune_stale_pump_dump_states(
             self.pump_dump_engine.config.config_hash, _exchange_now_ms() - 12 * 3_600_000,
@@ -635,6 +632,9 @@ class EdgeHunterApp:
     async def _replay_signal(self, row, now_ms, *, invalidate_reason=None):
         needs_live_gate = (row["logic_version"] or 0) >= 24 and row["state"] == "PENDING"
         if needs_live_gate and self._core_data_gaps(row["symbol"]):
+            if now_ms >= signal_pending_deadline(row):
+                async with self._symbol_lock(row["symbol"]):
+                    await expire_pending_data_gap(self.repo, row["signal_id"], now_ms)
             return False
         start, end = signal_replay_window(row, now_ms)
         window = await self.feed.signal_candles(row["symbol"], start_ms=start, end_ms=end, history=self.history)
@@ -651,6 +651,7 @@ class EdgeHunterApp:
             if current is None or any(current.get(key) != row.get(key) for key in version_fields):
                 return False
             if needs_live_gate and self._core_data_gaps(row["symbol"]):
+                await expire_pending_data_gap(self.repo, current["signal_id"], now_ms)
                 return False
             await self._signal_book.replay_active(
                 current, window.candles, as_of_ms=now_ms, trade_paths=paths,
@@ -1116,12 +1117,12 @@ class EdgeHunterApp:
 
     async def _dispatch_macro_rebound_events(self, events) -> None:
         for event in events:
-            await self.repo.save_macro_rebound_event(event)
             if event.subtype in {"SYNC_V_REBOUND", "SINGLE_V_REBOUND"}:
                 self._recent_macro_rebound_ms[event.symbol] = event.ts_ms
                 if event.subtype == "SYNC_V_REBOUND" and event.pair_symbol:
                     self._recent_macro_rebound_ms[event.pair_symbol] = event.ts_ms
-            if not event.send_to_telegram or self.bot is None:
+            if (not event.send_to_telegram or self.bot is None
+                    or _exchange_now_ms() - event.ts_ms >= self.minute_alert_config.delivery_ttl_ms):
                 continue
             if event.subtype in {"SYNC_V_REBOUND", "SINGLE_V_REBOUND"}:
                 symbols = (event.symbol, event.pair_symbol) if event.pair_symbol else (event.symbol,)
@@ -1135,64 +1136,92 @@ class EdgeHunterApp:
             else:
                 await self.bot.send(card, topic=topic)
 
+    def _macro_rebound_input(self, symbol, bars, now_ms) -> MacroReboundInput:
+        assert self.feed is not None
+        latest = bars[-1]
+        bar_close_ms = latest.ts_ms + MINUTE
+        flows = tuple(self.feed.store.flow_points(symbol, as_of_ms=bar_close_ms))
+        oi_samples = tuple(self.feed.pump_dump_oi(symbol))
+        liquidations = tuple(self.feed.store.liquidation_points(symbol, as_of_ms=bar_close_ms))
+        data_gaps = self.feed.incomplete_signal_data(symbol, now_ms)
+        if "last_price" in data_gaps and now_ms - latest.ts_ms <= 2 * MINUTE and latest.close > 0:
+            data_gaps = tuple(gap for gap in data_gaps if gap != "last_price")
+        _, books = self.feed.diagnostic_market_inputs(symbol, bar_close_ms, include_trades=False)
+        diag = thin_book_metrics(bars, None, books, as_of_ms=bar_close_ms)
+        checks = diag.get("book_checks") or {}
+        crossed = any(checks.get(venue) in {"crossed_book", "invalid_book"} for venue in ("binance", "bingx"))
+        spread = diag.get("spread_bps_binance")
+        if spread is None:
+            spread = diag.get("spread_bps_bingx")
+        low_bound = min((b.low for b in bars[-15:]), default=latest.low)
+        state_now = self.macro_rebound_engine.get_state(symbol)
+        if state_now.flush_low is not None:
+            low_bound = min(low_bound, state_now.flush_low)
+        anchor = self._has_macro_rebound_anchor(symbol, low_bound, latest.close, bar_close_ms)
+        return MacroReboundInput(
+            symbol=symbol,
+            bar_close_ms=bar_close_ms,
+            bars_1m=bars,
+            flows=flows,
+            oi_samples=oi_samples,
+            liquidations=liquidations,
+            obi_binance=diag.get("obi_binance"),
+            obi_bingx=diag.get("obi_bingx"),
+            spread_bps=spread,
+            thin_book_risk=bool(diag.get("thin_book_risk")),
+            crossed_book=crossed,
+            data_gaps=tuple(data_gaps),
+            structural_anchor=anchor,
+        )
+
     async def _macro_rebound_loop(self) -> None:
         assert self.feed is not None
         await self._history_ready.wait()
+        if checkpoint := await self.repo.load_macro_rebound_checkpoint():
+            self.macro_rebound_engine.restore(checkpoint)
         logger.info("v2-macro-rebound detector registered for %s", ",".join(MACRO_REBOUND_SYMBOLS))
-        last_checked: dict[str, int] = {}
         while not self._stop.is_set():
             now_ms = _exchange_now_ms()
+            checkpoint = self.macro_rebound_engine.checkpoint()
             events = []
-            for symbol in MACRO_REBOUND_SYMBOLS:
-                try:
-                    latest = self.feed.store.latest_candle(
-                        symbol, "1m", as_of_ms=now_ms, require_taker_buy_quote=False,
-                    )
-                    if latest is None or latest.ts_ms <= last_checked.get(symbol, -1) or now_ms - latest.ts_ms > 2 * MINUTE:
-                        continue
-                    bar_close_ms = latest.ts_ms + MINUTE
-                    bars = tuple(self.feed.store.candles(
-                        symbol, "1m", as_of_ms=bar_close_ms, max_items=120, require_taker_buy_quote=False,
-                    ))
-                    flows = tuple(self.feed.store.flow_points(symbol, as_of_ms=bar_close_ms))
-                    oi_samples = tuple(self.feed.pump_dump_oi(symbol))
-                    liquidations = tuple(self.feed.store.liquidation_points(symbol, as_of_ms=bar_close_ms))
-                    data_gaps = self.feed.incomplete_signal_data(symbol, now_ms)
-                    if "last_price" in data_gaps and now_ms - latest.ts_ms <= 2 * MINUTE and latest.close > 0:
-                        data_gaps = tuple(gap for gap in data_gaps if gap != "last_price")
-                    _, books = self.feed.diagnostic_market_inputs(symbol, bar_close_ms, include_trades=False)
-                    diag = thin_book_metrics(bars, None, books, as_of_ms=bar_close_ms)
-                    checks = diag.get("book_checks") or {}
-                    crossed = any(checks.get(venue) in {"crossed_book", "invalid_book"} for venue in ("binance", "bingx"))
-                    spread = diag.get("spread_bps_binance")
-                    if spread is None:
-                        spread = diag.get("spread_bps_bingx")
-                    low_bound = min((b.low for b in bars[-15:]), default=latest.low)
-                    state_now = self.macro_rebound_engine.get_state(symbol)
-                    if state_now.flush_low is not None:
-                        low_bound = min(low_bound, state_now.flush_low)
-                    anchor = self._has_macro_rebound_anchor(symbol, low_bound, latest.close, bar_close_ms)
-                    inp = MacroReboundInput(
-                        symbol=symbol,
-                        bar_close_ms=bar_close_ms,
-                        bars_1m=bars,
-                        flows=flows,
-                        oi_samples=oi_samples,
-                        liquidations=liquidations,
-                        obi_binance=diag.get("obi_binance"),
-                        obi_bingx=diag.get("obi_bingx"),
-                        spread_bps=spread,
-                        thin_book_risk=bool(diag.get("thin_book_risk")),
-                        crossed_book=crossed,
-                        data_gaps=tuple(data_gaps),
-                        structural_anchor=anchor,
-                    )
-                    events.extend(self.macro_rebound_engine.step_symbol(inp))
-                    last_checked[symbol] = latest.ts_ms
-                except Exception as exc:
-                    self._record_error("macro_rebound", exc, symbol=symbol, as_of_ms=now_ms)
+            candidates = []
+            blocked_open = now_ms
             try:
-                events.extend(self.macro_rebound_engine.flush_pending(now_ms))
+                for symbol in MACRO_REBOUND_SYMBOLS:
+                    history = self.feed.store.candles(
+                        symbol, "1m", as_of_ms=now_ms, max_items=180, require_taker_buy_quote=False,
+                    )
+                    cursor = self.macro_rebound_engine.get_state(symbol).last_bar_ts_ms
+                    if not history or history[-1].ts_ms <= cursor:
+                        continue
+                    latest = history[-1].ts_ms
+                    start = rebound_catchup_start(cursor, latest)
+                    ready = rebound_catchup_minutes(history, start_ms=start)
+                    if len(ready) != (latest - start) // MINUTE + 1:
+                        missing_open = start + len(ready) * MINUTE
+                        blocked_open = min(blocked_open, missing_open)
+                        self.feed._queue_minute_gap(symbol, missing_open, latest + MINUTE)
+                    if cursor and start > cursor + MINUTE and ready:
+                        self.macro_rebound_engine.skip_missing_prefix(symbol, start)
+                        self.feed.minute_counts["macro_rebound:catchup_truncated"] += 1
+                    by_open = {bar.ts_ms: i for i, bar in enumerate(history)}
+                    for bar in ready:
+                        index = by_open[bar.ts_ms]
+                        candidates.append((bar.ts_ms, symbol, history[max(0, index - 119):index + 1]))
+                for opened, symbol, bars in sorted(candidates):
+                    if opened >= blocked_open:
+                        break
+                    inputs = self._macro_rebound_input(symbol, bars, now_ms)
+                    events.extend(self.macro_rebound_engine.step_symbol(inputs))
+                events.extend(self.macro_rebound_engine.flush_pending(blocked_open))
+                state = self.macro_rebound_engine.checkpoint()
+                if events or state != checkpoint:
+                    await self.repo.save_macro_rebound_checkpoint(now_ms, state, events)
+            except Exception as exc:
+                self.macro_rebound_engine.restore(checkpoint)
+                events.clear()
+                self._record_error("macro_rebound", exc, as_of_ms=now_ms)
+            try:
                 if events:
                     await self._dispatch_macro_rebound_events(events)
                 if now_ms - self._last_macro_rebound_outcome_ms >= MINUTE:
@@ -1684,15 +1713,16 @@ class EdgeHunterApp:
                     if (oi_pending is None or oi_pending[0] != anchor or state.last_bar_ts_ms != anchor - width
                             or now_ms >= anchor + width or not any(a and not b for a, b in zip(coverage, oi_pending[2]))):
                         continue
+                    if not phase_oi_retry_can_replay(state, oi_pending[1]):
+                        self._phase_waiting_oi.pop(symbol, None)
+                        self.feed.minute_counts["phase_skip:oi_retry_newer_5m_state"] += 1
+                        continue
                     current = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
                     if current.price is None or current.price_ts_ms is None:
                         continue
                     snapshot = replace(snapshot, price=current.price, price_ts_ms=current.price_ts_ms, as_of_ms=now_ms)
                     previous = oi_pending[1]
-                    state = SymbolPumpDumpState(**previous)
-                    # The engine mutates its working state in place.
-                    state = SymbolPumpDumpState(**asdict(state))
-                    self.pump_dump_engine.states[symbol] = state
+                    state = SymbolPumpDumpState.from_dict(previous)
                 elif anchor is not None and state.last_bar_ts_ms >= anchor - width:
                     if state.phase == "EXPANSION" and state.local_invalidation is None:
                         if self.pump_dump_engine.seed_local_invalidation(state, bars, self.pump_dump_engine.config):

@@ -8,6 +8,7 @@ from typing import Any, Optional
 from core.types import AnomalyEvent
 from engine.detectors.minute_impulse import TIER1_MINUTE_KINDS
 from engine.detectors.pump_dump import HorizonOutcome, OUTCOME_HORIZONS, SHADOW_SIGNAL_TYPES
+from storage.repos import runtime
 from storage.repos.json_values import _json_value
 
 
@@ -461,38 +462,49 @@ class MicrostructureRepository:
                                         **(variants or {})}.items()],
             )
 
-    async def save_macro_rebound_event(self, event: Any) -> None:
-        await self._run_write(self._save_macro_rebound_event_sync, event)
+    async def load_macro_rebound_checkpoint(self) -> dict | None:
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT payload_json FROM runtime_snapshots WHERE kind='detector' AND snapshot_key='macro_rebound'
+        """)
+        return json.loads(rows[0]["payload_json"]) if rows else None
 
-    def _save_macro_rebound_event_sync(self, event: Any) -> None:
+    async def save_macro_rebound_checkpoint(self, now_ms: int, checkpoint: dict, events=()) -> None:
+        def write():
+            with self._connection() as connection:
+                runtime.save(connection, "detector", "macro_rebound", now_ms, json.dumps(checkpoint, allow_nan=False))
+                for event in events:
+                    self._insert_macro_rebound_event(connection, event)
+        await self._run_write(write)
+
+    @staticmethod
+    def _insert_macro_rebound_event(connection, event: Any) -> None:
         tags_json = _json_value(list(event.tags), "[]")
         pair_status_json = (
             _json_value(event.pair_status, None) if event.pair_status is not None else None
         )
         tg_status = None if event.send_to_telegram else "NOT_QUEUED"
-        with self._connection() as connection:
-            connection.execute(
-                """INSERT OR IGNORE INTO macro_rebound_events (
-                    signal_id,ts_ms,symbol,pair_symbol,subtype,send_to_telegram,
-                    observation_kind,is_trade_entry,direction,entry_price,
-                    flush_high,flush_low,flush_low_ts_ms,reclaim_ratio,bounce_pct,
-                    dp_15m,dp_30m,price_z_30m,delta_cvd_spot,delta_cvd_perp,
-                    oi_flush_chg_pct,oi_bounce_chg_pct,obi_binance,obi_bingx,spread_bps,
-                    tags_json,pair_status_json,tg_delivery_status
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    event.signal_id, int(event.ts_ms), event.symbol, event.pair_symbol,
-                    event.subtype, int(bool(event.send_to_telegram)), event.observation_kind,
-                    int(bool(event.is_trade_entry)), event.direction, float(event.entry_price),
-                    float(event.flush_high), float(event.flush_low), int(event.flush_low_ts_ms),
-                    float(event.reclaim_ratio), float(event.bounce_pct),
-                    event.dp_15m, event.dp_30m, event.price_z_30m,
-                    event.delta_cvd_spot, event.delta_cvd_perp,
-                    event.oi_flush_chg_pct, event.oi_bounce_chg_pct,
-                    event.obi_binance, event.obi_bingx, event.spread_bps,
-                    tags_json, pair_status_json, tg_status,
-                ),
-            )
+        connection.execute(
+            """INSERT OR IGNORE INTO macro_rebound_events (
+                signal_id,ts_ms,symbol,pair_symbol,subtype,send_to_telegram,
+                observation_kind,is_trade_entry,direction,entry_price,
+                flush_high,flush_low,flush_low_ts_ms,reclaim_ratio,bounce_pct,
+                dp_15m,dp_30m,price_z_30m,delta_cvd_spot,delta_cvd_perp,
+                oi_flush_chg_pct,oi_bounce_chg_pct,obi_binance,obi_bingx,spread_bps,
+                tags_json,pair_status_json,tg_delivery_status
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                event.signal_id, int(event.ts_ms), event.symbol, event.pair_symbol,
+                event.subtype, int(bool(event.send_to_telegram)), event.observation_kind,
+                int(bool(event.is_trade_entry)), event.direction, float(event.entry_price),
+                float(event.flush_high), float(event.flush_low), int(event.flush_low_ts_ms),
+                float(event.reclaim_ratio), float(event.bounce_pct),
+                event.dp_15m, event.dp_30m, event.price_z_30m,
+                event.delta_cvd_spot, event.delta_cvd_perp,
+                event.oi_flush_chg_pct, event.oi_bounce_chg_pct,
+                event.obi_binance, event.obi_bingx, event.spread_bps,
+                tags_json, pair_status_json, tg_status,
+            ),
+        )
 
     async def pending_macro_rebound_signals(
         self, *, since_ms: int, before_ms: int | None = None, limit: int = -1,

@@ -228,6 +228,7 @@ class DerivativePoint:
     funding_hours: float | None = None
     funding_observed_at_ms: int | None = None
     next_funding_ms: int | None = None
+    oi_qty: float | None = None
 
 
 def aggregate_derivatives(

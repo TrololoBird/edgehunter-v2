@@ -112,6 +112,20 @@ def _entry_candle_start(entered: int, *, at_open: bool) -> int:
     return entered if at_open else (entered - 1) // MINUTE_MS * MINUTE_MS
 
 
+def signal_pending_deadline(row: dict[str, Any]) -> int:
+    return _replay_limits(row)[0]
+
+
+async def expire_pending_data_gap(repository, signal_id: str, as_of_ms: int) -> None:
+    row = await repository.get_signal(signal_id)
+    if row is not None and row["state"] == "PENDING":
+        deadline = signal_pending_deadline(row)
+        if as_of_ms >= deadline:
+            await repository.update_signal_state(
+                signal_id, "EXPIRED", closed_at_ms=deadline, reject_reason="UNVERIFIABLE_DATA_GAP",
+            )
+
+
 def signal_replay_window(row: dict[str, Any], as_of_ms: int) -> tuple[int, int]:
     """Return the bounded interval of minute opens needed to reconstruct this signal."""
     expiry, trade_ttl = _replay_limits(row)
@@ -373,8 +387,11 @@ class SignalBook:
                     if outcome is not None:
                         return
                 cursor = close
-            if entered is None and as_of_ms >= expires and cursor >= expires // MINUTE_MS * MINUTE_MS:
-                await self.repository.update_signal_state(plan.signal_id, "EXPIRED", closed_at_ms=expires)
+            if entered is None and as_of_ms >= expires:
+                reason = None if cursor >= expires // MINUTE_MS * MINUTE_MS else "UNVERIFIABLE_DATA_GAP"
+                await self.repository.update_signal_state(
+                    plan.signal_id, "EXPIRED", closed_at_ms=expires, reject_reason=reason,
+                )
         finally:
             self._trades.pop(plan.signal_id, None)
 

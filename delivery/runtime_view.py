@@ -6,7 +6,7 @@ import logging
 
 from core.types import Candle, MarketSnapshot
 from engine.detectors.pump_dump import daily_volume_reference
-from snapshot.store import TIMEFRAME_MS
+from snapshot.store import TIMEFRAME_MS, aggregate_closed_minutes
 
 logger = logging.getLogger(__name__)
 
@@ -42,21 +42,9 @@ def _rollup_from_1m(history, symbol: str, timeframe: str, start_ms: int, end_ms:
             buckets.setdefault(bucket_ts, []).append(bar)
     rolled: list[dict] = []
     for bucket_ts in sorted(buckets):
-        group = buckets[bucket_ts]
-        if len(group) != width // TIMEFRAME_MS["1m"]:
-            continue
-        qvs = [b.quote_volume for b in group if b.quote_volume is not None]
-        tbqs = [b.taker_buy_quote for b in group if b.taker_buy_quote is not None]
-        rolled.append({
-            "ts_ms": bucket_ts,
-            "open": group[0].open,
-            "high": max(b.high for b in group),
-            "low": min(b.low for b in group),
-            "close": group[-1].close,
-            "volume": sum(b.volume for b in group),
-            "quote_volume": sum(qvs) if len(qvs) == len(group) else None,
-            "taker_buy_quote": sum(tbqs) if len(tbqs) == len(group) else None,
-        })
+        aggregated = aggregate_closed_minutes(buckets[bucket_ts], start_ms=bucket_ts, end_ms=bucket_ts + width)
+        if aggregated is not None:
+            rolled.append(_candle_dict(aggregated))
     return rolled
 
 

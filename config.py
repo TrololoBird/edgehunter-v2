@@ -29,6 +29,7 @@ _TOPIC_CONFIG_KEYS = {
 
 @dataclass(frozen=True, slots=True)
 class RuntimeConfig:
+    parquet_in_app_compaction: bool = False
     telegram_token: Optional[str] = field(default=None, repr=False)
     telegram_chat_id: Optional[str] = None
     telegram_topic_ids: Mapping[str, int] = field(default_factory=dict)
@@ -148,6 +149,9 @@ def load_runtime_config(
         ),
         reversal_short_oi_gate=_boolean(env.get("EDGEHUNTER_COURSE_REVERSAL_SHORT_OI_GATE"), True),
         telegram_trade_followup_enabled=_boolean(env.get("EDGEHUNTER_TG_TRADE_FOLLOWUP_ENABLED"), True),
+        parquet_in_app_compaction=_boolean(
+            _env_or_toml(env, v2, "EDGEHUNTER_PARQUET_IN_APP_COMPACTION", "parquet_in_app_compaction"), False,
+        ),
         tg_send_late_overextended_pump=_boolean(env.get("EDGEHUNTER_TG_SEND_LATE_OVEREXTENDED_PUMP"), False),
         send_minute_alerts_to_main=_boolean(env.get("SEND_MINUTE_ALERTS_TO_MAIN"), True),
         tg_send_raw_zone_alerts=_boolean(

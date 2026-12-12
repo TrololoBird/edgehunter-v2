@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field
 from typing import Optional, Sequence
 
 from core.math_utils import modified_zscore, vwap_contribution
@@ -198,6 +199,21 @@ def _breakdown_5m_open(bars: Sequence[Candle], start_ts_ms: int, end_close_ms: i
     return worst_open
 
 
+def rebound_catchup_start(cursor_ms: int, latest_ms: int, *, limit: int = 60) -> int:
+    return max(cursor_ms + MINUTE_MS, latest_ms - (limit - 1) * MINUTE_MS) if cursor_ms else latest_ms
+
+
+def rebound_catchup_minutes(bars: Sequence[Candle], *, start_ms: int) -> tuple[Candle, ...]:
+    ready = []
+    for bar in bars:
+        if bar.ts_ms < start_ms:
+            continue
+        if bar.ts_ms != start_ms + len(ready) * MINUTE_MS:
+            break
+        ready.append(bar)
+    return tuple(ready)
+
+
 class MacroReboundEngine:
     """Pair-coordinated deterministic V-rebound FSM for BTCUSDT and ETHUSDT."""
 
@@ -209,6 +225,27 @@ class MacroReboundEngine:
         self._pending_coalesce: Optional[dict] = None
         self._last_confirmed: dict[str, dict] = {}
         self._live_metrics: dict[str, dict] = {}
+
+    def checkpoint(self) -> dict:
+        return {
+            "states": {symbol: asdict(state) for symbol, state in self.states.items()},
+            "pending_coalesce": deepcopy(self._pending_coalesce),
+            "last_confirmed": deepcopy(self._last_confirmed),
+            "live_metrics": deepcopy(self._live_metrics),
+        }
+
+    def restore(self, checkpoint: dict) -> None:
+        self.states = {symbol: SymbolMacroReboundState(**state) for symbol, state in checkpoint["states"].items()}
+        self._pending_coalesce = deepcopy(checkpoint["pending_coalesce"])
+        self._last_confirmed = deepcopy(checkpoint["last_confirmed"])
+        self._live_metrics = deepcopy(checkpoint["live_metrics"])
+
+    def skip_missing_prefix(self, symbol: str, next_bar_ms: int) -> None:
+        state = self.get_state(symbol)
+        if state.phase == "FLUSH_ARMED":
+            self._reset_armed(state)
+        self._live_metrics.pop(symbol, None)
+        state.last_bar_ts_ms = next_bar_ms - MINUTE_MS
 
     def get_state(self, symbol: str) -> SymbolMacroReboundState:
         if symbol not in self.states:

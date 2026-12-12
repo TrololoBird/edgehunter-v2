@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 import logging
@@ -79,12 +80,28 @@ def publish_parquet(frame: pl.DataFrame, destination: Path, *, verify: bool = Fa
         temp.unlink(missing_ok=True)
 
 
-def compact(root: Path, *, before_ms: int, stopping=None, errors: list[str] | None = None) -> tuple[int, int, int, int]:
+@dataclass(frozen=True, slots=True)
+class PartitionFailure:
+    partition: str
+    error_type: str
+
+
+@dataclass(frozen=True, slots=True)
+class CompactionResult:
+    partitions: int = 0
+    files_removed: int = 0
+    rows_before: int = 0
+    rows_after: int = 0
+    errors: tuple[PartitionFailure, ...] = ()
+
+
+def compact(root: Path, *, before_ms: int, stopping=None) -> CompactionResult:
     if not root.is_dir():
         raise FileNotFoundError(root)
     bases = {path.with_name(f"{match[1]}.parquet") for path in root.rglob("*.parquet")
              if (match := SEGMENT.fullmatch(path.name)) and int(match[3]) < before_ms}
     partitions = removed = rows_before = rows_after = 0
+    errors: list[PartitionFailure] = []
 
     def merge_partition(base, parts, *, candles):
         nonlocal partitions, removed, rows_before, rows_after
@@ -111,20 +128,19 @@ def compact(root: Path, *, before_ms: int, stopping=None, errors: list[str] | No
 
     for base in sorted(bases):
         if stopping is not None and stopping.is_set():
-            return partitions, removed, rows_before, rows_after
+            return CompactionResult(partitions, removed, rows_before, rows_after, tuple(errors))
         try:
             with partition_lock(base):
                 parts = [path for path, _, last in partition_segments(base) if last < before_ms]
                 merge_partition(base, parts, candles=base.parent.name != "flow")
         except Exception as exc:
             logger.exception("Parquet compaction failed for %s", base)
-            if errors is not None:
-                errors.append(f"{base}: {type(exc).__name__}: {exc}")
+            errors.append(PartitionFailure(str(base), type(exc).__name__))
     for dataset in (root / "candles", root / "flow"):
         candles = dataset.name == "candles"
         for folder in sorted(dataset.glob("*/*" if candles else "*")):
             if stopping is not None and stopping.is_set():
-                return partitions, removed, rows_before, rows_after
+                return CompactionResult(partitions, removed, rows_before, rows_after, tuple(errors))
             try:
                 day = datetime.strptime(folder.name, "%Y-%m-%d").replace(tzinfo=timezone.utc)
             except ValueError:
@@ -138,9 +154,8 @@ def compact(root: Path, *, before_ms: int, stopping=None, errors: list[str] | No
                     merge_partition(base, parts, candles=candles)
             except Exception as exc:
                 logger.exception("Parquet compaction failed for %s", folder)
-                if errors is not None:
-                    errors.append(f"{folder}: {type(exc).__name__}: {exc}")
-    return partitions, removed, rows_before, rows_after
+                errors.append(PartitionFailure(str(folder), type(exc).__name__))
+    return CompactionResult(partitions, removed, rows_before, rows_after, tuple(errors))
 
 
 def main() -> None:
@@ -152,10 +167,11 @@ def main() -> None:
     now = datetime.now(timezone.utc)
     midnight_ms = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
     before_ms = midnight_ms + 86_400_000 if args.include_open_day else midnight_ms
-    errors: list[str] = []
-    n, removed, before, after = compact(args.root, before_ms=before_ms, errors=errors)
-    print(f"partitions={n} files_removed={removed} rows_before={before} rows_after={after} duplicate_rows={before-after} errors={len(errors)}")
-    if errors:
+    result = compact(args.root, before_ms=before_ms)
+    print(f"partitions={result.partitions} files_removed={result.files_removed} "
+          f"rows_before={result.rows_before} rows_after={result.rows_after} "
+          f"duplicate_rows={result.rows_before-result.rows_after} errors={len(result.errors)}")
+    if result.errors:
         raise SystemExit(1)
 
 

@@ -15,7 +15,7 @@ import polars as pl
 
 from core.types import Candle
 from snapshot.store import FlowPoint, TIMEFRAME_MS
-from storage.parquet_compact import SEGMENT, compact, legacy_ingested_ns, partition_lock, publish_parquet
+from storage.parquet_compact import SEGMENT, CompactionResult, compact, legacy_ingested_ns, partition_lock, publish_parquet
 from storage.parquet_schema import CANDLE_FIELDS, CANDLES, FLOW, FLOW_FIELDS, merge_rows, normalized
 
 
@@ -200,7 +200,7 @@ class ParquetRecorder:
     """Batch records off-loop into UTC day partitions with hourly files."""
 
     def __init__(self, root: str | Path = "data/parquet", *, batch_size: int = 1000, queue_size: int = 20_000,
-                 flush_interval: float = 30.0, compact_interval_s: float = 1800.0,
+                 flush_interval: float = 30.0, compact_interval_s: float = 0.0,
                  compact_on_close: bool = False) -> None:
         if compact_on_close:
             raise ValueError("Parquet shutdown only drains pending records")
@@ -219,6 +219,7 @@ class ParquetRecorder:
         self._stop_compaction = threading.Event()
         self.last_write_ms: int | None = None
         self.write_failures = 0
+        self.compaction_errors = 0
         self.retrying = False
         self._stage_seq = 0
         self._last_compact_monotonic = time.monotonic()
@@ -227,7 +228,9 @@ class ParquetRecorder:
     def status(self) -> dict:
         return {"worker_running": self._worker is not None and not self._worker.done(),
                 "queue_depth": self.queue.qsize(), "last_write_ms": self.last_write_ms,
-                "write_failures": self.write_failures, "retrying": self.retrying}
+                "write_failures": self.write_failures, "retrying": self.retrying,
+                "in_app_compaction_enabled": self.compact_interval_s > 0,
+                "in_app_compaction_errors": self.compaction_errors}
 
     async def start(self) -> None:
         if self._worker is None:
@@ -389,6 +392,7 @@ class ParquetRecorder:
                         try:
                             await self.compact_partitions(include_open_days=True)
                         except Exception as exc:
+                            self.compaction_errors += 1
                             logging.getLogger(__name__).warning("Scheduled Parquet compaction failed: %s", exc)
                         else:
                             self._last_utc_day = utc_day
@@ -407,17 +411,26 @@ class ParquetRecorder:
             await loop.run_in_executor(self._pool, self._write_sync, batch)
             self.last_write_ms = time.time_ns() // 1_000_000
 
-    async def compact_partitions(self, *, before_ms: int | None = None, include_open_days: bool = True) -> tuple[int, int, int, int]:
+    async def compact_partitions(self, *, before_ms: int | None = None, include_open_days: bool = True) -> CompactionResult:
         """Merge staged segments into day.parquet under partition locks."""
         if not self.root.is_dir():
-            return (0, 0, 0, 0)
+            return CompactionResult()
         cutoff = before_ms
         if cutoff is None:
             now_ms = time.time_ns() // 1_000_000
             cutoff = now_ms + 86_400_000 if include_open_days else (now_ms // 86_400_000) * 86_400_000
         async with self._write_lock:
             loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(self._pool, lambda: compact(self.root, before_ms=cutoff, stopping=self._stop_compaction))
+            result = await loop.run_in_executor(
+                self._pool, lambda: compact(self.root, before_ms=cutoff, stopping=self._stop_compaction),
+            )
+        self.compaction_errors += len(result.errors)
+        log = logging.getLogger(__name__)
+        if result.errors:
+            log.warning("Parquet compaction completed with partition errors: %s", result)
+        elif result.partitions:
+            log.info("Parquet compaction completed: %s", result)
+        return result
 
     def _write_sync(self, batch: list[ParquetRecord]) -> None:
         groups: dict[Path, list[ParquetRecord]] = {}

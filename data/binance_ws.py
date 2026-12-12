@@ -379,8 +379,8 @@ class BinanceMinuteFirehose(BinanceShardedWS):
 class BinanceGlobalStream(BinanceShardedWS):
     """Direct picows client for Binance !markPrice@arr@1s, !ticker@arr, and !forceOrder@arr."""
 
-    def __init__(self, *, on_mark_prices: Callable[[list[dict]], None] | None = None,
-                 on_tickers: Callable[[list[dict]], None] | None = None,
+    def __init__(self, *, on_mark_prices: Callable[[list[dict], int], None] | None = None,
+                 on_tickers: Callable[[list[dict], int], None] | None = None,
                  on_force_order: Callable[[dict], None] | None = None, **kw) -> None:
         self._on_mark_prices = on_mark_prices
         self._on_tickers = on_tickers
@@ -404,11 +404,12 @@ class BinanceGlobalStream(BinanceShardedWS):
         if not rows:
             return
         ev = rows[0].get("e")
+        received_ms = time.time_ns() // 1_000_000
         self.messages += 1
         if ev == "markPriceUpdate" and self._on_mark_prices is not None:
-            self._on_mark_prices(rows)
+            self._on_mark_prices(rows, received_ms)
         elif ev == "24hrTicker" and self._on_tickers is not None:
-            self._on_tickers(rows)
+            self._on_tickers(rows, received_ms)
 
 
 class BinanceFuturesHotStream(BinanceShardedWS):
