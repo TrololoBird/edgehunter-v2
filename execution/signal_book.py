@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
-import random
-import statistics
 from dataclasses import dataclass, field, replace
 from typing import Any, Optional, Sequence
-from statistics import NormalDist
 
 from core.types import Candle, SignalPlan, course_exit_policy
 from snapshot.store import TIMEFRAME_MS
@@ -486,7 +482,7 @@ class SignalBook:
                     else:
                         self._update_excursions(trade, tick)
                 for track in open_tracks:
-                    self._advance_track(trade, track, tick, instant)
+                    self._advance_track(trade, track, tick, instant, ordered=True)
                     if track.track_type == "TRACK_A_BE" and not saw_tp1_a and track.tp1_seen and first_tp1 is None:
                         first_tp1 = instant
             open_tracks = [t for t in trade.tracks.values() if t.outcome is None]
@@ -499,7 +495,7 @@ class SignalBook:
                     else:
                         self._update_excursions(trade, close_tick)
                 for track in open_tracks:
-                    self._advance_track(trade, track, close_tick, close_ts)
+                    self._advance_track(trade, track, close_tick, close_ts, ordered=True)
             for track in trade.tracks.values():
                 if track.track_type not in was_open:
                     continue
@@ -565,7 +561,7 @@ class SignalBook:
                     track_a=a.as_repository_dict(),
                     track_b=b.as_repository_dict(),
                     track_c=c.as_repository_dict() if c is not None else None,
-                    events=events,
+                    events=events, data_watermark_ms=close_ts,
                     **({"close_signal": True} if close_signal else {}),
                 )
             del self._trades[signal_id]
@@ -579,7 +575,7 @@ class SignalBook:
                 }
                 await self.repository.record_ab_outcomes(
                     signal_id=signal_id, track_a=outcomes["TRACK_A_BE"],
-                    track_b=outcomes["TRACK_B_HOLD"], track_c=outcomes["TRACK_C_BE_1R"], events=events,
+                    track_b=outcomes["TRACK_B_HOLD"], track_c=outcomes["TRACK_C_BE_1R"], events=events, data_watermark_ms=close_ts,
                 )
             else:
                 await self.repository.record_trade_events(signal_id, events)
@@ -634,7 +630,7 @@ class SignalBook:
                     trade.trap_adverse_closes = 0
             trade.origin_open = None
 
-    def _advance_track(self, trade: _Trade, track: _Track, candle: Candle, ts_ms: int) -> None:
+    def _advance_track(self, trade: _Trade, track: _Track, candle: Candle, ts_ms: int, *, ordered: bool = False) -> None:
         plan, sign = trade.plan, trade.direction_sign
         sl, tp1, tp2 = plan.sl, plan.tp1, plan.tp2
         assert sl is not None and tp1 is not None and tp2 is not None
@@ -643,7 +639,8 @@ class SignalBook:
         tp2_touched = candle.high >= tp2 if sign > 0 else candle.low <= tp2
 
         if plan.tp1_full and plan.setup_kind:
-            one_r_price = trade.entry + sign * trade.risk_pct * trade.entry
+            one_r_distance = abs(trade.entry - sl) if track.track_type == "TRACK_C_BE_1R" else trade.risk_pct * trade.entry
+            one_r_price = trade.entry + sign * one_r_distance
             one_r_touched = candle.high >= one_r_price if sign > 0 else candle.low <= one_r_price
             uses_be = track.track_type in {"TRACK_A_BE", "TRACK_C_BE_1R"}
             active_stop = trade.be_price if uses_be and track.be_armed else sl
@@ -667,6 +664,11 @@ class SignalBook:
                     return
                 if one_r_touched:
                     track.be_armed = True
+                    if (track.track_type == "TRACK_C_BE_1R" and not ordered
+                            and sign * ((candle.low if sign > 0 else candle.high) - trade.be_price) <= 0):
+                        track.ambiguous = True
+                        self._finish_leg(trade, track, track.remaining, trade.be_price, "BE", ts_ms)
+                        return
                     if tp1_touched:
                         self._finish_leg(trade, track, track.remaining, tp1, "TP1", ts_ms)
                         return
@@ -718,7 +720,7 @@ class SignalBook:
                     return
 
         if track.track_type == "TRACK_C_BE_1R":
-            one_r_price = trade.entry + sign * trade.risk_pct * trade.entry
+            one_r_price = trade.entry + sign * abs(trade.entry - sl)
             one_r_touched = candle.high >= one_r_price if sign > 0 else candle.low <= one_r_price
             if not track.tp1_seen:
                 if stop_touched:
@@ -726,6 +728,11 @@ class SignalBook:
                     return
                 if one_r_touched:
                     track.tp1_seen = True
+                    be_touched = candle.low <= trade.be_price if sign > 0 else candle.high >= trade.be_price
+                    if not ordered and be_touched:
+                        track.ambiguous = True
+                        self._finish_leg(trade, track, track.remaining, trade.be_price, "BE", ts_ms)
+                        return
                     if tp2_touched:
                         self._finish_leg(trade, track, 1.0, tp2, "TP2", ts_ms)
                         return
@@ -800,7 +807,8 @@ class SignalBook:
         terminal: bool = True,
     ) -> None:
         sign = trade.direction_sign
-        net_pct = sign * (price - trade.entry) / trade.entry - trade.cost_pct
+        exact_be = reason in {"BE", "TRAP_BE_EXIT", "STRUCTURE_BE"} and price == trade.be_price
+        net_pct = 0.0 if exact_be else sign * (price - trade.entry) / trade.entry - trade.cost_pct
         leg_r = net_pct / trade.risk_pct
         track.realized_pnl_pct += fraction * net_pct
         track.realized_r += fraction * leg_r * trade.risk_scale
@@ -817,89 +825,3 @@ class SignalBook:
                 trade.mfe_r,
                 trade.mae_r,
             )
-
-
-@dataclass(frozen=True, slots=True)
-class ABVerdict:
-    status: str
-    n: int
-    delta_mean: Optional[float]
-    ci_low: Optional[float]
-    ci_high: Optional[float]
-    p_value: Optional[float]
-    method: str = "paired BCa 95% + Monte Carlo Sign-Flip"
-
-
-def _quantile(sorted_values: Sequence[float], probability: float) -> float:
-    if len(sorted_values) == 1:
-        return sorted_values[0]
-    position = probability * (len(sorted_values) - 1)
-    lower = int(position)
-    fraction = position - lower
-    upper = min(lower + 1, len(sorted_values) - 1)
-    return sorted_values[lower] * (1 - fraction) + sorted_values[upper] * fraction
-
-
-def _bca_interval(values: Sequence[float], *, resamples: int, seed: int) -> tuple[float, float]:
-    n = len(values)
-    observed = statistics.mean(values)
-    rng = random.Random(seed)
-    bootstrap = sorted(
-        statistics.mean(rng.choice(values) for _ in range(n))
-        for _ in range(resamples)
-    )
-    less = sum(value < observed for value in bootstrap)
-    proportion = min(1 - 1 / (2 * resamples), max(1 / (2 * resamples), (less + 0.5) / resamples))
-    normal = NormalDist()
-    z0 = normal.inv_cdf(proportion)
-    jackknife = [statistics.mean(values[:i] + values[i + 1 :]) for i in range(n)]
-    jack_mean = statistics.mean(jackknife)
-    diffs = [jack_mean - value for value in jackknife]
-    denominator = 6 * (sum(value * value for value in diffs) ** 1.5)
-    acceleration = sum(value**3 for value in diffs) / denominator if denominator else 0.0
-    adjusted = []
-    for alpha in (0.025, 0.975):
-        z_alpha = normal.inv_cdf(alpha)
-        divisor = 1 - acceleration * (z0 + z_alpha)
-        adjusted_z = z0 + (z0 + z_alpha) / divisor if divisor else z_alpha
-        adjusted.append(min(1.0, max(0.0, normal.cdf(adjusted_z))))
-    return _quantile(bootstrap, adjusted[0]), _quantile(bootstrap, adjusted[1])
-
-
-def _sign_flip_p_value(values: Sequence[float], *, resamples: int, seed: int) -> float:
-    observed = abs(statistics.mean(values))
-    rng = random.Random(seed)
-    exceed = 0
-    for _ in range(resamples):
-        permuted = abs(sum(value if rng.getrandbits(1) else -value for value in values) / len(values))
-        if permuted >= observed:
-            exceed += 1
-    return (exceed + 1) / (resamples + 1)
-
-
-def evaluate_ab(
-    delta_r: Sequence[float],
-    *,
-    minimum_n: int = 60,
-    resamples: int = 10_000,
-    seed: Optional[int] = None,
-) -> ABVerdict:
-    """Use paired BCa CI and a deterministic sign-flip p-value; never overclaim small N."""
-    values = tuple(float(value) for value in delta_r)
-    if any(not math.isfinite(value) for value in values):
-        raise ValueError("delta_r должен содержать только конечные числа")
-    n = len(values)
-    if minimum_n < 1 or resamples < 1:
-        raise ValueError("minimum_n и resamples должны быть положительными")
-    if n == 0:
-        return ABVerdict("INSUFFICIENT_EVIDENCE", 0, None, None, None, None)
-    mean = statistics.mean(values)
-    if n == 1:
-        return ABVerdict("INSUFFICIENT_EVIDENCE", 1, mean, mean, mean, 1.0)
-    stable_seed = seed if seed is not None else int(hashlib.sha256(repr(values).encode()).hexdigest()[:8], 16)
-    ci_low, ci_high = _bca_interval(values, resamples=resamples, seed=stable_seed)
-    p_value = _sign_flip_p_value(values, resamples=resamples, seed=stable_seed ^ 0xA5A5A5A5)
-    status = (
-        "TRACK_B_HOLD" if mean > 0 else "TRACK_A_BE"
-    ) if n >= minimum_n and p_value < 0.05 and (ci_low > 0 or ci_high < 0) else "INSUFFICIENT_EVIDENCE"
-    return ABVerdict(status, n, mean, ci_low, ci_high, p_value)

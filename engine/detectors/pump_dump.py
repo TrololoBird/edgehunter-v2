@@ -7,7 +7,7 @@ import json
 import logging
 import math
 from dataclasses import asdict, dataclass, field, fields, replace
-from typing import Callable, Any, Optional, Sequence
+from typing import Callable, Any, NamedTuple, Optional, Sequence
 
 import numpy as np
 
@@ -1032,7 +1032,7 @@ class PumpDumpEngine:
         if not min_risk <= risk / entry <= max_risk or stop <= 0:
             self._reject_shadow(st, feat, kind, "SL_OUT_OF_RANGE")
             return None
-        cost = entry * (0.001 + (feat.spread_bps / 10_000 if feat.spread_bps is not None else 0.0005))
+        cost = entry * pump_round_trip_cost_pct(feat.spread_bps)
         tp2 = entry + side * min(side * (tp2 - entry), 5.0 * risk, 0.25 * entry)
         rr_net = (side * (tp2 - entry) - cost) / (risk + cost)
         if min(tp1, tp2) <= 0 or side * (tp1 - entry) < risk or side * (tp2 - tp1) <= 0 or rr_net < 1.8:
@@ -1279,6 +1279,19 @@ def outcome_window(ts_ms: int, horizon_ms: int, *, legacy: bool = False) -> tupl
     return start, end
 
 
+def pump_round_trip_cost_pct(spread_bps: float | None) -> float:
+    return 0.001 + (spread_bps / 10_000 if spread_bps is not None else 0.0005)
+
+
+class HorizonOutcome(NamedTuple):
+    mfe_pct: float | None
+    mae_pct: float | None
+    ret_close_pct: float | None
+    failure_tag: str
+    net_ret_close_pct: float | None = None
+    intrabar_exit_ambiguous: bool = False
+
+
 def evaluate_outcome_horizon(
     *,
     direction: str,
@@ -1292,7 +1305,8 @@ def evaluate_outcome_horizon(
     require_entry: bool = False,
     be_after_1r: bool = False,
     reclaim_vwap: float | None = None,
-) -> Optional[tuple[Optional[float], Optional[float], Optional[float], str]]:
+    cost_pct: float | None = None,
+) -> HorizonOutcome | None:
     """Use all complete one-minute bars strictly inside the evaluation window."""
     minute = TIMEFRAME_MS["1m"]
     start, end = outcome_window(ts_ms, horizon_ms, legacy=legacy_window)
@@ -1325,7 +1339,7 @@ def evaluate_outcome_horizon(
         else:
             entry_status = "NO_ENTRY_IN_WINDOW"
     if entry_status is not None:
-        return None, None, None, entry_status
+        return HorizonOutcome(None, None, None, entry_status, intrabar_exit_ambiguous=entry_status == "AMBIGUOUS_ENTRY_EXIT")
     tag = "NO_LEVELS" if sl_price is None or tp1_price is None else "NO_EXIT_IN_WINDOW"
     exit_idx = len(window) - 1
     exit_px = window[-1].close
@@ -1370,17 +1384,25 @@ def evaluate_outcome_horizon(
             break
         if be_after_1r and sl_price == entry_price and tag == "SL_FIRST":
             tag = "BE_AFTER_1R"
-    eval_bars = window[:exit_idx + 1]
-    metric_bars = eval_bars[1:] if (entry_bar is not None and entry_bar.open != entry_price) else eval_bars
-    closes = [entry_bar.close] if entry_bar is not None and entry_bar.open != entry_price else []
-    hi = max([entry_price, *closes, *(c.high for c in metric_bars)])
-    lo = min([entry_price, *closes, *(c.low for c in metric_bars)])
-    if tag in {"SL_FIRST", "AMBIGUOUS_SL_TP1"} and sl_price is not None:
-        if long:
-            lo = min(lo, sl_price)
-        else:
-            hi = max(hi, sl_price)
+    level_exit = tag in {"SL_FIRST", "AMBIGUOUS_SL_TP1", "TP1_FIRST", "BE_AFTER_1R"}
+    partial_entry = entry_bar is not None and entry_bar.open != entry_price
+    highs, lows = [entry_price], [entry_price]
+    if partial_entry and (exit_idx > 0 or not level_exit):
+        highs.append(entry_bar.close)
+        lows.append(entry_bar.close)
+    metric_bars = window[int(partial_entry):exit_idx + int(not level_exit)]
+    highs.extend(c.high for c in metric_bars)
+    lows.extend(c.low for c in metric_bars)
+    ambiguous = False
+    if level_exit:
+        bar = window[exit_idx]
+        observed = (bar.open, exit_px) if not partial_entry or exit_idx else (exit_px,)
+        highs.extend(observed)
+        lows.extend(observed)
+        ambiguous = exit_px != bar.open and (bar.high > max(observed) or bar.low < min(observed))
+    hi, lo = max(highs), min(lows)
     mfe = ((hi - entry_price) if long else (entry_price - lo)) / entry_price * 100
     mae = ((lo - entry_price) if long else (entry_price - hi)) / entry_price * 100
     ret = (exit_px - entry_price) / entry_price * (100 if long else -100)
-    return mfe, mae, ret, tag
+    net = ret - cost_pct * 100 if cost_pct is not None else None
+    return HorizonOutcome(mfe, mae, ret, tag, net, ambiguous)

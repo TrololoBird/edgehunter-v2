@@ -1910,7 +1910,8 @@
   }
   const metricsGrid = entries => entries.map(([label, value]) => `<div class="metric-card"><small>${esc(label)}</small><strong>${esc(value)}</strong></div>`).join('');
   const lifecycleMetrics = (x = {}) => [
-    ['Допущено', x.admitted], ['Telegram вовремя', x.tg_timely], ['Модельный вход', x.model_filled],
+    ['Допущено', x.admitted], ['Telegram до первого касания', x.proven_before_touch], ['Telegram при касании или позже', x.proven_late],
+    ['Касание не наблюдалось', x.no_touch_observed], ['Время публикации неизвестно', x.unknown], ['Модельный вход', x.model_filled],
     ['VST принял', x.vst_accepted], ['VST исполнил', x.vst_filled],
   ];
   const rate = value => value == null ? '—' : percent(value * 100, 1);
@@ -1931,7 +1932,7 @@
     $('stats-lifecycle').innerHTML = metricsGrid(lifecycleMetrics(data.lifecycle_counts));
     $('stats-lifecycle-cohorts').innerHTML = table([
       ['Версия','logic_version'], ['Стратегия','strategy'], ['ТФ','tf'], ['Профиль','profile_method'],
-      ['Вход','entry_mode'], ['Допущено','admitted'], ['Telegram вовремя','tg_timely'],
+      ['Вход','entry_mode'], ['Допущено','admitted'], ['Telegram до касания','proven_before_touch'],
       ['Модельный вход','model_filled'], ['VST принял','vst_accepted'], ['VST исполнил','vst_filled'],
     ], (data.lifecycle_cohorts || []).map(x => ({...x, strategy: strategyLabel(x.strategy_id)})));
     const m = data.cohort_summary || {};
@@ -1939,7 +1940,7 @@
       ['Планы', m.plans_total], ['Публикации', m.published_count], ['Входы', m.entered_count],
       ['Ожидают входа', m.pending_count], ['Закрыты без входа', m.no_fill_closed_count], ['Доля входов', rate(m.fill_rate)],
       ['Время до входа, мин', fmt(m.avg_time_to_entry_ms == null ? null : m.avg_time_to_entry_ms / 60000, 1)],
-      ['Средний риск', percent(m.avg_risk_pct)], ['Доля прибыльных · B', rate(m.win_rate)],
+      ['Средний риск', percent(m.avg_risk_pct)], ['Доля прибыльных среди Win/Loss · B', rate(m.win_rate)], ['FLAT · B', m.flat_count],
       ['Ожидание · B, R', fmt(m.expectancy_r, 2)], ['Profit factor · B', fmt(m.profit_factor, 2)],
       ['Просадка · B, R', fmt(m.max_drawdown_r, 2)], ['MFE / MAE, R', `${fmt(m.mfe_r, 2)} / ${fmt(m.mae_r, 2)}`],
     ]);

@@ -53,7 +53,10 @@ from delivery.minute_card import (
 from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot
 from engine.coin_state import CoinStates, build_coin_state
 from engine.course_structure import atr14, closed_series, structure_bounds
-from engine.detectors.pump_dump import SHADOW_SIGNAL_TYPES, daily_volume_reference
+from engine.detectors.pump_dump import (
+    HorizonOutcome, SHADOW_SIGNAL_TYPES, daily_volume_reference, evaluate_outcome_horizon,
+    pump_round_trip_cost_pct,
+)
 from engine.detectors.macro_rebound import (
     MACRO_REBOUND_HORIZONS,
     MACRO_REBOUND_SYMBOLS,
@@ -91,7 +94,6 @@ from engine.microstructure import (
     breakout_evidence,
     breakout_level_key,
     detect_major_moves,
-    evaluate_outcome_horizon,
     major_move_allowed,
     minute_delivery_channel,
     TIER1_MINUTE_KINDS,
@@ -1212,8 +1214,11 @@ class EdgeHunterApp:
         )
         if check_archive:
             self._last_macro_rebound_archive_check = now_ms
-        since_ms = now_ms - 7 * 24 * 3_600_000 if check_archive else recent_ms
+        expiry_ms = now_ms - 7 * 86_400_000
+        since_ms = expiry_ms if check_archive else recent_ms
         pending = await self.repo.pending_macro_rebound_signals(since_ms=since_ms)
+        if check_archive:
+            pending.extend(await self.repo.pending_macro_rebound_signals(since_ms=0, before_ms=expiry_ms, limit=100))
         archive_rows = {}
         for row in pending:
             done = set((row.get("done_horizons") or "").split(","))
@@ -1227,6 +1232,10 @@ class EdgeHunterApp:
                     if ts_ms >= recent_ms:
                         window = await self.feed.signal_candles(symbol, start_ms=start, end_ms=end, history=self.history)
                         candles = window.candles
+                    elif ts_ms < expiry_ms:
+                        candles = await asyncio.to_thread(
+                            read_closed_candles, Path(self.parquet_path), symbol, "1m", start, end,
+                        )
                     else:
                         if symbol not in archive_rows:
                             archive_rows[symbol] = await asyncio.to_thread(
@@ -1241,9 +1250,11 @@ class EdgeHunterApp:
                     candles_1m=candles, ts_ms=ts_ms, horizon_ms=h_ms,
                     sl_price=None, tp1_price=None, legacy_window=False,
                 )
+                if outcome is None and ts_ms < expiry_ms:
+                    outcome = HorizonOutcome(None, None, None, "CENSORED_DATA_GAP")
                 if outcome is not None:
                     await self.repo.record_macro_rebound_outcome(
-                        row["signal_id"], label, now_ms, row["entry_price"], *outcome,
+                        row["signal_id"], label, now_ms, row["entry_price"], *outcome[:4],
                     )
 
     def promote_to_core_hot(self, symbol, *, reason: str = "radar", score: float = 0.0) -> bool:
@@ -2406,8 +2417,11 @@ class EdgeHunterApp:
         check_archive = self._last_pump_archive_check is None or now_ms - self._last_pump_archive_check >= 3_600_000
         if check_archive:
             self._last_pump_archive_check = now_ms
-        since_ms = now_ms - 7 * 24 * 3_600_000 if check_archive else recent_ms
+        expiry_ms = now_ms - 7 * 86_400_000
+        since_ms = expiry_ms if check_archive else recent_ms
         pending = await self.repo.pending_pump_dump_signals(since_ms=since_ms)
+        if check_archive:
+            pending.extend(await self.repo.pending_pump_dump_signals(since_ms=0, before_ms=expiry_ms, limit=100))
         archive_rows = {}
         for row in pending:
             if row["direction"] not in {"LONG", "SHORT"}:
@@ -2425,6 +2439,10 @@ class EdgeHunterApp:
                     if ts_ms >= recent_ms:
                         window = await self.feed.signal_candles(symbol, start_ms=start, end_ms=end, history=self.history)
                         candles = window.candles
+                    elif ts_ms < expiry_ms:
+                        candles = await asyncio.to_thread(
+                            read_closed_candles, Path(self.parquet_path), symbol, "1m", start, end,
+                        )
                     else:
                         if symbol not in archive_rows:
                             archive_rows[symbol] = await asyncio.to_thread(
@@ -2438,12 +2456,16 @@ class EdgeHunterApp:
                     direction=row["direction"], entry_price=row["entry_price"],
                     candles_1m=candles, ts_ms=ts_ms, horizon_ms=h_ms,
                     sl_price=row["sl_price"], tp1_price=row["tp1_price"], legacy_window=legacy,
-                    require_entry=require_entry,
+                    require_entry=require_entry, cost_pct=pump_round_trip_cost_pct(row["spread_bps"]),
                 )
                 outcome = evaluate_outcome_horizon(**args)
+                if outcome is None and ts_ms < expiry_ms:
+                    outcome = HorizonOutcome(None, None, None, "CENSORED_DATA_GAP")
                 if outcome is not None:
                     variants = {}
-                    if row["signal_type"] in SHADOW_SIGNAL_TYPES or row["signal_type"] == "BSE_SHORT":
+                    if outcome.failure_tag != "CENSORED_DATA_GAP" and (
+                        row["signal_type"] in SHADOW_SIGNAL_TYPES or row["signal_type"] == "BSE_SHORT"
+                    ):
                         distances = row["vwap_dist_pct"]
                         for rule, options in (
                             ("be_after_1r", {"be_after_1r": True}),
@@ -2453,7 +2475,7 @@ class EdgeHunterApp:
                             if options is not None and (variant := evaluate_outcome_horizon(**args, **options)) is not None:
                                 variants[f"{label}:{rule}"] = variant
                     await self.repo.record_pump_dump_outcome(
-                        row["signal_id"], label, now_ms, row["entry_price"], *outcome, variants=variants,
+                        row["signal_id"], label, now_ms, row["entry_price"], outcome, variants=variants,
                     )
 
     async def _vst_snapshot_retention_loop(self) -> None:

@@ -81,7 +81,7 @@ def test_shadow_breakeven_moves_stop_after_favorable_excursion(direction, stop, 
     base = evaluate_outcome_horizon(**args)
     protected = evaluate_outcome_horizon(**args, be_after_1r=True)
     assert base is not None and base[3] == "NO_EXIT_IN_WINDOW"
-    assert protected is not None and protected[2:] == (0, "BE_AFTER_1R")
+    assert protected is not None and protected[2:4] == (0, "BE_AFTER_1R")
 
 
 @pytest.mark.parametrize(("qty", "baseline_offset", "qualified"), [

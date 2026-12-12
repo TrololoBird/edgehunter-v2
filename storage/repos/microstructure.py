@@ -7,7 +7,7 @@ from dataclasses import asdict
 from typing import Any, Optional
 from core.types import AnomalyEvent
 from engine.detectors.minute_impulse import TIER1_MINUTE_KINDS
-from engine.detectors.pump_dump import OUTCOME_HORIZONS, SHADOW_SIGNAL_TYPES
+from engine.detectors.pump_dump import HorizonOutcome, OUTCOME_HORIZONS, SHADOW_SIGNAL_TYPES
 from storage.repos.json_values import _json_value
 
 
@@ -412,50 +412,52 @@ class MicrostructureRepository:
                       "funding_venues_count": signal.funding_venues_count,
                   }, None) if inserted.rowcount else None, signal.signal_id))
 
-    async def pending_pump_dump_signals(self, *, since_ms: int) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._pending_pump_dump_signals_sync, since_ms)
+    async def pending_pump_dump_signals(
+        self, *, since_ms: int, before_ms: int | None = None, limit: int = -1,
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._pending_pump_dump_signals_sync, since_ms, before_ms, limit)
 
-    def _pending_pump_dump_signals_sync(self, since_ms: int) -> list[dict[str, Any]]:
+    def _pending_pump_dump_signals_sync(
+        self, since_ms: int, before_ms: int | None, limit: int,
+    ) -> list[dict[str, Any]]:
         with self._read_connection() as connection:
             rows = connection.execute(
                 """SELECT s.signal_id,s.ts_ms,s.symbol,s.direction,s.entry_price,s.sl_price,s.tp1_price,
-                          s.config_hash,s.signal_type,s.vwap_dist_pct,
+                          s.config_hash,s.signal_type,s.vwap_dist_pct,s.spread_bps,
                           json_extract(m.context_json, '$.outcome_method') AS outcome_method,
                           GROUP_CONCAT(o.horizon) AS done_horizons
                    FROM pump_dump_signals s
                    JOIN microstructure_events m ON m.family='phase' AND m.signal_id=s.signal_id
                    LEFT JOIN pump_dump_outcomes o ON o.signal_id = s.signal_id
                        AND o.horizon IN (SELECT value FROM json_each(?))
-                   WHERE s.ts_ms >= ? AND s.direction IN ('LONG','SHORT')
-                   GROUP BY s.signal_id HAVING COUNT(o.horizon) < ?""",
-                (json.dumps(list(OUTCOME_HORIZONS)), since_ms, len(OUTCOME_HORIZONS)),
+                   WHERE s.ts_ms >= ? AND (? IS NULL OR s.ts_ms < ?) AND s.direction IN ('LONG','SHORT')
+                   GROUP BY s.signal_id HAVING COUNT(o.horizon) < ?
+                   ORDER BY s.ts_ms,s.signal_id LIMIT ?""",
+                (json.dumps(list(OUTCOME_HORIZONS)), since_ms, before_ms, before_ms, len(OUTCOME_HORIZONS), limit),
             ).fetchall()
             return [dict(row) for row in rows]
 
     async def record_pump_dump_outcome(
         self, signal_id: str, horizon: str, evaluated_at_ms: int,
-        entry_price: float, mfe_pct: Optional[float], mae_pct: Optional[float],
-        ret_close_pct: Optional[float], failure_tag: str,
-        variants: dict[str, tuple[float | None, float | None, float | None, str]] | None = None,
+        entry_price: float, outcome: HorizonOutcome, variants: dict[str, HorizonOutcome] | None = None,
     ) -> None:
         await self._run_write(
             self._record_pump_dump_outcome_sync,
-            signal_id, horizon, evaluated_at_ms, entry_price, mfe_pct, mae_pct, ret_close_pct, failure_tag, variants,
+            signal_id, horizon, evaluated_at_ms, entry_price, outcome, variants,
         )
 
     def _record_pump_dump_outcome_sync(
         self, signal_id: str, horizon: str, evaluated_at_ms: int,
-        entry_price: float, mfe_pct: Optional[float], mae_pct: Optional[float],
-        ret_close_pct: Optional[float], failure_tag: str,
-        variants: dict[str, tuple[float | None, float | None, float | None, str]] | None = None,
+        entry_price: float, outcome: HorizonOutcome, variants: dict[str, HorizonOutcome] | None = None,
     ) -> None:
         with self._connection() as connection:
             connection.executemany(
                 """INSERT OR IGNORE INTO pump_dump_outcomes (
-                    signal_id,horizon,evaluated_at_ms,entry_price,mfe_pct,mae_pct,ret_close_pct,failure_tag
-                ) VALUES (?,?,?,?,?,?,?,?)""",
-                [(signal_id, label, int(evaluated_at_ms), float(entry_price), *outcome)
-                 for label, outcome in {horizon: (mfe_pct, mae_pct, ret_close_pct, failure_tag),
+                    signal_id,horizon,evaluated_at_ms,entry_price,mfe_pct,mae_pct,ret_close_pct,failure_tag,
+                    net_ret_close_pct,intrabar_exit_ambiguous
+                ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                [(signal_id, label, int(evaluated_at_ms), float(entry_price), *result)
+                 for label, result in {horizon: outcome,
                                         **(variants or {})}.items()],
             )
 
@@ -492,25 +494,30 @@ class MicrostructureRepository:
                 ),
             )
 
-    async def pending_macro_rebound_signals(self, *, since_ms: int) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._pending_macro_rebound_signals_sync, since_ms)
+    async def pending_macro_rebound_signals(
+        self, *, since_ms: int, before_ms: int | None = None, limit: int = -1,
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._pending_macro_rebound_signals_sync, since_ms, before_ms, limit)
 
-    def _pending_macro_rebound_signals_sync(self, since_ms: int) -> list[dict[str, Any]]:
+    def _pending_macro_rebound_signals_sync(
+        self, since_ms: int, before_ms: int | None, limit: int,
+    ) -> list[dict[str, Any]]:
         with self._read_connection() as connection:
             rows = connection.execute(
                 """SELECT e.signal_id,e.ts_ms,e.symbol,e.direction,e.entry_price,
                           GROUP_CONCAT(o.horizon) AS done_horizons
                    FROM macro_rebound_events e
                    LEFT JOIN macro_rebound_outcomes o ON o.signal_id = e.signal_id
-                   WHERE e.ts_ms >= ?
-                   GROUP BY e.signal_id HAVING COUNT(o.horizon) < 3""",
-                (since_ms,),
+                   WHERE e.ts_ms >= ? AND (? IS NULL OR e.ts_ms < ?)
+                   GROUP BY e.signal_id HAVING COUNT(o.horizon) < 3
+                   ORDER BY e.ts_ms,e.signal_id LIMIT ?""",
+                (since_ms, before_ms, before_ms, limit),
             ).fetchall()
             return [dict(row) for row in rows]
 
     async def record_macro_rebound_outcome(
         self, signal_id: str, horizon: str, evaluated_at_ms: int,
-        entry_price: float, mfe_pct: float, mae_pct: float, ret_close_pct: float, failure_tag: str,
+        entry_price: float, mfe_pct: float | None, mae_pct: float | None, ret_close_pct: float | None, failure_tag: str,
     ) -> None:
         await self._run_write(
             self._record_macro_rebound_outcome_sync,
@@ -519,8 +526,12 @@ class MicrostructureRepository:
 
     def _record_macro_rebound_outcome_sync(
         self, signal_id: str, horizon: str, evaluated_at_ms: int,
-        entry_price: float, mfe_pct: float, mae_pct: float, ret_close_pct: float, failure_tag: str,
+        entry_price: float, mfe_pct: float | None, mae_pct: float | None, ret_close_pct: float | None, failure_tag: str,
     ) -> None:
+        if failure_tag == "CENSORED_DATA_GAP":
+            # Existing macro columns are NOT NULL. The API hides these placeholders by status.
+            mfe_pct = mae_pct = ret_close_pct = 0.0
+        assert mfe_pct is not None and mae_pct is not None and ret_close_pct is not None
         with self._connection() as connection:
             connection.execute(
                 """INSERT OR IGNORE INTO macro_rebound_outcomes (

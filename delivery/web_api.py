@@ -1237,7 +1237,7 @@ def create_app(
         totals = await app.state.read_pool.fetch_all("SELECT COUNT(*) AS total FROM pump_dump_signals")
         signal_ids = [sig["signal_id"] for sig in signals]
         outcomes = await app.state.read_pool.fetch_all(
-            """SELECT signal_id, horizon, mfe_pct, mae_pct, ret_close_pct, failure_tag
+            """SELECT signal_id, horizon, mfe_pct, mae_pct, ret_close_pct, failure_tag, net_ret_close_pct, intrabar_exit_ambiguous
                FROM pump_dump_outcomes WHERE signal_id IN (SELECT value FROM json_each(?))""",
             (json.dumps(signal_ids),),
         )
@@ -1246,6 +1246,9 @@ def create_app(
             by_sig.setdefault(row["signal_id"], {})[row["horizon"]] = {
                 "mfe_pct": row["mfe_pct"], "mae_pct": row["mae_pct"],
                 "ret_close_pct": row["ret_close_pct"], "failure_tag": row["failure_tag"],
+                "net_ret_close_pct": row["net_ret_close_pct"],
+                "intrabar_exit_ambiguous": (bool(row["intrabar_exit_ambiguous"])
+                                            if row["intrabar_exit_ambiguous"] is not None else None),
             }
         for sig in signals:
             context = json.loads(sig.pop("saved_context") or "{}") or {}
@@ -1275,8 +1278,9 @@ def create_app(
             )
             SELECT s.signal_type, h.horizon,
                    COALESCE(json_extract(m.context_json, '$.outcome_method'), 'publication_v1') AS outcome_method,
-                   COUNT(CASE WHEN o.failure_tag NOT IN ('NO_ENTRY_IN_WINDOW', 'MISSED_TP1_BEFORE_ENTRY',
-                       'MISSED_SL_BEFORE_ENTRY', 'AMBIGUOUS_ENTRY_EXIT') THEN 1 END) AS samples,
+                   COUNT(o.ret_close_pct) AS samples,
+                   COUNT(CASE WHEN o.failure_tag='CENSORED_DATA_GAP' THEN 1 END) AS censored_data_gap,
+                   AVG(o.net_ret_close_pct) AS net_ret_close_pct,
                    COUNT(CASE WHEN o.failure_tag IN ('NO_ENTRY_IN_WINDOW', 'MISSED_TP1_BEFORE_ENTRY',
                        'MISSED_SL_BEFORE_ENTRY') THEN 1 END) AS without_entry,
                    COUNT(CASE WHEN o.failure_tag IN ('AMBIGUOUS_ENTRY_EXIT', 'AMBIGUOUS_SL_TP1')
@@ -1404,9 +1408,9 @@ def create_app(
         for row in outcomes:
             by_sig.setdefault(row["signal_id"], {})[row["horizon"]] = {
                 "evaluated_at_ms": row["evaluated_at_ms"],
-                "mfe_pct": row["mfe_pct"],
-                "mae_pct": row["mae_pct"],
-                "ret_close_pct": row["ret_close_pct"],
+                "mfe_pct": row["mfe_pct"] if row["failure_tag"] != "CENSORED_DATA_GAP" else None,
+                "mae_pct": row["mae_pct"] if row["failure_tag"] != "CENSORED_DATA_GAP" else None,
+                "ret_close_pct": row["ret_close_pct"] if row["failure_tag"] != "CENSORED_DATA_GAP" else None,
                 "failure_tag": row["failure_tag"],
             }
         for ev in events:
@@ -1422,10 +1426,11 @@ def create_app(
                 except ValueError:
                     ev[dest] = default
         event_stats = await app.state.read_pool.fetch_all("""
-            SELECT e.subtype, o.horizon, COUNT(DISTINCT e.signal_id) AS samples,
-                   AVG(o.mfe_pct) AS mfe_pct, AVG(o.mae_pct) AS mae_pct,
-                   AVG(o.ret_close_pct) AS ret_close_pct,
-                   AVG(CASE WHEN o.ret_close_pct > 0 THEN 100.0 ELSE 0.0 END) AS win_rate_pct
+            SELECT e.subtype, o.horizon, COUNT(CASE WHEN o.failure_tag<>'CENSORED_DATA_GAP' THEN 1 END) AS samples,
+                   COUNT(CASE WHEN o.failure_tag='CENSORED_DATA_GAP' THEN 1 END) AS censored_data_gap,
+                   AVG(CASE WHEN o.failure_tag<>'CENSORED_DATA_GAP' THEN o.mfe_pct END) AS mfe_pct, AVG(CASE WHEN o.failure_tag<>'CENSORED_DATA_GAP' THEN o.mae_pct END) AS mae_pct,
+                   AVG(CASE WHEN o.failure_tag<>'CENSORED_DATA_GAP' THEN o.ret_close_pct END) AS ret_close_pct,
+                   AVG(CASE WHEN o.failure_tag='CENSORED_DATA_GAP' THEN NULL WHEN o.ret_close_pct > 0 THEN 100.0 WHEN o.ret_close_pct IS NOT NULL THEN 0.0 END) AS win_rate_pct
             FROM macro_rebound_events e LEFT JOIN macro_rebound_outcomes o USING(signal_id)
             GROUP BY e.subtype, o.horizon ORDER BY e.subtype, o.horizon
         """)
@@ -1548,9 +1553,10 @@ def create_app(
             pool.fetch_all(f"""
                 SELECT COUNT(DISTINCT o.signal_id) AS n,
                        AVG(o.pnl_r_net) AS mean_r,
-                       SUM(CASE WHEN o.exit_reason='BE' THEN 1 ELSE 0 END) AS be_exits,
+                       SUM(CASE WHEN o.exit_reason IN ('BE','AMBIGUOUS_BE') THEN 1 ELSE 0 END) AS be_exits,
                        SUM(CASE WHEN o.exit_reason='TP2' THEN 1 ELSE 0 END) AS tp2_exits,
-                       SUM(CASE WHEN o.exit_reason='SL' THEN 1 ELSE 0 END) AS sl_exits
+                       SUM(CASE WHEN o.exit_reason IN ('SL','AMBIGUOUS_SL') THEN 1 ELSE 0 END) AS sl_exits,
+                       SUM(CASE WHEN o.exit_reason LIKE 'AMBIGUOUS%' THEN 1 ELSE 0 END) AS ambiguous_intrabar_count
                 FROM trades_outcomes o JOIN signals s USING(signal_id)
                 WHERE o.track_type='TRACK_C_BE_1R' AND {where}
             """, params),

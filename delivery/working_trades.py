@@ -11,7 +11,9 @@ ADMITTED = """COALESCE(s.admitted_at_ms, MAX(s.formed_at_ms, COALESCE(s.triggere
 LIFECYCLE_FIELDS = """s.structural_candle_close_ms,s.admitted_at_ms,s.tg_ack_ms,s.first_touch_ms,
     s.first_touch_exchange,s.first_touch_source,s.vst_attempt_ms,s.vst_mark_price,s.vst_touched_before_submit,
     s.vst_response_ms,s.vst_first_fill_ms,s.vst_full_fill_ms,s.vst_avg_fill_price,s.terminal_reason"""
-LIFECYCLE_COUNTS = ("admitted", "tg_timely", "model_filled", "vst_accepted", "vst_filled")
+TIMELINESS_COUNTS = ("proven_before_touch", "proven_late", "no_touch_observed", "unknown")
+LIFECYCLE_COUNTS = ("admitted", *TIMELINESS_COUNTS, "model_filled", "vst_accepted", "vst_filled")
+FLAT_R_EPS = 0.005
 SIGNALS = f"""
     SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.logic_version,
            json_extract(s.setup_json,'$.structure_tf') AS structure_tf,
@@ -50,8 +52,16 @@ async def lifecycle_summary(pool, where, params):
                json_extract(s.setup_json,'$.profile_method') AS profile_method,
                json_extract(s.setup_json,'$.entry_mode') AS entry_mode,
                COUNT(DISTINCT s.signal_id) AS admitted,
-               COUNT(DISTINCT CASE WHEN s.tg_ack_ms IS NOT NULL
-                    AND (s.first_touch_ms IS NULL OR s.tg_ack_ms<s.first_touch_ms) THEN s.signal_id END) AS tg_timely,
+               COUNT(DISTINCT CASE WHEN s.tg_ack_ms < s.first_touch_ms AND (
+                   s.first_touch_source IS NOT 'candle_close_bound' OR s.tg_ack_ms < s.first_touch_ms-60000
+               ) THEN s.signal_id END) AS proven_before_touch,
+               COUNT(DISTINCT CASE WHEN s.tg_ack_ms >= s.first_touch_ms THEN s.signal_id END) AS proven_late,
+               COUNT(DISTINCT CASE WHEN s.tg_ack_ms IS NOT NULL AND s.first_touch_ms IS NULL
+                    THEN s.signal_id END) AS no_touch_observed,
+               COUNT(DISTINCT CASE WHEN s.tg_ack_ms IS NULL OR (
+                   s.first_touch_source='candle_close_bound'
+                   AND s.tg_ack_ms >= s.first_touch_ms-60000 AND s.tg_ack_ms < s.first_touch_ms
+               ) THEN s.signal_id END) AS unknown,
                COUNT(DISTINCT CASE WHEN s.entered_at_ms IS NOT NULL THEN s.signal_id END) AS model_filled,
                COUNT(DISTINCT CASE WHEN o.order_id IS NOT NULL THEN s.signal_id END) AS vst_accepted,
                COUNT(DISTINCT CASE WHEN s.vst_first_fill_ms IS NOT NULL OR w.entered_at_ms IS NOT NULL
@@ -62,8 +72,14 @@ async def lifecycle_summary(pool, where, params):
         GROUP BY s.logic_version,s.strategy_id,tf,profile_method,entry_mode
         ORDER BY s.logic_version DESC,s.strategy_id,tf,profile_method,entry_mode
     """, params)
-    return {"lifecycle_counts": {name: sum(row[name] for row in rows) for name in LIFECYCLE_COUNTS},
-            "lifecycle_cohorts": rows}
+    counts = {name: sum(row[name] for row in rows) for name in LIFECYCLE_COUNTS}
+    timely = {name: counts[name] for name in TIMELINESS_COUNTS}
+    compared = timely["proven_before_touch"] + timely["proven_late"]
+    return {"lifecycle_counts": {**counts, "tg_timely": timely["proven_before_touch"]},
+            "lifecycle_cohorts": [{**row, "tg_timely": row["proven_before_touch"]} for row in rows],
+            "timely": {**timely, "admitted_denominator": counts["admitted"], "compared_denominator": compared,
+                       "proven_before_touch_rate": timely["proven_before_touch"] / compared if compared else None}}
+
 
 
 def geometry(row, *, fill=None):
@@ -133,15 +149,17 @@ def _average(values):
 
 
 def _result_stats(samples):
-    gains = sum(value for value in samples if value > 0)
-    losses = -sum(value for value in samples if value < 0)
+    wins = [value for value in samples if value >= FLAT_R_EPS]
+    losses = [value for value in samples if value <= -FLAT_R_EPS]
+    decisive = len(wins) + len(losses)
     drawdown = peak = total = 0.0
     for value in samples:
         total += value
         peak = max(peak, total)
         drawdown = max(drawdown, peak - total)
-    return {"win_rate": sum(value > 0 for value in samples) / len(samples) if samples else None,
-            "expectancy_r": _average(samples), "profit_factor": gains / losses if losses > 0 else None,
+    return {"win_count": len(wins), "loss_count": len(losses), "flat_count": len(samples) - decisive,
+            "win_rate": len(wins) / decisive if decisive else None,
+            "expectancy_r": _average(samples), "profit_factor": sum(wins) / -sum(losses) if losses else None,
             "max_drawdown_r": drawdown if samples else None}
 
 
@@ -180,7 +198,7 @@ def model_summary(plans, outcomes, hits):
         "avg_time_to_entry_ms": _average(max(0, plan["entered_at_ms"] - plan["admitted_at_ms"]) for plan in fills),
         "avg_risk_pct": _average(geometry(plan)["risk_pct"] for plan in plans),
         "mfe_r": _average(row["mfe_r"] for row in outcomes), "mae_r": _average(row["mae_r"] for row in outcomes),
-        "tracks": paired, **{key: paired["b"][key] for key in ("win_rate", "expectancy_r", "profit_factor", "max_drawdown_r")},
+        "tracks": paired, **{key: paired["b"][key] for key in ("win_count", "loss_count", "flat_count", "win_rate", "expectancy_r", "profit_factor", "max_drawdown_r")},
     }
 
 

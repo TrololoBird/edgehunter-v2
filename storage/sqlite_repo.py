@@ -661,6 +661,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
             _execute_schema(connection, liquidation_history.SCHEMA)
             if version == 14:
+                self._migrate_outcome_provenance(connection)
                 return
             if version:
                 if version == 1:
@@ -687,6 +688,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                 if version < 13:
                     self._migrate_radar_replies_v13(connection)
                 self._migrate_nullable_pump_outcomes_v14(connection)
+                self._migrate_outcome_provenance(connection)
                 connection.execute("PRAGMA user_version=14")
                 return
             _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
@@ -778,6 +780,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             self._migrate_radar_delivery_v12(connection)
             self._migrate_radar_replies_v13(connection)
             self._migrate_nullable_pump_outcomes_v14(connection)
+            self._migrate_outcome_provenance(connection)
             connection.execute("PRAGMA user_version=14")
 
     @staticmethod
@@ -1003,6 +1006,17 @@ CREATE TABLE IF NOT EXISTS macro_rebound_outcomes (
         for table, definitions in (
             ("trades_outcomes", (("diagnostic_tags_json", "TEXT"),)),
             ("microstructure_events", (("bar_close_ms", "INTEGER"), ("lag_move_pct", "REAL"))),
+        ):
+            existing = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+            for name, dtype in definitions:
+                if name not in existing:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {dtype}")
+
+    @staticmethod
+    def _migrate_outcome_provenance(connection: sqlite3.Connection) -> None:
+        for table, definitions in (
+            ("trades_outcomes", (("outcome_revision", "INTEGER"), ("data_watermark_ms", "INTEGER"))),
+            ("pump_dump_outcomes", (("net_ret_close_pct", "REAL"), ("intrabar_exit_ambiguous", "INTEGER"))),
         ):
             existing = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
             for name, dtype in definitions:

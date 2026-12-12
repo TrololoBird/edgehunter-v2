@@ -181,13 +181,14 @@ class JournalRepository:
         track_c: dict[str, Any] | None = None,
         close_signal: bool = False,
         events=(),
+        data_watermark_ms: int | None = None,
     ) -> None:
         """Persist paired track outcomes and the final events in one transaction."""
-        await self._run_write(self._record_ab_outcomes_sync, signal_id, track_a, track_b, track_c, close_signal, events)
+        await self._run_write(self._record_ab_outcomes_sync, signal_id, track_a, track_b, track_c, close_signal, events, data_watermark_ms)
 
     def _record_ab_outcomes_sync(
         self, signal_id: str, track_a: dict[str, Any] | None, track_b: dict[str, Any] | None,
-        track_c: dict[str, Any] | None, close_signal: bool, events,
+        track_c: dict[str, Any] | None, close_signal: bool, events, data_watermark_ms: int | None,
     ) -> None:
         with self._connection() as connection:
             historical_timeout = close_signal and track_c is not None and connection.execute("""
@@ -238,9 +239,19 @@ class JournalRepository:
                     """INSERT INTO trades_outcomes (
                         signal_id, track_type, exit_ts_ms, exit_price, exit_reason,
                         pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id,
-                        vst_order_id, vst_fill_px, vst_slippage_bps, vst_pnl_usdt
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        vst_order_id, vst_fill_px, vst_slippage_bps, vst_pnl_usdt, outcome_revision, data_watermark_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                     ON CONFLICT(signal_id, track_type) DO UPDATE SET
+                        outcome_revision=COALESCE(trades_outcomes.outcome_revision, 0) + CASE WHEN
+                            trades_outcomes.outcome_revision IS NULL
+                            OR trades_outcomes.exit_ts_ms IS NOT excluded.exit_ts_ms
+                            OR trades_outcomes.exit_price IS NOT excluded.exit_price
+                            OR trades_outcomes.exit_reason IS NOT excluded.exit_reason
+                            OR trades_outcomes.pnl_pct_net IS NOT excluded.pnl_pct_net
+                            OR trades_outcomes.pnl_r_net IS NOT excluded.pnl_r_net
+                            OR trades_outcomes.mfe_r IS NOT excluded.mfe_r
+                            OR trades_outcomes.mae_r IS NOT excluded.mae_r THEN 1 ELSE 0 END,
+                        data_watermark_ms=excluded.data_watermark_ms,
                         exit_ts_ms=excluded.exit_ts_ms, exit_price=excluded.exit_price,
                         exit_reason=excluded.exit_reason, pnl_pct_net=excluded.pnl_pct_net,
                         pnl_r_net=excluded.pnl_r_net, mfe_r=excluded.mfe_r,
@@ -254,7 +265,7 @@ class JournalRepository:
                         outcome["exit_reason"], outcome.get("pnl_pct_net"),
                         outcome.get("pnl_r_net"), outcome.get("mfe_r"),
                         outcome.get("mae_r"), outcome.get("bingx_order_id"),
-                        *vst_fields,
+                        *vst_fields, data_watermark_ms if data_watermark_ms is not None else outcome["exit_ts_ms"],
                     ),
                 )
 

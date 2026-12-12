@@ -119,6 +119,8 @@ def write_events(db, signal_id, source, events, *, correct_track_close=False):
             event_ts_ms=excluded.event_ts_ms, price=excluded.price, qty=excluded.qty,
             reason=excluded.reason, details_json=excluded.details_json
         WHERE :correct_track_close AND excluded.kind='TRACK_CLOSED'
+          AND trade_events.tg_message_id IS NULL
+          AND trade_events.tg_state NOT IN ('SENDING','AMBIGUOUS_VERIFY','SENT')
     """, [{"signal_id": signal_id, "source": source, "kind": item["kind"],
            "correct_track_close": correct_track_close,
            "track": item.get("track", ""), "stamp": item["event_ts_ms"],
