@@ -264,6 +264,8 @@ class CardRenderer:
         min_sep = 2 * font_size / axes_height_pt * (top - bottom)
         badges: list[tuple[float, int, str, str, int]] = []
         last_price_by_label: dict[str, float] = {}
+        if boundary is not None:
+            zone_labels.append((boundary, 0, f"2T Cancel  {boundary:.9g}", c["muted"], 0))
         for price, priority, label, color, first in sorted(zone_labels):
             previous_price = last_price_by_label.get(label)
             if previous_price is not None and price - previous_price < min_sep:
@@ -296,8 +298,6 @@ class CardRenderer:
                         fontsize=11, va="center", arrowprops={"arrowstyle": "-", "color": color})
         if boundary is not None:
             ax.axhline(boundary, color=c["muted"], linewidth=.65, linestyle=(0, (2, 4)))
-            ax.text(.02, boundary, f"2T Cancel  {boundary:.9g}", color=c["muted"], fontsize=8,
-                    transform=ax.get_yaxis_transform(), va="bottom")
         ticks = list(range(0, len(candles), max(1, len(candles) // 5)))
         volume = fig.add_axes((.07, .10, .73, .14), facecolor=c["card"], sharex=ax)
         volume.bar(range(len(candles)), [bar.quote_volume if bar.quote_volume is not None else bar.volume for bar in candles],

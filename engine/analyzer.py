@@ -525,7 +525,11 @@ async def analyze_market(
             "liquidation_bins": state.liquidation.bins,
         }
         evaluation, diagnostics = await asyncio.to_thread(
-            _compute_course_stage, snapshot, selection, phase_copy, admission_context,
+            _compute_course_stage, snapshot, selection, {
+                **(phase_copy or {}),
+                "funding_24h": state.context_tags.get("funding_cum_24h"),
+                "funding_crowded_tag": state.context_tags.get("funding_crowded_tag"),
+            }, admission_context,
         )
 
     if retire_pending is not None:

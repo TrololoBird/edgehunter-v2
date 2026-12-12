@@ -32,7 +32,7 @@ TARGET_NET_R_REDUCED = 1.8
 TARGET_NET_R_COUNTER_TREND = 1.8
 MIN_STOP_ATR = 0.75
 MAX_STOP_ATR = 3.0
-MAX_STOP_ATR_BY_TF = {"15m": 3.0, "1h": 4.5, "4h": 4.5}
+MAX_STOP_ATR_BY_TF = {"15m": 4.0, "1h": 4.8, "4h": 4.8}
 MIN_STOP_PCT = {"15m": 0.005, "1h": 0.008, "4h": 0.012}
 MAX_STOP_PCT = {"15m": 0.035, "1h": 0.065, "4h": 0.065}
 CONTEXT_TFS = {"15m": ("1h", "4h"), "1h": ("4h", "1d"), "4h": ("1d",)}
@@ -295,15 +295,23 @@ def _cap_htf_targets(entry, stop, tp1, tp2, edge, atr, tick, sign, cost, minimum
     return near, far, rr
 
 
-def _select_tp1(meta, intermediate, entry, stop, tp2, risk, reward, sign, cost, tick, rounding, *, counter_trend: bool):
+def _select_tp1(meta, intermediate, entry, stop, tp2, risk, reward, sign, cost, tick, rounding, *, counter_trend: bool, telemetry: dict | None = None):
     hvns = [item for item in intermediate if item[2] == "hvn_profile"]
     intermediate = [item for item in intermediate if item[2] != "hvn_profile"]
 
+    if telemetry is not None:
+        telemetry["tp1_hvn_candidates"] = [item[0] for item in hvns]
+        telemetry["tp1_hvn_reject_reason"] = "no_nodes" if not hvns else "structural_target_selected"
+
     def profile_target():
+        if telemetry is not None and hvns:
+            telemetry["tp1_hvn_reject_reason"] = "outside_corridor"
         for price, tf1, kind1 in hvns:
             rounded = round_to_tick(price, tick, rounding)
             distance = sign * (rounded - entry)
             if risk <= distance <= 1.6 * risk and distance < reward:
+                if telemetry is not None:
+                    telemetry["tp1_hvn_reject_reason"] = None
                 return rounded, tf1, kind1
         return None
 
@@ -670,11 +678,13 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         adverse_flush_context = bool(adverse_flush_flags)
         if flush_blocks_entry(mode, freshness, adverse_price_z, adverse_oi_cvd, adverse_btc):
             return None, "COURSE_ADVERSE_FLUSH"
+        funding_24h = regime.get("funding_24h")
         move_24h, funding_8h = regime.get("move_24h_pct"), regime.get("funding_8h")
         if (regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP"}
                 or (move_24h is not None and abs(move_24h) >= 30)
                 or regime.get("funding_hours") == 1
-                or (funding_8h is not None and abs(funding_8h) >= 0.0008)):
+                or (funding_8h is not None and abs(funding_8h) >= 0.0008)
+                or (funding_24h is not None and abs(funding_24h) >= 0.004)):
             return None, "COURSE_PUMP_DUMP_REGIME"
         htf = higher_context(zone, levels, trends, price)
         counter_trend = _is_counter_trend(tf, htf, trends, meta.direction) or _has_htf_conflict(tf, htf, meta.direction)
@@ -693,6 +703,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 return None, "COURSE_INVALID_GEOMETRY"
             boundary = min((value for value in (boundary, wick, outer)
                             if value is not None and math.isfinite(value)), key=lambda value: sign * value)
+        raw_boundary = boundary
         pre_base = pre_base_swing_extreme(bars, meta.started_at_ms, entry, boundary, atr, sign)
         if pre_base is not None:
             boundary = pre_base
@@ -702,6 +713,9 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             return None, "COURSE_USED_LEVEL"
         buffer = _stop_buffer(meta, buffer_fraction, bars, entry)
         stop = round_to_tick(boundary - sign * buffer, tick, rounding)
+        before_pre_base = round_to_tick(raw_boundary - sign * buffer, tick, rounding)
+        metrics.update(pre_base_swing_extreme=pre_base,
+                       risk_pct_before_pre_base=100 * sign * (entry - before_pre_base) / entry if entry else None)
         if meta.kind == "RANGE" and meta.base_high - meta.base_low >= atr:
             minimum = max(MIN_STOP_ATR * atr, MIN_STOP_PCT[tf] * entry)
             if sign * (entry - stop) < minimum:
@@ -733,10 +747,12 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if distance_fraction > TP2_MAX_FRACTION[tf] or abs(tp2 - entry) > TP2_MAX_ATR[tf] * atr:
             return None, "COURSE_TP2_TOO_FAR"
         reward = sign * (tp2 - entry)
+        tp1_diagnostics = {}
         tp1, tf1, kind1 = _select_tp1(
             meta, intermediate, entry, stop, tp2, risk, reward, sign, cost, tick, rounding,
-            counter_trend=counter_trend,
+            counter_trend=counter_trend, telemetry=tp1_diagnostics,
         )
+        metrics.update(tp1_diagnostics)
         valid_tp1 = 0 < sign * (tp1 - entry) < sign * (tp2 - entry)
         if not valid_tp1:
             return None, "COURSE_INVALID_TP1"
@@ -897,6 +913,8 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             "weekend_formed": weekend_formed, "weekend_cme_warning": weekend_cme_warning,
             "adverse_flush_context": adverse_flush_context, "adverse_flush_flags": adverse_flush_flags,
             "pre_base_swing_extreme": pre_base,
+            "risk_pct_before_pre_base": metrics["risk_pct_before_pre_base"],
+            **tp1_diagnostics,
             "session_tag": session_tag,
             "value_low": zone.low, "value_high": zone.high, "protective_boundary": boundary,
             "protection_source": protection_source, "stop_buffer_atr": buffer / atr, "stop_buffer": buffer,
@@ -941,15 +959,18 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         rsi_div = indicators.get("rsi_divergence")
         divergence = any(indicators.get(key) in {expected, f"hidden_{expected}"}
                          for key in ("rsi_divergence", "macd_line_divergence", "macd_hist_divergence"))
-        absorbed = "CVD_ABSORPTION" in zone.tags
+        aligned_flow = (futures is not None and sign * futures >= 15_000
+                        and (snapshot.has_spot_market is False or spot is not None and sign * spot >= 5_000))
+        crowded = "CROWDED_LONGS" if sign > 0 else "CROWDED_SHORTS"
+        context_penalties = -10 * (
+            bool(metrics["geometry"].get("wick_trap_1d")) + (regime.get("funding_crowded_tag") == crowded)
+        )
         score, breakdown = score_course(
             htf_trends=tuple(trends[other] for other in CONTEXT_TFS[tf] if other in trends),
             sign=sign, counter_trend=counter_trend, confirmed_counter=rsi_div == expected or meta.kind == "PP_TRUE",
             freshness=freshness, kind=meta.kind, confirmed=confirmed_watch or retest_now or divergence,
-            adverse=adverse_flush_context,
-            flow_aligned=absorbed or (futures is not None and sign * futures > 0 and (
-                spot is not None and sign * spot > 0 or oi_chg_15m is not None and oi_chg_15m > 0
-            )),
+            adverse=adverse_flush_context or (futures is not None and sign * futures <= -15_000),
+            flow_aligned=aligned_flow, context_penalties=context_penalties,
             indicator_confirmed=divergence or (STRATEGIES[meta.kind] == "TREND_BREAKOUT" and bool(indicators["bb_squeeze"])),
             structural_tp1=kind1 != "struct_mid",
         )

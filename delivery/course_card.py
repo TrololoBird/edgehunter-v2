@@ -359,7 +359,7 @@ def render_course_card(
         elif spot_cvd < 0 and perp_cvd < 0:
             aligned_label += " (продажи)"
     flow_labels = {
-        "NO_SPOT": "Нет спотового рынка",
+        "NO_SPOT": "Нет спота на Binance · Basis к индексу",
         "SPOT_PERP_ALIGNED": aligned_label,
         "SPOT_PERP_DIVERGENT": "Спот и перп разнонаправлены",
     }
@@ -396,10 +396,12 @@ def render_course_card(
     meta_parts = [f"v{logic_ver}"]
     score_line = None
     if (score := metadata["course_score"]) is not None:
-        labels = {"htf": "HTF", "structure": "структура", "flow": "поток",
-                  "indicators": "индикаторы", "tp1": "цель"}
-        factors = sorted(((key, value) for key, value in metadata["score_breakdown"].items()
-                          if key in labels and value), key=lambda item: -abs(item[1]))[:3]
+        labels = {"base": "база", "htf": "HTF", "structure": "структура", "flow": "поток",
+                  "indicators": "индикаторы", "tp1": "цель", "context_penalties": "контекст"}
+        factors = [(key, value) for key, value in metadata["score_breakdown"].items() if key in labels and value]
+        if (clamp := score - sum(value for _, value in factors)):
+            labels["clamp"] = "лимит"
+            factors.append(("clamp", clamp))
         score_line = " · ".join([f"Скор: {score}/100", *(f"{labels[key]} {value:+}" for key, value in factors)])
     if geometry.get("counter_trend"):
         meta_parts.append("COUNTER_TREND")

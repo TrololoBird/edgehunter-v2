@@ -258,9 +258,10 @@ def course_score_route(timeframe: str, score: int) -> str | None:
 
 def score_course(*, htf_trends: tuple[int, ...], sign: int, counter_trend: bool, confirmed_counter: bool,
                  freshness: str, kind: str, confirmed: bool, adverse: bool, flow_aligned: bool,
-                 indicator_confirmed: bool, structural_tp1: bool) -> tuple[int, dict[str, int]]:
+                 indicator_confirmed: bool, structural_tp1: bool, context_penalties: int = 0) -> tuple[int, dict[str, int]]:
     htf = (-5 if confirmed_counter else -20) if counter_trend else (
-        25 if sign in htf_trends else 10 if htf_trends and all(trend == 0 for trend in htf_trends) else 0
+        25 if htf_trends and all(trend == sign for trend in htf_trends) else
+        15 if sign in htf_trends else 10 if htf_trends and all(trend == 0 for trend in htf_trends) else 0
     )
     if freshness == "DOUBLE_TRAP":
         structure = 15
@@ -275,5 +276,6 @@ def score_course(*, htf_trends: tuple[int, ...], sign: int, counter_trend: bool,
         "flow": -10 if adverse else 15 if flow_aligned else 0,
         "indicators": 5 if indicator_confirmed else 0,
         "tp1": 5 if structural_tp1 else 0,
+        "context_penalties": context_penalties,
     }
     return max(0, min(100, sum(breakdown.values()))), breakdown

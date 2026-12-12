@@ -90,3 +90,21 @@ def test_merge_rejects_chain_and_intervening_excursion():
     assert can_merge_ranges("15m", 98, 101, 1, ())
     assert not can_merge_ranges("15m", 98, 102, 1, ())
     assert not can_merge_ranges("15m", 98, 101, 1, (Candle(0, 100, 102.6, 99, 100, 1),))
+
+
+@pytest.mark.parametrize("funding", (-.004, .004))
+def test_course_rejects_cumulative_funding_at_v24_1_boundary(funding):
+    snapshot, zone = sample("1h", "PP_TRUE", "LONG")
+    assert course_decisions(snapshot, [zone], {}, phase_context={
+        "funding_8h": -.000765173, "funding_24h": funding,
+    })[0][2] == "COURSE_PUMP_DUMP_REGIME"
+
+
+def test_partial_senior_alignment_and_context_penalties_are_accounted():
+    score, factors = score_course(htf_trends=(0, 1), sign=1, counter_trend=False,
+                                 confirmed_counter=False, freshness="FRESH", kind="RANGE",
+                                 confirmed=False, adverse=True, flow_aligned=False,
+                                 indicator_confirmed=True, structural_tp1=True, context_penalties=-20)
+    assert factors["htf"] == 15
+    assert factors["flow"] == -10 and factors["context_penalties"] == -20
+    assert score == sum(factors.values()) == 45
