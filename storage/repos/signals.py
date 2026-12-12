@@ -12,7 +12,7 @@ from snapshot.store import TIMEFRAME_MS
 from engine.course_structure import TF_RANK
 from storage import trade_journal
 from strategies.course import SIGNAL_LOGIC_VERSION
-from strategies.course_context import telegram_course_eligible
+
 
 
 SIGNAL_STATES = frozenset(
@@ -390,12 +390,9 @@ class SignalsRepository:
                 result = []
                 for row in rows:
                     row["setup"] = json.loads(row.pop("setup_json") or "{}")
-                    if telegram_course_eligible(
-                        row["setup"], direction=row["direction"], strategy_id=row["strategy_id"], include_scalp=include_scalp,
-                    ):
-                        result.append(row)
-                        if len(result) >= 10:
-                            break
+                    result.append(row)
+                    if len(result) >= 10:
+                        break
                 return result
         eligible = json.dumps(eligible_symbols) if eligible_symbols is not None else None
         return await asyncio.to_thread(read)

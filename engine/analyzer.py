@@ -248,6 +248,8 @@ def _build_plan_context(
                                   if zone.structure.profile_method == "pivot_wick" else None),
         "pre_base_swing_extreme": geometry.get("pre_base_swing_extreme"),
         "geometry": geometry,
+        "course_score": geometry["course_score"],
+        "score_breakdown": geometry["score_breakdown"],
         "target_zones": target_zones,
         "liquidity": plan_liquidity(snapshot, plan, state),
         "funding_8h": (derivatives or {}).get("funding_8h"),
@@ -498,7 +500,7 @@ async def analyze_market(
             "zone_count": len(selection.zones),
             "structure_levels": selection.structure_levels,
             "anomaly_count": len(anomalies),
-            "course_data_gaps": state.data_gaps if in_core and snapshot.has_spot_market is True else (),
+            "course_data_gaps": state.data_gaps if in_core else (),
             "strategy_results": {"DATA_DEGRADED": len(strategies)},
             "strategy_results_by_strategy": {strategy: {"DATA_DEGRADED": 1} for strategy in strategies},
             "degraded_fields_by_strategy": {
@@ -508,7 +510,7 @@ async def analyze_market(
 
     diagnostics: dict[str, Any] = {}
     evaluation: list[Any] = []
-    if in_core and snapshot.has_spot_market is True:
+    if in_core:
         recent_anom, recent_brk = await repo.recent_course_events(symbol, as_of_ms) if repo else ((), ())
         admission_context = {
             "recent_anomalies": tuple(dict(a) if isinstance(a, dict) else a for a in (recent_anom or ())),
@@ -533,8 +535,11 @@ async def analyze_market(
     strategy_results_by_strategy: dict[str, Counter[str]] = {}
     snapshot_decisions: list[dict[str, Any]] = []
     for zone, plan, reason in evaluation:
+        await asyncio.sleep(0)
         strategy = COURSE_STRATEGIES[zone.structure.kind]
-        if plan is not None and repo is not None:
+        if plan is not None and reason == "COURSE_SCORE_WATCH" and repo is not None:
+            reason = await repo.signal_blocker(zone, plan) or reason
+        if plan is not None and reason is None and repo is not None:
             admit = admit_course or repo.admit_signal
             precomputed_ctx = await asyncio.to_thread(
                 _build_plan_context, snapshot, selection, state, derivatives, diagnostics, plan, zone,
@@ -558,6 +563,8 @@ async def analyze_market(
             "zone_tier": metrics.get("zone_tier"),
             "geometry": metrics.get("geometry"),
             "watch_confirmation": metrics.get("watch_confirmation"),
+            "course_score": metrics.get("course_score"),
+            "score_breakdown": metrics.get("score_breakdown"),
         })
         code = reason or "MATCHED"
         strategy_results[code] += 1

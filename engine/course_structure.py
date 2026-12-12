@@ -289,6 +289,21 @@ def _two_bodies(a: Candle, b: Candle, boundary: float, sign: int) -> bool:
     return all(sign * (p - boundary) > 0 for p in (a.open, a.close, b.open, b.close))
 
 
+ZONE_HEIGHT_FRACTION = {"5m": 0.06, "15m": 0.06, "1h": 0.10, "4h": 0.14, "1d": 0.18}
+
+
+def compact_zone(tf: str, low: float, high: float, atr: float) -> bool:
+    cap = ZONE_HEIGHT_FRACTION.get(tf)
+    return (cap is not None and all(math.isfinite(value) for value in (low, high, atr))
+            and low > 0 and atr > 0 and 0 < high - low <= min(3.5 * atr, cap * (low + high) / 2))
+
+
+def can_merge_ranges(tf: str, low: float, high: float, atr: float, intervening: tuple[Candle, ...]) -> bool:
+    return compact_zone(tf, low, high, atr) and all(
+        bar.low >= low - 1.5 * atr and bar.high <= high + 1.5 * atr for bar in intervening
+    )
+
+
 def structure_bounds(meta: StructureLevel) -> tuple[float, float]:
     return (meta.wick_low if meta.wick_low is not None else meta.base_low,
             meta.wick_high if meta.wick_high is not None else meta.base_high)
@@ -559,6 +574,8 @@ def range_levels(snapshot: MarketSnapshot, tf: str, bars: tuple[Candle, ...],
                                       entry, entry, entry, count, 0.0, "range_boundary",
                                       wick_low=wick_low, wick_high=wick_high)
                 atr = atr14(bars[:ready+1]) or 0
+                if not compact_zone(tf, low, high, atr):
+                    continue
                 for index, previous in enumerate(ranges):
                     prior = previous.structure
                     prior_low, prior_high = structure_bounds(prior)
@@ -571,6 +588,12 @@ def range_levels(snapshot: MarketSnapshot, tf: str, bars: tuple[Candle, ...],
                             or not (intersection > 0.5 * span or abs(prior.poc - entry) <= LEVEL_CLUSTER_ATR * atr)):
                         continue
                     merged_low, merged_high = min(low, prior.base_low), max(high, prior.base_high)
+                    between = tuple(bar for bar in bars[:ready + 1]
+                                    if min(prior.breakout_at_ms, meta.started_at_ms) <= bar.ts_ms
+                                    < max(prior.breakout_at_ms, meta.started_at_ms))
+                    if not can_merge_ranges(tf, merged_low, merged_high, atr, between):
+                        ranges[index] = _zone(snapshot.symbol, meta, bars[ready + 1:], sign)
+                        break
                     edge = merged_low if sign > 0 else merged_high
                     updated = replace(meta, started_at_ms=prior.started_at_ms,
                                       base_low=merged_low, base_high=merged_high,
@@ -851,6 +874,10 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None) -> tuple[lis
             yield from reversal_levels(snapshot.symbol, tf, bars, pivots[tf], dominant)
 
         levels.extend(cached(tf, "structure", (bars[-1].ts_ms, bars, senior), structures))
+    atrs = {tf: atr14(bars) or 0 for tf, bars in rows.items()}
+    levels = [zone for zone in levels if compact_zone(
+        zone.structure.timeframe, zone.structure.base_low, zone.structure.base_high, atrs[zone.structure.timeframe],
+    )]
     parents = sorted(levels, key=lambda z: (z.structure.breakout_at_ms, z.zone_id), reverse=True)
     for tf in ("5m", "15m", "1h", "4h"):
         bars = rows[tf]
@@ -867,6 +894,9 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None) -> tuple[lis
         )
         levels.extend(cached(tf, "stop_volume", (end, bars, parent_geometry),
                              lambda: stop_volume_levels(snapshot.symbol, tf, bars, eligible, minutes)))
+    levels = [zone for zone in levels if compact_zone(
+        zone.structure.timeframe, zone.structure.base_low, zone.structure.base_high, atrs[zone.structure.timeframe],
+    )]
     pp_confirmations = {}
     for zone in levels:
         meta = zone.structure
@@ -884,7 +914,6 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None) -> tuple[lis
             levels[index] = replace(zone, is_active=False, structure=replace(
                 meta, invalidated=True, invalidated_at_ms=superseded_at))
     rank = {kind: index for index, kind in enumerate(LEVEL_PRIORITY)}
-    atrs = {tf: atr14(bars) or 0 for tf, bars in rows.items()}
     accepted: dict[tuple[str, str], list[float]] = {}
     shadowed = set()
     for zone in sorted(levels, key=lambda item: (

@@ -15,7 +15,7 @@ from config import load_runtime_config
 from core.types import Candle, MarketSnapshot, StructureLevel, Zone
 from data.feed_values import now_ms as _shared_now_ms, set_clock_offset_ms
 from delivery.card_renderer import CardRenderer
-from delivery.course_card import render_course_card, render_trade_event_reply
+from delivery.course_card import course_delivery_metadata, hide_course_followup, render_course_card, render_trade_event_reply
 from engine.course_structure import closed_series
 from engine.liq_map import stop_liquidation_magnet
 from engine.sd_notify import sd_notify, watchdog_loop
@@ -163,7 +163,7 @@ class TelegramDelivery:
         text = render_course_card(latest, anomalies=anomalies, tick_size=coin["tick_size"],
                                   market_price=coin["price"], stop_magnet=magnet,
                                   vst_risk_usdt=vst_risk,
-                                  vst_available=(latest["setup"].get("context_snapshot") or {}).get("vst_available"))
+                                  course_metadata=course_delivery_metadata(latest["setup"]))
         await self.bot.publish_trade_event(latest["signal_id"], text, first=True, photo=photo)
 
     async def macro_reminders(self):
@@ -197,7 +197,7 @@ class TelegramDelivery:
                 claimed_ids = (row["id"], *(s["id"] for s in siblings)) if siblings else row["id"]
                 if not siblings and not await self.repo.claim_trade_followup(row["id"]):
                     continue
-                if row["kind"] == "NO_FILL_CLOSED" and row["reason"] == "VST_CONTRACT_UNAVAILABLE":
+                if hide_course_followup(row):
                     await self.repo.finish_trade_followup(claimed_ids, "SKIPPED_INFO")
                     continue
                 result = await self.bot.send_trade_followup(

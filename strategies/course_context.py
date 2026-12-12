@@ -246,20 +246,34 @@ def _indicator_context(snapshot, tf, direction, entry, tp1=None, tp2=None, struc
 
 
 
-def telegram_course_eligible(setup, *, direction, strategy_id, include_scalp=True):
-    context = setup.get("context_snapshot") or {}
-    timeframe = setup.get("structure_tf")
-    if context.get("data_complete") != 1 or (timeframe == "5m" and not include_scalp):
-        return False
-    if timeframe != "15m":
-        return True
-    # Trend-following setups accept hidden divergence or a BB squeeze.
-    expected = "bullish" if direction == "LONG" else "bearish"
-    for field in ("rsi_divergence", "macd_line_divergence", "macd_hist_divergence"):
-        divergence = context.get(field)
-        if not isinstance(divergence, str):
-            continue
-        eligible = {f"hidden_{expected}"} if strategy_id == "TREND_BREAKOUT" else {expected, f"hidden_{expected}"}
-        if divergence.lower().removeprefix("regular_") in eligible:
-            return True
-    return context.get("bb_squeeze") == 1
+def course_score_threshold(timeframe: str) -> int:
+    return 75 if timeframe == "15m" else 70
+
+
+def course_score_route(timeframe: str, score: int) -> str | None:
+    if score >= course_score_threshold(timeframe):
+        return None
+    return "COURSE_SCORE_WATCH" if score >= 50 else "COURSE_SCORE_BELOW_THRESHOLD"
+
+
+def score_course(*, htf_trends: tuple[int, ...], sign: int, counter_trend: bool, confirmed_counter: bool,
+                 freshness: str, kind: str, confirmed: bool, adverse: bool, flow_aligned: bool,
+                 indicator_confirmed: bool, structural_tp1: bool) -> tuple[int, dict[str, int]]:
+    htf = (-5 if confirmed_counter else -20) if counter_trend else (
+        25 if sign in htf_trends else 10 if htf_trends and all(trend == 0 for trend in htf_trends) else 0
+    )
+    if freshness == "DOUBLE_TRAP":
+        structure = 15
+    elif freshness == "WEAKENED":
+        structure = 5 if confirmed else -10
+    elif kind == "PP_EARLY":
+        structure = 8 if confirmed else -10
+    else:
+        structure = 15 if freshness == "FRESH" else 0
+    breakdown = {
+        "base": 35, "htf": htf, "structure": structure,
+        "flow": -10 if adverse else 15 if flow_aligned else 0,
+        "indicators": 5 if indicator_confirmed else 0,
+        "tp1": 5 if structural_tp1 else 0,
+    }
+    return max(0, min(100, sum(breakdown.values()))), breakdown

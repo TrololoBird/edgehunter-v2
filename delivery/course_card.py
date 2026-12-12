@@ -255,6 +255,20 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_o
     return "\n".join([*body_lines, *(["<b>Рыночный фон</b>", *lines] if lines else []), *link_lines])
 
 
+def course_delivery_metadata(setup, *, cached_vst: bool | None = None):
+    context = setup.get("context_snapshot") or {}
+    geometry = context.get("geometry") or {}
+    return {
+        "vst_available": context.get("vst_available") if cached_vst is None else cached_vst,
+        "course_score": context.get("course_score", geometry.get("course_score")),
+        "score_breakdown": context.get("score_breakdown", geometry.get("score_breakdown")) or {},
+    }
+
+
+def hide_course_followup(event) -> bool:
+    return event.get("kind") == "NO_FILL_CLOSED" and event.get("reason") == "VST_CONTRACT_UNAVAILABLE"
+
+
 def render_course_card(
     row,
     *,
@@ -263,7 +277,7 @@ def render_course_card(
     market_price=None,
     stop_magnet=None,
     vst_risk_usdt: float | None = None,
-    vst_available: bool | None = None,
+    course_metadata=None,
 ):
     setup = row.get("setup") or {}
     context = setup.get("context_snapshot") or {}
@@ -377,7 +391,16 @@ def render_course_card(
             logic_ver = int(prefix) if prefix.isdigit() else SIGNAL_LOGIC_VERSION
         else:
             logic_ver = SIGNAL_LOGIC_VERSION
+    metadata = course_metadata or course_delivery_metadata(setup)
+    vst_available = metadata["vst_available"]
     meta_parts = [f"v{logic_ver}"]
+    score_line = None
+    if (score := metadata["course_score"]) is not None:
+        labels = {"htf": "HTF", "structure": "структура", "flow": "поток",
+                  "indicators": "индикаторы", "tp1": "цель"}
+        factors = sorted(((key, value) for key, value in metadata["score_breakdown"].items()
+                          if key in labels and value), key=lambda item: -abs(item[1]))[:3]
+        score_line = " · ".join([f"Скор: {score}/100", *(f"{labels[key]} {value:+}" for key, value in factors)])
     if geometry.get("counter_trend"):
         meta_parts.append("COUNTER_TREND")
     if refined.get("applied"):
@@ -409,7 +432,7 @@ def render_course_card(
     lines = [
         f"<b>{escape(symbol)} · {escape(tf)} · {escape(direction)} · {name}</b>",
         f"<b>{verdict}</b>" + ("" if in_trade else f" · до {until}{distance}"),
-        levels, risk_line, escape(meta_line), *alternative, escape(context_line),
+        levels, risk_line, escape(meta_line), *([escape(score_line)] if score_line else []), *alternative, escape(context_line),
     ]
     context_idx = len(lines) - 1
     if caption_units("\n".join(lines)) > 668:

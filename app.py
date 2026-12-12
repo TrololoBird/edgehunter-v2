@@ -36,7 +36,10 @@ from data.ccxt_transport import IncompleteTradePagination
 from data.feed_values import now_ms as _exchange_now_ms
 from data.live_touch_tracker import may_touch_plan, needs_intraminute_order, validated_path
 from data.market_feed import MarketFeed, put_drop_oldest
-from delivery.course_card import render_course_card, render_trade_event_reply, terminal_link, with_market_context
+from delivery.course_card import (
+    course_delivery_metadata, hide_course_followup, render_course_card, render_trade_event_reply,
+    terminal_link, with_market_context,
+)
 from delivery.outbox import TelegramOutbox, dispatch_outbox
 from delivery.minute_card import (
     render_macro_rebound_card,
@@ -717,7 +720,9 @@ class EdgeHunterApp:
         available = self._vst_client.cached_contract_available(plan.symbol) if self._vst_client else None
         def admission_context():
             resolved = context() if callable(context) else context
-            return {**(resolved or {}), "vst_available": available}
+            return {**(resolved or {}), "vst_available": course_delivery_metadata(
+                {"context_snapshot": resolved}, cached_vst=available,
+            )["vst_available"]}
 
         reason = await self.repo.admit_signal(
             zone, plan, as_of_ms, admission_context if available is not None else context,
@@ -928,7 +933,7 @@ class EdgeHunterApp:
                             row, anomalies=anomalies, tick_size=metadata.tick_size if metadata else None,
                             market_price=snapshot.price if snapshot is not None else None,
                             vst_risk_usdt=self.runtime_config.bingx_vst_risk_usdt,
-                            vst_available=vst_available,
+                            course_metadata=course_delivery_metadata(row["setup"], cached_vst=vst_available),
                         ),
                         first=True, photo=photo,
                     )
@@ -949,7 +954,7 @@ class EdgeHunterApp:
                 claimed_ids = (row["id"], *(s["id"] for s in siblings)) if siblings else row["id"]
                 if not siblings and not await self.repo.claim_trade_followup(row["id"]):
                     continue
-                if row["reason"] == "VST_CONTRACT_UNAVAILABLE":
+                if hide_course_followup(row):
                     await self.repo.finish_trade_followup(claimed_ids, "SKIPPED_INFO")
                     continue
                 text = render_trade_event_reply(row, sibling=siblings)

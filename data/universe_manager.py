@@ -64,7 +64,7 @@ class UniverseManager:
                 volumes[name] = volume
             book = book_by_symbol.get(name, {})
             bid, ask = number(book.get("bidPrice")), number(book.get("askPrice"))
-            if name not in spot_markets or name not in catalog:
+            if name not in catalog:
                 continue
             turnover_rank.append(name)
             if (volume >= MIN_RADAR_TURNOVER and move is not None and abs(move) < 40
@@ -80,7 +80,7 @@ class UniverseManager:
             if name in incumbent and (name in eligible or name not in self._core_soft_failures)
         }
         self._core_soft_failures = soft_failures
-        protected_core = protected.intersection(spot_markets)
+        protected_core = protected.intersection(catalog)
         ranked = sorted(protected_core, key=lambda name: (name not in incumbent, -volumes[name], name))
         ranked.extend(name for name in turnover_rank if name in retained and name not in protected_core)
         ranked.extend(name for name in turnover_rank if name in eligible and name not in retained
@@ -90,20 +90,21 @@ class UniverseManager:
         used_spot = set()
         radar_reserve = 0
         for name in ranked:
-            if len(core_list) >= self.top_n and name not in protected_core:
+            if len(core_list) >= self.top_n:
                 break
-            code = spot_markets[name]
-            if code in used_spot:
+            code = spot_markets.get(name)
+            if code is not None and code in used_spot:
                 continue
-            used_spot.add(code)
+            if code is not None:
+                used_spot.add(code)
             core_list.append(name)
             radar_reserve += volumes[name] < MIN_CORE_TURNOVER
         core = tuple(core_list)
         if not core:
             raise RuntimeError("Binance COURSE_CORE is empty")
-        new_spot = {name: spot_markets[name] for name in core}
+        new_spot = {name: spot_markets[name] for name in core if name in spot_markets}
         self._core_warming.intersection_update(core)
-        self._core_warming.update(name for name in core if self.spot_market_symbols.get(name) != new_spot[name])
+        self._core_warming.update(name for name in core if self.spot_market_symbols.get(name) != new_spot.get(name))
         self.symbols = core
         self.minute_symbols = {
             name: unified for name, unified in catalog.items()
@@ -116,7 +117,7 @@ class UniverseManager:
                     del candidates[name]
         self._all_spot_markets = spot_markets
         self.spot_market_symbols = new_spot
-        self.spot_symbols = core
+        self.spot_symbols = tuple(new_spot)
         for name in core:
             self._metadata(name, self._minute_ticker_24h[name][1])
         for name in tuple(self.hot_symbols):
@@ -375,7 +376,7 @@ class UniverseManager:
                 continue
             updated = (self.symbols, frozenset(self.minute_symbols), self.spot_market_symbols)
             added = tuple(symbol for symbol in self.symbols
-                          if current[2].get(symbol) != self.spot_market_symbols[symbol])
+                          if symbol not in current[0] or current[2].get(symbol) != self.spot_market_symbols.get(symbol))
             removed = tuple(symbol for symbol in current[0] if symbol not in updated[0])
             if added or removed:
                 logger.info("Universe WS rotation: core added=%s removed=%s radar=%d", added, removed, len(updated[1]))

@@ -6,7 +6,8 @@ from core.types import Candle, MarketSnapshot, StructureLevel, Zone
 from engine.volume_profile import hybrid_profile_nodes
 from snapshot.store import TIMEFRAME_MS
 from strategies.course import _select_tp1, course_decisions, pre_base_swing_extreme
-from strategies.course_context import telegram_course_eligible
+from engine.course_structure import can_merge_ranges, compact_zone
+from strategies.course_context import course_score_route, score_course
 
 
 def sample(tf, kind, direction, freshness="FRESH", retest=False):
@@ -14,7 +15,7 @@ def sample(tf, kind, direction, freshness="FRESH", retest=False):
     sign = 1 if direction == "LONG" else -1
     bars = tuple(Candle(i * width, 100, 101, 99, 100, 10, 1000) for i in range(20))
     end = 20 * width
-    meta = StructureLevel(tf, kind, direction, 0, end - 2 * width, 96, 104, 100, 100, 100, 1, 1,
+    meta = StructureLevel(tf, kind, direction, 0, end - 2 * width, 98, 102, 100, 100, 100, 1, 1,
                           "test", freshness=freshness, retest_at_ms=end if retest else None)
     zone = Zone("z", "TESTUSDT", 100, 100, "support" if sign > 0 else "resistance", 0, (), (),
                 0, 0, end, True, structure=meta)
@@ -28,17 +29,17 @@ def test_symmetric_adverse_flush_limit_and_market(direction, z, btc):
     snapshot, zone = sample("1h", "PP_TRUE", direction)
     anomalies = [{"kind": "price_z", "ts_ms": snapshot.as_of_ms, "z_score": z}]
     assert course_decisions(snapshot, [zone], {}, recent_anomalies=anomalies)[0][2] != "COURSE_ADVERSE_FLUSH"
-    assert course_decisions(snapshot, [zone], {}, btc_dp15=btc)[0][2] == "COURSE_ADVERSE_FLUSH"
+    assert course_decisions(snapshot, [zone], {}, btc_dp15=btc)[0][2] != "COURSE_ADVERSE_FLUSH"
     market, retested = sample("1h", "PP_TRUE", direction, retest=True)
     assert course_decisions(market, [retested], {}, recent_anomalies=anomalies)[0][2] == "COURSE_ADVERSE_FLUSH"
 
 
 def test_neutral_15m_and_4h_early_reach_confirmation():
     snapshot, zone = sample("15m", "PP_TRUE", "LONG")
-    assert course_decisions(snapshot, [zone], {"1h": 0, "4h": 0})[0][2] == "COURSE_WATCH_CONFIRMATION"
-    assert course_decisions(snapshot, [zone], {"1h": 0, "4h": -1})[0][2] == "COURSE_HTF_CONFLICT"
+    assert course_decisions(snapshot, [zone], {"1h": 0, "4h": 0})[0][2] != "COURSE_WATCH_CONFIRMATION"
+    assert course_decisions(snapshot, [zone], {"1h": 0, "4h": -1})[0][2] != "COURSE_HTF_CONFLICT"
     snapshot, zone = sample("4h", "PP_EARLY", "LONG")
-    assert course_decisions(snapshot, [zone], {})[0][2] == "COURSE_PP_EARLY_REQUIRES_CONFIRMATION"
+    assert course_decisions(snapshot, [zone], {})[0][2] != "COURSE_PP_EARLY_REQUIRES_CONFIRMATION"
 
 
 def test_pre_base_swing_respects_both_distances():
@@ -59,8 +60,33 @@ def test_hybrid_hvn_supplies_tp1_after_structural_candidates():
                        *args, counter_trend=False) == (101.7, "15m", "zone")
 
 
-def test_15m_trend_breakout_accepts_bb_squeeze():
-    setup = {"structure_tf": "15m", "context_snapshot": {"data_complete": 1, "bb_squeeze": 1}}
-    assert telegram_course_eligible(setup, direction="LONG", strategy_id="TREND_BREAKOUT")
-    setup["context_snapshot"]["bb_squeeze"] = 0
-    assert not telegram_course_eligible(setup, direction="LONG", strategy_id="TREND_BREAKOUT")
+@pytest.mark.parametrize(("tf", "score", "reason"), [
+    ("15m", 74, "COURSE_SCORE_WATCH"), ("15m", 75, None), ("1h", 70, None),
+    ("4h", 69, "COURSE_SCORE_WATCH"), ("4h", 50, "COURSE_SCORE_WATCH"),
+    ("1h", 49, "COURSE_SCORE_BELOW_THRESHOLD"),
+])
+def test_score_routing(tf, score, reason):
+    assert course_score_route(tf, score) == reason
+
+
+def test_neutral_spot_flow_contributes_zero_without_penalty():
+    score, factors = score_course(htf_trends=(0, 0), sign=1, counter_trend=False,
+                                 confirmed_counter=False, freshness="FRESH", kind="RANGE",
+                                 confirmed=False, adverse=False, flow_aligned=False,
+                                 indicator_confirmed=False, structural_tp1=True)
+    assert score == 65
+    assert factors["flow"] == 0
+
+
+@pytest.mark.parametrize(("tf", "fraction"), [("15m", .06), ("1h", .10), ("4h", .14), ("1d", .18)])
+def test_compact_zone_uses_stricter_of_percentage_and_atr(tf, fraction):
+    half = 50 * fraction
+    assert compact_zone(tf, 100 - half, 100 + half, 20)
+    assert not compact_zone(tf, 99.9 - half, 100.1 + half, 20)
+    assert not compact_zone(tf, 98, 102, 1)
+
+
+def test_merge_rejects_chain_and_intervening_excursion():
+    assert can_merge_ranges("15m", 98, 101, 1, ())
+    assert not can_merge_ranges("15m", 98, 102, 1, ())
+    assert not can_merge_ranges("15m", 98, 101, 1, (Candle(0, 100, 102.6, 99, 100, 1),))

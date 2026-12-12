@@ -180,5 +180,6 @@ def record_course_rejection(snapshot, zone, strategy, reason, metrics):
             "z_30m", "price_z_age_s", "adverse_price_z", "adverse_oi_cvd", "adverse_btc",
             "btc_dp15", "btc_dp30", "session_tag", "decision_price",
             "oi_delta_15m", "perp_cvd_15m", "spot_cvd_15m", "rr_net", "wall_age_s",
+            "course_score", "score_breakdown", "risk_pct", "risk_atr",
         )},
     }))
