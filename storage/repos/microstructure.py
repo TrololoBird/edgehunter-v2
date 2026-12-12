@@ -404,6 +404,7 @@ class MicrostructureRepository:
                       ),
                       "plan": signal.pump_trade_plan if signal.sl_price is not None else None,
                       "local_hl_5m": signal.local_hl_5m,
+                      "spot_cvd_status": signal.spot_cvd_status,
                   }, None) if inserted.rowcount else None, signal.signal_id))
 
     async def pending_pump_dump_signals(self, *, since_ms: int) -> list[dict[str, Any]]:

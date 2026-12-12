@@ -21,6 +21,26 @@ def round_to_tick(price: float, tick_size: float, mode: str = "nearest") -> floa
     return float(ticks * tick_decimal)
 
 
+def vwap_contribution(bar: Candle) -> tuple[float, float]:
+    base = bar.volume
+    if not math.isfinite(base) or base <= 0:
+        return 0.0, 0.0
+    quote = bar.quote_volume
+    if quote is None:
+        quote = (bar.high + bar.low + bar.close) / 3 * base
+    return (quote, base) if math.isfinite(quote) and quote > 0 else (0.0, 0.0)
+
+
+def volume_weighted_average_price(bars: Sequence[Candle]) -> float | None:
+    quote = base = 0.0
+    for bar in bars:
+        value, volume = vwap_contribution(bar)
+        quote += value
+        base += volume
+    price = quote / base if base > 0 else None
+    return price if price is not None and math.isfinite(price) else None
+
+
 def modified_zscore(
     value: Optional[float], history: Optional[Sequence[float]], min_n: int = 20
 ) -> Optional[float]:

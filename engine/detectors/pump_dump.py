@@ -11,6 +11,7 @@ from typing import Callable, Any, Optional, Sequence
 
 import numpy as np
 
+from core.math_utils import volume_weighted_average_price
 from core.types import Candle, MarketSnapshot
 from snapshot.store import TIMEFRAME_MS, LiquidationPoint
 
@@ -127,6 +128,7 @@ class PumpDumpFeatures:
     oi_to_adv_24h: Optional[float] = None
     adv_24h: Optional[float] = None
     oi_samples: tuple[tuple[int, float], ...] = ()
+    spot_cvd_status: str = "unavailable"
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +172,7 @@ class PumpDumpSignal:
     obi_20: Optional[float]
     lvi_bid: Optional[float]
     rules_matched: tuple[str, ...]
+    spot_cvd_status: str = "unavailable"
     invalidated_by_signal_id: Optional[str] = None
     entry_price: float = 0.0
     sl_price: Optional[float] = None
@@ -359,21 +362,30 @@ def _norm_deltas(
     last_15m: Optional[Candle],
     spot_flow: Sequence[tuple[int, float, float]],
     as_of_ms: int,
-) -> tuple[Optional[float], Optional[float]]:
+) -> tuple[float | None, float | None, str]:
     perp_norm = None
     if (last_15m is not None and last_15m.quote_volume is not None
             and last_15m.taker_buy_quote is not None and last_15m.quote_volume > 0):
         perp_norm = (2.0 * last_15m.taker_buy_quote - last_15m.quote_volume) / last_15m.quote_volume
-    spot_norm = None
-    valid_spot = [pt for pt in spot_flow if pt[0] <= as_of_ms]
-    if len(valid_spot) >= 2:
-        end_ts, end_cvd, end_turn = valid_spot[-1]
-        ref = next((pt for pt in reversed(valid_spot) if pt[0] <= end_ts - 900_000), None)
-        if ref is not None:
-            d_turn = end_turn - ref[2]
-            if d_turn > 0:
-                spot_norm = (end_cvd - ref[1]) / d_turn
-    return perp_norm, spot_norm
+    points = [pt for pt in spot_flow if pt[0] <= as_of_ms and all(map(math.isfinite, pt[1:]))]
+    end = max(points, key=lambda pt: pt[0], default=None)
+    if end is None:
+        return perp_norm, None, "unavailable"
+    end_ts, end_cvd, end_turn = end
+    tolerance = 120_000
+    if as_of_ms - end_ts > tolerance:
+        return perp_norm, None, "stale"
+    target = end_ts - TIMEFRAME_MS["15m"]
+    ref = max((pt for pt in points if pt[0] <= target), key=lambda pt: pt[0], default=None)
+    if ref is None:
+        return perp_norm, None, "unavailable"
+    if target - ref[0] > tolerance:
+        return perp_norm, None, "stale"
+    turnover = end_turn - ref[2]
+    delta = end_cvd - ref[1]
+    if turnover <= 0 or not math.isfinite(delta) or not math.isfinite(turnover):
+        return perp_norm, None, "unavailable"
+    return perp_norm, delta / turnover, "fresh"
 
 
 def _spot_volume_window(spot_flow: Sequence[tuple[int, float, float]], as_of_ms: int, window_ms: int) -> Optional[float]:
@@ -407,43 +419,53 @@ def volume_profile_poc(bars: Sequence[Candle], start_ms: int = 0) -> float | Non
     return low + (bins.index(max(bins)) + 0.5) * width
 
 
-def daily_volume_reference(snapshot: MarketSnapshot) -> dict[str, float]:
+def daily_volume_reference(snapshot: MarketSnapshot, *, listing_at_ms: int | None = None) -> dict[str, float]:
     day = TIMEFRAME_MS["1d"]
     today = snapshot.as_of_ms // day * day
-    # Pick the finest resolution with a complete prior UTC session.
+    result: dict[str, float] = {}
     for start, end, key in ((today - day, today, "ppoc_1d"), (today, snapshot.as_of_ms, "dpoc_1d")):
+        current = key == "dpoc_1d"
+        coverage = 0.0
         for tf in ("1m", "15m", "1h"):
             width = TIMEFRAME_MS[tf]
-            count = (end - start) // width
+            first = start
+            if current and listing_at_ms is not None and start <= listing_at_ms < end:
+                first = listing_at_ms // width * width
+            count = (end - first) // width
             if not count:
                 continue
-            bars = [bar for bar in (getattr(snapshot, f"candles_{tf}") or ())
-                    if start <= bar.ts_ms and bar.ts_ms + width <= end]
-            starts = {bar.ts_ms for bar in bars if bar.quote_volume is not None}
-            if key == "dpoc_1d" and starts:
-                first = min(starts)
-                count = (end - first) // width
-            else:
-                first = start
-            if len(starts) == count and all(first + i * width in starts for i in range(count)):
-                poc = volume_profile_poc(bars)
+            bars = {bar.ts_ms: bar for bar in (getattr(snapshot, f"candles_{tf}") or ())
+                    if first <= bar.ts_ms and bar.ts_ms + width <= end and (bar.ts_ms - first) % width == 0
+                    and bar.quote_volume is not None and math.isfinite(bar.quote_volume) and bar.quote_volume >= 0}
+            share = 100.0 * len(bars) / count
+            coverage = max(coverage, share)
+            threshold = 80 if current else 100
+            if share >= threshold and min(bars) <= first + width:
+                poc = volume_profile_poc(tuple(bars.values()))
                 if poc is not None:
-                    return {key: poc}
-    return {}
+                    result[key] = poc
+                    coverage = share
+                    break
+        if current:
+            result["session_coverage_pct"] = coverage
+    return result
 
 
-def _anchored_vwap(bars_5m: Sequence[Candle], start_ms: int) -> Optional[float]:
-    pv = vol = 0.0
-    for b in bars_5m:
-        if b.ts_ms < start_ms:
-            continue
-        q = _bar_notional(b)
-        if q <= 0:
-            continue
-        tp = (b.high + b.low + b.close) / 3.0
-        pv += tp * q
-        vol += q
-    return pv / vol if vol > 0 else None
+def _anchored_vwap(bars: Sequence[Candle], start_ms: int) -> float | None:
+    return volume_weighted_average_price(tuple(bar for bar in bars if bar.ts_ms >= start_ms))
+
+
+def _impulse_bars(feat: PumpDumpFeatures, start_ms: int) -> tuple[Candle, ...]:
+    end = feat.as_of_ms
+    segments = []
+    for tf in ("1m", "5m", "15m", "1h"):
+        width = TIMEFRAME_MS[tf]
+        bars = {bar.ts_ms: bar for bar in getattr(feat, f"closed_{tf}")
+                if start_ms <= bar.ts_ms and bar.ts_ms + width <= end}
+        if bars:
+            end = min(bars)
+            segments.append(tuple(bars[stamp] for stamp in sorted(bars)))
+    return tuple(bar for segment in reversed(segments) for bar in segment)
 
 
 def compute_pump_dump_features(
@@ -538,7 +560,7 @@ def compute_pump_dump_features(
     if funding_8h_norm is None and funding_raw is not None and funding_interval_h > 0:
         funding_8h_norm = funding_raw * (8.0 / funding_interval_h)
 
-    perp_norm_15m, spot_norm_15m = _norm_deltas(last_15m, spot_flow, as_of_ms)
+    perp_norm_15m, spot_norm_15m, spot_cvd_status = _norm_deltas(last_15m, spot_flow, as_of_ms)
     perp_vol_4h = sum(_bar_notional(b) for b in closed_1h[-4:]) if len(closed_1h) >= 4 else None
     spot_vol_4h = _spot_volume_window(spot_flow, as_of_ms, 14_400_000)
     spot_vol_24h = _spot_volume_window(spot_flow, as_of_ms, 86_400_000)
@@ -601,6 +623,7 @@ def compute_pump_dump_features(
         funding_window_tag=funding_window_tag,
         perp_norm_delta_15m=perp_norm_15m,
         spot_norm_delta_15m=spot_norm_15m,
+        spot_cvd_status=spot_cvd_status,
         perp_vol_4h=perp_vol_4h,
         spot_vol_4h=spot_vol_4h,
         spot_vol_24h=spot_vol_24h,
@@ -736,13 +759,14 @@ class PumpDumpEngine:
             for hours in (6, 12, 18, 24):
                 leg = h1[-hours:]
                 start = leg[0]
-                anchor = min(
+                anchor = max(
                     ((ts, value) for ts, value in feat.oi_samples
-                     if abs(ts - start.ts_ms) <= TIMEFRAME_MS["15m"] and math.isfinite(value) and value > 0),
-                    key=lambda point: (abs(point[0] - start.ts_ms), point[0]), default=None,
+                     if 0 <= start.ts_ms - ts <= TIMEFRAME_MS["15m"] and math.isfinite(value) and value > 0),
+                    key=lambda point: point[0], default=None,
                 )
                 earlier = h1[max(0, len(h1) - hours - 24):-hours]
                 if (anchor is not None and start.open > 0 and leg[-1].close >= 1.25 * start.open
+                        and feat.oi_coin >= anchor[1]
                         and feat.oi_coin * leg[-1].close >= 1.15 * anchor[1] * start.open and earlier
                         and sum(map(_bar_notional, leg)) / len(leg)
                         >= 1.25 * sum(map(_bar_notional, earlier)) / len(earlier)):
@@ -844,18 +868,7 @@ class PumpDumpEngine:
         start = st.pump_start_ms
         if start is None:
             return
-        # Use disjoint resolutions to cover the whole impulse without double-counting turnover.
-        minute = [bar for bar in feat.closed_1m if bar.ts_ms >= start]
-        minute_start = minute[0].ts_ms if minute else feat.as_of_ms
-        five = [bar for bar in feat.closed_5m if start <= bar.ts_ms
-                and bar.ts_ms + TIMEFRAME_MS["5m"] <= minute_start]
-        five_start = five[0].ts_ms if five else minute_start
-        quarter = [bar for bar in feat.closed_15m if start <= bar.ts_ms
-                   and bar.ts_ms + TIMEFRAME_MS["15m"] <= five_start]
-        quarter_start = quarter[0].ts_ms if quarter else five_start
-        hourly = [bar for bar in feat.closed_1h if start <= bar.ts_ms
-                  and bar.ts_ms + TIMEFRAME_MS["1h"] <= quarter_start]
-        bars = hourly + quarter + five + minute
+        bars = _impulse_bars(feat, start)
         st.imp_vwap = _anchored_vwap(bars, start)
         st.imp_poc = volume_profile_poc(bars, start)
 
@@ -904,7 +917,7 @@ class PumpDumpEngine:
         close = bar.close
         funding = feat.funding_8h_norm
         oi = feat.oi_chg_15m
-        perp, spot = feat.perp_norm_delta_15m or 0.0, feat.spot_norm_delta_15m or 0.0
+        perp, spot = feat.perp_norm_delta_15m or 0.0, feat.spot_norm_delta_15m
         def reject(kind: str, reason: str) -> None:
             self._reject_shadow(st, feat, kind, reason)
 
@@ -969,7 +982,7 @@ class PumpDumpEngine:
         prev_bar = feat.closed_15m[-2] if len(feat.closed_15m) > 1 else None
         if not st.oi_flushed:
             reject(rebound, "oi_flushed")
-        elif max(perp, spot) <= 0:
+        elif perp <= 0 and (spot is None or spot <= 0):
             reject(rebound, "cvd")
         elif close <= bar.open or not (
             lower_wick >= 0.4 * (bar.high - bar.low) or prev_bar is not None and close > prev_bar.high
@@ -1058,7 +1071,7 @@ class PumpDumpEngine:
         base = st.observation_base
         if st.observation_start_ms is not None:
             st.observation_poc = volume_profile_poc(feat.closed_1m, st.observation_start_ms)
-            st.observation_vwap = _anchored_vwap(feat.closed_5m, st.observation_start_ms) or st.observation_vwap
+            st.observation_vwap = _anchored_vwap(_impulse_bars(feat, st.observation_start_ms), st.observation_start_ms)
         if base is not None and st.observation_high is not None:
             high = max(st.observation_high, bar.high)
             st.observation_high = high
@@ -1070,7 +1083,8 @@ class PumpDumpEngine:
                 (high - base) / base > 0.25
                 and feat.oi_chg_15m is not None and feat.oi_chg_15m < -0.5
                 and feat.perp_norm_delta_15m is not None and feat.perp_norm_delta_15m < 0
-                and (feat.spot_norm_delta_15m is None or feat.spot_norm_delta_15m < 0)
+                and (feat.spot_cvd_status == "unavailable" if feat.spot_norm_delta_15m is None
+                     else feat.spot_norm_delta_15m < 0)
                 and feat.rvol_15m >= 1.5
                 and (st.observation_exhaustion_high is None or high > st.observation_exhaustion_high)
                 and self._cooldown_ok(st, "PUMP_EXHAUSTION", feat.as_of_ms, 1_800_000)
@@ -1085,18 +1099,17 @@ class PumpDumpEngine:
         trough = min(range(len(window)), key=lambda i: window[i].low)
         impulse = window[trough:]
         low = impulse[0].low
-        volume = sum(item.volume for item in impulse)
-        if low <= 0 or volume <= 0:
-            return None
-        vwap = sum(_bar_notional(item) for item in impulse) / volume
-        if feat.price_last <= vwap:
+        start = impulse[0].ts_ms
+        vwap = _anchored_vwap(_impulse_bars(feat, start), start)
+        if low <= 0 or vwap is None or feat.price_last <= vwap:
             return None
         move_pct = (feat.price_last / low - 1.0) * 100.0
         early = (
             5.0 <= move_pct < 25.0 and feat.rvol_15m >= 3.0
             and ((feat.oi_chg_15m or 0.0) > 1.5 or (feat.oi_chg_1h or 0.0) > 5.0)
             and (feat.perp_norm_delta_15m or 0.0) > 0
-            and (feat.spot_norm_delta_15m is None or feat.spot_norm_delta_15m > 0)
+            and (feat.spot_cvd_status == "unavailable" if feat.spot_norm_delta_15m is None
+                 else feat.spot_norm_delta_15m > 0)
             and self._cooldown_ok(st, "EARLY_IGNITION", feat.as_of_ms, 7_200_000)
         )
         # An already extended move also seeded the legacy exhaustion episode.
@@ -1234,6 +1247,7 @@ class PumpDumpEngine:
             funding_window_tag=feat.funding_window_tag,
             perp_norm_delta_15m=feat.perp_norm_delta_15m,
             spot_norm_delta_15m=feat.spot_norm_delta_15m,
+            spot_cvd_status=feat.spot_cvd_status,
             liq_short_5m_usd=feat.liq_short_5m_usd,
             liq_long_5m_usd=feat.liq_long_5m_usd,
             top_pos_ls_ratio=feat.top_pos_ls_ratio,

@@ -7,7 +7,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
-from core.math_utils import modified_zscore
+from core.math_utils import modified_zscore, vwap_contribution
 from core.types import Candle
 from snapshot.store import TIMEFRAME_MS, FlowPoint, LiquidationPoint
 
@@ -198,15 +198,6 @@ def _breakdown_5m_open(bars: Sequence[Candle], start_ts_ms: int, end_close_ms: i
     return worst_open
 
 
-def _bar_pv(bar: Candle) -> tuple[float, float]:
-    if bar.volume <= 0:
-        return 0.0, 0.0
-    if bar.quote_volume is not None and math.isfinite(bar.quote_volume) and bar.quote_volume > 0:
-        return float(bar.quote_volume), float(bar.volume)
-    typical = (bar.high + bar.low + bar.close) / 3.0
-    return typical * bar.volume, float(bar.volume)
-
-
 class MacroReboundEngine:
     """Pair-coordinated deterministic V-rebound FSM for BTCUSDT and ETHUSDT."""
 
@@ -254,7 +245,7 @@ class MacroReboundEngine:
         pv_total = 0.0
         v_total = 0.0
         for item in after_peak:
-            pv, v = _bar_pv(item)
+            pv, v = vwap_contribution(item)
             pv_total += pv
             v_total += v
         spot_low, perp_low = _latest_cvd_at(flows, low_close_ms)
@@ -499,7 +490,7 @@ class MacroReboundEngine:
 
         # In FLUSH_ARMED:
         if not armed_now:
-            pv, v = _bar_pv(bar)
+            pv, v = vwap_contribution(bar)
             st.episode_pv += pv
             st.episode_v += v
             if st.flush_low is None or bar.low < st.flush_low:

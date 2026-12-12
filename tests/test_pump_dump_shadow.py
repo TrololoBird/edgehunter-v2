@@ -20,7 +20,7 @@ QUARTER = HOUR // 4
 )
 def test_public_pump_dump_evaluation_emits_ordered_shadow_levels(kind, phase, origin, high, low, profile, ohlc, buy):
     now = 48 * HOUR
-    minute = Candle(now - 60_000, profile, profile + 0.1, profile - 0.1, profile, 1, 100_000)
+    minute = Candle(now - 60_000, profile, profile + 0.1, profile - 0.1, profile, 100_000 / profile, 100_000)
     quarter = tuple(Candle(now - index * QUARTER, 100, 101, 99, 100, 1, 100)
                     for index in range(17, 1, -1))
     quarter += (Candle(now - QUARTER, *ohlc, 1, 100, buy),)
@@ -84,7 +84,10 @@ def test_shadow_breakeven_moves_stop_after_favorable_excursion(direction, stop, 
     assert protected is not None and protected[2:] == (0, "BE_AFTER_1R")
 
 
-def test_stair_step_pump_uses_open_interest_usd_without_fourfold_hourly_spike():
+@pytest.mark.parametrize(("qty", "baseline_offset", "qualified"), [
+    (980, 0, False), (1020, 0, True), (1000, -300_000, True), (1020, 300_000, False),
+])
+def test_stair_step_pump_requires_non_shrinking_quantity_and_causal_baseline(qty, baseline_offset, qualified):
     start = 20 * HOUR
     hourly = tuple(Candle(start + i * HOUR, 100, 101, 99, 100, 1, 100) for i in range(30))
     hourly += tuple(Candle(start + (30 + i) * HOUR, 100 + i * 5, 106 + i * 5,
@@ -93,22 +96,57 @@ def test_stair_step_pump_uses_open_interest_usd_without_fourfold_hourly_spike():
     bar = Candle(now - QUARTER, 129, 131, 129, 130, 1, 100, 50)
     snapshot = MarketSnapshot("STAIRUSDT", now, price=130, candles_1h=hourly, candles_15m=(bar,))
     engine = PumpDumpEngine()
-    engine.evaluate(snapshot, oi_samples=((now - 6 * HOUR + QUARTER, 1_000), (now, 980)))
+    engine.evaluate(snapshot, oi_samples=((now - 6 * HOUR + baseline_offset, 1_000), (now, qty)))
     state = engine.get_state(snapshot.symbol)
-    assert state.phase == "PUMP_QUALIFIED"
+    assert (state.phase == "PUMP_QUALIFIED") is qualified
+    if not qualified:
+        return
     assert state.impulse_origin_price == 100
     assert state.impulse_high == 131
     assert state.imp_vwap and state.imp_poc
 
 
-def test_daily_poc_uses_prior_complete_session_or_current_listing():
+def test_daily_poc_requires_coverage_from_confirmed_session_start():
     from engine.detectors.pump_dump import daily_volume_reference
 
     today = 48 * HOUR
-    prior = tuple(Candle(today - (24 - i) * HOUR, 100, 101, 99, 100, 1, 100) for i in range(24))
-    current = (Candle(today + HOUR, 200, 201, 199, 200, 1, 120),)
-    snapshot = MarketSnapshot("TESTUSDT", today + 2 * HOUR, candles_1h=prior + current)
-    prev = daily_volume_reference(snapshot)
-    assert 99 <= prev["ppoc_1d"] <= 101
-    fresh = daily_volume_reference(MarketSnapshot("TESTUSDT", snapshot.as_of_ms, candles_1h=current))
-    assert 199 <= fresh["dpoc_1d"] <= 201
+    full = tuple(Candle(today + i * HOUR, 200, 201, 199, 200, 1, 120) for i in range(12))
+    snapshot = MarketSnapshot("TESTUSDT", today + 12 * HOUR, candles_1h=full)
+    complete = daily_volume_reference(snapshot)
+    assert 199 <= complete["dpoc_1d"] <= 201
+    assert complete["session_coverage_pct"] == 100
+    truncated = replace(snapshot, candles_1h=full[6:])
+    partial = daily_volume_reference(truncated)
+    assert "dpoc_1d" not in partial
+    assert partial["session_coverage_pct"] == 50
+    listing = daily_volume_reference(truncated, listing_at_ms=today + 6 * HOUR)
+    assert 199 <= listing["dpoc_1d"] <= 201
+
+
+def test_impulse_vwap_is_quote_over_base_including_typical_price_fallback():
+    from engine.detectors.pump_dump import compute_pump_dump_features
+    from core.math_utils import volume_weighted_average_price
+
+    rows = (Candle(0, 100, 100, 100, 100, 10, 1000),
+            Candle(60_000, 200, 200, 200, 200, 10, 2000))
+    assert volume_weighted_average_price(rows) == 150.0
+    assert volume_weighted_average_price((rows[0], replace(rows[1], quote_volume=None))) == 150.0
+    snapshot = MarketSnapshot("TESTUSDT", 120_000, candles_1m=rows)
+    features = compute_pump_dump_features(snapshot, (), ())
+    state = SymbolPumpDumpState(symbol=snapshot.symbol, pump_start_ms=0)
+    PumpDumpEngine()._refresh_impulse_profile(state, features)
+    assert state.imp_vwap == 150.0
+
+
+def test_pump_feature_reports_stale_spot_anchor():
+    from engine.detectors.pump_dump import compute_pump_dump_features
+
+    stamp = 48 * HOUR
+    end = stamp - 20 * 60_000
+    snapshot = MarketSnapshot("TESTUSDT", stamp)
+    stale = compute_pump_dump_features(snapshot, ((end - QUARTER, 0, 10), (end, 20, 110)), ())
+    assert stale.spot_norm_delta_15m is None
+    assert stale.spot_cvd_status == "stale"
+    fresh = compute_pump_dump_features(snapshot, ((stamp - QUARTER, 0, 10), (stamp, 20, 110)), ())
+    assert fresh.spot_norm_delta_15m == .2
+    assert fresh.spot_cvd_status == "fresh"
