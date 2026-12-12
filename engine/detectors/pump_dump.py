@@ -13,6 +13,7 @@ import numpy as np
 
 from core.math_utils import volume_weighted_average_price
 from core.types import Candle, MarketSnapshot
+from engine.market_diagnostics import funding_provenance
 from snapshot.store import TIMEFRAME_MS, LiquidationPoint
 
 logger = logging.getLogger(__name__)
@@ -105,7 +106,7 @@ class PumpDumpFeatures:
     oi_chg_4h: Optional[float]
     funding_raw: Optional[float]
     funding_8h_norm: Optional[float]
-    funding_interval_h: float
+    funding_interval_h: Optional[float]
     funding_window_tag: str
     perp_norm_delta_15m: Optional[float]
     spot_norm_delta_15m: Optional[float]
@@ -129,6 +130,9 @@ class PumpDumpFeatures:
     adv_24h: Optional[float] = None
     oi_samples: tuple[tuple[int, float], ...] = ()
     spot_cvd_status: str = "unavailable"
+    funding_source: Optional[str] = None
+    cross_venue_funding_8h: Optional[float] = None
+    funding_venues_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +164,7 @@ class PumpDumpSignal:
     oi_chg_1h: Optional[float]
     oi_chg_4h: Optional[float]
     funding_8h_norm: Optional[float]
-    funding_interval_h: float
+    funding_interval_h: Optional[float]
     funding_window_tag: str
     perp_norm_delta_15m: Optional[float]
     spot_norm_delta_15m: Optional[float]
@@ -172,7 +176,11 @@ class PumpDumpSignal:
     obi_20: Optional[float]
     lvi_bid: Optional[float]
     rules_matched: tuple[str, ...]
+    binance_funding_raw: Optional[float] = None
     spot_cvd_status: str = "unavailable"
+    funding_source: Optional[str] = None
+    cross_venue_funding_8h: Optional[float] = None
+    funding_venues_count: int = 0
     invalidated_by_signal_id: Optional[str] = None
     entry_price: float = 0.0
     sl_price: Optional[float] = None
@@ -534,31 +542,12 @@ def compute_pump_dump_features(
         else (float(derivatives["oi_usd"]) if derivatives and derivatives.get("oi_usd") else None)
     )
 
-    funding_raw = snapshot.funding_rate
-    funding_8h_norm = None
-    funding_interval_h = 8.0
-    funding_window_tag = "NORMAL"
-    basis_pct = None
-    if derivatives:
-        b_venue = (derivatives.get("venues") or {}).get("binanceusdm")
-        if isinstance(b_venue, dict):
-            if b_venue.get("funding") is not None:
-                funding_raw = float(b_venue["funding"])
-            if b_venue.get("funding_hours"):
-                funding_interval_h = float(b_venue["funding_hours"])
-            next_f = b_venue.get("next_funding_ms")
-            if isinstance(next_f, (int, float)):
-                to_settle = (next_f - as_of_ms) / 1000.0
-                if 0 <= to_settle <= config.pre_funding_sec:
-                    funding_window_tag = "PRE_30M"
-                elif -config.post_funding_sec <= to_settle < 0:
-                    funding_window_tag = "POST_15M"
-        if derivatives.get("funding_8h") is not None:
-            funding_8h_norm = float(derivatives["funding_8h"])
-        if derivatives.get("basis_pct") is not None:
-            basis_pct = float(derivatives["basis_pct"])
-    if funding_8h_norm is None and funding_raw is not None and funding_interval_h > 0:
-        funding_8h_norm = funding_raw * (8.0 / funding_interval_h)
+    funding = funding_provenance(
+        derivatives, as_of_ms=as_of_ms,
+        pre_ms=config.pre_funding_sec * 1000, post_ms=config.post_funding_sec * 1000,
+    )
+    raw_basis = (derivatives or {}).get("basis_pct")
+    basis_pct = float(raw_basis) if raw_basis is not None else None
 
     perp_norm_15m, spot_norm_15m, spot_cvd_status = _norm_deltas(last_15m, spot_flow, as_of_ms)
     perp_vol_4h = sum(_bar_notional(b) for b in closed_1h[-4:]) if len(closed_1h) >= 4 else None
@@ -617,10 +606,13 @@ def compute_pump_dump_features(
         oi_chg_30m=oi_30m,
         oi_chg_1h=oi_1h,
         oi_chg_4h=oi_4h,
-        funding_raw=funding_raw,
-        funding_8h_norm=funding_8h_norm,
-        funding_interval_h=funding_interval_h,
-        funding_window_tag=funding_window_tag,
+        funding_raw=funding["binance_funding_raw"],
+        funding_8h_norm=funding["binance_funding_8h"],
+        funding_interval_h=funding["funding_interval_h"],
+        funding_window_tag=funding["funding_window_tag"],
+        funding_source=funding["funding_source"],
+        cross_venue_funding_8h=funding["cross_venue_funding_8h"],
+        funding_venues_count=funding["funding_venues_count"],
         perp_norm_delta_15m=perp_norm_15m,
         spot_norm_delta_15m=spot_norm_15m,
         spot_cvd_status=spot_cvd_status,
@@ -964,7 +956,7 @@ class PumpDumpEngine:
             if perp <= 0:
                 reject(continuation, "cvd")
                 return None
-            if funding is not None and (funding >= 0.0008 or feat.funding_interval_h <= 1 and funding > 0):
+            if funding is not None and (funding >= 0.0008 or feat.funding_interval_h == 1 and funding > 0):
                 reject(continuation, "CROWDED_LONGS_VETO")
                 return None
             stop = min(*pullback, vwap, poc) - max(0.35 * atr, 0.007 * close)
@@ -1243,6 +1235,10 @@ class PumpDumpEngine:
             oi_chg_1h=feat.oi_chg_1h,
             oi_chg_4h=feat.oi_chg_4h,
             funding_8h_norm=feat.funding_8h_norm,
+            binance_funding_raw=feat.funding_raw,
+            funding_source=feat.funding_source,
+            cross_venue_funding_8h=feat.cross_venue_funding_8h,
+            funding_venues_count=feat.funding_venues_count,
             funding_interval_h=feat.funding_interval_h,
             funding_window_tag=feat.funding_window_tag,
             perp_norm_delta_15m=feat.perp_norm_delta_15m,

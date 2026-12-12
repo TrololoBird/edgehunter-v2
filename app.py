@@ -1858,9 +1858,6 @@ class EdgeHunterApp:
         if derivs.get("oi_usd") is None and binance_d.get("oi_usd") is not None:
             derivs["oi_usd"] = binance_d["oi_usd"]
             derivs.setdefault("oi_venues", ["binanceusdm"])
-        if derivs.get("funding_8h") is None and binance_d.get("funding") is not None and binance_d.get("funding_hours"):
-            derivs["funding_8h"] = float(binance_d["funding"]) * 8.0 / float(binance_d["funding_hours"])
-            derivs.setdefault("funding_venues", ["binanceusdm"])
         derivs.setdefault("as_of_ms", now_ms)
 
         oi_samples = tuple(self.feed.pump_dump_oi(symbol) or ())
@@ -1873,7 +1870,8 @@ class EdgeHunterApp:
         ls_ratios = self.feed.long_short_ratios(symbol)
         spot_act = self.feed.spot_activity(symbol, now_ms)
         univ_status = dict(self.feed.universe_status(symbol) or {})
-        basis_hist = tuple(self.feed.basis_history(symbol) or ())
+        premium_hist = self.feed.premium_index_history(symbol)
+        mark_basis_hist = self.feed.mark_index_basis_history(symbol)
         mark_idx_raw = self.feed.breakout_mark_index(symbol, now_ms)
         mark_idx = dict(mark_idx_raw) if isinstance(mark_idx_raw, dict) else None
         funding_hist = tuple(self.feed.funding_history(symbol) or ())
@@ -1886,7 +1884,8 @@ class EdgeHunterApp:
             ls_ratios_val=ls_ratios,
             spot_act_val=spot_act,
             univ_status_val=univ_status,
-            basis_hist_val=basis_hist,
+            premium_hist_val=premium_hist,
+            mark_basis_hist_val=mark_basis_hist,
             mark_idx_val=mark_idx,
             funding_hist_val=funding_hist,
             pred_fund_val=pred_fund,
@@ -1961,8 +1960,6 @@ class EdgeHunterApp:
                 phase=fresh_phase, coin_states=detached_coin_states, data_gaps=data_gaps,
             )
             tags = dict(built_state.context_tags)
-            if tags.get("funding_8h") is None and derivs.get("funding_8h") is not None:
-                tags["funding_8h"] = derivs["funding_8h"]
             if tags.get("absorption_ratio") is None and len(bars_1m) >= 6:
                 tail = bars_1m[-21:]
                 last_bar = tail[-1]

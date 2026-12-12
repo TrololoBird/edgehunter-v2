@@ -11,7 +11,7 @@ from engine.liq_map import (
     cex_input_from_binance_quantity,
     last_binance_oi_delta_usd,
 )
-from engine.market_diagnostics import basis_history_metrics, funding_history_metrics
+from engine.market_diagnostics import funding_history_metrics, funding_provenance, homogeneous_basis_context
 from engine.microstructure import quantity_oi_deltas
 from strategies.market_context import classify_cvd_oi_tags
 
@@ -197,26 +197,21 @@ def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=N
 
 def _context_tags(snapshot, feed, zones, walls):
     symbol, stamp = snapshot.symbol, snapshot.as_of_ms
-    basis_hist = getattr(feed, "basis_history", lambda _: ())(symbol)
+    premium = getattr(feed, "premium_index_history", lambda _: ())(symbol)
+    mark_history = getattr(feed, "mark_index_basis_history", lambda _: ())(symbol)
     mark = getattr(feed, "breakout_mark_index", lambda *_: None)(symbol, stamp)
     basis = (mark["mark"] - mark["index"]) / mark["index"] if mark and mark["index"] > 0 else None
-    if basis is None and basis_hist and 0 <= stamp - basis_hist[-1][0] <= 1_200_000:
-        basis = basis_hist[-1][1]
-    basis_stats = basis_history_metrics(basis_hist, current_basis=basis, as_of_ms=stamp)
+    basis_stats = homogeneous_basis_context(mark_history, premium, current_mark_basis=basis, as_of_ms=stamp)
     store = getattr(feed, "store", None)
     derivatives = store.derivatives(symbol, as_of_ms=stamp) if store is not None else None
-    binance = ((derivatives or {}).get("venues") or {}).get("binanceusdm", {})
-    funding = (derivatives or {}).get("funding_8h")
-    next_funding, interval = binance.get("next_funding_ms"), binance.get("funding_hours")
+    funding = funding_provenance(derivatives, as_of_ms=stamp)
     funding_hist = getattr(feed, "funding_history", lambda _: ())(symbol)
-    funding_stats = funding_history_metrics(funding_hist, as_of_ms=stamp, funding_hours=interval)
-    funding_window = None
-    if funding is not None and abs(funding) >= 0.0003 and next_funding and interval:
-        previous = next_funding - interval * 3_600_000
-        if 0 <= next_funding - stamp <= 30 * 60_000:
-            funding_window = "PRE_30M"
-        elif 0 <= stamp - previous <= 15 * 60_000:
-            funding_window = "POST_15M"
+    funding_stats = funding_history_metrics(
+        funding_hist, as_of_ms=stamp, funding_hours=funding["funding_interval_h"],
+    )
+    rate = funding["binance_funding_8h"]
+    window = funding["funding_window_tag"]
+    funding_window = window if rate is not None and abs(rate) >= 0.0003 and window != "NORMAL" else None
     spot, perp = snapshot.spot_cvd_15m, snapshot.futures_cvd_15m
     cvd_lead = "NO_SPOT" if snapshot.has_spot_market is False else None
     if cvd_lead is None and spot not in (None, 0) and perp not in (None, 0):
@@ -233,17 +228,14 @@ def _context_tags(snapshot, feed, zones, walls):
     pf = getattr(feed, "predicted_fundings", lambda _: {})(symbol) or {}
     hlp_pos = getattr(feed, "hlp_position_usd", lambda _: None)(symbol)
     return {
-        "basis": basis,
-        "basis_warning": (
-            abs(basis) >= 0.0015 or basis_stats["basis_regime_tag"] is not None
-        ) if basis is not None else None,
+        **funding,
         **funding_stats,
         **basis_stats,
         "predicted_funding_binance": pf.get("BinPerp"),
         "predicted_funding_bybit": pf.get("BybitPerp"),
         "predicted_funding_hl": pf.get("HlPerp"),
         "hlp_position_usd": hlp_pos,
-        "spot_perp_lead": cvd_lead, "funding_window": funding_window, "funding_8h": funding,
+        "spot_perp_lead": cvd_lead, "funding_window": funding_window, "funding_8h": rate,
         "absorption_ratio": absorption, "wall_age_s": max((wall.get("age_s") or 0 for wall in walls), default=None),
     }
 

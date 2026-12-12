@@ -44,7 +44,7 @@ from engine.microstructure import (
     detect_creeping_impulse,
     liquidity_rejection,
 )
-from engine.market_diagnostics import book_imbalance, primary_book_checklist
+from engine.market_diagnostics import book_imbalance, funding_provenance, primary_book_checklist
 from snapshot.store import TIMEFRAME_MS, SnapshotStore, venues_mask
 
 logger = logging.getLogger(__name__)
@@ -185,7 +185,8 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._ls_ratio_history: dict[str, dict[int, float]] = {}
         self._leverage_tiers: dict[str, tuple[float | None, float]] = {}
         self._funding_history: dict[str, tuple[tuple[int, float], ...]] = {}
-        self._basis_history: dict[str, dict[int, float]] = {}
+        self._mark_index_basis_history: dict[str, deque[tuple[int, float]]] = {}
+        self._premium_index_history: dict[str, dict[int, float]] = {}
         self._public_context_at: dict[str, float] = {}
         self._hl_predicted_fundings: dict[str, dict[str, float]] = {}
         self._hlp_positions: dict[str, float] = {}
@@ -531,17 +532,14 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     def pump_regime(self, symbol: str) -> dict:
         stamp = now_ms()
-        funding = self._radar_funding.get(symbol)
-        if funding and 0 <= stamp - funding[0] <= 16 * 60_000:
-            _, hours, rate, _ = funding
-        else:
-            venue = (self.store.derivatives(symbol, as_of_ms=stamp) or {}).get("venues", {}).get(BINANCE, {})
-            observed = venue.get("funding_observed_at_ms")
-            fresh = observed is not None and 0 <= stamp - observed <= 300_000
-            hours, rate = (venue.get("funding_hours"), venue.get("funding")) if fresh else (None, None)
+        funding = funding_provenance(self.phase_derivatives(symbol, stamp), as_of_ms=stamp)
         ticker_ms, _, move = self._minute_ticker_24h.get(symbol, (0, None, None))
-        return {"move_24h_pct": move if 0 <= stamp - ticker_ms <= 120_000 else None, "funding_hours": hours,
-                "funding_8h": rate * 8 / hours if rate is not None and hours else None}
+        return {
+            "move_24h_pct": move if 0 <= stamp - ticker_ms <= 120_000 else None,
+            **funding,
+            "funding_hours": funding["funding_interval_h"],
+            "funding_8h": funding["binance_funding_8h"],
+        }
 
     async def scan_pump_radar_scored(self) -> list[tuple[float, str]]:
         rates, intervals = await asyncio.gather(
@@ -607,8 +605,8 @@ class MarketFeed(UniverseManager, GapRecovery):
             extra["basis_pct"] = (float(mi[1]) - float(mi[2])) / float(mi[2]) * 100.0
         if venue:
             venues[BINANCE] = venue
-            return {**data, **extra, "venues": venues}
-        return {**data, **extra} if extra else data
+        result = {**data, **extra, "venues": venues}
+        return {**result, **funding_provenance(result, as_of_ms=stamp)}
 
     async def warm_hot_history(self, symbol: str) -> None:
         _, volume, _ = self._minute_ticker_24h.get(symbol, (0, None, None))
@@ -778,8 +776,11 @@ class MarketFeed(UniverseManager, GapRecovery):
     def funding_history(self, symbol: str) -> tuple[tuple[int, float], ...]:
         return self._funding_history.get(symbol, ())
 
-    def basis_history(self, symbol: str) -> tuple[tuple[int, float], ...]:
-        return tuple(sorted(self._basis_history.get(symbol, {}).items()))
+    def premium_index_history(self, symbol: str) -> tuple[tuple[int, float], ...]:
+        return tuple(sorted(self._premium_index_history.get(symbol, {}).items()))
+
+    def mark_index_basis_history(self, symbol: str) -> tuple[tuple[int, float], ...]:
+        return tuple(self._mark_index_basis_history.get(symbol, ()))
 
     def predicted_fundings(self, symbol: str) -> dict[str, float]:
         return dict(self._hl_predicted_fundings.get(self._hl_coin_key(symbol), ()))
@@ -977,14 +978,17 @@ class MarketFeed(UniverseManager, GapRecovery):
         if rows:
             self._funding_history[symbol] = tuple(rows[-48:])
 
-    async def _load_basis_history(self, symbol: str, *, limit: int = 96, interactive: bool = False) -> None:
+    async def _load_premium_index_history(self, symbol: str, *, limit: int = 96, interactive: bool = False) -> None:
         rows = await self.transport.premium_index_ohlcv(symbol, "15m", limit=limit, interactive=interactive)
         if not rows:
             return
-        series = self._basis_history.setdefault(symbol, {})
+        series = self._premium_index_history.setdefault(symbol, {})
+        stamp = now_ms()
         for ts_ms, val in rows:
-            series[ts_ms] = val
-        cutoff = max(series) - 26 * 3_600_000
+            close_ms = ts_ms + TIMEFRAME_MS["15m"]
+            if close_ms <= stamp:
+                series[close_ms] = val
+        cutoff = stamp - 26 * 3_600_000
         for old in tuple(series):
             if old < cutoff:
                 del series[old]
@@ -998,7 +1002,7 @@ class MarketFeed(UniverseManager, GapRecovery):
 
         async def run_basis():
             async with self._binance_fapi_sem:
-                await self._load_basis_history(symbol, limit=96 if full else 4, interactive=interactive)
+                await self._load_premium_index_history(symbol, limit=96 if full else 4, interactive=interactive)
 
         async def run_tiers():
             async with self._secondary_sem:
@@ -2320,8 +2324,14 @@ class MarketFeed(UniverseManager, GapRecovery):
             mark, index = number(row.get("p")), number(row.get("i"))
             if mark is not None and index is not None and mark > 0 and index > 0:
                 self._mark_index[name] = (stamp, mark, index)
+                basis = (mark - index) / index
+                history = self._mark_index_basis_history.get(name)
+                if history is None:
+                    history = self._mark_index_basis_history[name] = deque(maxlen=26 * 60)
+                if not history or stamp // 60_000 > history[-1][0] // 60_000:
+                    history.append((stamp, basis))
                 self.store.set_flow_aux(
-                    name, ts_ms=stamp, mark_price=mark, basis_pct=(mark - index) / index * 100.0,
+                    name, ts_ms=stamp, mark_price=mark, basis_pct=basis * 100.0,
                 )
             if funding is not None:
                 old = self.store.latest_market(name) or (0, None, None, None, None)
@@ -2491,7 +2501,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                  if 0 <= now - point.ts_ms <= 300_000 and point.oi_usd is not None and point.oi_usd > 0}
         funding_venues = [key for key, point in fresh.items()
                           if point.funding_hours and point.funding_rate is not None]
-        self.store.set_derivatives(symbol, {
+        data = {
             "as_of_ms": now,
             "oi_venues": sorted(fresh), "oi_venues_mask": venues_mask(sorted(fresh)),
             "funding_venues": sorted(funding_venues),
@@ -2501,7 +2511,8 @@ class MarketFeed(UniverseManager, GapRecovery):
                              "funding_observed_at_ms": point.funding_observed_at_ms,
                              "next_funding_ms": point.next_funding_ms}
                        for key, point in current.items()},
-        })
+        }
+        self.store.set_derivatives(symbol, {**data, **funding_provenance(data, as_of_ms=now)})
 
     async def _recover_trade_cvd(self) -> None:
         limit = asyncio.Semaphore(4)
@@ -2623,7 +2634,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._derivative_funding.clear()
             self._direct_live_candles.clear()
             for cache in (
-                self._spot_flow, self._binance_oi_qty, self._ls_ratio_history, self._basis_history,
+                self._spot_flow, self._binance_oi_qty, self._ls_ratio_history, self._premium_index_history, self._mark_index_basis_history,
                 self._funding_history, self._bingx_book_history,
                 self._public_context_at, self._mark_index, self._ticker_updates,
             ):

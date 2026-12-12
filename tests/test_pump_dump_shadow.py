@@ -35,16 +35,16 @@ def test_public_pump_dump_evaluation_emits_ordered_shadow_levels(kind, phase, or
     oi = ((now - 2 * QUARTER, 1_000), (now - QUARTER, 1_000), (now, 1_000))
     if kind.endswith("SHORT"):
         rejected = SymbolPumpDumpState.from_dict(asdict(state))
-        squeezed = MarketSnapshot(state.symbol, now, price=100, funding_rate=-0.0005,
-                                  candles_1m=(minute,), candles_15m=quarter)
-        assert engine.evaluate_state(rejected, squeezed, oi_samples=oi) is None
+        funding = {"venues": {"binanceusdm": {"funding": -.0005, "funding_hours": 8}}}
+        assert engine.evaluate_state(rejected, snapshot, oi_samples=oi, derivatives=funding) is None
         assert rejected.last_bse_reject_reason == "SQUEEZE_FUEL_VETO"
     if kind == "PUMP_EXHAUSTION_SHORT":
         # Positive OI and flat funding require the dual VWAP/POC breakdown.
         oi = (*oi[:-1], (now, 1_010))
     if kind == "DUMP_REBOUND_LONG":
         rejected = SymbolPumpDumpState.from_dict(asdict(state))
-        assert engine.evaluate_state(rejected, replace(snapshot, funding_rate=.0005), oi_samples=oi) is None
+        funding = {"venues": {"binanceusdm": {"funding": .0005, "funding_hours": 8}}}
+        assert engine.evaluate_state(rejected, snapshot, oi_samples=oi, derivatives=funding) is None
         assert rejected.shadow_rejections[kind]["reason"] == "CROWDED_LONGS_VETO"
         assert rejected.shadow_rejections["DUMP_CONTINUATION_SHORT"]["reason"] == "vwap_break"
     initial = asdict(state)

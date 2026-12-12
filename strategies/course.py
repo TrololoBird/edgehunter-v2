@@ -716,10 +716,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if flush_blocks_entry(mode, freshness, adverse_price_z, adverse_oi_cvd, adverse_btc):
             return None, "COURSE_ADVERSE_FLUSH"
         funding_24h = regime.get("funding_24h")
-        move_24h, funding_8h = regime.get("move_24h_pct"), regime.get("funding_8h")
+        move_24h, funding_8h = regime.get("move_24h_pct"), regime.get("binance_funding_8h", regime.get("funding_8h"))
         if (regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP"}
                 or (move_24h is not None and abs(move_24h) >= 30)
-                or regime.get("funding_hours") == 1
+                or regime.get("funding_interval_h", regime.get("funding_hours")) == 1
                 or (funding_8h is not None and abs(funding_8h) >= 0.0008)
                 or (funding_24h is not None and abs(funding_24h) >= 0.004)):
             return None, "COURSE_PUMP_DUMP_REGIME"

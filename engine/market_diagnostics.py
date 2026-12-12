@@ -233,3 +233,58 @@ def basis_history_metrics(
         "basis_p90_24h": p90,
         "basis_regime_tag": tag,
     }
+
+
+def homogeneous_basis_context(mark_history, premium_history, *, current_mark_basis, as_of_ms):
+    def recent(history):
+        return sorted((ts, value) for ts, value in history
+                      if as_of_ms - 24 * HOUR_MS <= ts <= as_of_ms and isfinite(value))
+
+    marks = recent(mark_history)
+    if len(marks) >= 12 and current_mark_basis is not None and isfinite(current_mark_basis):
+        samples, basis, source = marks, current_mark_basis, "mark_index"
+    else:
+        premium = recent(premium_history)
+        if premium and as_of_ms - premium[-1][0] <= 20 * MINUTE_MS:
+            samples, basis, source = premium, premium[-1][1], "premium_index"
+        else:
+            samples, basis, source = (), None, None
+    return {
+        **basis_history_metrics(samples, current_basis=basis, as_of_ms=as_of_ms),
+        "basis": basis,
+        "basis_series_source": source,
+        "basis_warning": abs(basis) >= 0.0015 if basis is not None else None,
+        "mark_index_basis": current_mark_basis,
+    }
+
+
+def funding_provenance(derivatives, *, as_of_ms, pre_ms=30 * MINUTE_MS, post_ms=15 * MINUTE_MS):
+    derivatives = derivatives or {}
+    venue = (derivatives.get("venues") or {}).get("binanceusdm") or {}
+    raw, interval = venue.get("funding"), venue.get("funding_hours")
+    observed = venue.get("funding_observed_at_ms")
+    if observed is not None and not 0 <= as_of_ms - observed <= venue.get("funding_max_age_ms", 300_000):
+        raw, interval = None, None
+    if raw is not None and not isfinite(raw):
+        raw = None
+    if interval is not None and (not isfinite(interval) or interval <= 0):
+        interval = None
+    normalized = raw * 8 / interval if raw is not None and interval is not None else None
+    tag = "NORMAL"
+    next_funding = venue.get("next_funding_ms")
+    if normalized is not None and interval is not None and next_funding is not None:
+        remaining = next_funding - as_of_ms
+        elapsed = -remaining if remaining < 0 else interval * HOUR_MS - remaining
+        if 0 <= remaining <= pre_ms:
+            tag = "PRE_30M"
+        elif 0 <= elapsed <= post_ms:
+            tag = "POST_15M"
+    return {
+        "binance_funding_raw": raw,
+        "binance_funding_8h": normalized,
+        "funding_interval_h": interval,
+        "funding_window_tag": tag,
+        "funding_source": "binance" if raw is not None else None,
+        "cross_venue_funding_8h": derivatives.get("cross_venue_funding_8h", derivatives.get("funding_8h")),
+        "funding_venues_count": len(set(derivatives.get("funding_venues") or ())),
+    }

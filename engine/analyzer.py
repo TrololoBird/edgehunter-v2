@@ -86,7 +86,8 @@ class _DetachedFeedView:
     ls_ratios_val: Any
     spot_act_val: str | None
     univ_status_val: dict[str, Any]
-    basis_hist_val: tuple[Any, ...]
+    premium_hist_val: tuple[tuple[int, float], ...]
+    mark_basis_hist_val: tuple[tuple[int, float], ...]
     mark_idx_val: dict[str, Any] | None
     funding_hist_val: tuple[Any, ...]
     pred_fund_val: dict[str, Any]
@@ -108,8 +109,11 @@ class _DetachedFeedView:
     def universe_status(self, _symbol: str) -> dict[str, Any]:
         return self.univ_status_val
 
-    def basis_history(self, _symbol: str) -> tuple[Any, ...]:
-        return self.basis_hist_val
+    def premium_index_history(self, _symbol: str) -> tuple[tuple[int, float], ...]:
+        return self.premium_hist_val
+
+    def mark_index_basis_history(self, _symbol: str) -> tuple[tuple[int, float], ...]:
+        return self.mark_basis_hist_val
 
     def breakout_mark_index(self, _symbol: str, _stamp: int) -> dict[str, Any] | None:
         return self.mark_idx_val
@@ -214,7 +218,6 @@ def _build_plan_context(
     snapshot: Any,
     selection: Any,
     state: Any,
-    derivatives: dict[str, Any] | None,
     diagnostics: dict[str, Any],
     plan: Any,
     zone: Any,
@@ -255,7 +258,7 @@ def _build_plan_context(
         "score_breakdown": geometry["score_breakdown"],
         "target_zones": target_zones,
         "liquidity": plan_liquidity(snapshot, plan, state),
-        "funding_8h": (derivatives or {}).get("funding_8h"),
+        "funding_8h": state.context_tags.get("binance_funding_8h"),
     }
 
 
@@ -383,7 +386,8 @@ async def analyze_market(
     ls_ratios = dict(raw_ls) if isinstance(raw_ls, dict) else raw_ls
     spot_act = getattr(feed, "spot_activity", lambda *_: None)(symbol, as_of_ms)
     univ_status = dict(getattr(feed, "universe_status", lambda _: {})(symbol) or {})
-    basis_hist = tuple(getattr(feed, "basis_history", lambda _: ())(symbol) or ())
+    premium_hist = getattr(feed, "premium_index_history", lambda _: ())(symbol)
+    mark_basis_hist = getattr(feed, "mark_index_basis_history", lambda _: ())(symbol)
     mark_idx_raw = getattr(feed, "breakout_mark_index", lambda *_: None)(symbol, as_of_ms)
     mark_idx = dict(mark_idx_raw) if isinstance(mark_idx_raw, dict) else None
     funding_hist = tuple(getattr(feed, "funding_history", lambda _: ())(symbol) or ())
@@ -412,7 +416,8 @@ async def analyze_market(
         ls_ratios_val=ls_ratios,
         spot_act_val=spot_act,
         univ_status_val=univ_status,
-        basis_hist_val=basis_hist,
+        premium_hist_val=premium_hist,
+        mark_basis_hist_val=mark_basis_hist,
         mark_idx_val=mark_idx,
         funding_hist_val=funding_hist,
         pred_fund_val=pred_fund,
