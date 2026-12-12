@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from statistics import median, pstdev
+from statistics import median
 
 from core.types import Candle, MarketSnapshot, StructureLevel, Zone
 from snapshot.store import TIMEFRAME_MS
@@ -95,34 +95,6 @@ def rsi14_series(bars: tuple[Candle, ...]) -> list[float | None]:
         total = gain + loss
         result[i] = (100.0 * gain / total) if total > 0 else 50.0
     return result
-
-
-def bb_squeeze_window(
-    bars: tuple[Candle, ...],
-    *,
-    period: int = 20,
-    window: int = 50,
-    pct_threshold: float = 20.0,
-) -> tuple[bool, float | None]:
-    """Detect BB(20, 2) bandwidth compression relative to a 50-bar window."""
-    closes = [bar.close for bar in bars]
-    if len(closes) < period + window - 1:
-        return False, None
-    bws: list[float] = []
-    start = len(closes) - window
-    for i in range(start, len(closes)):
-        seg = closes[i - period + 1:i + 1]
-        mean = sum(seg) / period
-        if mean <= 0 or not math.isfinite(mean):
-            continue
-        bw = (4.0 * pstdev(seg)) / mean
-        if math.isfinite(bw):
-            bws.append(bw)
-    if len(bws) < max(10, window // 2):
-        return False, None
-    current = bws[-1]
-    pct = 100.0 * sum(v <= current for v in bws) / len(bws)
-    return pct <= pct_threshold, pct
 
 
 def rsi_trendline_broken(bars: tuple[Candle, ...], direction: str, *, lookback: int = 40) -> bool:

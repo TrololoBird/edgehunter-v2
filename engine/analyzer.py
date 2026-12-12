@@ -349,6 +349,20 @@ def _build_coin_snapshot_payload(
     )
 
 
+async def admit_course_candidate(repo, zone, plan, reason, as_of_ms, build_context, *, admit=None):
+    if plan is None:
+        return reason
+    if reason == "COURSE_SCORE_WATCH":
+        return await repo.signal_blocker(zone, plan) or reason
+    if reason is not None:
+        return reason
+    blocker = await repo.signal_blocker(zone, plan)
+    if blocker is not None:
+        return blocker
+    ctx = await asyncio.to_thread(build_context)
+    return await (admit or repo.admit_signal)(zone, plan, as_of_ms, lambda: ctx)
+
+
 async def analyze_market(
     snapshot: Any,
     feed: MarketFeed,
@@ -523,12 +537,23 @@ async def analyze_market(
         recent_anom, recent_brk = await repo.recent_course_events(symbol, as_of_ms) if repo else ((), ())
         flow_points = feed.store.flow_points(symbol, as_of_ms=as_of_ms)
         spot_points = [p for p in flow_points if p.spot_quote_volume is not None]
-        spot_latest = spot_points[-1] if spot_points else None
-        spot_anchor = next((p for p in reversed(spot_points) if p.ts_ms <= as_of_ms - 900_000), None)
-        spot_turnover = 0.0
-        if (spot_latest and spot_anchor and as_of_ms - spot_latest.ts_ms <= 60_000
-                and as_of_ms - spot_anchor.ts_ms <= 960_000):
-            spot_turnover = max(0.0, (spot_latest.spot_quote_volume or 0) - (spot_anchor.spot_quote_volume or 0))
+
+        def spot_turnover_at(stamp):
+            latest = next((p for p in reversed(spot_points) if p.ts_ms <= stamp), None)
+            anchor = next((p for p in reversed(spot_points) if p.ts_ms <= stamp - 900_000), None)
+            if latest and anchor and stamp - latest.ts_ms <= 60_000 and stamp - anchor.ts_ms <= 960_000:
+                return max(0.0, (latest.spot_quote_volume or 0) - (anchor.spot_quote_volume or 0))
+            return 0.0
+
+        bar_flow = None
+        if quarter_bars := snapshot.candles_15m:
+            quarter_close = quarter_bars[-1].ts_ms + TIMEFRAME_MS["15m"]
+            if quarter_close <= as_of_ms:
+                flow_at_close = feed.store.course_entry_flow(symbol, as_of_ms=quarter_close)
+                bar_flow = (
+                    flow_at_close["spot_cvd"]["delta_15m"], flow_at_close["futures_cvd"]["delta_15m"],
+                    spot_turnover_at(quarter_close),
+                )
         estimated_oi = {
             p.ts_ms: p.oi_usd / p.mark_price for p in feed.store.chart_flow_points(symbol, as_of_ms=as_of_ms)
             if p.oi_usd is not None and p.mark_price and p.mark_price > 0
@@ -540,7 +565,8 @@ async def analyze_market(
         admission_context = {
             "bar_decisions": bar_decisions,
             "oi_quantities": tuple(sorted(estimated_oi.items())),
-            "spot_quote_vol_15m": spot_turnover,
+            "spot_quote_vol_15m": spot_turnover_at(as_of_ms),
+            "bar_flow": bar_flow,
             "recent_anomalies": tuple(dict(a) if isinstance(a, dict) else a for a in (recent_anom or ())),
             "recent_breakouts": tuple(dict(b) if isinstance(b, dict) else b for b in (recent_brk or ())),
             "spot_cvd_15m": state.spot_cvd_15m,
@@ -572,23 +598,17 @@ async def analyze_market(
         await asyncio.sleep(0)
         strategy = COURSE_STRATEGIES[zone.structure.kind]
         metrics = diagnostics.get(zone.zone_id, {})
-        cached = metrics.get("cached_bar_decision", False)
-        if cached:
-            reason = metrics.get("bar_admission_reason", reason)
-        if not cached and plan is not None and reason == "COURSE_SCORE_WATCH" and repo is not None:
-            reason = await repo.signal_blocker(zone, plan) or reason
-        if not cached and plan is not None and reason is None and repo is not None:
-            admit = admit_course or repo.admit_signal
-            precomputed_ctx = await asyncio.to_thread(
-                _build_plan_context, snapshot, selection, state, derivatives, diagnostics, plan, zone,
+        if repo is not None:
+            reason = await admit_course_candidate(
+                repo, zone, plan, reason, as_of_ms,
+                lambda: _build_plan_context(snapshot, selection, state, diagnostics, plan, zone),
+                admit=admit_course,
             )
-            reason = await admit(zone, plan, as_of_ms, lambda ctx=precomputed_ctx: ctx)
-        metrics["bar_admission_reason"] = reason
         if plan is not None and reason:
             metrics["zone_tier"] = course_zone_tier(reason)
             if isinstance(metrics.get("geometry"), dict):
                 metrics["geometry"]["zone_tier"] = metrics["zone_tier"]
-        if reason and not cached:
+        if reason:
             record_course_rejection(snapshot, zone, strategy, reason, metrics)
         snapshot_decisions.append({
             "zone_id": zone.zone_id,

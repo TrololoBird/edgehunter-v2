@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Optional, Sequence
 from statistics import NormalDist
 
-from core.types import Candle, SignalPlan
+from core.types import Candle, SignalPlan, course_exit_policy
 from snapshot.store import TIMEFRAME_MS
 from strategies.course import min_target_net_r
 from strategies.fsm import pending_deadline_ms
@@ -78,6 +78,9 @@ def _plan_setup(row: dict[str, Any]) -> dict[str, Any]:
         if isinstance(atr, (int, float)) and math.isfinite(atr) and atr > 0:
             fields["structure_atr"] = atr
     if _is_v18_or_newer(row):
+        policy = (setup.get("geometry") or {}).get("exit_policy")
+        if isinstance(policy, dict) and policy.get("mode") in {"tp1_full", "split_50_50"}:
+            fields["exit_policy"] = course_exit_policy(policy["mode"] == "tp1_full")
         if "counter_trend" not in fields:
             context = setup.get("context_snapshot") or {}
             fields["counter_trend"] = bool((context.get("geometry") or {}).get("counter_trend", False))
@@ -278,10 +281,10 @@ class SignalBook:
                         if candle.open <= 0:
                             return
                         risk = sign * (candle.open - plan.sl) / candle.open + plan.cost_pct
-                        target_px = plan.tp1 if plan.counter_trend else plan.tp2
+                        target_px = plan.tp1 if plan.tp1_full else plan.tp2
                         reward = sign * (target_px - candle.open) / candle.open - plan.cost_pct
                         required_rr = min_target_net_r(
-                            counter_trend=plan.counter_trend,
+                            counter_trend=plan.tp1_full,
                             setup_kind=plan.setup_kind,
                             target_kind=_target_kind(row),
                         )
@@ -639,7 +642,7 @@ class SignalBook:
         tp1_touched = candle.high >= tp1 if sign > 0 else candle.low <= tp1
         tp2_touched = candle.high >= tp2 if sign > 0 else candle.low <= tp2
 
-        if plan.counter_trend and plan.setup_kind:
+        if plan.tp1_full and plan.setup_kind:
             one_r_price = trade.entry + sign * trade.risk_pct * trade.entry
             one_r_touched = candle.high >= one_r_price if sign > 0 else candle.low <= one_r_price
             uses_be = track.track_type in {"TRACK_A_BE", "TRACK_C_BE_1R"}

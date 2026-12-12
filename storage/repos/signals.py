@@ -239,6 +239,7 @@ class SignalsRepository:
                 "profile_method": structure.profile_method if structure else None,
                 "minute_coverage_pct": structure.minute_coverage_pct if structure else None,
                 "context_snapshot": context or {}, "zone_bounds": zone_bounds,
+                **({"geometry": {"exit_policy": plan.exit_policy}} if plan.exit_policy else {}),
             }, allow_nan=False)
             logic_version = SIGNAL_LOGIC_VERSION
         connection.execute(

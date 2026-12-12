@@ -1,7 +1,7 @@
 """Immutable domain types shared by the isolated EdgeHunter v2 core."""
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Literal, Optional, TypedDict
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +82,18 @@ class AnomalyEvent:
     context: Optional[dict] = None
 
 
+class ExitPolicy(TypedDict):
+    mode: Literal["tp1_full", "split_50_50"]
+    tp1_weight: float
+    tp2_weight: float
+
+
+def course_exit_policy(tp1_full: bool) -> ExitPolicy:
+    if tp1_full:
+        return {"mode": "tp1_full", "tp1_weight": 1.0, "tp2_weight": 0.0}
+    return {"mode": "split_50_50", "tp1_weight": 0.5, "tp2_weight": 0.5}
+
+
 @dataclass(frozen=True, slots=True)
 class SignalPlan:
     signal_id: str
@@ -107,6 +119,11 @@ class SignalPlan:
     invalidation_high: Optional[float] = None
     structure_atr: Optional[float] = None
     counter_trend: bool = False
+    exit_policy: Optional[ExitPolicy] = None
+
+    @property
+    def tp1_full(self) -> bool:
+        return self.exit_policy["mode"] == "tp1_full" if self.exit_policy else self.counter_trend
 
 
 @dataclass(frozen=True, slots=True)

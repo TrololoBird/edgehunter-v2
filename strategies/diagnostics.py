@@ -148,6 +148,7 @@ def record_course_rejection(snapshot, zone, strategy, reason, metrics):
     import json
     import logging
     from logging.handlers import RotatingFileHandler
+    from strategies.course import SIGNAL_LOGIC_VERSION
     from pathlib import Path
 
     logger = logging.getLogger("edgehunter.course_rejections")
@@ -172,7 +173,7 @@ def record_course_rejection(snapshot, zone, strategy, reason, metrics):
     if len(_rejection_log_state) > 50_000:
         _rejection_log_state.popitem(last=False)
     logger.info(json.dumps({
-        "ts_ms": snapshot.as_of_ms, "symbol": snapshot.symbol, "tf": zone.structure.timeframe,
+        "ts_ms": snapshot.as_of_ms, "logic_version": SIGNAL_LOGIC_VERSION, "symbol": snapshot.symbol, "tf": zone.structure.timeframe,
         "side": zone.structure.direction, "strategy_id": strategy, "zone_id": zone.zone_id,
         "entry_dist_atr": metrics.get("entry_dist_atr"), "rr_gross": metrics.get("rr_gross"),
         "reject_reason": reason,
