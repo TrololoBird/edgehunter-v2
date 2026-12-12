@@ -20,3 +20,11 @@ Counter-trend plans use `tp1_full`. TP1 must satisfy net R of at least 1.8 after
 For `PP_EARLY`, `PP_TRUE` and `RANGE` limits, consider working-timeframe HVNs in prominence order followed by the previous UTC day’s POC. A tick-rounded candidate must sit inside the first 40% of base depth from the breakout edge and improve the entry price while staying on the valid side of the bar reference price for cached geometry. Re-evaluate the entire geometry and admission for the candidate, including stop bounds, TP1/TP2, HTF barrier and net reward/risk. Keep the original plan if the candidate fails, worsens net R or weakens the original stop protection. Persist applied refinement in `geometry.entry_refinement`.
 
 Zone compactness, the macro window, bidirectional LEVEL_SAWED and the 70 CORE cap still apply. Binance funding vetoes use Binance rates and intervals. The cross-venue rate is separate telemetry.
+
+## Model outcomes and publication
+
+A model result is FLAT when `abs(pnl_r) < 0.005`. Win and loss include the boundaries at +0.005 R and −0.005 R respectively. Win rate uses decisive outcomes as its denominator. Expectancy includes every evaluated result.
+
+Track C arms breakeven after the gross Entry–SL distance. A candle that first arms breakeven and touches both breakeven and the target can yield an ambiguous breakeven outcome when tick order is unavailable. A gap fill at a different price retains its actual model PnL. Sent trade events retain their published timestamp, price and reason. Updated outcomes carry a revision and a data watermark.
+
+Publication before first touch requires two timestamps and sufficient evidence of their order. Acknowledgements inside the candle used as a touch bound are unknown. Missing touches are tracked separately. Expired pending plans with unavailable entry data close with `UNVERIFIABLE_DATA_GAP`.
