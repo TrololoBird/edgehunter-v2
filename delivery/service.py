@@ -164,6 +164,7 @@ class TelegramDelivery:
         text = render_course_card(latest, anomalies=anomalies, tick_size=coin["tick_size"],
                                   market_price=coin["price"], stop_magnet=magnet,
                                   vst_risk_usdt=vst_risk,
+                                  vst_mode=self.runtime_config.vst_mode if self.runtime_config else None,
                                   course_metadata=course_delivery_metadata(latest["setup"]))
         await self.repo.enqueue_delivery({
             "_operation": "course_root", "_delivery_key": f"course:{latest['signal_id']}",

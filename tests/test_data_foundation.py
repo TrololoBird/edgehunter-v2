@@ -57,12 +57,13 @@ def test_vst_snapshot_heartbeat_does_not_skip_fills(repo):
         await repo.save_vst_snapshot(1, [], [], 0, [])
         await repo.save_vst_snapshot(stamp, [], [], 0, [first])
         await repo.save_vst_snapshot(stamp + 1, [], [], 0, [second])
-        await repo.save_vst_snapshot(stamp + 300_000, [], [], 0, [])
+        await repo.save_vst_snapshot(stamp + 900_000, [], [], 0, [])
+        assert await repo.prune_vst_snapshots(stamp) == 1
 
     asyncio.run(exercise())
     with sqlite3.connect(repo.db_path) as db:
         assert db.execute("SELECT observed_at_ms FROM vst_reconcile_snapshots ORDER BY id").fetchall() == [
-            (stamp,), (stamp + 300_000,),
+            (stamp,), (stamp + 900_000,),
         ]
         assert db.execute("SELECT count(*) FROM vst_fills").fetchone() == (2,)
 
@@ -180,3 +181,24 @@ def test_closed_vst_pnl_counts_each_execution_fee_once():
             actual, source = closed_position_pnl(gross, entry, exit, reported)
             assert round(actual, 6) == expected
             assert source == "exchange_reported"
+
+def test_vst_snapshot_writes_only_structural_changes_and_heartbeat(repo):
+    stamp = 4 * 86_400_000
+    position = {"symbol": "BTC-USDT", "positionSide": "LONG", "positionAmt": "1", "avgPrice": "100",
+                "liquidationPrice": "90", "markPrice": "103", "unrealizedProfit": "3", "updateTime": stamp}
+    order = {"symbol": "BTC-USDT", "orderId": "a", "stopPrice": "93", "status": "NEW", "origQty": "1"}
+
+    async def exercise():
+        await repo.save_vst_snapshot(stamp, [position], [order], 0, [])
+        revalued = {**position, "liquidationPrice": "91", "markPrice": "104", "unrealizedProfit": "4",
+                    "updateTime": stamp + 5000}
+        await repo.save_vst_snapshot(stamp + 5000, [revalued], [{**order, "updateTime": stamp + 5000}], 0, [])
+        await repo.save_vst_snapshot(stamp + 600_000, [revalued], [order], 0, [])
+        await repo.save_vst_snapshot(stamp + 900_000, [revalued], [order], 0, [])
+        await repo.save_vst_snapshot(stamp + 900_001, [{**revalued, "positionAmt": "0.5"}], [order], 0, [])
+
+    asyncio.run(exercise())
+    with sqlite3.connect(repo.db_path) as db:
+        assert db.execute("SELECT observed_at_ms FROM vst_reconcile_snapshots ORDER BY id").fetchall() == [
+            (stamp,), (stamp + 900_000,), (stamp + 900_001,),
+        ]

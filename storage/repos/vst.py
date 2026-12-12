@@ -9,7 +9,10 @@ from storage import trade_journal
 from storage.repos.json_values import _finite_json
 from strategies.course import SIGNAL_LOGIC_VERSION
 
-_POSITION_VALUATION_FIELDS = {"unrealizedProfit", "margin", "positionValue", "pnlRatio", "markPrice"}
+_POSITION_FIELDS = ("symbol", "positionSide", "positionAmt", "avgPrice", "entryPrice")
+_ORDER_FIELDS = ("orderId", "clientOrderId", "status", "price", "stopPrice", "origQty", "quantity", "executedQty")
+_SNAPSHOT_HEARTBEAT_MS = 15 * 60_000
+_SNAPSHOT_RETENTION_MS = 48 * 3_600_000
 
 
 def _positive_number(value: Any) -> Optional[float]:
@@ -25,9 +28,10 @@ def _canonical_vst_snapshot(*collections):
     )) + "]" for rows in collections)
 
 def _snapshot_digest(positions, open_orders):
-    structural = [{key: value for key, value in row.items() if key not in _POSITION_VALUATION_FIELDS}
-                  for row in positions]
-    documents = _canonical_vst_snapshot(structural, open_orders)
+    documents = _canonical_vst_snapshot(
+        [{key: row[key] for key in _POSITION_FIELDS if key in row} for row in positions],
+        [{key: row[key] for key in _ORDER_FIELDS if key in row} for row in open_orders],
+    )
     return hashlib.sha256(json.dumps(documents, separators=(",", ":")).encode()).digest()
 
 
@@ -220,6 +224,17 @@ class VstRepository:
             "price": fill["avg_px"], "qty": fill["qty"], "details": {"fee_usdt": fill["fee"], "slippage_bps": slippage},
         },))
 
+    async def prune_vst_snapshots(self, stamp: int) -> int:
+        def write():
+            with self._connection() as db:
+                return db.execute("""
+                    DELETE FROM vst_reconcile_snapshots WHERE id IN (
+                        SELECT id FROM vst_reconcile_snapshots WHERE observed_at_ms < ?
+                        ORDER BY observed_at_ms LIMIT 250
+                    )
+                """, (stamp - _SNAPSHOT_RETENTION_MS,)).rowcount
+        return await self._run_write(write)
+
     async def save_vst_snapshot(self, stamp: int, positions, open_orders, orders_count: int, fills) -> None:
         def write():
             with self._connection() as db:
@@ -227,7 +242,7 @@ class VstRepository:
                     "SELECT observed_at_ms,positions_json,open_orders_json "
                     "FROM vst_reconcile_snapshots ORDER BY id DESC LIMIT 1"
                 ).fetchone()
-                if (previous is None or stamp >= previous["observed_at_ms"] + 300_000
+                if (previous is None or stamp >= previous["observed_at_ms"] + _SNAPSHOT_HEARTBEAT_MS
                         or _snapshot_digest(positions, open_orders) != _snapshot_digest(
                             json.loads(previous["positions_json"]), json.loads(previous["open_orders_json"])
                         )):
@@ -237,12 +252,6 @@ class VstRepository:
                             (observed_at_ms,positions_json,open_orders_json,orders_count,fills_count)
                         VALUES (?,?,?,?,?)
                     """, (stamp, *current, orders_count, len(fills)))
-                db.execute("""
-                    DELETE FROM vst_reconcile_snapshots WHERE id IN (
-                        SELECT id FROM vst_reconcile_snapshots WHERE observed_at_ms < ?
-                        ORDER BY observed_at_ms LIMIT 1000
-                    )
-                """, (stamp - 72 * 3_600_000,))
                 entries = set()
                 closing_without_pnl: list[tuple[str, str, float, float]] = []
                 for fill in fills:

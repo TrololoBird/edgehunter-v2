@@ -163,10 +163,10 @@ class EdgeHunterApp:
             "enabled": self.settings.bingx_vst_enabled and vst_credentials,
             "configured_enabled": self.settings.bingx_vst_enabled,
             "endpoint": VST_BASE_URL, "credentials_present": vst_credentials, "authenticated": False,
-            "readonly_only": self.settings.bingx_vst_readonly_only, "dry_run": False,
+            "readonly_only": self.settings.vst_mode != "active", "vst_mode": self.settings.vst_mode, "dry_run": False,
             "submission_enabled": False, "open_positions_at_start": None, "last_reconcile_ms": None,
             "last_sync_ms": None, "open_positions_count": None,
-            "last_error": None if vst_credentials else "VST_CREDENTIALS_MISSING",
+            "last_error": "VST_CREDENTIALS_MISSING" if self.settings.vst_mode == "active" and not vst_credentials else None,
         }
         self.renderer = None
         self.web_app: Any = None
@@ -377,7 +377,8 @@ class EdgeHunterApp:
                 self._tasks.append(self._start_supervised(self._deliver_strategy_signals, "v2-signal-delivery"))
                 if self.settings.telegram_trade_followup_enabled:
                     self._tasks.append(self._start_supervised(self._deliver_trade_events, "v2-trade-followup"))
-        if self._vst_status["enabled"]:
+        self._tasks.append(self._start_supervised(self._vst_snapshot_retention_loop, "v2-vst-snapshot-retention"))
+        if self._vst_status["enabled"] and self.settings.vst_mode == "active":
             self._tasks.append(self._start_supervised(self._bingx_vst_loop, "v2-bingx-vst"))
         loop = asyncio.get_running_loop()
         previous_handler = loop.get_exception_handler()
@@ -934,7 +935,8 @@ class EdgeHunterApp:
                         render_course_card(
                             row, anomalies=anomalies, tick_size=metadata.tick_size if metadata else None,
                             market_price=snapshot.price if snapshot is not None else None,
-                            vst_risk_usdt=self.runtime_config.bingx_vst_risk_usdt,
+                            vst_risk_usdt=self.settings.bingx_vst_risk_usdt,
+                            vst_mode=self.settings.vst_mode,
                             course_metadata=course_delivery_metadata(row["setup"], cached_vst=vst_available),
                         ),
                         first=True, photo=photo,
@@ -2283,6 +2285,7 @@ class EdgeHunterApp:
                 health = {
                     **self._loop_lag.metrics(lag_now),
                     "signal_logic_version": SIGNAL_LOGIC_VERSION,
+                    "vst_mode": self.settings.vst_mode,
                     "course_readiness_skips": {tf: dict(counts) for tf, counts in self._course_readiness_skips.items()},
                     "rest_circuit_breaker_openings": {
                         venue: breaker.openings for venue, breaker in self.feed.transport.rest_breakers.items()
@@ -2456,7 +2459,19 @@ class EdgeHunterApp:
                         row["signal_id"], label, now_ms, row["entry_price"], *outcome, variants=variants,
                     )
 
+    async def _vst_snapshot_retention_loop(self) -> None:
+        while not self._stop.is_set():
+            stamp = time.time_ns() // 1_000_000
+            while not self._stop.is_set() and await self.repo.prune_vst_snapshots(stamp):
+                await asyncio.sleep(0.25)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=15 * 60)
+            except TimeoutError:
+                pass
+
     async def _bingx_vst_loop(self) -> None:
+        if self.settings.vst_mode != "active":
+            return
         key, secret = self.settings.bingx_api_key, self.settings.bingx_api_secret
         assert key and secret
         watermark = await self.repo.get_or_init_vst_watermark(_exchange_now_ms())
@@ -2497,7 +2512,7 @@ class EdgeHunterApp:
                 "raw_zone_alerts_enabled": self.bot is not None and self.settings.tg_send_raw_zone_alerts,
             },
             "bingx_vst": {key: self._vst_status.get(key) for key in (
-                "enabled", "authenticated", "last_reconcile_ms", "open_positions_count", "open_orders_count",
+                "enabled", "vst_mode", "authenticated", "last_reconcile_ms", "open_positions_count", "open_orders_count",
             )},
             "macro": dict(self.integrations.get("macro") or {}),
             "hyperliquid": hl,

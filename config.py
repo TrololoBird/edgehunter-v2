@@ -47,12 +47,20 @@ class RuntimeConfig:
     bingx_api_secret: Optional[str] = field(default=None, repr=False)
     bingx_vst_enabled: bool = True
     bingx_vst_readonly_only: bool = False
+    vst_execution_paused: bool = True
     bingx_vst_order_margin_usdt: float = 100.0
     bingx_vst_leverage: int = 5
     bingx_vst_risk_usdt: float = 0.0
     bingx_vst_max_same_side: int = 4
     bingx_vst_symbol_allowlist: tuple[str, ...] = ()
     macro_endpoints: Mapping[str, str] = field(default_factory=dict)
+
+
+    @property
+    def vst_mode(self) -> str:
+        if not self.bingx_vst_enabled:
+            return "disabled"
+        return "paused" if self.vst_execution_paused or self.bingx_vst_readonly_only else "active"
 
 
 def load_runtime_config(
@@ -153,6 +161,9 @@ def load_runtime_config(
         ),
         bingx_vst_readonly_only=_boolean(
             _env_or_toml(env, bingx_vst, "EDGEHUNTER_BINGX_VST_READONLY_ONLY", "readonly_only"), False,
+        ),
+        vst_execution_paused=_boolean(
+            _env_or_toml(env, bingx_vst, "EDGEHUNTER_VST_EXECUTION_PAUSED", "execution_paused"), True,
         ),
         bingx_vst_order_margin_usdt=_positive_float(
             _env_or_toml(env, bingx_vst, "EDGEHUNTER_BINGX_VST_ORDER_MARGIN_USDT", "order_margin_usdt"),

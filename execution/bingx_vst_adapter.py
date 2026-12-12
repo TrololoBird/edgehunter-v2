@@ -573,6 +573,9 @@ class BingXVSTAdapter:
         self._last_view: AccountView | None = None
 
     async def step(self, watermark_ms):
+        if self.settings.vst_mode != "active":
+            self.status["submission_enabled"] = False
+            return
         if self._fill_floor_ms is None:
             self._fill_floor_ms = await self.repo.vst_fill_floor()
         issues = []

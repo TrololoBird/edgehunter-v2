@@ -2115,7 +2115,7 @@
     const runtime = Object.entries(data.runtime_errors || {}).map(([name, count]) => `${name}: ${count}`).join(' · ');
     $('integration-health').innerHTML = table([['Проверка','name'],['Состояние','status']], [
       {name:'Telegram',status:tg.enabled ? `Сопровождение ${tg.trade_followup_enabled ? 'включено' : 'выключено'} · ошибки опроса ${data.tg_poll_errors ?? '—'}` : 'выключен'},
-      {name:'BingX VST',status:vst.authenticated ? `Сверка ${dateTime(vst.last_reconcile_ms)} · позиции ${vst.open_positions_count ?? vst.open_positions ?? '—'} · открытые ордера ${vst.open_orders_count ?? vst.open_orders ?? '—'}` : vst.enabled ? 'Ожидание авторизации' : 'Ключи VST недоступны или интеграция выключена'},
+      {name:'BingX VST',status:data.vst_mode === 'paused' ? 'Модель · авто-VST на паузе' : vst.authenticated ? `Сверка ${dateTime(vst.last_reconcile_ms)} · позиции ${vst.open_positions_count ?? vst.open_positions ?? '—'} · открытые ордера ${vst.open_orders_count ?? vst.open_orders ?? '—'}` : vst.enabled ? 'Ожидание авторизации' : 'Ключи VST недоступны или интеграция выключена'},
       {name:'Universe',status:`Course ${data.universe?.course_core_count ?? 0} · Radar ${data.universe?.pump_dump_radar_count ?? 0} · Hot ${data.universe?.hot_tracked_count ?? 0}`},
       {name:'Макро',status:`Недоступно источников: ${(macro.unavailable_metrics || []).length} · ошибок: ${macro.feed_errors ?? 0}`},
       {name:'Hyperliquid (киты/позиции)',status:hl.public_info_available ? `Активен · кошельков ${hl.cached_wallets ?? hl.last_batch_successful_wallets ?? 0}/${hl.configured_wallets ?? 0} · позиций ${hl.positions_in_snapshot ?? 0} · ошибки ${hl.last_batch_failed_wallets ?? 0}` : 'Позиции не активны / отключены'},
