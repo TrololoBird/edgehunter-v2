@@ -1,6 +1,7 @@
 """Run the delivery process against journal and projection data only."""
 
 import asyncio
+import base64
 import contextlib
 import json
 import logging
@@ -164,7 +165,11 @@ class TelegramDelivery:
                                   market_price=coin["price"], stop_magnet=magnet,
                                   vst_risk_usdt=vst_risk,
                                   course_metadata=course_delivery_metadata(latest["setup"]))
-        await self.bot.publish_trade_event(latest["signal_id"], text, first=True, photo=photo)
+        await self.repo.enqueue_delivery({
+            "_operation": "course_root", "_delivery_key": f"course:{latest['signal_id']}",
+            "signal_id": latest["signal_id"], "text": text,
+            "photo": base64.b64encode(photo).decode("ascii") if photo else None,
+        })
 
     async def macro_reminders(self):
         local = timezone(timedelta(hours=3))
@@ -180,11 +185,13 @@ class TelegramDelivery:
                 title = escape(row["event_name"])
                 values = " / ".join(escape(str(row[key])) if row[key] is not None else "—"
                                     for key in ("forecast", "previous"))
-                message = await self.bot.send(
-                    f"💼 Через {minutes} мин ({release} МСК) · {title} · прогноз / пред. {values}",
-                    topic="Новости и макро / Календарь",
-                )
-                await self.repo.mark_macro_notified(row["event_id"], now, message["message_id"])
+                await self.repo.enqueue_delivery({
+                    "_operation": "macro", "_delivery_key": f"macro:{row['event_id']}",
+                    "event_id": row["event_id"],
+                    "text": f"💼 Через {minutes} мин ({release} МСК) · {title} · прогноз / пред. {values}",
+                    "topic": "Новости и макро / Календарь",
+                    "_transport_ttl_ms": max(1, row["ts_ms"] - now),
+                })
             await asyncio.sleep(30)
 
     async def followups(self):
@@ -200,14 +207,15 @@ class TelegramDelivery:
                 if hide_course_followup(row):
                     await self.repo.finish_trade_followup(claimed_ids, "SKIPPED_INFO")
                     continue
-                result = await self.bot.send_trade_followup(
-                    chat_id=row["tg_chat_id"], topic_id=row["tg_topic_id"], reply_to=row["tg_root_msg_id"],
-                    text=render_trade_event_reply(row, sibling=siblings),
-                )
-                retry_at = (_shared_now_ms() + result.retry_after_s * 1000
-                            if result.retry_after_s is not None else None)
-                await self.repo.finish_trade_followup(claimed_ids, result.status,
-                                                      message_id=result.message_id, retry_at_ms=retry_at)
+                try:
+                    await self.repo.enqueue_delivery({
+                        "_operation": "followup", "_followup_ids": claimed_ids,
+                        "chat_id": row["tg_chat_id"], "topic_id": row["tg_topic_id"],
+                        "reply_to": row["tg_root_msg_id"], "text": render_trade_event_reply(row, sibling=siblings),
+                    })
+                except Exception:
+                    await self.repo.finish_trade_followup(claimed_ids, "AMBIGUOUS_VERIFY")
+                    raise
             await asyncio.sleep(1)
 
 
@@ -238,14 +246,15 @@ async def serve_delivery(db_path, parquet_path, port):
     try:
         if settings.telegram_token and settings.telegram_chat_id:
             bot = TelegramBot(token=settings.telegram_token, chat_id=settings.telegram_chat_id,
-                              topic_ids=settings.telegram_topic_ids, repository=repo,
+                              topic_ids=settings.telegram_topic_ids, repository=repo, queue_command_replies=True,
                               send_minute_alerts_to_main=settings.send_minute_alerts_to_main)
             delivery = TelegramDelivery(
                 repo, pool, CandleHistoryProvider(parquet_path), bot, renderer,
                 runtime_config=settings,
             )
+            await repo.recover_delivery_claims()
             workers = [bot.run, delivery.publish_signals, delivery.macro_reminders,
-                       lambda: dispatch_outbox(bot, repo, settings)]
+                       lambda: dispatch_outbox(bot, repo, settings, recover_claims=False)]
             if settings.telegram_trade_followup_enabled:
                 workers.append(delivery.followups)
             tasks = [asyncio.create_task(worker()) for worker in workers]

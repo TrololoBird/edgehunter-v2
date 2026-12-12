@@ -483,6 +483,21 @@ def render_trade_event_reply(event, *, sibling=None):
         text += f" · {escape(tracks.get(track, track))}"
     if event.get("price") is not None:
         text += f" · {_price(event['price'])}"
+    if event["kind"] == "ORDER_CANCELLED":
+        details = event.get("details_json") or {}
+        if isinstance(details, str):
+            try:
+                details = json.loads(details)
+            except ValueError:
+                details = {}
+        if isinstance(details, dict) and (code := details.get("cancel_reason")):
+            reasons = {
+                "tp1_35pct_away": "Цена прошла >35% пути к TP1 до входа",
+                "expired": "Истёк срок действия плана", "plan_expired": "Истёк срок действия плана",
+                "2t_cancel": "Отмена по правилу 2T Cancel", "double_trap_cancel": "Отмена по правилу 2T Cancel",
+                "manual": "Ордер отменён вручную", "exchange_cancelled": "Ордер отменён биржей",
+            }
+            return text + "\n" + escape(reasons.get(code, str(code)))
     if (reason := event.get("reason")) and not (event["kind"] == "ORDER_CANCELLED" and reason == "VST_ENTRY_CANCELLED"):
         translated = VST_REASONS.get(reason, REJECT_REASONS_RU.get(reason))
         if translated is None:

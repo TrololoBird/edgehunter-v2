@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
 import io
 import json
@@ -55,7 +56,7 @@ class TelegramBot:
                  topic_ids: Optional[Mapping[str, int]] = None, repository: Any = None,
                  command_handlers: Optional[Mapping[str, Callable[[str], Awaitable[Any]]]] = None,
                  send_minute_alerts_to_main: bool = False,
-                 timeout_s: float = 20.0) -> None:
+                 timeout_s: float = 20.0, queue_command_replies: bool = False) -> None:
         self.token = token or os.getenv("EDGEHUNTER_V2_TG_TOKEN")
         self.chat_id = chat_id or os.getenv("EDGEHUNTER_V2_TG_CHAT_ID")
         self.topic_ids = {key: int((topic_ids or {}).get(key, os.getenv(f"EDGEHUNTER_TG_TOPIC_{i+1}", "0")))
@@ -66,6 +67,7 @@ class TelegramBot:
             "WATCHDOG_TECH": int(os.getenv("EDGEHUNTER_TG_WATCHDOG_TOPIC_ID", "0") or 0),
         }
         self.repository = repository
+        self.queue_command_replies = queue_command_replies
         self.send_minute_alerts_to_main = send_minute_alerts_to_main
         self.command_handlers = dict(command_handlers or {})
         self.timeout_s = timeout_s
@@ -440,7 +442,19 @@ class TelegramBot:
                 topic = next((name for name, configured in self.topic_ids.items()
                               if configured and configured == thread_id), "BTC: план и уровни")
                 reply_to = message.get("message_id")
-                if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], bytes):
+                if self.queue_command_replies and self.repository is not None:
+                    reply = {"topic": topic, "reply_to": reply_to,
+                             "_delivery_key": f"command:{update['update_id']}"}
+                    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], bytes):
+                        reply.update(_operation="photo", photo=base64.b64encode(result[0]).decode("ascii"),
+                                     text=str(result[1]))
+                    elif hasattr(result, "png") and hasattr(result, "template"):
+                        reply.update(_operation="photo", photo=base64.b64encode(result.png).decode("ascii"),
+                                     text=str(result.template))
+                    else:
+                        reply["text"] = self.escape(str(result))
+                    await self.repository.enqueue_delivery(reply)
+                elif isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], bytes):
                     await self.send_card(result[0], str(result[1]), topic=topic, reply_to=reply_to)
                 elif hasattr(result, "png") and hasattr(result, "template"):
                     await self.send_card(result.png, f"{result.template}", topic=topic, reply_to=reply_to)

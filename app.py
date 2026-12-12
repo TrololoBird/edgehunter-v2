@@ -827,7 +827,7 @@ class EdgeHunterApp:
             return
         channels = [(event, reason, minute_delivery_channel(event.kind, self.minute_alert_config)
                      if closed else "internal_trigger") for event, reason in candidates]
-        eligible = [event for event, reason, channel in channels if reason is None and channel == "telegram"]
+        eligible = [event for event, reason, channel in channels if reason is None and (channel == "telegram" or event.kind == "BREAKOUT")]
         winner = max(eligible, key=lambda event: (ALERT_PRIORITY[event.kind], event.turnover, event.direction),
                      default=None)
         retrace_dist = None
@@ -862,12 +862,8 @@ class EdgeHunterApp:
             if observed or channel == "telegram":
                 rows.append((event, observed, reason, channel, episode))
         if rows or wave != previous:
-            ended_wave = previous if closed and previous and (
-                wave is None or previous.origin_ms != wave.origin_ms
-            ) else None
             await self.repo.save_minute_batch(
-                symbol, wave, wave != previous, rows, received, evaluated, None,
-                ended_wave=ended_wave, close_price=bar.close, tier1_delivery=tier1_delivery,
+                symbol, wave, wave != previous, rows, received, evaluated, None, tier1_delivery=tier1_delivery,
             )
         if wave is None:
             waves.pop(symbol, None)

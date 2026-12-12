@@ -1,7 +1,6 @@
 """SQLite microstructure repository operations."""
 
 import asyncio
-from html import escape
 import json
 import time
 from dataclasses import asdict
@@ -133,7 +132,7 @@ class MicrostructureRepository:
         """, (outbox_id, candidate_id))
 
     async def save_minute_batch(self, symbol, wave, wave_changed, candidates, received_ms, evaluated_ms, oi15,
-                                *, ended_wave=None, close_price=None, tier1_delivery=None):
+                                *, tier1_delivery=None):
         def write():
             with self._connection() as db:
                 if wave_changed:
@@ -167,34 +166,6 @@ class MicrostructureRepository:
                             INSERT INTO delivery_outbox(created_at_ms,payload_json) VALUES (?,?)
                         """, (time.time_ns() // 1_000_000, json.dumps(tier1_delivery, allow_nan=False)))
                         self._link_minute_delivery(db, candidate.lastrowid, outbox.lastrowid)
-                if (ended_wave is not None and close_price is not None
-                        and 0 <= evaluated_ms - ended_wave.origin_ms <= 1_800_000):
-                    root = db.execute("""
-                        SELECT o.id,o.payload_json,json_extract(c.payload,'$.level') AS level
-                        FROM minute_alert_candidates c JOIN delivery_outbox o ON o.id=c.outbox_id
-                        WHERE c.symbol=? AND c.direction=? AND c.ts_ms=?
-                          AND json_extract(c.payload,'$.kind')='BREAKOUT'
-                          AND o.state IN ('PENDING','SENDING','SENT')
-                    """, (symbol, ended_wave.direction, ended_wave.origin_ms)).fetchone()
-                    if root is not None and root["level"] is not None:
-                        level = root["level"]
-                        reclaimed = close_price >= level if ended_wave.direction == "SHORT" else close_price <= level
-                        if reclaimed:
-                            route = json.loads(root["payload_json"])
-                            direction = "снижения" if ended_wave.direction == "SHORT" else "роста"
-                            payload = {key: route[key] for key in ("topic", "chat_id", "topic_id") if key in route}
-                            payload.update(
-                                text=f"<b>{escape(symbol)} · Пробой {direction} отменён</b>\n"
-                                     f"Цена вернулась за уровень {level:.8g} · закрытие 1m {close_price:.8g}",
-                                _reply_required=True,
-                                _urgent=True,
-                                _transport_ttl_ms=20_000,
-                            )
-                            db.execute("""
-                                INSERT OR IGNORE INTO delivery_outbox
-                                    (created_at_ms,payload_json,reply_outbox_id,reply_kind)
-                                VALUES (?,?,?,'reclaimed')
-                            """, (evaluated_ms, json.dumps(payload, allow_nan=False), root["id"]))
         await self._run_write(write)
 
     async def load_zone_watches(self, symbol):

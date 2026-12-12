@@ -1,6 +1,7 @@
 """Telegram market notifications crossing the process boundary."""
 
 import asyncio
+import base64
 import json
 import logging
 import time
@@ -33,9 +34,33 @@ class TelegramOutbox(TelegramBot):
         return {"queued": True, "outbox_id": outbox_id}
 
 
-async def dispatch_outbox(bot, repo, settings):
+async def _send_operation(bot, repo, payload):
+    operation = payload.pop("_operation", None)
+    payload.pop("_delivery_key", None)
+    if operation == "course_root":
+        signal_id = payload.pop("signal_id")
+        photo = payload.pop("photo")
+        return await bot.publish_trade_event(
+            signal_id, payload["text"], first=True,
+            photo=base64.b64decode(photo) if photo else None,
+        )
+    if operation == "macro":
+        event_id = payload.pop("event_id")
+        message = await bot.send(**payload)
+        await repo.mark_macro_notified(event_id, time.time_ns() // 1_000_000, message["message_id"])
+        return message
+    if operation == "photo":
+        photo = base64.b64decode(payload.pop("photo"))
+        return await bot.send_card(photo, payload.pop("text"), **payload)
+    if operation == "followup":
+        return await bot.send_trade_followup(**payload)
+    return await bot.send(**payload)
+
+
+async def dispatch_outbox(bot, repo, settings, *, recover_claims: bool = True):
     # Delivery owns this queue. A prior process may have sent a claimed message.
-    await repo.recover_delivery_claims()
+    if recover_claims:
+        await repo.recover_delivery_claims()
     if hasattr(bot, "verify_routes"):
         routes = await bot.verify_routes()
         logger.info("Telegram outbox routes verified: %s", routes)
@@ -48,8 +73,19 @@ async def dispatch_outbox(bot, repo, settings):
             continue
         idle_sleep = 0.1
         ttl_ms = None
+        followup_ids = ()
         try:
             payload = json.loads(row["payload_json"])
+            followup_ids = tuple(payload.pop("_followup_ids", ()))
+            if payload.get("_operation") == "course_root":
+                signal = await repo.get_signal(payload["signal_id"])
+                if signal is None or signal["tg_root_msg_id"] or signal["state"] not in {"PENDING", "IN_TRADE"}:
+                    await repo.finish_delivery(row["id"], "SKIPPED_INFO")
+                    continue
+            title = payload.get("text", "").split("\n", 1)[0]
+            if "· пробой 1m" in title or ("Пробой " in title and " отменён" in title):
+                await repo.finish_delivery(row["id"], "telegram_muted")
+                continue
             zone_keys = payload.pop("_zone_alert_keys", ())
             if zone_keys and not settings.tg_send_raw_zone_alerts:
                 await repo.finish_delivery(row["id"], "telegram_muted")
@@ -65,6 +101,8 @@ async def dispatch_outbox(bot, repo, settings):
                 await repo.finish_delivery(row["id"], "DISPATCH_SLA_BREACH")
                 continue
             if age_ms > 10 * 60_000:
+                if followup_ids:
+                    await repo.finish_trade_followup(followup_ids, "SKIPPED_AMBIGUOUS")
                 await repo.finish_delivery(row["id"], "TRANSPORT_EXPIRED")
                 continue
             reply_required = payload.pop("_reply_required", False)
@@ -80,19 +118,30 @@ async def dispatch_outbox(bot, repo, settings):
                 send_kwargs["urgent"] = True
             if deadline_m is not None:
                 send_kwargs["deadline_monotonic"] = deadline_m
-            result = await asyncio.wait_for(bot.send(**send_kwargs), timeout_s)
+            result = await asyncio.wait_for(_send_operation(bot, repo, send_kwargs), timeout_s)
         except TelegramPermanentError as exc:
             await repo.finish_delivery(row["id"], "FAILED")
             logger.warning("Telegram outbox permanent failure for row %s: %s", row["id"], exc)
         except asyncio.TimeoutError:
+            if followup_ids:
+                await repo.finish_trade_followup(followup_ids, "AMBIGUOUS_VERIFY")
             await repo.finish_delivery(row["id"], "AMBIGUOUS")
             logger.warning("Telegram outbox send timed out (result ambiguous) for row %s", row["id"])
         except (Exception, asyncio.CancelledError) as exc:
+            if followup_ids:
+                await repo.finish_trade_followup(followup_ids, "AMBIGUOUS_VERIFY")
             await repo.finish_delivery(row["id"], "AMBIGUOUS")
             if isinstance(exc, asyncio.CancelledError):
                 raise
             logger.warning("Telegram outbox result ambiguous for row %s: %s", row["id"], type(exc).__name__)
         else:
+            if followup_ids:
+                retry_at = (time.time_ns() // 1_000_000 + result.retry_after_s * 1000
+                            if result.retry_after_s is not None else None)
+                await repo.finish_trade_followup(followup_ids, result.status,
+                                                  message_id=result.message_id, retry_at_ms=retry_at)
+                await repo.finish_delivery(row["id"], result.status, message_id=result.message_id)
+                continue
             message_id = result.get("message_id") if isinstance(result, dict) else None
             await repo.finish_delivery(row["id"], "SENT", ack_ms=time.time_ns() // 1_000_000,
                                        message_id=message_id)

@@ -141,6 +141,19 @@ def trade_fill(row, orders, *, seen_hashes: dict[str, int] | None = None) -> dic
             "side": row.get("side") or parent.get("side"), "raw": row}
 
 
+def closed_position_pnl(
+    price_pnl: float, entry_fees: float, exit_fees: float, reported: float | None = None,
+) -> tuple[float, str]:
+    """Reconcile a reported gross, exit-net or fully net PnL against fill arithmetic."""
+    if not reported:
+        return price_pnl + entry_fees + exit_fees, "computed_net_with_fees"
+    adjustment = min(
+        (0.0, exit_fees, entry_fees, entry_fees + exit_fees),
+        key=lambda amount: abs(reported - (price_pnl + amount)),
+    )
+    return reported + entry_fees + exit_fees - adjustment, "exchange_reported"
+
+
 class VSTUnavailable(RuntimeError):
     """A transport failure or malformed response with no execution guarantee."""
 
@@ -1230,13 +1243,20 @@ class BingXVSTAdapter:
             entry_fully_matched = abs(entry_fill_qty - executed) <= max(1e-12, executed * 1e-8)
             sign_dir = 1 if row["direction"] == "LONG" else -1
             if fully_matched and entry_fully_matched and len(paid_fees) == len(entry_fills) + len(exit_fills):
-                gross = sum(fill["realized_pnl_usdt"] for fill in exit_fills)
-                realized = gross + sum(paid_fees)
-            elif realized is None and average and average > 0:
+                entry_average = sum(f["price"] * f["quantity"] for f in entry_fills) / entry_fill_qty
+                gross = sign_dir * sum((f["price"] - entry_average) * f["quantity"] for f in exit_fills)
+                reported = [numeric(json.loads(f["raw_json"]).get("realizedPnl")) for f in exit_fills]
+                realized, execution["pnl_source"] = closed_position_pnl(
+                    gross, sum(f["fee_usdt"] for f in entry_fills),
+                    sum(f["fee_usdt"] for f in exit_fills),
+                    sum(value for value in reported if value) if all(reported) else None,
+                )
+            elif not execution.get("pnl_source") and average and average > 0:
                 # Fallback calculation from avgPrice / executedQty of entry and closing orders (+ available fills/fees)
                 exit_qty_total = 0.0
                 exit_notional_total = 0.0
                 extra_fees = 0.0
+                exit_fee_complete = True
                 latest_ord_ts = 0
                 latest_ord_role: str | None = None
                 latest_ord_px: float | None = None
@@ -1266,10 +1286,15 @@ class BingXVSTAdapter:
                         elif o_qty > 0 and o_px > 0:
                             exit_qty_total += o_qty
                             exit_notional_total += o_px * o_qty
-                            if ord_obj and not any(f["fee_usdt"] is not None for f in oid_fills):
-                                o_fee = numeric(ord_obj.get("commission", ord_obj.get("fee")))
-                                if o_fee is not None:
-                                    extra_fees += -abs(o_fee)
+                        if f_qty > 0 or o_qty > 0:
+                            if f_qty > 0 and (o_qty <= 0 or abs(f_qty - o_qty) <= max(1e-9, o_qty * 1e-4)) and all(
+                                f["fee_usdt"] is not None for f in oid_fills
+                            ):
+                                pass
+                            elif (o_fee := numeric((ord_obj or {}).get("commission", (ord_obj or {}).get("fee")))) is not None:
+                                extra_fees += -abs(o_fee) - sum(f["fee_usdt"] or 0.0 for f in oid_fills)
+                            else:
+                                exit_fee_complete = False
                         if ord_obj and (o_qty > 0 or f_qty > 0):
                             ord_ts = int(ord_obj.get("updateTime") or stamp_closed)
                             if ord_ts >= latest_ord_ts:
@@ -1281,17 +1306,20 @@ class BingXVSTAdapter:
                     sum(f["price"] * f["quantity"] for f in entry_fills) / entry_fill_qty
                     if entry_fully_matched and entry_fill_qty > 0 else average
                 )
-                if not any(f["fee_usdt"] is not None for f in entry_fills):
+                entry_fee = sum(f["fee_usdt"] or 0.0 for f in entry_fills)
+                entry_fee_complete = entry_fully_matched and all(f["fee_usdt"] is not None for f in entry_fills)
+                if not entry_fee_complete:
                     e_fee = numeric(entry.get("commission", entry.get("fee")))
                     if e_fee is not None:
-                        extra_fees += -abs(e_fee)
+                        entry_fee = -abs(e_fee)
+                        entry_fee_complete = True
                 exit_orders_matched = exit_qty_total > 0 and abs(exit_qty_total - executed) <= max(1e-9, executed * 1e-3)
-                # Give allFillOrders 15s after close to deliver closing fill rows if exit_fills aren't complete yet
-                if exit_orders_matched and (fully_matched or stamp >= stamp_closed + 15_000):
-                    total_fees = sum(paid_fees) + extra_fees
-                    if total_fees != 0.0 or paid_fees:
-                        updates["vst_fee_usdt"] = total_fees
-                    realized = sign_dir * (exit_notional_total - entry_px_eff * exit_qty_total) + total_fees
+                if exit_orders_matched and entry_fee_complete and exit_fee_complete:
+                    exit_fee = sum(f["fee_usdt"] or 0.0 for f in exit_fills) + extra_fees
+                    updates["vst_fee_usdt"] = entry_fee + exit_fee
+                    realized, execution["pnl_source"] = closed_position_pnl(
+                        sign_dir * (exit_notional_total - entry_px_eff * exit_qty_total), entry_fee, exit_fee,
+                    )
                     if exit_role is None and latest_ord_role:
                         exit_role = latest_ord_role
                         if reason == "VST_POSITION_FLAT_UNATTRIBUTED":

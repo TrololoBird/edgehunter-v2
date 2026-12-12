@@ -166,3 +166,17 @@ def test_trade_shard_assignment_preserves_routes_on_three_pair_rotation():
         assert set(after_routes) == set(desired)
         assert len(after_routes) == 70
         assert all(before_routes[symbol] == after_routes[symbol] for symbol in original.keys() & desired.keys())
+def test_closed_vst_pnl_counts_each_execution_fee_once():
+    from execution.bingx_vst_adapter import closed_position_pnl
+
+    for gross, entry, exit, expected in (
+        (-5.977120, -0.071303, -0.068360, -6.116783),
+        (-10.361280, -0.122163, -0.127280, -10.610723),
+    ):
+        actual, source = closed_position_pnl(gross, entry, exit)
+        assert round(actual, 6) == expected
+        assert source == "computed_net_with_fees"
+        for reported in (gross, gross + exit, gross + entry + exit):
+            actual, source = closed_position_pnl(gross, entry, exit, reported)
+            assert round(actual, 6) == expected
+            assert source == "exchange_reported"

@@ -344,6 +344,15 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
         def write():
             stamp = time.time_ns() // 1_000_000
             with self._connection() as db:
+                if delivery_key := payload.get("_delivery_key"):
+                    existing = db.execute("""
+                        SELECT id FROM delivery_outbox
+                        WHERE state IN ('PENDING','SENDING','SENT','AMBIGUOUS')
+                          AND json_extract(payload_json,'$._delivery_key')=?
+                        ORDER BY id DESC LIMIT 1
+                    """, (delivery_key,)).fetchone()
+                    if existing is not None:
+                        return existing["id"]
                 if phase_ids:
                     phases = db.execute("""
                         SELECT outbox_id FROM microstructure_events
@@ -498,6 +507,14 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                                     delivered_ms=NULL,delivery_reason='AMBIGUOUS'
                                 WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
                             """, [(k[0], k[1]) for k in keys if isinstance(k, list) and len(k) == 2])
+                if cutoff_ms is None:
+                    db.execute("""
+                        UPDATE trade_events SET tg_state='AMBIGUOUS_VERIFY'
+                        WHERE tg_state='SENDING' AND NOT EXISTS (
+                            SELECT 1 FROM delivery_outbox o, json_each(o.payload_json,'$._followup_ids') j
+                            WHERE o.state='PENDING' AND j.value=trade_events.id
+                        )
+                    """)
                 return len(rows)
         return await self._run_write(write)
 
