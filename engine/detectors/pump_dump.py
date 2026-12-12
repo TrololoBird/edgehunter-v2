@@ -730,11 +730,14 @@ class PumpDumpEngine:
             for hours in (6, 12, 18, 24):
                 leg = h1[-hours:]
                 start = leg[0]
-                qty = next((value for ts, value in reversed(feat.oi_samples)
-                            if start.ts_ms - 900_000 <= ts <= start.ts_ms and value > 0), None)
+                anchor = min(
+                    ((ts, value) for ts, value in feat.oi_samples
+                     if abs(ts - start.ts_ms) <= TIMEFRAME_MS["15m"] and math.isfinite(value) and value > 0),
+                    key=lambda point: (abs(point[0] - start.ts_ms), point[0]), default=None,
+                )
                 earlier = h1[max(0, len(h1) - hours - 24):-hours]
-                if (qty is not None and feat.oi_coin >= 1.15 * qty and start.open > 0
-                        and leg[-1].close >= 1.25 * start.open and earlier
+                if (anchor is not None and start.open > 0 and leg[-1].close >= 1.25 * start.open
+                        and feat.oi_coin * leg[-1].close >= 1.15 * anchor[1] * start.open and earlier
                         and sum(map(_bar_notional, leg)) / len(leg)
                         >= 1.25 * sum(map(_bar_notional, earlier)) / len(earlier)):
                     low_bar = start

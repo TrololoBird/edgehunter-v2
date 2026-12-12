@@ -839,12 +839,14 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     async def _load_oi(self, symbol: str, *, interactive: bool = False) -> None:
         instrument = self.transport.instruments[BINANCE][symbol]
+        # 26 hours includes the 24-hour impulse origin even between hourly closes.
+        history_limit = 104
         if interactive:
-            hist_15m = await self.transport.open_interest_history(instrument, "15m", 96, interactive=True)
+            hist_15m = await self.transport.open_interest_history(instrument, "15m", history_limit, interactive=True)
             hist_5m = await self.transport.open_interest_history(instrument, "5m", 4, interactive=True)
         else:
             async with self._public_sem:
-                hist_15m = await self.transport.open_interest_history(instrument, "15m", 96, interactive=False)
+                hist_15m = await self.transport.open_interest_history(instrument, "15m", history_limit, interactive=False)
                 hist_5m = await self.transport.open_interest_history(instrument, "5m", 4, interactive=False)
         self._ingest_oi_rows(symbol, hist_15m, store_flow=True)
         self._ingest_oi_rows(symbol, hist_5m, store_flow=True)

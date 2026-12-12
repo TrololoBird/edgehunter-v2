@@ -65,7 +65,7 @@ def test_shadow_breakeven_moves_stop_after_favorable_excursion(direction, stop, 
     assert protected is not None and protected[2:] == (0, "BE_AFTER_1R")
 
 
-def test_stair_step_pump_without_fourfold_hourly_spike():
+def test_stair_step_pump_uses_open_interest_usd_without_fourfold_hourly_spike():
     start = 20 * HOUR
     hourly = tuple(Candle(start + i * HOUR, 100, 101, 99, 100, 1, 100) for i in range(30))
     hourly += tuple(Candle(start + (30 + i) * HOUR, 100 + i * 5, 106 + i * 5,
@@ -74,7 +74,7 @@ def test_stair_step_pump_without_fourfold_hourly_spike():
     bar = Candle(now - QUARTER, 129, 131, 129, 130, 1, 100, 50)
     snapshot = MarketSnapshot("STAIRUSDT", now, price=130, candles_1h=hourly, candles_15m=(bar,))
     engine = PumpDumpEngine()
-    engine.evaluate(snapshot, oi_samples=((now - 6 * HOUR, 1_000), (now, 1_160)))
+    engine.evaluate(snapshot, oi_samples=((now - 6 * HOUR + QUARTER, 1_000), (now, 980)))
     state = engine.get_state(snapshot.symbol)
     assert state.phase == "PUMP_QUALIFIED"
     assert state.impulse_origin_price == 100
