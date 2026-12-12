@@ -186,3 +186,18 @@ def test_mixed_candle_history_selects_the_latest_continuous_window():
     width = 900_000
     mixed_archive = [{"ts_ms": index * width} for index in (0, 1, 4, 5, 6)]
     assert contiguous_candle_tail(mixed_archive, "15m") == mixed_archive[2:]
+
+
+def test_retiring_oversized_active_zones_preserves_historical_rows(repo):
+    import json
+
+    with sqlite3.connect(repo.db_path) as db:
+        for zone_id, high in (("wide", 115), ("compact", 103)):
+            db.execute("""
+                INSERT INTO zones(zone_id,symbol,low_price,high_price,side,score,sources_json,tags_json,
+                                  touches,extreme_ts,confirmed_at,is_active,structure_json)
+                VALUES (?, 'TESTUSDT', 100, ?, 'support', 7, '[]', '[]', 0, 0, 1, 1, ?)
+            """, (zone_id, high, json.dumps({"timeframe": "15m", "base_low": 100, "base_high": high})))
+    assert asyncio.run(repo.retire_oversized_structural_zones()) == 1
+    with sqlite3.connect(repo.db_path) as db:
+        assert dict(db.execute("SELECT zone_id,is_active FROM zones")) == {"wide": 0, "compact": 1}

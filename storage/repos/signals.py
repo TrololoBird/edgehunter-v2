@@ -11,6 +11,7 @@ from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
 from snapshot.store import TIMEFRAME_MS
 from engine.course_structure import TF_RANK
 from storage import trade_journal
+from engine.course_structure import ZONE_HEIGHT_FRACTION
 from strategies.course import SIGNAL_LOGIC_VERSION
 
 
@@ -79,6 +80,27 @@ class SignalsRepository:
                 connection.execute("UPDATE zones SET is_active=0 WHERE symbol=? AND is_active=1", (symbol,))
             for zone in zones:
                 self._upsert_zone_row(connection, zone)
+
+    async def retire_oversized_structural_zones(self) -> int:
+        return await self._run_write(self._retire_oversized_structural_zones_sync)
+
+    def _retire_oversized_structural_zones_sync(self) -> int:
+        with self._connection() as connection:
+            connection.execute("""
+                WITH bases AS (
+                    SELECT zone_id, json_extract(structure_json, '$.timeframe') AS tf,
+                           json_extract(structure_json, '$.base_low') AS lo,
+                           json_extract(structure_json, '$.base_high') AS hi
+                    FROM zones
+                    WHERE is_active=1 AND json_valid(structure_json)
+                )
+                UPDATE zones SET is_active=0
+                WHERE zone_id IN (
+                    SELECT bases.zone_id FROM bases JOIN json_each(?) AS caps ON caps.key=bases.tf
+                    WHERE lo > 0 AND hi > lo AND hi-lo > caps.value * (lo+hi) / 2 + 1e-12 * hi
+                )
+            """, (json.dumps(ZONE_HEIGHT_FRACTION),))
+            return int(connection.execute("SELECT changes()").fetchone()[0])
 
     async def get_zone(self, zone_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self._get_one_sync, "zones", "zone_id", zone_id)

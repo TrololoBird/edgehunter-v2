@@ -262,6 +262,9 @@ class EdgeHunterApp:
 
     async def run(self) -> None:
         await self.repo.initialize()
+        retired_zones = await self.repo.retire_oversized_structural_zones()
+        if retired_zones:
+            logger.info("Retired %d oversized legacy structures", retired_zones)
         closed_artifacts = await self.repo.invalidate_degraded_unpublished_course(
             "QNTUSDT", _exchange_now_ms(),
         )
