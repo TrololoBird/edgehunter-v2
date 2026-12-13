@@ -39,7 +39,7 @@ from data.external_feeds import MACRO_SOURCES
 from data.feed_values import now_ms as _shared_now_ms, set_clock_offset_ms
 from engine.coin_state import CoinStates, build_coin_state, liquidity_pools
 from engine.course_structure import STRUCTURE_TFS
-from engine.levels import LevelEngine
+from engine.levels import LevelEngine, coalesce_chart_flips
 from engine.detectors.pump_dump import daily_volume_reference
 from engine.liq_map import (
     LiquidationMapEngine, cex_input_from_binance_quantity, last_binance_oi_delta_usd, stop_liquidation_magnet,
@@ -654,7 +654,7 @@ def create_app(
             close_deadline = started + seconds_to_close
             projection_key = (symbol, timeframe, direction, signal_id)
             cached = coin_cache.get(projection_key)
-            if cached is not None and started < cached[0]:
+            if cached is not None and started < cached[0] and cached[1].get("bar_completeness") == "complete":
                 cached_payload = dict(cached[1])
                 now_c = _now_ms()
                 age_c = max(0, now_c - cached_payload["as_of_ms"])
@@ -664,14 +664,15 @@ def create_app(
             payload = await coin_view(pool, history, symbol, timeframe, now_ms=now_cur)
             if payload is None:
                 cached = on_demand_cache.get((symbol, timeframe))
-                if cached is not None and started < cached[0]:
+                if cached is not None and started < cached[0] and cached[1].get("bar_completeness") == "complete":
                     return {**cached[1], "scenario_direction": direction}
                 fallback = await _singleflight_fallback(symbol, timeframe, direction)
                 if fallback is None:
                     raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
                 if len(on_demand_cache) >= 128:
                     on_demand_cache.clear()
-                on_demand_cache[(symbol, timeframe)] = (min(started + 45.0, close_deadline), fallback)
+                if fallback.get("bar_completeness") == "complete":
+                    on_demand_cache[(symbol, timeframe)] = (min(started + 45.0, close_deadline), fallback)
                 return fallback
             history_zones = await pool.fetch_all("""
                 SELECT zone_id,low_price AS low,high_price AS high,side,score,sources_json,
@@ -820,7 +821,8 @@ def create_app(
             )
             if len(coin_cache) >= 128:
                 coin_cache.clear()
-            coin_cache[projection_key] = (min(started + ttl_s, close_deadline), payload)
+            if payload.get("bar_completeness") == "complete":
+                coin_cache[projection_key] = (min(started + ttl_s, close_deadline), payload)
             return payload
         feed_obj = app.state.feed
         provider = app.state.snapshot_provider
@@ -1079,7 +1081,7 @@ def create_app(
         rows = await pool.fetch_all("SELECT state_json FROM pump_dump_state WHERE symbol=?", (symbol,))
         state = json.loads(rows[0]["state_json"]) if rows else {}
         now = _now_ms()
-        result = dict(payload)
+        result = {**payload, "zones": coalesce_chart_flips(payload.get("zones") or (), payload.get("tick_size"))}
         if (state.get("phase") not in {"NEUTRAL", "COMPRESSION", None}
                 and max(state.get("last_bar_ts_ms", 0), state.get("last_5m_bar_ts_ms", 0)) >= now - 30 * 60_000):
             result.update(imp_vwap=state.get("imp_vwap"), imp_poc=state.get("imp_poc"), impulse_phase=state["phase"])

@@ -1,6 +1,7 @@
 """Read engine projections without access to market transports."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -90,18 +91,22 @@ def _row_candle(row: dict) -> Candle:
 def candle_metadata(rows: list[dict], timeframe: str, now_ms: int) -> dict:
     width = TIMEFRAME_MS[timeframe]
     final = {row["ts_ms"]: row for row in rows if row["bar_status"] == "final"}
-    last = final[max(final)] if final else {}
     missing = []
     if final:
         # Bound the report to the same horizon as the chart.
         first = min(final)
         earliest = first + max(0, (now_ms - first) // width - 500) * width
         missing = [ts for ts in range(earliest, now_ms - width + 1, width) if ts not in final]
-    live_ts = rows[-1]["ts_ms"] if rows and rows[-1]["bar_status"] == "provisional" else None
-    revision = (timeframe, len(rows), last.get("ts_ms"), last.get("close"), last.get("volume"), live_ts)
+    completeness = "empty" if not final else "gapped" if missing else "complete"
+    fields = ("ts_ms", "open", "high", "low", "close", "volume", "bar_status")
+    fingerprint = (timeframe, completeness, missing, [
+        tuple(float(row[field]) if field in fields[1:6] else row[field] for field in fields)
+        for row in rows
+    ])
+    revision = hashlib.sha256(json.dumps(fingerprint, separators=(",", ":")).encode()).hexdigest()
     return {
-        "candle_revision": json.dumps(revision, separators=(",", ":")),
-        "bar_completeness": "empty" if not final else "gapped" if missing else "complete",
+        "candle_revision": revision,
+        "bar_completeness": completeness,
         "missing_closed_slots": missing,
     }
 

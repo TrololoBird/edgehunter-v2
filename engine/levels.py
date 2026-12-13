@@ -4,12 +4,43 @@ import math
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
+from core.math_utils import round_to_tick
 from core.types import MarketSnapshot, Zone
 from engine.course_structure import (
     SENIOR_CHART_TFS, TF_RANK, atr14, closed_series, course_levels, on_active_side, senior_display_levels,
 )
+
+
+def coalesce_chart_flips(zones: Sequence[dict[str, Any]], tick: float | None) -> list[dict[str, Any]]:
+    """Render linked same-price flips as one line without changing structural levels."""
+    if not tick or not math.isfinite(tick) or tick <= 0:
+        return list(zones)
+    by_id = {zone["zone_id"]: zone for zone in zones}
+    replacements: dict[str, dict[str, Any]] = {}
+    hidden: set[str] = set()
+    for flip in zones:
+        meta = flip.get("structure") or {}
+        if meta.get("kind") != "FLIP_POC":
+            continue
+        parent = by_id.get(meta.get("flipped_from"))
+        if parent is None or parent["zone_id"] == flip["zone_id"] or parent["zone_id"] in hidden:
+            continue
+        parent_price = (parent.get("structure") or {}).get("poc")
+        flip_price = meta.get("poc")
+        if parent_price is None or flip_price is None:
+            continue
+        if round_to_tick(parent_price, tick, "nearest") != round_to_tick(flip_price, tick, "nearest"):
+            continue
+        confirmed = bool(flip.get("is_active") and flip.get("confirmed_at") and not meta.get("invalidated"))
+        keep, hide = (flip, parent) if confirmed else (parent, flip)
+        replacements[keep["zone_id"]] = {
+            **keep, "display_zone_ids": [parent["zone_id"], flip["zone_id"]],
+            "display_role_conflict": not confirmed,
+        }
+        hidden.add(hide["zone_id"])
+    return [replacements.get(zone["zone_id"], zone) for zone in zones if zone["zone_id"] not in hidden]
 
 
 @dataclass(frozen=True, slots=True)

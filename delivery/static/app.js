@@ -1116,7 +1116,7 @@
         ? (inZone ? 'В ЗОНЕ' : `${fmt(Math.min(Math.abs(lastPrice - zone.low), Math.abs(lastPrice - zone.high)) / lastPrice * 100, 2)}%`)
         : '—';
       const sourcesText = (zone.sources || []).map(formatZoneSource).filter(Boolean).join(' · ');
-      const metaText = [freshnessLabel(zone.structure?.freshness), zone.legacy ? 'Архив' : '', ...(zone.tags || [])].filter(Boolean).join(' · ');
+      const metaText = [freshnessLabel(zone.structure?.freshness), zone.legacy ? 'Архив' : '', zone.display_role_conflict ? 'Конфликт ролей' : '', ...(zone.tags || [])].filter(Boolean).join(' · ');
       row.innerHTML = `<span class="zone-main"><span class="tag ${sideBadge}">${esc(formatZoneLabel(zone))}</span>${tierBadge ? ` ${tierBadge}` : ''} <span class="price-range">${fmtTickPrice(zone.low, data.tick_size)} – ${fmtTickPrice(zone.high, data.tick_size)}</span> <span class="tag">· ${esc(distPct)}</span>${sourcesText ? ` <span class="tag">· ${esc(sourcesText)}</span>` : ''}${metaText ? ` <span class="tag">· ${esc(metaText)}</span>` : ''}</span><span class="muted">×${esc(zone.touches)}</span>`;
       return row.outerHTML;
     });
@@ -1512,8 +1512,15 @@
     const tick = tickSize ?? plan.context_snapshot?.liquidity?.tick_size;
     const priceText = value => fmtTickPrice(value, tick);
     const tp1r = geometry.tp1_rr ?? priceRR(plan.entry, plan.sl, plan.tp1);
-    const tp1Source = {zone: 'зона', liq_magnet: 'магнит ликв.', hvn_profile: 'HVN', struct_mid: 'середина',
-      htf_barrier: 'граница HTF', range_mid: 'середина диапазона'}[geometry.tp1_source?.kind];
+    const targetSource = source => source?.kind
+      ? [({zone: 'зона', liq_magnet: 'магнит ликвидаций', hvn_profile: 'HVN', struct_mid: 'середина',
+          htf_barrier: 'граница HTF', range_mid: 'середина диапазона', swing: 'свинг'})[source.kind] ?? source.kind,
+        source.tf].filter(Boolean).join(' ')
+      : '';
+    const sourceLabel = source => source ? ` · ${source}` : '';
+    const slSource = ({structure: 'граница структуры', pre_base_swing: 'свинг перед базой',
+      enclosing_htf_zone: 'охватывающая зона HTF', base_on_base: 'старшая база'})[geometry.protection_source]
+      ?? geometry.protection_source;
     const tp2r = plan.rr_net ?? geometry.rr ?? priceRR(plan.entry, plan.sl, plan.tp2);
     const rrLabel = plan.cost_pct > 0 ? 'Net R:R' : 'R:R';
     const riskText = geometry.risk_pct == null ? '' : `Риск <b>${percent(geometry.risk_pct)}${geometry.risk_atr == null ? '' : ' / ' + fmt(geometry.risk_atr, 2) + ' ATR'}</b> · `;
@@ -1522,9 +1529,9 @@
     const linkedZone = zone ? `<div class="muted">Зона сетапа ${priceText(zone.low)}–${priceText(zone.high)}${zone.is_active ? '' : ' · архивная'}</div>` : '';
     const entryLabel = plan.entry_fill_px != null ? 'Вход модели' :
       plan.entry_mode === 'next_open' ? 'Вход по рынку / на открытии (next_open)' : 'Лимитный вход';
-    const fields = [[entryLabel, plan.entry_fill_px ?? plan.entry, 'blue'], ['SL', plan.sl, 'red'],
-      ...(plan.tp1 === plan.tp2 ? [['TP', plan.tp2, 'green']]
-        : [[`TP1 · ${fmt(tp1r, 2)}R${tp1Source ? ` · ${tp1Source}` : ''}`, plan.tp1, 'green'], [`TP2 · ${fmt(tp2r, 2)}R`, plan.tp2, 'green']])];
+    const fields = [[entryLabel, plan.entry_fill_px ?? plan.entry, 'blue'], [`SL${sourceLabel(slSource)}`, plan.sl, 'red'],
+      ...(plan.tp1 === plan.tp2 ? [[`TP${sourceLabel(targetSource(geometry.tp2_source))}`, plan.tp2, 'green']]
+        : [[`TP1 · ${fmt(tp1r, 2)}R${sourceLabel(targetSource(geometry.tp1_source))}`, plan.tp1, 'green'], [`TP2 · ${fmt(tp2r, 2)}R${sourceLabel(targetSource(geometry.tp2_source))}`, plan.tp2, 'green']])];
     const refined = geometry.mtf_refined_entry;
     if (refined) fields.push([`MTF Entry · ${fmt(refined.rr_net, 2)}R`, refined.entry, 'blue'],
                              ['MTF SL', refined.sl, 'red']);
