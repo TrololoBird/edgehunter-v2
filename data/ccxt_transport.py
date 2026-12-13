@@ -9,7 +9,7 @@ import math
 import random
 import re
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from contextvars import ContextVar
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
@@ -328,7 +328,6 @@ class _BatchedLiquidations:
                 row.update(
                     price_kind="bankruptcy",
                     qty_source="reported_size" if self.id == "okx" else "executed_size",
-                    frame_index=len(rows),
                 )
                 rows.append(row)
                 by_symbol[row.get("symbol")].append(row)
@@ -857,6 +856,7 @@ class MultiExchangeTransport:
         self._liquidations_seen = {key: stamp for key, stamp in self._liquidations_seen.items()
                                    if now - stamp < 300}
         result = []
+        occurrences: Counter[tuple] = Counter()
         for row in rows:
             instrument = by_symbol.get(row.get("symbol"))
             if instrument is None:
@@ -864,8 +864,12 @@ class MultiExchangeTransport:
             event = normalize_liquidation(instrument, row)
             if event is None:
                 continue
-            key = (instrument, row.get("id") or (event.ts_ms, event.side, event.price, event.notional_usd,
-                                                  row.get("frame_index")))
+            if event_id := row.get("id"):
+                key = (instrument, event_id)
+            else:
+                identity = (instrument, event.ts_ms, event.side, event.price, event.notional_usd / event.price)
+                occurrences[identity] += 1
+                key = (*identity, occurrences[identity])
             if key not in self._liquidations_seen:
                 self._liquidations_seen[key] = now
                 result.append(event)

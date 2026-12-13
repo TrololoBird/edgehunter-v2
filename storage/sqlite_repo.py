@@ -559,7 +559,8 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
         """, [(time.time_ns() // 1_000_000 + 120_000, event_id) for event_id in pending])
 
     async def finish_delivery(self, row_id: int, state: str, *, ack_ms: int | None = None,
-                              message_id: int | None = None, retry_at_ms: int | None = None) -> None:
+                              message_id: int | None = None, retry_at_ms: int | None = None,
+                              root_route: tuple[str, int | None] | None = None) -> None:
         def write():
             with self._connection() as db:
                 row = db.execute("SELECT payload_json FROM delivery_outbox WHERE id=?", (row_id,)).fetchone()
@@ -577,6 +578,13 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                             payload = {}
                         if not isinstance(payload, dict):
                             payload = {}
+                        if root_route is not None:
+                            chat, thread = root_route
+                            db.execute("""
+                                UPDATE signals SET tg_topic_id=?,tg_root_msg_id=?,tg_chat_id=?,
+                                    tg_published_at_ms=?,tg_ack_ms=?
+                                WHERE signal_id=? AND tg_root_msg_id IS NULL
+                            """, (thread, message_id, chat, ack_ms, ack_ms, payload["signal_id"]))
                         keys = payload.get("_zone_alert_keys") or ()
                         ids = trade_journal.normalize_followup_ids(payload.get("_followup_ids"))
                         followup_state = "AMBIGUOUS_VERIFY" if state == "AMBIGUOUS" else state
@@ -658,6 +666,8 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             return connection.execute(sql, params).fetchall()
 
     async def wal_checkpoint_noop(self) -> tuple[int, int, int]:
+        if sqlite3.sqlite_version_info < (3, 51, 3):
+            return (0, -1, -1)
         def read() -> tuple[int, int, int]:
             with self._read_connection() as connection:
                 row = connection.execute("PRAGMA wal_checkpoint(NOOP)").fetchone()

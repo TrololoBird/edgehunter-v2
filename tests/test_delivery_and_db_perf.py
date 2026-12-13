@@ -173,8 +173,11 @@ def test_sqlite_wal_noop_and_empty_outbox_skips_writer(repo):
         assert await repo.claim_delivery() is None
         busy, log_frames, checkpointed = await repo.wal_checkpoint_noop()
         assert busy == 0
-        assert log_frames >= 0
-        assert checkpointed >= 0
+        if sqlite3.sqlite_version_info >= (3, 51, 3):
+            assert log_frames >= 0
+            assert checkpointed >= 0
+        else:
+            assert (log_frames, checkpointed) == (-1, -1)
         assert repo.pending_writes == 0
 
     asyncio.run(exercise())
@@ -267,5 +270,40 @@ def test_archive_price_fallback_is_stale(tmp_path, repo, monkeypatch):
             assert result["stale"] is True
             assert result["price_source"] == "archive_state"
             assert result["freshness_status"] == "STALE"
+
+    asyncio.run(exercise())
+
+
+def test_archived_cvd_cannot_promote_older_oi_over_projection(tmp_path, repo):
+    import json
+
+    from snapshot.history_provider import CandleHistoryProvider
+    from snapshot.store import FlowPoint
+    from storage.parquet_recorder import ParquetRecorder
+
+    async def exercise():
+        recorder = ParquetRecorder(tmp_path)
+        try:
+            await recorder.record_flow_points("BTCUSDT", [
+                FlowPoint(61_000, None, None, 10, 100, 1),
+                FlowPoint(63_000, 3, 4, None),
+            ])
+        finally:
+            await recorder.close()
+        app = web_api.create_app(db_path=repo.db_path, parquet_dir=tmp_path, initialize_db=False)
+        async with app.router.lifespan_context(app):
+            await repo.publish_runtime_snapshot("coin", "BTCUSDT", 120_000, json.dumps({
+                "as_of_ms": 120_000,
+                "in_core": True,
+                "final_candles_1m": [{"ts_ms": 60_000, "open": 1, "high": 2, "low": 1,
+                                      "close": 2, "volume": 1, "bar_status": "final"}],
+                "flows": [{"ts_ms": 62_000, "oi_usd": 20, "oi_agg_usd": 200, "oi_venues_mask": 3,
+                           "spot_cvd": 1, "futures_cvd": 2}],
+            }))
+            result = await web_api.coin_view(app.state.read_pool, CandleHistoryProvider(tmp_path),
+                                             "BTCUSDT", "1m", now_ms=120_000)
+            point = result["flows"][-1]
+            assert (point["ts_ms"], point["oi_usd"], point["oi_agg_usd"], point["oi_venues_mask"]) == (63_000, 20, 200, 3)
+            assert (point["spot_cvd"], point["futures_cvd"]) == (3, 4)
 
     asyncio.run(exercise())

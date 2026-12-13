@@ -199,3 +199,49 @@ def test_root_persists_the_route_that_acknowledged_the_message():
         assert repository.root == ("id", 19, 41, "99")
 
     asyncio.run(exercise())
+
+
+def test_root_ack_survives_course_details_insert_failure(repo, caplog):
+    from core.types import SignalPlan, Zone
+
+    class Bot(TelegramBot):
+        async def verify_routes(self) -> dict[str, bool]:
+            return {}
+
+        async def send_card(self, *args, **kwargs):
+            return {"message_id": 41, "_actual_chat_id": 99, "_actual_thread_id": 19}
+
+    async def exercise():
+        zone = Zone("root-zone", "BTCUSDT", 99, 100, "support", 1, (), (), 0, None, None, True)
+        plan = SignalPlan("root", zone.symbol, "SFP_REVERSAL", "LONG", "PENDING", 60_000, None,
+                          100, 99, 104, 107, .001, 5, zone.zone_id, None)
+        assert await repo.admit_signal(zone, plan, 60_000) is None
+        outbox_id = await repo.enqueue_delivery({
+            "_operation": "course_root", "signal_id": plan.signal_id, "photo": "cGhvdG8=",
+            "text": "summary<b>Факторы курса</b>" + "a" * 1100,
+        })
+        with sqlite3.connect(repo.db_path) as db:
+            db.execute("""
+                CREATE TRIGGER fail_details BEFORE INSERT ON delivery_outbox
+                WHEN json_extract(NEW.payload_json, '$._delivery_key') LIKE 'course-details:%'
+                  OR NEW.dedup_key LIKE 'course-details:%'
+                BEGIN SELECT RAISE(FAIL, 'details unavailable'); END
+            """)
+        bot = Bot(token="fixture", chat_id="0", repository=repo)
+        task = asyncio.create_task(dispatch_outbox(bot, repo, SimpleNamespace()))
+        try:
+            async with asyncio.timeout(4):
+                while "details enqueue failed" not in caplog.text:
+                    if task.done():
+                        await task
+                    await asyncio.sleep(.01)
+            assert (await repo.get_signal(plan.signal_id))["tg_root_msg_id"] == 41
+            with sqlite3.connect(repo.db_path) as db:
+                assert db.execute("SELECT state,telegram_message_id FROM delivery_outbox WHERE id=?",
+                                  (outbox_id,)).fetchone() == ("SENT", 41)
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    asyncio.run(exercise())

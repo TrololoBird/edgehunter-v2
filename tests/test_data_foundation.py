@@ -255,3 +255,25 @@ def test_writer_keeps_valid_records_when_one_row_has_invalid_mask(tmp_path):
             await recorder.close()
 
     asyncio.run(write())
+
+
+def test_parquet_flush_retries_unpublished_partition(tmp_path, candle):
+    async def scenario():
+        blocked = tmp_path / "candles"
+        blocked.touch()
+        recorder = ParquetRecorder(tmp_path)
+        second = replace(candle, ts_ms=candle.ts_ms + 60_000)
+        try:
+            await recorder.record_candle("BTCUSDT", "1m", candle)
+            await recorder.record_candle("BTCUSDT", "1m", second)
+            assert await recorder.flush() is False
+            assert recorder.status()["retrying"]
+            assert recorder.status()["failed_records"] == 0
+            blocked.unlink()
+            assert await recorder.flush() is True
+            assert not recorder.status()["retrying"]
+            assert read_closed_candles(tmp_path, "BTCUSDT", "1m", candle.ts_ms, second.ts_ms + 60_000) == (candle, second)
+        finally:
+            await recorder.close()
+
+    asyncio.run(scenario())

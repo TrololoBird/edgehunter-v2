@@ -1873,8 +1873,7 @@ class EdgeHunterApp:
                         tail_1m = self.feed.store.candles(
                             symbol, "1m", as_of_ms=now_ms, max_items=180, require_taker_buy_quote=False,
                         )
-                        if tail_1m:
-                            await self.recorder.record_candles(symbol, "1m", tail_1m)
+                        if tail_1m and await self.recorder.record_candles(symbol, "1m", tail_1m):
                             self._queued_candle[(symbol, "1m")] = max(
                                 self._queued_candle.get((symbol, "1m"), -1), tail_1m[-1].ts_ms,
                             )

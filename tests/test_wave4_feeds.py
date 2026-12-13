@@ -59,6 +59,7 @@ def test_ccxt_adapters_deliver_whole_liquidation_frames_and_deduplicate_replay()
                     ]}
                 adapter.handle_message(Receiver(), frame)
                 adapter.handle_message(Receiver(), frame)
+                adapter.handle_message(Receiver(), {**frame, "data": list(reversed(frame["data"]))})
                 assert len(resolved["liquidations"]) == 3
                 assert len(events) == 3
                 assert [(e.side, e.price_kind, e.notional_usd) for e in events] == [

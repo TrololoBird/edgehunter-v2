@@ -160,6 +160,8 @@ def read_flow_bucketed(
     if bucket_ms <= 0:
         return tuple(FlowPoint(*row) for row in rows.select("ts_ms", *FLOW_FIELDS).iter_rows())
     origin = 4 * 86_400_000 if bucket_ms == 7 * 86_400_000 else 0
+    clock_fields = {"oi_ts_ms": "oi_usd", "oi_agg_ts_ms": "oi_agg_usd",
+                    "spot_cvd_ts_ms": "spot_cvd", "futures_cvd_ts_ms": "perp_cvd"}
     agg = (
         rows.with_columns((((pl.col("ts_ms") - origin) // bucket_ms) * bucket_ms + origin).alias("_bucket"))
         .group_by("_bucket", maintain_order=True)
@@ -169,10 +171,12 @@ def read_flow_bucketed(
                 pl.col(name).filter(valid_flow("oi_agg_usd" if name == "oi_venues_mask" else name)).last()
                 for name in FLOW_FIELDS
             ),
+            *(pl.col("ts_ms").filter(valid_flow(field)).last().alias(clock)
+              for clock, field in clock_fields.items()),
         )
         .sort("ts_ms")
     )
-    return tuple(FlowPoint(*row) for row in agg.select("ts_ms", *FLOW_FIELDS).iter_rows())
+    return tuple(FlowPoint(*row) for row in agg.select("ts_ms", *FLOW_FIELDS, *clock_fields).iter_rows())
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,11 +218,11 @@ class ParquetRecorder:
         self.batch_size = batch_size
         self.flush_interval = flush_interval
         self.compact_interval_s = max(0.0, float(compact_interval_s))
-        self.queue: asyncio.Queue[ParquetRecord | asyncio.Future[None] | None] = asyncio.Queue(queue_size)
+        self.queue: asyncio.Queue[ParquetRecord | asyncio.Future[bool] | None] = asyncio.Queue(queue_size)
         self._worker: Optional[asyncio.Task[None]] = None
         self._write_lock = asyncio.Lock()
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-parquet")
-        self._active_write: asyncio.Future[tuple[int, int]] | None = None
+        self._active_write: asyncio.Future[tuple[int, int, list[ParquetRecord]]] | None = None
         self._active_write_records = 0
         self._active_write_queued = False
         self.pending_records = 0
@@ -229,6 +233,7 @@ class ParquetRecorder:
         self.failed_records = 0
         self.compaction_errors = 0
         self.retrying = False
+        self._retry_records: list[ParquetRecord] = []
         self._stage_seq = 0
         self._last_compact_monotonic = time.monotonic()
         self._last_utc_day = time.strftime("%Y-%m-%d", time.gmtime())
@@ -265,13 +270,13 @@ class ParquetRecorder:
             mark_price=point.mark_price,
         ))
 
-    async def record_candles(self, symbol: str, timeframe: str, candles: Sequence[Candle]) -> None:
+    async def record_candles(self, symbol: str, timeframe: str, candles: Sequence[Candle]) -> bool:
         records = [
             ParquetRecord(symbol, timeframe, candle.ts_ms, candle.open, candle.high, candle.low,
                           candle.close, candle.volume, candle.quote_volume, candle.taker_buy_quote)
             for candle in candles
         ]
-        await self.record_batch(records)
+        return await self.record_batch(records)
 
     async def record_flow_points(self, symbol: str, points: Sequence[FlowPoint]) -> None:
         await self.record_batch([
@@ -289,9 +294,8 @@ class ParquetRecorder:
             for point in points
         ])
 
-    async def record_batch(self, records: Sequence[ParquetRecord]) -> None:
-        if records:
-            await self._write(list(records))
+    async def record_batch(self, records: Sequence[ParquetRecord]) -> bool:
+        return await self._write(list(records))
 
     async def record(self, record: ParquetRecord) -> None:
         if self._worker is None:
@@ -300,7 +304,7 @@ class ParquetRecorder:
             raise RuntimeError("Parquet writer is closing")
         await self._enqueue(record)
 
-    async def _enqueue(self, item: ParquetRecord | asyncio.Future[None] | None) -> None:
+    async def _enqueue(self, item: ParquetRecord | asyncio.Future[bool] | None) -> None:
         worker = self._worker
         assert worker is not None
         if worker.done():
@@ -326,14 +330,15 @@ class ParquetRecorder:
                     put.cancel()
                     await asyncio.gather(put, return_exceptions=True)
 
-    async def flush(self) -> None:
+    async def flush(self) -> bool:
         if self._worker is not None:
             marker = asyncio.get_running_loop().create_future()
             await self._enqueue(marker)
             done, _ = await asyncio.wait((marker, self._worker), return_when=asyncio.FIRST_COMPLETED)
             if self._worker in done:
                 await self._worker
-            await marker
+            return await marker
+        return await self._write([])
 
     async def close(self, *, timeout_s: float = 20) -> None:
         self._closing.set()
@@ -345,6 +350,8 @@ class ParquetRecorder:
                     await asyncio.shield(self._worker)
                 if self._active_write is not None:
                     await asyncio.shield(self._active_write)
+                if self._retry_records and not await self._write([], queued=True):
+                    raise OSError(f"Parquet shutdown has {len(self._retry_records)} unpublished records")
         except TimeoutError:
             inflight = self._active_write_records if self._active_write and not self._active_write.done() else 0
             unconfirmed = self.pending_records + (0 if self._active_write_queued else inflight)
@@ -370,6 +377,8 @@ class ParquetRecorder:
                     if remaining <= 0:
                         raise asyncio.TimeoutError
                     item = await asyncio.wait_for(self.queue.get(), remaining)
+                elif self.retrying:
+                    item = await asyncio.wait_for(self.queue.get(), self.flush_interval)
                 else:
                     item = await self.queue.get()
             except asyncio.TimeoutError:
@@ -381,7 +390,7 @@ class ParquetRecorder:
                 batch.append(item)
                 if len(batch) < self.batch_size:
                     continue
-            if batch:
+            if batch or self.retrying:
                 await self._write(batch, queued=True)
                 self.pending_records -= len(batch)
                 for _ in batch:
@@ -405,28 +414,34 @@ class ParquetRecorder:
             if item is None:
                 return
             if not item.done():
-                item.set_result(None)
+                item.set_result(not self.retrying)
 
-    async def _write(self, batch: list[ParquetRecord], *, queued: bool = False) -> None:
+    async def _write(self, batch: list[ParquetRecord], *, queued: bool = False) -> bool:
         async with self._write_lock:
             if self._closing.is_set() and not queued:
                 raise RuntimeError("Parquet writer is closing")
+            batch = list(dict.fromkeys((*self._retry_records, *batch))) if self._retry_records else batch
+            if not batch:
+                return True
             loop = asyncio.get_running_loop()
             future = loop.run_in_executor(self._pool, self._write_sync, batch)
             self._active_write = future
             self._active_write_records = len(batch)
             self._active_write_queued = queued
             try:
-                written, failed = await asyncio.shield(future)
+                written, failed, retry = await asyncio.shield(future)
             finally:
                 if future.done():
                     self._active_write = None
                     self._active_write_records = 0
             self.failed_records += failed
-            if failed:
+            self._retry_records = retry
+            self.retrying = bool(retry)
+            if retry:
                 self.write_failures += 1
             if written:
                 self.last_write_ms = time.time_ns() // 1_000_000
+            return not retry
 
     async def compact_partitions(self, *, before_ms: int | None = None, include_open_days: bool = True) -> CompactionResult:
         """Merge staged segments into day.parquet under partition locks."""
@@ -449,7 +464,7 @@ class ParquetRecorder:
             log.info("Parquet compaction completed: %s", result)
         return result
 
-    def _write_sync(self, batch: list[ParquetRecord]) -> tuple[int, int]:
+    def _write_sync(self, batch: list[ParquetRecord]) -> tuple[int, int, list[ParquetRecord]]:
         groups: dict[Path, list[ParquetRecord]] = {}
         ingested_ns = time.time_ns()
         failed = 0
@@ -466,11 +481,13 @@ class ParquetRecorder:
             folder = (self.root / "flow" if record.timeframe == "flow"
                       else self.root / "candles" / record.timeframe) / date
             groups.setdefault(folder, []).append(record)
+        retry: list[ParquetRecord] = []
         for folder, recs in groups.items():
-            failed += self._write_partition(folder, recs, ingested_ns)
-        return len(batch) - failed, failed
+            failed += self._write_partition(folder, recs, ingested_ns, retry)
+        return len(batch) - failed - len(retry), failed, retry
 
-    def _write_partition(self, folder: Path, recs: list[ParquetRecord], ingested_ns: int) -> int:
+    def _write_partition(self, folder: Path, recs: list[ParquetRecord], ingested_ns: int,
+                         retry: list[ParquetRecord]) -> int:
         try:
             candles = recs[0].timeframe != "flow"
             schema = CANDLES if candles else FLOW
@@ -511,8 +528,8 @@ class ParquetRecorder:
                 logger.exception("Skipping invalid Parquet record for %s", recs[0].symbol)
                 return 1
             mid = len(recs) // 2
-            return (self._write_partition(folder, recs[:mid], ingested_ns)
-                    + self._write_partition(folder, recs[mid:], ingested_ns))
+            return (self._write_partition(folder, recs[:mid], ingested_ns, retry)
+                    + self._write_partition(folder, recs[mid:], ingested_ns, retry))
         try:
             folder.mkdir(parents=True, exist_ok=True)
             base = folder / "day.parquet"
@@ -522,7 +539,7 @@ class ParquetRecorder:
                 publish_parquet(incoming, stage_path)
         except (OSError, pl.exceptions.PolarsError):
             logger.exception("Parquet partition write failed for %s (%d records)", folder, len(recs))
-            return len(recs)
+            retry.extend(recs)
         return 0
 
     @staticmethod

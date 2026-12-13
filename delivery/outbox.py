@@ -44,6 +44,7 @@ def prepare_operation(bot, payload):
     if operation == "course_root":
         sender = bot.publish_trade_event
         payload["first"] = True
+        payload["outbox_root"] = True
         photo = payload.get("photo")
         payload["photo"] = base64.b64decode(photo, validate=True) if photo else None
         args = (payload.pop("signal_id"), payload.pop("text"))
@@ -162,5 +163,15 @@ async def dispatch_outbox(bot, repo, settings, *, recover_claims: bool = True):
                 await repo.finish_delivery(row["id"], result.status, message_id=result.message_id, retry_at_ms=retry_at)
                 continue
             message_id = result.get("message_id") if isinstance(result, dict) else None
-            await repo.finish_delivery(row["id"], "SENT", ack_ms=time.time_ns() // 1_000_000,
-                                       message_id=message_id)
+            ack_ms = time.time_ns() // 1_000_000
+            if isinstance(result, dict) and (route := result.get("_root_route")) is not None:
+                await repo.finish_delivery(row["id"], "SENT", ack_ms=ack_ms, message_id=message_id,
+                                           root_route=route)
+                if details := result.get("_course_details"):
+                    try:
+                        await repo.enqueue_delivery(details)
+                    except Exception as exc:
+                        logger.error("Telegram root %s acknowledged; details enqueue failed: %s",
+                                     row["id"], type(exc).__name__)
+            else:
+                await repo.finish_delivery(row["id"], "SENT", ack_ms=ack_ms, message_id=message_id)

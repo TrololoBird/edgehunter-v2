@@ -356,7 +356,8 @@ class TelegramBot:
 
     async def publish_trade_event(self, signal_id: str, text: str, *, topic: str = "Коллы дня",
                                   first: bool = False, photo: bytes | None = None,
-                                  deadline_monotonic: float | None = None) -> dict[str, Any]:
+                                  deadline_monotonic: float | None = None,
+                                  outbox_root: bool = False) -> dict[str, Any]:
         root = None
         if not first and self.repository is not None:
             signal = await self.repository.get_signal(signal_id)
@@ -380,6 +381,14 @@ class TelegramBot:
         message_id = result["message_id"]
         chat = result.get("_actual_chat_id") or (result.get("chat") or {}).get("id", self.chat_id)
         thread = result.get("_actual_thread_id", result.get("message_thread_id", self.topic_id(topic)))
+        if outbox_root:
+            result["_root_route"] = (str(chat), thread)
+            if split:
+                result["_course_details"] = {
+                    "_delivery_key": f"course-details:{signal_id}", "text": text, "topic": None,
+                    "chat_id": str(chat), "topic_id": thread, "reply_to": message_id,
+                }
+            return result
         if first and self.repository is not None:
             await self.repository.set_signal_telegram_root(
                 signal_id, thread, message_id, chat_id=str(chat),

@@ -110,6 +110,11 @@ class FlowPoint:
     obi_top5: Optional[float] = None
     mark_price: Optional[float] = None
 
+    oi_ts_ms: Optional[int] = None
+    oi_agg_ts_ms: Optional[int] = None
+    spot_cvd_ts_ms: Optional[int] = None
+    futures_cvd_ts_ms: Optional[int] = None
+
     @property
     def oi_binance_usd(self) -> Optional[float]:
         return self.oi_usd

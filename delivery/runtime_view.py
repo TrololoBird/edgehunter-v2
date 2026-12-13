@@ -118,42 +118,32 @@ def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, 
     width = TIMEFRAME_MS[timeframe]
     origin = 4 * 86_400_000 if width == 7 * 86_400_000 else 0
     buckets: dict[int, dict] = {}
-    oi_stamps: dict[int, int] = {}
-
-    def _merge(ts_ms: int, oi_usd, oi_agg_usd, spot_cvd, futures_cvd, oi_venues_mask=None) -> None:
+    def _merge(ts_ms: int, oi_usd, oi_agg_usd, spot_cvd, futures_cvd, oi_venues_mask=None,
+               *, oi_ts_ms=None, oi_agg_ts_ms=None, spot_cvd_ts_ms=None, futures_cvd_ts_ms=None) -> None:
         if ts_ms < start_ms or ts_ms > end_ms:
             return
         bucket = ((ts_ms - origin) // width) * width + origin
-        valid_oi = isinstance(oi_agg_usd, (int, float)) and math.isfinite(oi_agg_usd)
-        row = buckets.get(bucket)
-        if row is None:
-            row = {
-                "ts_ms": ts_ms,
-                "oi_usd": oi_usd,
-                "oi_binance_usd": oi_usd,
-                "oi_agg_usd": oi_agg_usd if valid_oi else None,
-                "oi_venues_mask": oi_venues_mask if valid_oi else None,
-                "spot_cvd": spot_cvd,
-                "futures_cvd": futures_cvd,
-            }
-            buckets[bucket] = row
-            if valid_oi:
-                oi_stamps[bucket] = ts_ms
-            return
-        newer = ts_ms >= row["ts_ms"]
-        if newer:
-            row["ts_ms"] = ts_ms
-        if oi_usd is not None and (newer or row["oi_usd"] is None):
-            row["oi_usd"] = oi_usd
-            row["oi_binance_usd"] = oi_usd
-        if valid_oi and ts_ms >= oi_stamps.get(bucket, -1):
-            row["oi_agg_usd"] = oi_agg_usd
-            row["oi_venues_mask"] = oi_venues_mask
-            oi_stamps[bucket] = ts_ms
-        if spot_cvd is not None and (newer or row["spot_cvd"] is None):
-            row["spot_cvd"] = spot_cvd
-        if futures_cvd is not None and (newer or row["futures_cvd"] is None):
-            row["futures_cvd"] = futures_cvd
+        row = buckets.setdefault(bucket, {
+            "ts_ms": ts_ms, "oi_usd": None, "oi_binance_usd": None, "oi_agg_usd": None,
+            "oi_venues_mask": None, "spot_cvd": None, "futures_cvd": None,
+        })
+        row["ts_ms"] = max(ts_ms, row["ts_ms"])
+        for field, value, stamp in (
+            ("oi_usd", oi_usd, oi_ts_ms), ("oi_agg_usd", oi_agg_usd, oi_agg_ts_ms),
+            ("spot_cvd", spot_cvd, spot_cvd_ts_ms), ("futures_cvd", futures_cvd, futures_cvd_ts_ms),
+        ):
+            if not isinstance(value, (int, float)) or not math.isfinite(value):
+                continue
+            clock = "oi_ts_ms" if field == "oi_usd" else f"{field.removesuffix('_usd')}_ts_ms"
+            stamp = ts_ms if stamp is None else stamp
+            if stamp < row.get(clock, -1):
+                continue
+            row[field] = value
+            row[clock] = stamp
+            if field == "oi_usd":
+                row["oi_binance_usd"] = value
+            elif field == "oi_agg_usd":
+                row["oi_venues_mask"] = oi_venues_mask
 
     archive_error: str | None = None
     if history is not None and hasattr(history, "flow_bars"):
@@ -162,6 +152,10 @@ def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, 
                 _merge(
                     pt.ts_ms, pt.oi_usd, pt.oi_agg_usd, pt.spot_cvd, pt.futures_cvd,
                     getattr(pt, "oi_venues_mask", None),
+                    oi_ts_ms=getattr(pt, "oi_ts_ms", None),
+                    oi_agg_ts_ms=getattr(pt, "oi_agg_ts_ms", None),
+                    spot_cvd_ts_ms=getattr(pt, "spot_cvd_ts_ms", None),
+                    futures_cvd_ts_ms=getattr(pt, "futures_cvd_ts_ms", None),
                 )
         except Exception as exc:
             archive_error = f"{type(exc).__name__}: {exc}"
@@ -176,6 +170,10 @@ def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, 
                 item.get("spot_cvd"),
                 item.get("futures_cvd"),
                 item.get("oi_venues_mask"),
+                oi_ts_ms=item.get("oi_ts_ms"),
+                oi_agg_ts_ms=item.get("oi_agg_ts_ms"),
+                spot_cvd_ts_ms=item.get("spot_cvd_ts_ms"),
+                futures_cvd_ts_ms=item.get("futures_cvd_ts_ms"),
             )
     return [buckets[k] for k in sorted(buckets)[-600:]], archive_error
 
