@@ -883,7 +883,8 @@ class SnapshotStore:
         point = self.latest_flow_point(symbol, as_of_ms=as_of_ms)
         if point is None or point.ts_ms % 60_000 == 0:
             return None
-        ref_ms = as_of_ms if as_of_ms >= point.ts_ms else point.ts_ms
+        # Archive reference data only when it was already available at the flow event.
+        ref_ms = point.ts_ms
         derivatives = self.derivatives(symbol, as_of_ms=ref_ms)
         aggregated = derivatives.get("oi_usd") if derivatives else None
         ring = self._flows[symbol]
@@ -897,6 +898,8 @@ class SnapshotStore:
             if row_ts % 60_000 == 0:
                 continue
             age_ms = point.ts_ms - row_ts
+            if age_ms < 0:
+                continue
             if age_ms > 2_000:
                 break
             if spot is None and row["spot_valid"]:

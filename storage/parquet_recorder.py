@@ -8,6 +8,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -16,7 +17,15 @@ import polars as pl
 from core.types import Candle
 from snapshot.store import FlowPoint, TIMEFRAME_MS
 from storage.parquet_compact import SEGMENT, CompactionResult, compact, legacy_ingested_ns, partition_lock, publish_parquet
-from storage.parquet_schema import CANDLE_FIELDS, CANDLES, FLOW, FLOW_FIELDS, merge_rows, normalized
+from storage.parquet_schema import CANDLE_FIELDS, CANDLES, FLOW, FLOW_FIELDS, merge_rows, normalized, valid_flow
+
+logger = logging.getLogger(__name__)
+_scan_fallbacks = 0
+
+
+@lru_cache(maxsize=4096)
+def _physical_schema(path: Path, identity: tuple[int, int, int]):
+    return pl.read_parquet_schema(path)
 
 
 def _market_rows(root: Path, symbol: str | Sequence[str], timeframe: str, start_ms: int, end_ms: int):
@@ -34,27 +43,24 @@ def _market_rows(root: Path, symbol: str | Sequence[str], timeframe: str, start_
     root_v2 = root / "candles" / timeframe if candles else root / "flow"
 
     def read_files(files):
+        global _scan_fallbacks
         paths = sorted(files)
         if not paths:
             return []
         if len(paths) > 1 and all(p.name == "day.parquet" or p.name.startswith("stage-") for p in paths):
+            reason = "different physical schemas or missing ingested_ns"
             try:
-                frame = (
-                    pl.scan_parquet(
-                        paths,
-                        missing_columns="insert",
-                        extra_columns="ignore",
-                        cast_options=pl.ScanCastOptions(integer_cast="upcast"),
-                    )
-                    .filter(predicate)
-                    .collect()
-                )
-                if frame.is_empty():
-                    return []
-                if "ingested_ns" in frame.columns:
-                    return [normalized(frame, schema)]
-            except Exception:
-                pass
+                schemas = []
+                for path in paths:
+                    stat = path.stat()
+                    schemas.append(_physical_schema(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns)))
+                if "ingested_ns" in schemas[0] and all(s == schemas[0] for s in schemas[1:]):
+                    frame = pl.scan_parquet(paths).filter(predicate).collect()
+                    return [] if frame.is_empty() else [normalized(frame, schema)]
+            except pl.exceptions.PolarsError as exc:
+                reason = type(exc).__name__
+            _scan_fallbacks += 1
+            logger.debug("Parquet per-segment scan fallback #%d (%s): %d files", _scan_fallbacks, reason, len(paths))
         frames = []
         for path in paths:
             frame = (
@@ -160,9 +166,7 @@ def read_flow_bucketed(
         .agg(
             pl.col("ts_ms").last().alias("ts_ms"),
             *(
-                pl.col(name).filter(pl.col(name).is_finite()).last().alias(name)
-                if FLOW[name] == pl.Float64
-                else pl.col(name).drop_nulls().last().alias(name)
+                pl.col(name).filter(valid_flow("oi_agg_usd" if name == "oi_venues_mask" else name)).last()
                 for name in FLOW_FIELDS
             ),
         )
@@ -219,6 +223,7 @@ class ParquetRecorder:
         self._stop_compaction = threading.Event()
         self.last_write_ms: int | None = None
         self.write_failures = 0
+        self.failed_records = 0
         self.compaction_errors = 0
         self.retrying = False
         self._stage_seq = 0
@@ -228,7 +233,8 @@ class ParquetRecorder:
     def status(self) -> dict:
         return {"worker_running": self._worker is not None and not self._worker.done(),
                 "queue_depth": self.queue.qsize(), "last_write_ms": self.last_write_ms,
-                "write_failures": self.write_failures, "retrying": self.retrying,
+                "write_failures": self.write_failures, "failed_records": self.failed_records,
+                "scan_fallbacks": _scan_fallbacks, "retrying": self.retrying,
                 "in_app_compaction_enabled": self.compact_interval_s > 0,
                 "in_app_compaction_errors": self.compaction_errors}
 
@@ -364,23 +370,7 @@ class ParquetRecorder:
                 if len(batch) < self.batch_size:
                     continue
             if batch:
-                delay = 1
-                while True:
-                    try:
-                        await self._write(batch)
-                    except Exception as exc:
-                        self.write_failures += 1
-                        self.retrying = True
-                        logging.getLogger(__name__).error("Parquet write failed, retry in %ss: %s", delay, exc)
-                        if self._closing.is_set():
-                            raise
-                        try:
-                            await asyncio.wait_for(self._closing.wait(), timeout=delay)
-                        except TimeoutError:
-                            delay = min(60, delay * 2)
-                    else:
-                        self.retrying = False
-                        break
+                await self._write(batch)
                 self.pending_records -= len(batch)
                 for _ in batch:
                     self.queue.task_done()
@@ -408,8 +398,12 @@ class ParquetRecorder:
     async def _write(self, batch: list[ParquetRecord]) -> None:
         async with self._write_lock:
             loop = asyncio.get_running_loop()
-            await loop.run_in_executor(self._pool, self._write_sync, batch)
-            self.last_write_ms = time.time_ns() // 1_000_000
+            written, failed = await loop.run_in_executor(self._pool, self._write_sync, batch)
+            self.failed_records += failed
+            if failed:
+                self.write_failures += 1
+            if written:
+                self.last_write_ms = time.time_ns() // 1_000_000
 
     async def compact_partitions(self, *, before_ms: int | None = None, include_open_days: bool = True) -> CompactionResult:
         """Merge staged segments into day.parquet under partition locks."""
@@ -432,19 +426,29 @@ class ParquetRecorder:
             log.info("Parquet compaction completed: %s", result)
         return result
 
-    def _write_sync(self, batch: list[ParquetRecord]) -> None:
+    def _write_sync(self, batch: list[ParquetRecord]) -> tuple[int, int]:
         groups: dict[Path, list[ParquetRecord]] = {}
         ingested_ns = time.time_ns()
+        failed = 0
         for record in batch:
-            if record.timeframe not in TIMEFRAME_MS and record.timeframe != "flow":
-                raise ValueError(f"Unknown archive timeframe: {record.timeframe}")
-            stamp = time.gmtime(record.ts_ms / 1000)
+            try:
+                if record.timeframe not in TIMEFRAME_MS and record.timeframe != "flow":
+                    raise ValueError(f"Unknown archive timeframe: {record.timeframe}")
+                stamp = time.gmtime(record.ts_ms / 1000)
+            except (TypeError, ValueError, OverflowError, OSError):
+                logger.exception("Skipping invalid Parquet record for %s", record.symbol)
+                failed += 1
+                continue
             date = time.strftime("%Y-%m-%d", stamp)
             folder = (self.root / "flow" if record.timeframe == "flow"
                       else self.root / "candles" / record.timeframe) / date
             groups.setdefault(folder, []).append(record)
         for folder, recs in groups.items():
-            folder.mkdir(parents=True, exist_ok=True)
+            failed += self._write_partition(folder, recs, ingested_ns)
+        return len(batch) - failed, failed
+
+    def _write_partition(self, folder: Path, recs: list[ParquetRecord], ingested_ns: int) -> int:
+        try:
             candles = recs[0].timeframe != "flow"
             schema = CANDLES if candles else FLOW
             if candles:
@@ -479,11 +483,24 @@ class ParquetRecorder:
                     "ingested_ns": [ingested_ns] * len(recs),
                 }
             incoming = pl.DataFrame(cols, schema=schema)
+        except (ValueError, TypeError, OverflowError, pl.exceptions.PolarsError):
+            if len(recs) == 1:
+                logger.exception("Skipping invalid Parquet record for %s", recs[0].symbol)
+                return 1
+            mid = len(recs) // 2
+            return (self._write_partition(folder, recs[:mid], ingested_ns)
+                    + self._write_partition(folder, recs[mid:], ingested_ns))
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
             base = folder / "day.parquet"
             self._stage_seq += 1
             stage_path = folder / f"stage-{ingested_ns}-{self._stage_seq:04d}.parquet"
             with partition_lock(base):
                 publish_parquet(incoming, stage_path)
+        except (OSError, pl.exceptions.PolarsError):
+            logger.exception("Parquet partition write failed for %s (%d records)", folder, len(recs))
+            return len(recs)
+        return 0
 
     @staticmethod
     def read(path: str | Path) -> pl.DataFrame:

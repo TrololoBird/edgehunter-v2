@@ -204,3 +204,54 @@ def test_vst_snapshot_writes_only_structural_changes_and_heartbeat(repo):
         assert db.execute("SELECT observed_at_ms FROM vst_reconcile_snapshots ORDER BY id").fetchall() == [
             (stamp,), (stamp + 900_000,), (stamp + 900_001,),
         ]
+
+
+def test_flow_compaction_preserves_each_fields_conflict_order(tmp_path):
+    v2 = tmp_path / "flow" / "1970-01-01"
+    v2.mkdir(parents=True)
+    legacy = tmp_path / "BTCUSDT" / "flow"
+    legacy.mkdir(parents=True)
+    base = {"symbol": "BTCUSDT", "ts_ms": 70_000}
+    pl.DataFrame([{**base, "spot_cvd": 10.0, "ingested_ns": 1}]).write_parquet(v2 / "stage-1-0001.parquet")
+    pl.DataFrame([{**base, "perp_cvd": None, "futures_cvd": 30.0, "ingested_ns": 3}]).write_parquet(v2 / "stage-3-0002.parquet")
+    pl.DataFrame([{**base, "spot_cvd": 20.0, "ingested_ns": 2}]).write_parquet(legacy / "1970-01.parquet")
+
+    before = read_flow(tmp_path, "BTCUSDT", 0, 120_000)
+    assert (before[0].spot_cvd, before[0].futures_cvd) == (20.0, 30.0)
+    assert not compact(tmp_path, before_ms=86_400_000).errors
+    assert read_flow(tmp_path, "BTCUSDT", 0, 120_000) == before
+
+
+def test_flow_bucket_keeps_latest_oi_with_its_unknown_mask(tmp_path):
+    from storage.parquet_recorder import read_flow_bucketed
+
+    async def write():
+        recorder = ParquetRecorder(tmp_path)
+        try:
+            await recorder.record_flow_points("BTCUSDT", [
+                FlowPoint(61_000, None, None, None, oi_agg_usd=100, oi_venues_mask=3),
+                FlowPoint(62_000, None, None, None, oi_agg_usd=200, oi_venues_mask=None),
+            ])
+        finally:
+            await recorder.close()
+
+    asyncio.run(write())
+    point, = read_flow_bucketed(tmp_path, "BTCUSDT", 60_000, 60_000, 120_000)
+    assert (point.oi_agg_usd, point.oi_venues_mask) == (200.0, None)
+
+
+def test_writer_keeps_valid_records_when_one_row_has_invalid_mask(tmp_path):
+    async def write():
+        recorder = ParquetRecorder(tmp_path)
+        try:
+            await recorder.record_flow("BADUSDT", FlowPoint(61_000, None, None, None, 10, -2))
+            await recorder.record_flow("BTCUSDT", FlowPoint(62_000, None, None, None, 200, 3))
+            await asyncio.wait_for(recorder.flush(), timeout=2)
+            assert recorder.status()["failed_records"] == 1
+            assert recorder.status()["worker_running"]
+            bars = read_flow(tmp_path, "BTCUSDT", 60_000, 120_000)
+            assert [(b.oi_agg_usd, b.oi_venues_mask) for b in bars] == [(200.0, 3)]
+        finally:
+            await recorder.close()
+
+    asyncio.run(write())

@@ -201,3 +201,71 @@ def test_retiring_oversized_active_zones_preserves_historical_rows(repo):
     assert asyncio.run(repo.retire_oversized_structural_zones()) == 1
     with sqlite3.connect(repo.db_path) as db:
         assert dict(db.execute("SELECT zone_id,is_active FROM zones")) == {"wide": 0, "compact": 1}
+
+
+def test_coin_view_preserves_final_and_bridges_parquet_lag(tmp_path, repo):
+    import json
+
+    from core.types import Candle
+    from snapshot.history_provider import CandleHistoryProvider
+    from storage.parquet_recorder import ParquetRecorder
+
+    async def exercise():
+        final = Candle(0, 1, 4, 1, 3, 90)
+        recorder = ParquetRecorder(tmp_path)
+        try:
+            await recorder.record_candles("BTCUSDT", "1m", [final])
+        finally:
+            await recorder.close()
+        history = CandleHistoryProvider(tmp_path)
+        app = web_api.create_app(db_path=repo.db_path, parquet_dir=tmp_path, initialize_db=False)
+        async with app.router.lifespan_context(app):
+            pool = app.state.read_pool
+            tail = {"ts_ms": 60_000, "open": 1, "high": 4, "low": 1, "close": 3, "volume": 90}
+            live = {**tail, "close": 2, "volume": 10}
+            await repo.publish_runtime_snapshot("coin", "BTCUSDT", 120_000, json.dumps({
+                "as_of_ms": 120_000,
+                "in_core": True,
+                "final_candles_1m": [{**tail, "bar_status": "final"}],
+                "live_candles": {"1m": live},
+            }))
+            result = await web_api.coin_view(pool, history, "BTCUSDT", "1m", now_ms=120_000)
+            assert [(b["ts_ms"], b["close"], b["volume"], b["bar_status"]) for b in result["candles"]] == [
+                (0, 3, 90, "final"), (60_000, 3, 90, "final"),
+            ]
+            assert result["missing_closed_slots"] == []
+            await repo.publish_runtime_snapshot("coin", "BTCUSDT", 121_000, json.dumps({
+                "as_of_ms": 121_000, "in_core": True, "live_candles": {"1m": live},
+            }))
+            result = await web_api.coin_view(pool, history, "BTCUSDT", "1m", now_ms=120_000)
+            assert [b["ts_ms"] for b in result["candles"]] == [0]
+            assert result["missing_closed_slots"] == [60_000]
+
+    asyncio.run(exercise())
+
+
+def test_archive_price_fallback_is_stale(tmp_path, repo, monkeypatch):
+    import json
+
+    async def empty_klines(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(web_api, "_fetch_binance_klines", empty_klines)
+    with repo._connection() as db:
+        db.execute("INSERT INTO pump_dump_state (symbol, config_hash, state_json) VALUES (?, ?, ?)",
+                   ("ELSAUSDT", "fixture", json.dumps({"last_close": 1.25})))
+    app = web_api.create_app(
+        db_path=repo.db_path, parquet_dir=tmp_path,
+        initialize_db=False, projections_only=True,
+    )
+
+    async def exercise():
+        async with app.router.lifespan_context(app):
+            route = next(r for r in app.routes if getattr(r, "path", None) == "/api/coin")
+            result = await route.endpoint(symbol="ELSAUSDT", tf="1m", direction="SHORT", signal_id=None)
+            assert result["price"] == 1.25
+            assert result["stale"] is True
+            assert result["price_source"] == "archive_state"
+            assert result["freshness_status"] == "STALE"
+
+    asyncio.run(exercise())

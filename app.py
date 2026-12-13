@@ -2409,10 +2409,28 @@ class EdgeHunterApp:
 
     async def _publish_coin_snapshot(self, snapshot) -> None:
         events = ()
-        if self.feed is not None and snapshot.symbol in LIQUIDATION_HISTORY_SYMBOLS:
-            events = self.feed.store.liquidation_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
+        payload_json = snapshot.payload_json
+        if self.feed is not None:
+            store = self.feed.store
+            minutes = store.candles(
+                snapshot.symbol, "1m", as_of_ms=snapshot.as_of_ms,
+                max_items=5, require_taker_buy_quote=False,
+            )
+            payload = orjson.loads(payload_json)
+            payload["final_candles_1m"] = [
+                {
+                    "ts_ms": bar.ts_ms, "open": bar.open, "high": bar.high,
+                    "low": bar.low, "close": bar.close, "volume": bar.volume,
+                    "quote_volume": bar.quote_volume, "taker_buy_quote": bar.taker_buy_quote,
+                    "bar_status": "final",
+                }
+                for bar in minutes if bar.ts_ms >= snapshot.as_of_ms // MINUTE * MINUTE - 5 * MINUTE
+            ]
+            payload_json = orjson.dumps(payload).decode("utf-8")
+            if snapshot.symbol in LIQUIDATION_HISTORY_SYMBOLS:
+                events = store.liquidation_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
         await self.repo.publish_runtime_snapshot(
-            "coin", snapshot.symbol, snapshot.as_of_ms, snapshot.payload_json, liquidation_events=events,
+            "coin", snapshot.symbol, snapshot.as_of_ms, payload_json, liquidation_events=events,
         )
 
     async def _refresh_external(self) -> None:

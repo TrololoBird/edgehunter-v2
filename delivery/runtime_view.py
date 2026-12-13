@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import math
 
 from core.types import Candle, MarketSnapshot
 from engine.detectors.pump_dump import daily_volume_reference
@@ -26,17 +27,20 @@ async def read_snapshot(pool, kind, key):
     return json.loads(rows[0]["payload_json"]) if rows else None
 
 
-def _rollup_from_1m(history, symbol: str, timeframe: str, start_ms: int, end_ms: int) -> list[dict]:
+def _rollup_from_1m(history, symbol: str, timeframe: str, start_ms: int, end_ms: int, tail=()) -> list[dict]:
     width = TIMEFRAME_MS[timeframe]
     min_start = end_ms - 48 * TIMEFRAME_MS["1h"]
     scan_start = max((start_ms // width) * width, (min_start // width) * width)
     if scan_start >= end_ms:
         return []
-    bars_1m = history.window(symbol, "1m", start_ms=scan_start, end_ms=end_ms)
-    if not bars_1m:
-        return []
+    minutes = list(history.window(symbol, "1m", start_ms=scan_start, end_ms=end_ms))
+    stamps = {bar.ts_ms for bar in minutes}
+    for row in tail:
+        if row["ts_ms"] not in stamps and scan_start <= row["ts_ms"] <= end_ms - TIMEFRAME_MS["1m"]:
+            minutes.append(_row_candle(row))
+            stamps.add(row["ts_ms"])
     buckets: dict[int, list] = {}
-    for bar in bars_1m:
+    for bar in sorted(minutes, key=lambda bar: bar.ts_ms):
         bucket_ts = (bar.ts_ms // width) * width
         if bucket_ts >= scan_start and bucket_ts + width <= end_ms:
             buckets.setdefault(bucket_ts, []).append(bar)
@@ -49,7 +53,7 @@ def _rollup_from_1m(history, symbol: str, timeframe: str, start_ms: int, end_ms:
 
 
 def _load_coin_candles(
-    history, symbol: str, timeframe: str, *, end_ms: int, snapshot_ms: int, live: dict | None,
+    history, symbol: str, timeframe: str, *, end_ms: int, snapshot_ms: int, live: dict | None, tail,
 ) -> list[dict]:
     width = TIMEFRAME_MS[timeframe]
     candles = history.candles(symbol, timeframe, as_of_ms=end_ms, max_items=500)
@@ -59,26 +63,47 @@ def _load_coin_candles(
         if fallback:
             candles = fallback
             effective_end = snapshot_ms
-    rows = [_candle_dict(bar) for bar in candles]
-    snapshot_fresh = snapshot_ms >= recent_snapshot_cutoff(end_ms)
-    need_rollup = (
-        timeframe in {"5m", "15m", "1h", "4h"}
-        and (not rows or effective_end - rows[-1]["ts_ms"] > width)
-        and (live is None or not snapshot_fresh or live["ts_ms"] <= (rows[-1]["ts_ms"] if rows else -1))
+    rows = {bar.ts_ms: _candle_dict(bar) for bar in candles}
+    tail = [row for row in tail
+            if row.get("bar_status") == "final" and row["ts_ms"] + TIMEFRAME_MS["1m"] <= end_ms]
+    if timeframe == "1m":
+        for row in tail:
+            rows.setdefault(row["ts_ms"], row)
+    elif timeframe in {"5m", "15m", "1h", "4h"}:
+        last_final_ts = max(rows, default=effective_end - 501 * width)
+        if last_final_ts + 2 * width <= end_ms:
+            for row in _rollup_from_1m(history, symbol, timeframe, last_final_ts + width, end_ms, tail):
+                rows.setdefault(row["ts_ms"], row)
+    ordered = [{**rows[ts], "bar_status": "final"} for ts in sorted(rows)[-500:]]
+    if live is not None and live["ts_ms"] not in rows and live["ts_ms"] <= end_ms < live["ts_ms"] + width:
+        ordered.append({**live, "bar_status": "provisional"})
+    return ordered[-500:]
+
+
+def _row_candle(row: dict) -> Candle:
+    return Candle(
+        row["ts_ms"], row["open"], row["high"], row["low"], row["close"], row["volume"],
+        row.get("quote_volume"), row.get("taker_buy_quote"),
     )
-    if need_rollup:
-        rollup_start = (rows[-1]["ts_ms"] + width) if rows else (effective_end - 500 * width)
-        for rolled in _rollup_from_1m(history, symbol, timeframe, rollup_start, effective_end):
-            if not rows or rolled["ts_ms"] > rows[-1]["ts_ms"]:
-                rows.append(rolled)
-        if not rows and effective_end != snapshot_ms and isinstance(snapshot_ms, int) and 0 < snapshot_ms < end_ms:
-            rows = _rollup_from_1m(history, symbol, timeframe, snapshot_ms - 500 * width, snapshot_ms)
-    if live is not None:
-        if not rows or live["ts_ms"] > rows[-1]["ts_ms"]:
-            rows.append(live)
-        elif live["ts_ms"] == rows[-1]["ts_ms"] and snapshot_fresh:
-            rows[-1] = live
-    return rows[-500:]
+
+
+def candle_metadata(rows: list[dict], timeframe: str, now_ms: int) -> dict:
+    width = TIMEFRAME_MS[timeframe]
+    final = {row["ts_ms"]: row for row in rows if row["bar_status"] == "final"}
+    last = final[max(final)] if final else {}
+    missing = []
+    if final:
+        # Bound the report to the same horizon as the chart.
+        first = min(final)
+        earliest = first + max(0, (now_ms - first) // width - 500) * width
+        missing = [ts for ts in range(earliest, now_ms - width + 1, width) if ts not in final]
+    live_ts = rows[-1]["ts_ms"] if rows and rows[-1]["bar_status"] == "provisional" else None
+    revision = (timeframe, len(rows), last.get("ts_ms"), last.get("close"), last.get("volume"), live_ts)
+    return {
+        "candle_revision": json.dumps(revision, separators=(",", ":")),
+        "bar_completeness": "empty" if not final else "gapped" if missing else "complete",
+        "missing_closed_slots": missing,
+    }
 
 
 def contiguous_candle_tail(candles: list[dict], timeframe: str) -> list[dict]:
@@ -93,23 +118,27 @@ def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, 
     width = TIMEFRAME_MS[timeframe]
     origin = 4 * 86_400_000 if width == 7 * 86_400_000 else 0
     buckets: dict[int, dict] = {}
+    oi_stamps: dict[int, int] = {}
 
     def _merge(ts_ms: int, oi_usd, oi_agg_usd, spot_cvd, futures_cvd, oi_venues_mask=None) -> None:
         if ts_ms < start_ms or ts_ms > end_ms:
             return
         bucket = ((ts_ms - origin) // width) * width + origin
+        valid_oi = isinstance(oi_agg_usd, (int, float)) and math.isfinite(oi_agg_usd)
         row = buckets.get(bucket)
         if row is None:
             row = {
                 "ts_ms": ts_ms,
                 "oi_usd": oi_usd,
                 "oi_binance_usd": oi_usd,
-                "oi_agg_usd": oi_agg_usd,
-                "oi_venues_mask": oi_venues_mask,
+                "oi_agg_usd": oi_agg_usd if valid_oi else None,
+                "oi_venues_mask": oi_venues_mask if valid_oi else None,
                 "spot_cvd": spot_cvd,
                 "futures_cvd": futures_cvd,
             }
             buckets[bucket] = row
+            if valid_oi:
+                oi_stamps[bucket] = ts_ms
             return
         newer = ts_ms >= row["ts_ms"]
         if newer:
@@ -117,10 +146,10 @@ def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, 
         if oi_usd is not None and (newer or row["oi_usd"] is None):
             row["oi_usd"] = oi_usd
             row["oi_binance_usd"] = oi_usd
-        if oi_agg_usd is not None and (newer or row["oi_agg_usd"] is None):
+        if valid_oi and ts_ms >= oi_stamps.get(bucket, -1):
             row["oi_agg_usd"] = oi_agg_usd
-            if oi_venues_mask is not None:
-                row["oi_venues_mask"] = oi_venues_mask
+            row["oi_venues_mask"] = oi_venues_mask
+            oi_stamps[bucket] = ts_ms
         if spot_cvd is not None and (newer or row["spot_cvd"] is None):
             row["spot_cvd"] = spot_cvd
         if futures_cvd is not None and (newer or row["futures_cvd"] is None):
@@ -160,7 +189,7 @@ def load_daily_reference(history, symbol: str, now_ms: int, timeframe: str, cand
         if tf == timeframe:
             for row in candles:
                 if start <= row["ts_ms"] <= now_ms - TIMEFRAME_MS[tf] and row.get("quote_volume") is not None:
-                    by_stamp.setdefault(row["ts_ms"], Candle(**row))
+                    by_stamp.setdefault(row["ts_ms"], _row_candle(row))
         series[f"candles_{tf}"] = tuple(by_stamp[ts] for ts in sorted(by_stamp))
     return daily_volume_reference(MarketSnapshot(symbol, now_ms, **series))
 
@@ -172,9 +201,10 @@ async def coin_view(pool, history, symbol, timeframe, *, now_ms: int | None = No
     stamp = payload["as_of_ms"]
     candle_end_ms = now_ms if now_ms is not None else stamp
     live = payload.pop("live_candles", {}).get(timeframe)
+    tail = payload.pop("final_candles_1m", ())
     rows = await asyncio.to_thread(
         _load_coin_candles, history, symbol, timeframe,
-        end_ms=candle_end_ms, snapshot_ms=stamp, live=live,
+        end_ms=candle_end_ms, snapshot_ms=stamp, live=live, tail=tail,
     )
     width = TIMEFRAME_MS[timeframe]
     live_flows = payload.get("flows", ())
@@ -198,6 +228,7 @@ async def coin_view(pool, history, symbol, timeframe, *, now_ms: int | None = No
         flow_archive_degraded=flow_archive_error is not None,
         flow_archive_error=flow_archive_error,
         checklist=checklist,
+        **candle_metadata(rows, timeframe, candle_end_ms),
     )
     return payload
 

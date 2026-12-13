@@ -24,7 +24,10 @@ from fastapi.staticfiles import StaticFiles
 from core.math_utils import round_to_tick
 from core.instruments import binance_usdm_symbol
 from core.types import Candle, MarketSnapshot
-from delivery.runtime_view import coin_view, contiguous_candle_tail, distance_to_zone, load_daily_reference, read_snapshot, recent_snapshot_cutoff
+from delivery.runtime_view import (
+    candle_metadata, coin_view, contiguous_candle_tail, distance_to_zone,
+    load_daily_reference, read_snapshot, recent_snapshot_cutoff,
+)
 from snapshot.history_provider import CandleHistoryProvider
 from delivery.working_trades import (
     LIFECYCLE_FIELDS, SIGNALS, cohort_filter, lifecycle_summary, model_summary, read_working_trades, vst_summary,
@@ -574,8 +577,7 @@ def create_app(
                 "scenario_direction": direction,
                 "in_core": in_core_now,
                 "tracking_status": tracking_status,
-                "freshness_status": "FRESH",
-                "stale": False,
+                "freshness_status": "STALE" if res["stale"] else "FRESH",
                 "age_ms": max(0, now_fb - int(res.get("as_of_ms") or now_fb)),
                 "candles_as_of_ms": candles_as_of,
                 "universe": {"symbol_contour": contour},
@@ -590,27 +592,32 @@ def create_app(
             raise HTTPException(422, detail="Неизвестный таймфрейм")
         if projections_only:
             ttl_s = 30.0 if timeframe in {"1h", "4h", "1d", "1w"} else 10.0
+            now_cur = _now_ms()
+            width = TIMEFRAME_MS[timeframe]
+            origin = 4 * TIMEFRAME_MS["1d"] if timeframe == "1w" else 0
+            seconds_to_close = (width - (now_cur - origin) % width) / 1000
+            started = time.monotonic()
+            close_deadline = started + seconds_to_close
             projection_key = (symbol, timeframe, direction, signal_id)
             cached = coin_cache.get(projection_key)
-            if cached is not None and time.monotonic() - cached[0] < ttl_s:
+            if cached is not None and started < cached[0]:
                 cached_payload = dict(cached[1])
                 now_c = _now_ms()
                 age_c = max(0, now_c - cached_payload["as_of_ms"])
                 fresh_c = "FRESH" if cached_payload["as_of_ms"] >= recent_snapshot_cutoff(now_c) else "STALE"
                 cached_payload.update(age_ms=age_c, freshness_status=fresh_c, stale=(fresh_c == "STALE"))
                 return cached_payload
-            now_cur = _now_ms()
             payload = await coin_view(pool, history, symbol, timeframe, now_ms=now_cur)
             if payload is None:
                 cached = on_demand_cache.get((symbol, timeframe))
-                if cached is not None and time.monotonic() - cached[0] < 45.0:
+                if cached is not None and started < cached[0]:
                     return {**cached[1], "scenario_direction": direction}
                 fallback = await _singleflight_fallback(symbol, timeframe, direction)
                 if fallback is None:
                     raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
                 if len(on_demand_cache) >= 128:
                     on_demand_cache.clear()
-                on_demand_cache[(symbol, timeframe)] = (time.monotonic(), fallback)
+                on_demand_cache[(symbol, timeframe)] = (min(started + 45.0, close_deadline), fallback)
                 return fallback
             history_zones = await pool.fetch_all("""
                 SELECT zone_id,low_price AS low,high_price AS high,side,score,sources_json,
@@ -713,13 +720,18 @@ def create_app(
                     if fallback:
                         by_ts = {bar["ts_ms"]: bar for bar in fallback["candles"]}
                         for bar in bars:
-                            by_ts.setdefault(bar["ts_ms"], bar)
-                        tail = contiguous_candle_tail([by_ts[ts] for ts in sorted(by_ts)[-500:]], timeframe)
-                payload["candles"] = tail
+                            prior = by_ts.get(bar["ts_ms"])
+                            if prior is None or (bar["bar_status"] == "final" and prior["bar_status"] != "final"):
+                                by_ts[bar["ts_ms"]] = bar
+                        bars = [by_ts[ts] for ts in sorted(by_ts)[-500:]]
+                payload["candles"] = bars
                 if payload["candles"]:
                     first, last = payload["candles"][0]["ts_ms"], payload["candles"][-1]["ts_ms"]
                     payload["flows"] = [flow for flow in flows if first <= flow["ts_ms"] < last + width]
             bars_now = payload.get("candles") or []
+            bars_now = [bar for bar in bars_now if bar["bar_status"] == "final"
+                        or bar["ts_ms"] <= now_cur < bar["ts_ms"] + width]
+            payload.update(candles=bars_now, **candle_metadata(bars_now, timeframe, now_cur))
             if bars_now:
                 candles_as_of = min(now_cur, bars_now[-1]["ts_ms"] + TIMEFRAME_MS[timeframe])
                 payload["candles_as_of_ms"] = candles_as_of
@@ -751,7 +763,7 @@ def create_app(
             )
             if len(coin_cache) >= 128:
                 coin_cache.clear()
-            coin_cache[projection_key] = (time.monotonic(), payload)
+            coin_cache[projection_key] = (min(started + ttl_s, close_deadline), payload)
             return payload
         feed_obj = app.state.feed
         provider = app.state.snapshot_provider
@@ -1906,10 +1918,15 @@ async def _on_demand_coin_fallback(
     candles = await _fetch_binance_klines(symbol, timeframe, limit=500, session=session, sem=sem)
     if not candles and pd_state is None:
         return None
-    price = candles[-1]["close"] if candles else (
-        pd_state.get("last_close") if pd_state else None
-    )
     as_of_ms = _now_ms()
+    width = TIMEFRAME_MS[timeframe]
+    candles = [
+        {**bar, "bar_status": "final" if bar["ts_ms"] + width <= as_of_ms else "provisional"}
+        for bar in candles if bar["ts_ms"] <= as_of_ms
+    ]
+    price = candles[-1]["close"] if candles else (pd_state or {}).get("last_close")
+    if price is None and pd_state is None:
+        return None
     phase = (pd_state or {}).get("phase") or "NEUTRAL"
     pump_pct = _pump_move_pct(pd_state or {})
     tags = list((pd_state or {}).get("tags") or [])
@@ -1941,7 +1958,9 @@ async def _on_demand_coin_fallback(
         "scenario_direction": direction,
         "vst_events": [],
         "model_events": [],
-        "stale": False,
+        "stale": not candles,
+        "price_source": "binance_rest" if candles else "archive_state",
+        **candle_metadata(candles, timeframe, as_of_ms),
         "on_demand_fallback": True,
     })
 
