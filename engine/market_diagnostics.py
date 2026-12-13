@@ -2,6 +2,7 @@
 
 from math import isfinite, log
 from statistics import median
+from core.types import FLAT_R_EPS
 
 MINUTE_MS = 60_000
 HOUR_MS = 60 * MINUTE_MS
@@ -138,10 +139,10 @@ def thin_book_metrics(bars, trade_minutes, books, *, as_of_ms=None):
 
 def trajectory_metrics(rows, entry_flags, *, n_eff):
     winners = [abs(row["mae_r"]) for row in rows
-               if (row.get("track_b_r") or 0) > 0 and row.get("mae_r") is not None]
+               if (row.get("track_b_r") or 0) >= FLAT_R_EPS and row.get("mae_r") is not None]
     all_mfe = [row["mfe_r"] for row in rows if row.get("mfe_r") is not None]
     losers = [row["mfe_r"] for row in rows
-              if (row.get("track_b_r") or 0) < 0 and row.get("mfe_r") is not None]
+              if (row.get("track_b_r") or 0) <= -FLAT_R_EPS and row.get("mfe_r") is not None]
     flags = [flag for flag in entry_flags if flag is not None]
     return {
         "mae_p85_winners_r": percentile(winners, .85),

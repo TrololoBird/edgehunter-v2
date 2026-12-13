@@ -3,6 +3,9 @@
 from dataclasses import dataclass
 from typing import Literal, Optional, TypedDict
 
+FLAT_R_EPS = 0.005
+BE_EXIT_REASONS = ("BE", "TRAP_BE_EXIT", "STRUCTURE_BE", "AMBIGUOUS_BE")
+
 
 @dataclass(frozen=True, slots=True)
 class Candle:

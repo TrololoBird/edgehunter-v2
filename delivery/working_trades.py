@@ -4,6 +4,7 @@ import json
 from collections import Counter, defaultdict
 from statistics import mean
 
+from core.types import BE_EXIT_REASONS, FLAT_R_EPS
 from strategies.fsm import REJECT_REASONS_RU
 
 ADMITTED = """COALESCE(s.admitted_at_ms, MAX(s.formed_at_ms, COALESCE(s.triggered_at_ms,0),
@@ -13,9 +14,10 @@ LIFECYCLE_FIELDS = """s.structural_candle_close_ms,s.admitted_at_ms,s.tg_ack_ms,
     s.vst_response_ms,s.vst_first_fill_ms,s.vst_full_fill_ms,s.vst_avg_fill_price,s.terminal_reason"""
 TIMELINESS_COUNTS = ("proven_before_touch", "proven_late", "no_touch_observed", "unknown")
 LIFECYCLE_COUNTS = ("admitted", *TIMELINESS_COUNTS, "model_filled", "vst_accepted", "vst_filled")
-FLAT_R_EPS = 0.005
 SIGNALS = f"""
-    SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.logic_version,
+    SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,
+           CASE WHEN s.terminal_reason='CENSORED_AFTER_ENTRY' THEN s.terminal_reason ELSE s.state END AS state,s.logic_version,
+           s.decision_policy_id,s.fill_evidence,s.markouts_json,
            json_extract(s.setup_json,'$.structure_tf') AS structure_tf,
            json_extract(s.setup_json,'$.setup_kind') AS setup_kind,
            s.formed_at_ms,{ADMITTED} AS admitted_at_ms,s.entered_at_ms,s.closed_at_ms,s.reject_reason,
@@ -113,6 +115,16 @@ async def read_working_trades(pool, *, signal_id=None, source=None, limit=100, o
         SELECT * FROM trade_events WHERE signal_id IN (SELECT value FROM json_each(?))
         AND (? IS NULL OR source=?) ORDER BY event_ts_ms,id
     """, (ids, source, source))
+    outcomes = await pool.fetch_all("""
+        SELECT signal_id,track_type,exit_reason,exit_ts_ms,pnl_r_net,outcome_policy_id,risk_scale,
+               funding_carry_pct,funding_carry_r,pnl_r_net_with_carry
+        FROM trades_outcomes WHERE signal_id IN (SELECT value FROM json_each(?))
+          AND (? IS NULL OR ?='candle_simulation')
+        ORDER BY track_type
+    """, (ids, source, source))
+    track_outcomes = defaultdict(list)
+    for outcome in outcomes:
+        track_outcomes[outcome["signal_id"]].append(outcome)
     timeline = defaultdict(list)
     for event in events:
         event["details"] = json.loads(event.pop("payload_json") or "null")
@@ -123,8 +135,13 @@ async def read_working_trades(pool, *, signal_id=None, source=None, limit=100, o
     for row in rows:
         row.pop("execution_json", None)
         row["events"] = timeline[row["signal_id"], row["source"]]
+        if row["source"] == "candle_simulation":
+            row["outcomes"] = track_outcomes[row["signal_id"]]
+            if row.get("reason") == "CENSORED_AFTER_ENTRY":
+                row["state"] = "CENSORED_AFTER_ENTRY"
         executions[row["signal_id"]][row["source"]] = row
     for plan in plans:
+        plan["markouts"] = json.loads(plan.pop("markouts_json") or "null")
         published, entered = plan["tg_published_at_ms"], plan["entered_at_ms"]
         plan["publish_vs_entry"] = ("unknown" if published is None or entered is None else
                                     "before_entry" if published < entered else
@@ -186,7 +203,7 @@ def model_summary(plans, outcomes, hits):
                for key, names in (
                    ("tp2", ("TP2", "AMBIGUOUS_TP2")),
                    ("sl", ("SL", "AMBIGUOUS_SL")),
-                   ("be", ("BE", "STRUCTURE_BE", "TRAP_BE_EXIT", "AMBIGUOUS_BE")),
+                   ("be", BE_EXIT_REASONS),
                )},
             **_result_stats([row[r_field] for row in track_rows]),
         }

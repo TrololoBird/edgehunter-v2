@@ -1,0 +1,105 @@
+import asyncio
+import sqlite3
+from dataclasses import replace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from core.types import Candle, SignalPlan, Zone
+from delivery.web_api import create_app
+from engine.detectors.pump_dump import evaluate_outcome_horizon
+from engine.market_diagnostics import trajectory_metrics
+from execution.signal_book import SignalBook, course_markouts, funding_carry, signal_replay_window
+
+
+def test_model_cannot_fill_before_admission_and_censors_after_entry_gap(repo):
+    async def exercise():
+        symbol = "BTCUSDT"
+        zone = Zone("z", symbol, 99, 100, "support", 1, (), (), 0, None, None, True)
+        before = 12 * 3_600_000 + 60_000
+        plan = SignalPlan("admitted", symbol, "SFP_REVERSAL", "LONG", "PENDING", before - 100, None,
+                          100, 99, 104, 107, .001, 5, zone.zone_id, None, setup_kind="PP_TRUE",
+                          structure_tf="15m", trigger_tf="15m", entry_mode="next_open")
+        assert await repo.admit_signal(zone, plan, before - 100, lambda: {"data_complete": True}) is None
+        with sqlite3.connect(repo.db_path) as db:
+            db.execute("UPDATE signals SET admitted_at_ms=? WHERE signal_id=?", (before + 250, plan.signal_id))
+        book = SignalBook(repo)
+        row = await repo.get_signal(plan.signal_id)
+        prior = Candle(before, 100, 100.5, 99.5, 100.25, 1)
+        await book.replay_active(row, (prior,), as_of_ms=before + 60_000)
+        row = await repo.get_signal(plan.signal_id)
+        assert row["state"] == "PENDING"
+        current = replace(prior, ts_ms=before + 60_000)
+        await book.replay_active(row, (prior, current), as_of_ms=before + 120_000)
+        row = await repo.get_signal(plan.signal_id)
+        assert row["entered_at_ms"] == current.ts_ms
+        _, deadline = signal_replay_window(row, as_of_ms=before + 3 * 86_400_000)
+        await book.replay_active(row, (), as_of_ms=deadline)
+        assert (await repo.get_signal(plan.signal_id))["state"] == "CENSORED_AFTER_ENTRY"
+        assert await repo.active_signals(symbol) == []
+        with sqlite3.connect(repo.db_path) as db:
+            assert db.execute("SELECT count(*) FROM trades_outcomes WHERE signal_id=?", (plan.signal_id,)).fetchone() == (0,)
+
+    asyncio.run(exercise())
+
+
+def test_pump_outcome_uses_contiguous_prefix_before_exit():
+    start = 60_000
+    bars = [Candle(start + i * 60_000, 100, 101, 99.5, 100, 1) for i in range(5)]
+    bars[-1] = replace(bars[-1], low=98)
+    outcome = evaluate_outcome_horizon(direction="LONG", entry_price=100, candles_1m=bars, ts_ms=start,
+                                       horizon_ms=60 * 60_000, sl_price=99, tp1_price=110)
+    assert outcome is not None and outcome.failure_tag == "SL_FIRST"
+    assert evaluate_outcome_horizon(direction="LONG", entry_price=100, candles_1m=bars, ts_ms=start,
+                                    horizon_ms=60 * 60_000) is None
+    reversal = replace(bars[0], high=102, low=99.5)
+    be = evaluate_outcome_horizon(direction="LONG", entry_price=100, candles_1m=(reversal,), ts_ms=start,
+                                  horizon_ms=60 * 60_000, sl_price=99, tp1_price=110, be_after_1r=True)
+    assert be is not None and be.intrabar_exit_ambiguous and be.failure_tag == "BE_AFTER_1R"
+
+
+def test_flat_result_is_not_classified_as_loss():
+    row = {"track_b_r": -1e-15, "mfe_r": 4, "mae_r": -.5}
+    metrics = trajectory_metrics([row], (), n_eff=1)
+    assert metrics["mfe_median_losers_r"] is None
+    assert metrics["mfe_median_all_r"] == 4
+
+
+def test_funding_carry_uses_remaining_notional_at_each_settlement():
+    legs = [(2000, .5), (4000, .5)]
+    rates = [(1000, .001), (3000, -.0004), (4500, .5)]
+    expected = -.001 + .5 * .0004
+    assert funding_carry(1, 500, 4000, legs, rates) == pytest.approx(expected)
+    assert funding_carry(-1, 500, 4000, legs, rates) == pytest.approx(-expected)
+    assert funding_carry(1, 500, 4000, legs, []) is None
+
+
+def test_stats_exposes_markouts_and_filters_policy_cohorts(tmp_path, repo):
+    async def exercise():
+        symbol = "BTCUSDT"
+        stamp = 3_600_000
+        zone = Zone("z", symbol, 99, 100, "support", 1, (), (), 0, None, None, True)
+        plan = SignalPlan("wave4", symbol, "SFP_REVERSAL", "LONG", "PENDING", stamp, None,
+                          100, 99, 104, 107, .001, 5, zone.zone_id, None, setup_kind="PP_TRUE",
+                          structure_tf="1h", trigger_tf="1h", entry_mode="limit")
+        assert await repo.admit_signal(zone, plan, stamp, lambda: {"data_complete": True}) is None
+        await repo.update_signal_state(plan.signal_id, "IN_TRADE", entered_at_ms=stamp + 1, entry_fill_px=100,
+                                       event_details={"fill_evidence": "trade_through_2ticks", "entry_at_open": False})
+        bars = [Candle(stamp + i * 60_000, 100, 102, 99, 100 + px, 1) for i, px in [(1, .3), (5, .5), (15, .1)]]
+        await repo.store_course_markouts(plan.signal_id, course_markouts("LONG", stamp + 1, 100, bars))
+        outcome = {"exit_ts_ms": stamp + 960_000, "exit_price": 101, "exit_reason": "TIME_STOP",
+                   "outcome_policy_id": "signal_book_w4", "pnl_r_net": .5, "funding_carry_r": -.05,
+                   "pnl_r_net_with_carry": .45}
+        await repo.record_ab_outcomes(signal_id=plan.signal_id, track_a=outcome, track_b=outcome, close_signal=True)
+
+    asyncio.run(exercise())
+    app = create_app(db_path=repo.db_path, parquet_dir=tmp_path, initialize_db=False, projections_only=True)
+    with TestClient(app) as client:
+        data = client.get("/api/stats?outcome_policy_id=signal_book_w4").json()
+        row, = data["recent_trades"]
+        assert row["decision_policy_id"] == "course_v25_w4"
+        assert row["outcome_policy_id"] == "signal_book_w4"
+        assert row["fill_evidence"] == "trade_through_2ticks"
+        assert [row[f"markout_{n}m_bps"] for n in (1, 5, 15)] == pytest.approx([30, 50, 10])
+        assert row["pnl_r_net_with_carry"] == .45
+        assert client.get("/api/stats?decision_policy_id=legacy").json()["recent_trades"] == []

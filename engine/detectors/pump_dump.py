@@ -1330,15 +1330,20 @@ def evaluate_outcome_horizon(
     reclaim_vwap: float | None = None,
     cost_pct: float | None = None,
 ) -> HorizonOutcome | None:
-    """Use all complete one-minute bars strictly inside the evaluation window."""
+    """Require contiguous evidence through a decided exit or the whole horizon."""
     minute = TIMEFRAME_MS["1m"]
     start, end = outcome_window(ts_ms, horizon_ms, legacy=legacy_window)
     if entry_price <= 0 or direction not in {"LONG", "SHORT"} or start >= end:
         return None
     bars = {c.ts_ms: c for c in candles_1m if start <= c.ts_ms < end}
-    if any(ts not in bars for ts in range(start, end, minute)):
+    window = []
+    for stamp in range(start, end, minute):
+        if stamp not in bars:
+            break
+        window.append(bars[stamp])
+    if not window:
         return None
-    window = [bars[ts] for ts in range(start, end, minute)]
+    complete = window[-1].ts_ms + minute == end
     long = direction == "LONG"
     entry_status = None
     entry_bar = None
@@ -1360,12 +1365,15 @@ def evaluate_outcome_horizon(
                 entry_status = "MISSED_SL_BEFORE_ENTRY"
                 break
         else:
+            if not complete:
+                return None
             entry_status = "NO_ENTRY_IN_WINDOW"
     if entry_status is not None:
         return HorizonOutcome(None, None, None, entry_status, intrabar_exit_ambiguous=entry_status == "AMBIGUOUS_ENTRY_EXIT")
     tag = "NO_LEVELS" if sl_price is None or tp1_price is None else "NO_EXIT_IN_WINDOW"
     exit_idx = len(window) - 1
     exit_px = window[-1].close
+    be_ambiguous = False
     if sl_price is not None and tp1_price is not None:
         be_trigger = entry_price - (sl_price - entry_price)
         for idx, bar in enumerate(window):
@@ -1403,10 +1411,16 @@ def evaluate_outcome_horizon(
                 if (be_after_1r and (bar.high >= be_trigger if long else bar.low <= be_trigger)
                         and (entry_bar is not bar or bar.open == entry_price)):
                     sl_price = entry_price
+                    if bar.low <= entry_price if long else bar.high >= entry_price:
+                        tag, exit_idx, exit_px = "BE_AFTER_1R", idx, entry_price
+                        be_ambiguous = True
+                        break
                 continue
             break
         if be_after_1r and sl_price == entry_price and tag == "SL_FIRST":
             tag = "BE_AFTER_1R"
+    if tag in {"NO_LEVELS", "NO_EXIT_IN_WINDOW"} and not complete:
+        return None
     level_exit = tag in {"SL_FIRST", "AMBIGUOUS_SL_TP1", "TP1_FIRST", "BE_AFTER_1R"}
     partial_entry = entry_bar is not None and entry_bar.open != entry_price
     highs, lows = [entry_price], [entry_price]
@@ -1416,13 +1430,13 @@ def evaluate_outcome_horizon(
     metric_bars = window[int(partial_entry):exit_idx + int(not level_exit)]
     highs.extend(c.high for c in metric_bars)
     lows.extend(c.low for c in metric_bars)
-    ambiguous = False
+    ambiguous = be_ambiguous
     if level_exit:
         bar = window[exit_idx]
         observed = (bar.open, exit_px) if not partial_entry or exit_idx else (exit_px,)
         highs.extend(observed)
         lows.extend(observed)
-        ambiguous = exit_px != bar.open and (bar.high > max(observed) or bar.low < min(observed))
+        ambiguous |= exit_px != bar.open and (bar.high > max(observed) or bar.low < min(observed))
     hi, lo = max(highs), min(lows)
     mfe = ((hi - entry_price) if long else (entry_price - lo)) / entry_price * 100
     mae = ((lo - entry_price) if long else (entry_price - hi)) / entry_price * 100

@@ -26,6 +26,7 @@ from strategies.course_context import (
 )
 
 SIGNAL_LOGIC_VERSION = 25
+DECISION_POLICY_ID = "course_v25_w4"
 TRADE_TFS = ("15m", "1h", "4h")
 MTF_OF = {"15m": "5m", "1h": "15m", "4h": "1h"}
 ENTRY_DIST_ATR_LIMIT = {"15m": 2.0, "1h": 4.0, "4h": 5.0}

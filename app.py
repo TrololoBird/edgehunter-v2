@@ -106,7 +106,9 @@ from engine.microstructure import (
     same_breakout_level,
 )
 from execution.bingx_vst_adapter import BingXVSTAdapter, BingXVSTClient, VSTRejected, VSTUnavailable
-from execution.signal_book import SignalBook, expire_pending_data_gap, signal_pending_deadline, signal_replay_window
+from execution.signal_book import (
+    SignalBook, course_markouts, expire_pending_data_gap, signal_pending_deadline, signal_replay_window,
+)
 from strategies.course import COURSE_ADMITTED_KINDS, SIGNAL_LOGIC_VERSION, CourseBarDecisions
 from snapshot.store import TIMEFRAME_MS, FlowPoint
 from storage.repos.liquidation_history import SYMBOLS as LIQUIDATION_HISTORY_SYMBOLS
@@ -177,6 +179,7 @@ class EdgeHunterApp:
         self._stop = asyncio.Event()
         self._symbol_locks: dict[str, asyncio.Lock] = {}
         self._signal_book = SignalBook(self.repo)
+        self._course_settlements: dict[tuple[str, int, int], tuple[float, tuple]] = {}
         self._tasks: list[asyncio.Task[Any]] = []
         self._queued_candle: dict[tuple[str, str], int] = {}
         self._queued_flow: dict[str, int] = {}
@@ -607,6 +610,7 @@ class EdgeHunterApp:
         while not self._stop.is_set():
             try:
                 now_ms = _exchange_now_ms()
+                await self._refresh_course_markouts(now_ms)
                 touch_scan = self.feed.trade_touches.active_signal_scan()
                 active = await self.repo.active_signals()
                 self.feed.trade_touches.set_active_signals(
@@ -633,6 +637,42 @@ class EdgeHunterApp:
             except TimeoutError:
                 pass
 
+    async def _refresh_course_markouts(self, stamp: int) -> None:
+        for row in await self.repo.pending_course_markouts(stamp):
+            entry = row["entered_at_ms"]
+            start = (entry + MINUTE - 1) // MINUTE * MINUTE
+            end = start + 15 * MINUTE
+            try:
+                bars = await asyncio.to_thread(
+                    self.history.window, row["symbol"], "1m", start_ms=start, end_ms=end,
+                )
+                markouts = course_markouts(row["direction"], entry, row["entry_fill_px"], bars)
+                if all(value is not None for value in markouts.values()) or stamp >= entry + 3_600_000:
+                    await self.repo.store_course_markouts(row["signal_id"], markouts)
+            except Exception as exc:
+                self._record_error("course_markouts", exc, symbol=row["symbol"], signal_id=row["signal_id"])
+
+    async def _course_funding_history(self, symbol, entered, exited):
+        instrument = self.feed.transport.instruments.get("binanceusdm", {}).get(symbol)
+        if instrument is None or exited <= entered:
+            return None
+        key = symbol, entered, exited
+        now = time.monotonic()
+        cached = self._course_settlements.get(key)
+        if cached is not None and (cached[1] or now - cached[0] < 60):
+            return cached[1]
+        try:
+            rows = await self.feed.transport.funding_rate_history(
+                instrument, limit=1000, start_ms=entered + 1, end_ms=exited,
+            )
+        except Exception as exc:
+            self._record_error("model_funding_history", exc, symbol=symbol)
+            rows = []
+        if len(self._course_settlements) >= 256:
+            self._course_settlements.pop(next(iter(self._course_settlements)))
+        self._course_settlements[key] = now, tuple(rows)
+        return rows
+
     async def _replay_signal(self, row, now_ms, *, invalidate_reason=None):
         needs_live_gate = (row["logic_version"] or 0) >= 24 and row["state"] == "PENDING"
         if needs_live_gate and self._core_data_gaps(row["symbol"]):
@@ -651,15 +691,18 @@ class EdgeHunterApp:
         paths = await self._resolve_replay_paths(row, window.candles)
         async with self._symbol_lock(row["symbol"]):
             current = await self.repo.get_signal(row["signal_id"])
-            version_fields = ("state", "entered_at_ms", "triggered_at_ms", "snapshot_ref", "setup_json")
+            version_fields = ("state", "entered_at_ms", "triggered_at_ms", "snapshot_ref", "setup_json", "admitted_at_ms")
             if current is None or any(current.get(key) != row.get(key) for key in version_fields):
                 return False
             if needs_live_gate and self._core_data_gaps(row["symbol"]):
                 await expire_pending_data_gap(self.repo, current["signal_id"], now_ms)
                 return False
+            metadata = self.feed.store.asset_metadata(current["symbol"])
             await self._signal_book.replay_active(
                 current, window.candles, as_of_ms=now_ms, trade_paths=paths,
                 entry_flow=self.feed.store.course_entry_flow,
+                funding_history=self._course_funding_history,
+                tick_size=metadata.tick_size if metadata else None,
             )
             complete = tuple(bar.ts_ms for bar in window.candles) == tuple(range(start, end, MINUTE))
             if complete and invalidate_reason is not None:

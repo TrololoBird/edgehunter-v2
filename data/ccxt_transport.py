@@ -797,13 +797,15 @@ class MultiExchangeTransport:
 
     async def funding_rate_history(
         self, instrument: InstrumentId, limit: int = 24, *, interactive: bool = False,
+        start_ms: int | None = None, end_ms: int | None = None,
     ) -> list[tuple[int, float]]:
         client = self.clients.get(instrument.venue)
         if client is None or not client.has.get("fetchFundingRateHistory"):
             return []
         rows = await self.rest(
             instrument.venue, "fetch_funding_rate_history",
-            instrument.symbol, None, limit, interactive=interactive, weight=1,
+            instrument.symbol, start_ms, limit, {"until": end_ms} if end_ms is not None else {},
+            interactive=interactive, weight=1,
         )
         out: list[tuple[int, float]] = []
         for row in rows or ():

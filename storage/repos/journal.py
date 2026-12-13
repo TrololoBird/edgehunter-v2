@@ -205,7 +205,7 @@ class JournalRepository:
                     exits.append(track_c["exit_ts_ms"])
                 changed = connection.execute(
                     "UPDATE signals SET state='OUTCOME', closed_at_ms=? "
-                    "WHERE signal_id=? AND state IN ('IN_TRADE','OUTCOME')",
+                    "WHERE signal_id=? AND state IN ('IN_TRADE','OUTCOME') AND terminal_reason IS NOT 'CENSORED_AFTER_ENTRY'",
                     (max(exits), signal_id),
                 )
                 if changed.rowcount != 1:
@@ -239,8 +239,9 @@ class JournalRepository:
                     """INSERT INTO trades_outcomes (
                         signal_id, track_type, exit_ts_ms, exit_price, exit_reason,
                         pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id,
-                        vst_order_id, vst_fill_px, vst_slippage_bps, vst_pnl_usdt, outcome_revision, data_watermark_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                        vst_order_id, vst_fill_px, vst_slippage_bps, vst_pnl_usdt, outcome_revision, data_watermark_ms,
+                        outcome_policy_id,risk_scale,funding_carry_pct,funding_carry_r,pnl_r_net_with_carry
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(signal_id, track_type) DO UPDATE SET
                         outcome_revision=COALESCE(trades_outcomes.outcome_revision, 0) + CASE WHEN
                             trades_outcomes.outcome_revision IS NULL
@@ -259,13 +260,21 @@ class JournalRepository:
                         vst_order_id=COALESCE(excluded.vst_order_id, trades_outcomes.vst_order_id),
                         vst_fill_px=COALESCE(excluded.vst_fill_px, trades_outcomes.vst_fill_px),
                         vst_slippage_bps=COALESCE(excluded.vst_slippage_bps, trades_outcomes.vst_slippage_bps),
-                        vst_pnl_usdt=COALESCE(excluded.vst_pnl_usdt, trades_outcomes.vst_pnl_usdt)""",
+                        vst_pnl_usdt=COALESCE(excluded.vst_pnl_usdt, trades_outcomes.vst_pnl_usdt),
+                        risk_scale=COALESCE(excluded.risk_scale,trades_outcomes.risk_scale),
+                        funding_carry_pct=COALESCE(excluded.funding_carry_pct,trades_outcomes.funding_carry_pct),
+                        funding_carry_r=COALESCE(excluded.funding_carry_r,trades_outcomes.funding_carry_r),
+                        pnl_r_net_with_carry=excluded.pnl_r_net +
+                            COALESCE(excluded.funding_carry_r,trades_outcomes.funding_carry_r)
+                    WHERE trades_outcomes.outcome_policy_id IS excluded.outcome_policy_id""",
                     (
                         signal_id, track_type, outcome["exit_ts_ms"], outcome["exit_price"],
                         outcome["exit_reason"], outcome.get("pnl_pct_net"),
                         outcome.get("pnl_r_net"), outcome.get("mfe_r"),
                         outcome.get("mae_r"), outcome.get("bingx_order_id"),
                         *vst_fields, data_watermark_ms if data_watermark_ms is not None else outcome["exit_ts_ms"],
+                        *(outcome.get(name) for name in ("outcome_policy_id", "risk_scale", "funding_carry_pct",
+                                                         "funding_carry_r", "pnl_r_net_with_carry")),
                     ),
                 )
 
@@ -298,6 +307,22 @@ class JournalRepository:
         """)
         converted = [dict(row) for row in rows]
         return [item for item in converted if diagnosis_deadline(item) <= now_ms]
+
+    async def pending_course_markouts(self, now_ms: int) -> list[dict]:
+        rows = await asyncio.to_thread(self._read_rows, """
+            SELECT signal_id,symbol,direction,entered_at_ms,entry_fill_px
+            FROM signals WHERE fill_evidence IS NOT NULL AND markouts_json IS NULL AND entry_fill_px>0
+              AND entered_at_ms BETWEEN ? AND ?
+            ORDER BY entered_at_ms LIMIT 100
+        """, (now_ms - 86_400_000, now_ms - 960_000))
+        return [dict(row) for row in rows]
+
+    async def store_course_markouts(self, signal_id: str, values: dict) -> None:
+        def write():
+            with self._connection() as db:
+                db.execute("UPDATE signals SET markouts_json=? WHERE signal_id=? AND markouts_json IS NULL",
+                           (json.dumps(values, allow_nan=False), signal_id))
+        await self._run_write(write)
 
     async def save_outcome_tags(self, outcome_id, tags):
         def write():

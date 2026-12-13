@@ -12,20 +12,22 @@ from snapshot.store import TIMEFRAME_MS
 from engine.course_structure import TF_RANK
 from storage import trade_journal
 from engine.course_structure import ZONE_HEIGHT_FRACTION
-from strategies.course import SIGNAL_LOGIC_VERSION
+from strategies.course import DECISION_POLICY_ID, SIGNAL_LOGIC_VERSION
 
 
 
 SIGNAL_STATES = frozenset(
-    {"WATCHING", "FORMING", "PENDING", "IN_TRADE", "OUTCOME", "MISSED", "EXPIRED", "INVALIDATED"}
+    {"WATCHING", "FORMING", "PENDING", "IN_TRADE", "OUTCOME", "MISSED", "EXPIRED", "INVALIDATED",
+     "CENSORED_AFTER_ENTRY"}
 )
 
 _ALLOWED_TRANSITIONS = {
     "WATCHING": {"FORMING", "EXPIRED", "INVALIDATED"},
     "FORMING": {"PENDING", "EXPIRED", "INVALIDATED"},
     "PENDING": {"IN_TRADE", "MISSED", "EXPIRED", "INVALIDATED"},
-    "IN_TRADE": {"OUTCOME"},
+    "IN_TRADE": {"OUTCOME", "CENSORED_AFTER_ENTRY"},
     "OUTCOME": set(),
+    "CENSORED_AFTER_ENTRY": set(),
     "MISSED": set(),
     "EXPIRED": set(),
     "INVALIDATED": set(),
@@ -247,13 +249,14 @@ class SignalsRepository:
                 signal_id, symbol, strategy_id, direction, state, formed_at_ms,
                 triggered_at_ms, entered_at_ms, closed_at_ms, entry_price, sl_price,
                 tp1_price, tp2_price, cost_pct, rr_net, zone_id, tg_topic_id,
-                tg_root_msg_id, reject_reason, snapshot_ref, logic_version, setup_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                tg_root_msg_id, reject_reason, snapshot_ref, logic_version, setup_json, decision_policy_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 plan.signal_id, plan.symbol, plan.strategy_id, plan.direction, plan.state,
                 plan.formed_at_ms, plan.triggered_at_ms, entered, closed, plan.entry,
                 plan.sl, plan.tp1, plan.tp2, plan.cost_pct, plan.rr_net, plan.zone_id,
                 topic, root, plan.reject_reason, snapshot, logic_version, setup,
+                DECISION_POLICY_ID if plan.setup_kind else None,
             ),
         )
 
@@ -289,23 +292,30 @@ class SignalsRepository:
                                   entry_fill_px: Optional[float] = None, reject_reason: str | None = None,
                                   event_details: dict[str, Any] | None = None) -> None:
         with self._connection() as connection:
-            row = connection.execute("SELECT state FROM signals WHERE signal_id=?", (signal_id,)).fetchone()
+            row = connection.execute("SELECT state,terminal_reason FROM signals WHERE signal_id=?", (signal_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Сигнал не найден: {signal_id}")
-            old_state = row["state"]
+            old_state = "CENSORED_AFTER_ENTRY" if row["terminal_reason"] == "CENSORED_AFTER_ENTRY" else row["state"]
             if new_state != old_state and new_state not in _ALLOWED_TRANSITIONS[old_state]:
                 raise ValueError(f"Недопустимый переход состояния: {old_state} → {new_state}")
+            # Keep the legacy table CHECK constraint compatible with additive migrations.
+            stored_state = "OUTCOME" if new_state == "CENSORED_AFTER_ENTRY" else new_state
+            details = event_details or {}
             connection.execute(
                 """UPDATE signals SET state=?,
                    triggered_at_ms=COALESCE(?, triggered_at_ms),
                    entered_at_ms=COALESCE(?, entered_at_ms),
                    closed_at_ms=COALESCE(?, closed_at_ms),
                    entry_fill_px=COALESCE(entry_fill_px, ?),
+                   model_entry_at_open=COALESCE(model_entry_at_open, ?),
+                   fill_evidence=COALESCE(fill_evidence, ?),
                    reject_reason=COALESCE(?, reject_reason),
                    terminal_reason=COALESCE(terminal_reason,?)
                    WHERE signal_id=?""",
-                (new_state, triggered, entered, closed, entry_fill_px, reject_reason,
-                 (reject_reason or new_state) if new_state in {"MISSED", "EXPIRED", "INVALIDATED"} else None, signal_id),
+                (stored_state, triggered, entered, closed, entry_fill_px, details.get("entry_at_open"),
+                 details.get("fill_evidence"), reject_reason,
+                 (reject_reason or new_state) if new_state in {"MISSED", "EXPIRED", "INVALIDATED", "CENSORED_AFTER_ENTRY"}
+                 else None, signal_id),
             )
             if new_state == "IN_TRADE":
                 sym_row = connection.execute(
@@ -421,7 +431,10 @@ class SignalsRepository:
         return await asyncio.to_thread(read)
 
     async def get_signal(self, signal_id: str) -> Optional[dict[str, Any]]:
-        return await asyncio.to_thread(self._get_one_sync, "signals", "signal_id", signal_id)
+        row = await asyncio.to_thread(self._get_one_sync, "signals", "signal_id", signal_id)
+        if row and row.get("terminal_reason") == "CENSORED_AFTER_ENTRY":
+            row["state"] = "CENSORED_AFTER_ENTRY"
+        return row
 
     async def set_signal_telegram_root(
         self, signal_id: str, topic_id: int | None, message_id: int, *, chat_id: str, published_at_ms: int,

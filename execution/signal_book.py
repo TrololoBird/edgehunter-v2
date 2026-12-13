@@ -7,7 +7,7 @@ import math
 from dataclasses import dataclass, field, replace
 from typing import Any, Optional, Sequence
 
-from core.types import Candle, SignalPlan, course_exit_policy
+from core.types import BE_EXIT_REASONS, Candle, SignalPlan, course_exit_policy
 from snapshot.store import TIMEFRAME_MS
 from strategies.course import min_target_net_r
 from strategies.fsm import pending_deadline_ms
@@ -15,6 +15,7 @@ from strategies.fsm import pending_deadline_ms
 MINUTE_MS = TIMEFRAME_MS["1m"]
 PLAN_TIMEFRAME_MS = TIMEFRAME_MS["15m"]
 TRADE_TTL_MS = 12 * PLAN_TIMEFRAME_MS
+OUTCOME_POLICY_ID = "signal_book_w4"
 TRADE_TTL_BY_TF_V18 = {
     "15m": 48 * TIMEFRAME_MS["15m"],  # 12 hours
     "1h": 48 * TIMEFRAME_MS["1h"],    # 48 hours
@@ -23,6 +24,8 @@ TRADE_TTL_BY_TF_V18 = {
 
 
 def _activation_ms(row: dict[str, Any]) -> int:
+    if row.get("admitted_at_ms") is not None:
+        return int(row["admitted_at_ms"])
     stamp = max(row["formed_at_ms"], row["triggered_at_ms"] or 0)
     ref = row.get("snapshot_ref") or ""
     raw = ref.removeprefix("as_of_ms:")
@@ -104,6 +107,9 @@ def _replay_limits(row: dict[str, Any]) -> tuple[int, int]:
 
 
 def _entered_at_open(row):
+    recorded = row.get("model_entry_at_open")
+    if recorded is not None:
+        return bool(recorded)
     return (row.get("logic_version") or 0) >= 12 and _setup(row).get("entry_mode") == "next_open"
 
 def _entry_candle_start(entered: int, *, at_open: bool) -> int:
@@ -114,6 +120,30 @@ def _entry_candle_start(entered: int, *, at_open: bool) -> int:
 
 def signal_pending_deadline(row: dict[str, Any]) -> int:
     return _replay_limits(row)[0]
+
+
+def funding_carry(direction_sign, entry_ms, exit_ms, legs, settlements):
+    if not settlements:
+        return None
+    rates = {stamp: rate for stamp, rate in settlements
+             if entry_ms < stamp <= exit_ms and math.isfinite(rate)}
+    return math.fsum(-direction_sign * rate * max(0.0, 1.0 - sum(
+        weight for closed, weight in legs if closed < stamp
+    )) for stamp, rate in rates.items())
+
+
+def course_markouts(direction, entry_ms, fill, candles):
+    by_open = {bar.ts_ms: bar.close for bar in candles}
+    sign = 1 if direction == "LONG" else -1
+    result = {}
+    for minutes in (1, 5, 15):
+        target = entry_ms + minutes * MINUTE_MS
+        opened = (target - 1) // MINUTE_MS * MINUTE_MS
+        close = by_open.get(opened)
+        result[f"markout_{minutes}m_bps"] = (
+            sign * (close / fill - 1) * 10_000 if close is not None and math.isfinite(close) else None
+        )
+    return result
 
 
 async def expire_pending_data_gap(repository, signal_id: str, as_of_ms: int) -> None:
@@ -174,6 +204,7 @@ class _Track:
     realized_r: float = 0.0
     exit_price_weighted: float = 0.0
     outcome: Optional[TrackOutcome] = None
+    exit_legs: list[tuple[int, float]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -200,6 +231,8 @@ class _Trade:
     trap_breakeven: bool = False
     trap_armed_at_ms: int | None = None
     touched_targets: set[str] = field(default_factory=set)
+    policy_id: str | None = None
+    funding_history: Any = None
 
 
 def touch_only_fill(direction: str, entry: float, candle: Candle) -> bool:
@@ -219,7 +252,8 @@ class SignalBook:
         self._trades: dict[str, _Trade] = {}
 
     async def replay_active(
-        self, row: dict[str, Any], candles: Sequence[Candle], *, as_of_ms: int, trade_paths=None, entry_flow=None
+        self, row: dict[str, Any], candles: Sequence[Candle], *, as_of_ms: int,
+        trade_paths=None, entry_flow=None, funding_history=None, tick_size=None,
     ) -> None:
         """Reconstruct an active signal from a contiguous, causal sequence of closed bars."""
         plan = SignalPlan(
@@ -236,6 +270,7 @@ class SignalBook:
         expires, ttl = _replay_limits(row)
         entered = row["entered_at_ms"]
         entry_at_open = _entered_at_open(row)
+        activation = _activation_ms(row)
         fill = row.get("entry_fill_px") or plan.entry
         cursor = start
         long_side = plan.direction == "LONG"
@@ -253,7 +288,9 @@ class SignalBook:
                 if candle.ts_ms != cursor or cursor >= end:
                     break
                 close = cursor + MINUTE_MS
-                path = (trade_paths or {}).get(cursor, ())
+                lower = activation if entered is None else min(activation, entered)
+                path = tuple((stamp, px) for stamp, px in (trade_paths or {}).get(cursor, ())
+                             if max(cursor, lower) <= stamp < close)
                 if (touch_to_record is not None and (existing_touch_ms is None or cursor < existing_touch_ms)
                         and sign * ((candle.low if long_side else candle.high) - plan.entry) <= 0):
                     touch_stamp = next((stamp for stamp, price in path
@@ -330,11 +367,14 @@ class SignalBook:
                         return
                     if hit_entry:
                         entered = (candle.ts_ms if (entry_at_open or at_open) else
-                                   entry_touch if entry_touch is not None and cursor < entry_touch < close else close)
+                                   entry_touch if entry_touch is not None and cursor <= entry_touch < close else close)
+                        entry_at_open = at_open or entry_at_open or entered == cursor
                         self._open_replayed_trade(
                             plan, entered, fill, ttl,
                             v18_plus=_is_v18_or_newer(row),
                             v21_plus=_is_v21_or_newer(row),
+                            policy_id=OUTCOME_POLICY_ID if plan.setup_kind else None,
+                            funding_history=funding_history,
                         )
                         kwargs = {"entry_fill_px": fill} if plan.setup_kind else {}
                         details = {
@@ -342,13 +382,22 @@ class SignalBook:
                             "agg_trade" if entry_touch is not None else "minute_range",
                             "entry_plan_age_ms": entered - _activation_ms(row),
                             "entry_context": "price_only",
+                            "entry_at_open": entry_at_open,
                         }
                         if entry_flow is not None:
                             details["entry_context"] = entry_flow(plan.symbol, as_of_ms=entered)
                         if entry_touch is not None and entry_touch != entered:
                             details["entry_touch_ms"] = entry_touch
                         if plan.entry_mode == "limit":
-                            details["touch_only_fill"] = touch_only_fill(plan.direction, plan.entry, candle)
+                            if entry_touch is not None or (at_open and path and sign * (path[0][1] - plan.entry) <= 0):
+                                evidence = "agg_trade_confirmed"
+                            elif (tick_size is not None and math.isfinite(tick_size) and tick_size > 0
+                                  and sign * (plan.entry - (candle.low if long_side else candle.high))
+                                  >= 2 * tick_size - 1e-12):
+                                evidence = "trade_through_2ticks"
+                            else:
+                                evidence = "touch_only_ohlc"
+                            details.update(fill_evidence=evidence, touch_only_fill=evidence == "touch_only_ohlc")
                         if details:
                             kwargs["event_details"] = details
                         await self.repository.update_signal_state(plan.signal_id, "IN_TRADE", entered_at_ms=entered, **kwargs)
@@ -357,6 +406,8 @@ class SignalBook:
                         plan, entered, fill, ttl,
                         v18_plus=_is_v18_or_newer(row),
                         v21_plus=_is_v21_or_newer(row),
+                        policy_id=OUTCOME_POLICY_ID if plan.setup_kind else None,
+                        funding_history=funding_history,
                     )
                 if entered is not None:
                     entry_bar = candle.ts_ms == _entry_candle_start(entered, at_open=entry_at_open)
@@ -392,17 +443,26 @@ class SignalBook:
                 await self.repository.update_signal_state(
                     plan.signal_id, "EXPIRED", closed_at_ms=expires, reject_reason=reason,
                 )
+            elif entered is not None and as_of_ms >= entered + ttl and cursor < end:
+                await self.repository.update_signal_state(
+                    plan.signal_id, "CENSORED_AFTER_ENTRY", closed_at_ms=entered + ttl,
+                    reject_reason="CENSORED_AFTER_ENTRY",
+                )
         finally:
             self._trades.pop(plan.signal_id, None)
 
     def _open_replayed_trade(
         self, plan: SignalPlan, entered: int, fill: float, ttl: int, *, v18_plus: bool = False, v21_plus: bool = False,
+        policy_id=None, funding_history=None,
     ) -> None:
         self.open_trade(
             replace(plan, state="IN_TRADE"), entry_ms=entered,
             entry_price=fill, deadline_ms=entered + ttl, timeframe_ms=MINUTE_MS,
             v18_plus=v18_plus, v21_plus=v21_plus,
         )
+        trade = self._trades[plan.signal_id]
+        trade.policy_id = policy_id
+        trade.funding_history = funding_history
 
     def open_trade(
         self,
@@ -573,11 +633,11 @@ class SignalBook:
                 "be_whipsaw_flag": a.exit_reason == "BE" and b.exit_reason == "TP2",
             }
             if self.repository is not None:
+                outcomes = await self._repository_outcomes(trade, trade.tracks)
                 await self.repository.record_ab_outcomes(
                     signal_id=signal_id,
-                    track_a=a.as_repository_dict(),
-                    track_b=b.as_repository_dict(),
-                    track_c=c.as_repository_dict() if c is not None else None,
+                    track_a=outcomes["TRACK_A_BE"], track_b=outcomes["TRACK_B_HOLD"],
+                    track_c=outcomes["TRACK_C_BE_1R"],
                     events=events, data_watermark_ms=close_ts,
                     **({"close_signal": True} if close_signal else {}),
                 )
@@ -586,10 +646,7 @@ class SignalBook:
         if events and self.repository is not None:
             just_closed = {event["track"] for event in events if event["kind"] == "TRACK_CLOSED"}
             if just_closed:
-                outcomes = {
-                    key: track.outcome.as_repository_dict() if key in just_closed and track.outcome else None
-                    for key, track in trade.tracks.items()
-                }
+                outcomes = await self._repository_outcomes(trade, just_closed)
                 await self.repository.record_ab_outcomes(
                     signal_id=signal_id, track_a=outcomes["TRACK_A_BE"],
                     track_b=outcomes["TRACK_B_HOLD"], track_c=outcomes["TRACK_C_BE_1R"], events=events, data_watermark_ms=close_ts,
@@ -597,6 +654,27 @@ class SignalBook:
             else:
                 await self.repository.record_trade_events(signal_id, events)
         return None
+
+    async def _repository_outcomes(self, trade: _Trade, selected):
+        outcomes = {key: track.outcome if key in selected else None for key, track in trade.tracks.items()}
+        ends = [outcome.exit_ts_ms for outcome in outcomes.values() if outcome is not None]
+        rates = None
+        if ends and trade.funding_history is not None and trade.plan.structure_tf in {"1h", "4h"}:
+            rates = await trade.funding_history(trade.plan.symbol, trade.entry_ms, max(ends))
+        result = {}
+        for key, outcome in outcomes.items():
+            if outcome is None:
+                result[key] = None
+                continue
+            carry = funding_carry(trade.direction_sign, trade.entry_ms, outcome.exit_ts_ms,
+                                  trade.tracks[key].exit_legs, rates)
+            carry_r = carry / trade.risk_pct * trade.risk_scale if carry is not None else None
+            result[key] = {
+                **outcome.as_repository_dict(), "outcome_policy_id": trade.policy_id,
+                "risk_scale": trade.risk_scale, "funding_carry_pct": carry, "funding_carry_r": carry_r,
+                "pnl_r_net_with_carry": outcome.pnl_r_net + carry_r if carry_r is not None else None,
+            }
+        return result
 
     def _update_excursions(self, trade: _Trade, candle: Candle) -> None:
         sign = trade.direction_sign
@@ -681,9 +759,11 @@ class SignalBook:
                     return
                 if one_r_touched:
                     track.be_armed = True
-                    if (track.track_type == "TRACK_C_BE_1R" and not ordered
+                    if (not ordered
                             and sign * ((candle.low if sign > 0 else candle.high) - trade.be_price) <= 0):
-                        track.ambiguous = True
+                        track.ambiguous |= tp1_touched or (
+                            sign * (candle.open - one_r_price) < 0 and sign * (candle.close - trade.be_price) > 0
+                        )
                         self._finish_leg(trade, track, track.remaining, trade.be_price, "BE", ts_ms)
                         return
                     if tp1_touched:
@@ -747,7 +827,9 @@ class SignalBook:
                     track.tp1_seen = True
                     be_touched = candle.low <= trade.be_price if sign > 0 else candle.high >= trade.be_price
                     if not ordered and be_touched:
-                        track.ambiguous = True
+                        track.ambiguous |= tp2_touched or (
+                            sign * (candle.open - one_r_price) < 0 and sign * (candle.close - trade.be_price) > 0
+                        )
                         self._finish_leg(trade, track, track.remaining, trade.be_price, "BE", ts_ms)
                         return
                     if tp2_touched:
@@ -824,12 +906,13 @@ class SignalBook:
         terminal: bool = True,
     ) -> None:
         sign = trade.direction_sign
-        exact_be = reason in {"BE", "TRAP_BE_EXIT", "STRUCTURE_BE"} and price == trade.be_price
+        exact_be = reason in BE_EXIT_REASONS and price == trade.be_price
         net_pct = 0.0 if exact_be else sign * (price - trade.entry) / trade.entry - trade.cost_pct
         leg_r = net_pct / trade.risk_pct
         track.realized_pnl_pct += fraction * net_pct
         track.realized_r += fraction * leg_r * trade.risk_scale
         track.exit_price_weighted += fraction * price
+        track.exit_legs.append((ts_ms, fraction))
         track.remaining = max(0.0, track.remaining - fraction)
         if terminal:
             track.outcome = TrackOutcome(

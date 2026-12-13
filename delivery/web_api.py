@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 
 from core.math_utils import round_to_tick
 from core.instruments import binance_usdm_symbol
-from core.types import Candle, MarketSnapshot
+from core.types import BE_EXIT_REASONS, Candle, MarketSnapshot
 from delivery.runtime_view import (
     candle_metadata, coin_view, contiguous_candle_tail, distance_to_zone,
     load_daily_reference, read_snapshot, recent_snapshot_cutoff,
@@ -49,11 +49,12 @@ from engine.microstructure import (
     outcome_window,
 )
 from execution.episode_stats import episode_statistics
+from execution.signal_book import OUTCOME_POLICY_ID
 from execution.signal_book import _replay_limits
 from snapshot.store import TIMEFRAME_MS
 from storage.repos import liquidation_history
 from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
-from strategies.course import SIGNAL_LOGIC_VERSION, course_decisions
+from strategies.course import DECISION_POLICY_ID, SIGNAL_LOGIC_VERSION, course_decisions
 from strategies.course_context import session_tag_utc
 from strategies.course_context import cme_weekend
 from strategies.course import STRATEGIES as COURSE_STRATEGIES
@@ -1533,6 +1534,7 @@ def create_app(
         strategy_id: str | None = None, tf: str | None = None, symbol: str | None = None,
         profile_method: str | None = None, entry_mode: str | None = Query(None, pattern="^(limit|next_open)$"),
         direction: str | None = Query(None, pattern="^(LONG|SHORT)$"),
+        decision_policy_id: str | None = None, outcome_policy_id: str | None = None,
     ) -> dict[str, Any]:
         if tf and tf not in TIMEFRAME_MS:
             raise HTTPException(422, detail="Неизвестный таймфрейм")
@@ -1553,6 +1555,29 @@ def create_app(
         where, params = cohort_filter(since_ms=cutoff, logic_version=version, strategy_id=strategy_id,
                                       tf=tf, symbol=_normalize_symbol(symbol) if symbol else None, direction=direction,
                                       profile_method=profile_method, entry_mode=entry_mode)
+        policy_cohorts = await pool.fetch_all(f"""
+            SELECT s.logic_version,s.decision_policy_id,t.outcome_policy_id,
+                   COUNT(DISTINCT s.signal_id) AS n,
+                   COUNT(t.signal_id) AS outcome_count,AVG(t.pnl_r_net) AS track_b_mean_r
+            FROM signals s LEFT JOIN trades_outcomes t ON t.signal_id=s.signal_id AND t.track_type='TRACK_B_HOLD'
+            WHERE {where}
+            GROUP BY s.logic_version,s.decision_policy_id,t.outcome_policy_id
+            ORDER BY s.logic_version DESC,s.decision_policy_id,t.outcome_policy_id
+        """, params)
+        if decision_policy_id is None and version == SIGNAL_LOGIC_VERSION:
+            decision_policy_id = DECISION_POLICY_ID
+        if outcome_policy_id is None and decision_policy_id == DECISION_POLICY_ID:
+            outcome_policy_id = OUTCOME_POLICY_ID
+        if decision_policy_id not in (None, "all"):
+            where += " AND s.decision_policy_id IS ?"
+            params = (*params, None if decision_policy_id == "legacy" else decision_policy_id)
+        if outcome_policy_id not in (None, "all"):
+            where += """ AND (
+                NOT EXISTS (SELECT 1 FROM trades_outcomes saved WHERE saved.signal_id=s.signal_id)
+                OR EXISTS (SELECT 1 FROM trades_outcomes saved WHERE saved.signal_id=s.signal_id
+                           AND saved.outcome_policy_id IS ?)
+            )"""
+            params = (*params, None if outcome_policy_id == "legacy" else outcome_policy_id)
         lifecycle = await lifecycle_summary(pool, where, params)
         vst_rows = await pool.fetch_all(f"""
             SELECT w.state,w.entered_at_ms,w.position_status,w.realized_pnl_usdt,w.entry_order_status
@@ -1566,20 +1591,29 @@ def create_app(
         plans, all_outcomes, track_c_rows, hit_rows, missed_gaps, failures = await asyncio.gather(
             pool.fetch_all(SIGNALS + f" WHERE {where}", params),
             pool.fetch_all(f"""
-                SELECT o.*,s.strategy_id,s.direction,s.logic_version,s.entered_at_ms,s.closed_at_ms,s.rr_net,s.formed_at_ms
+                SELECT o.*,s.strategy_id,s.direction,s.logic_version,s.entered_at_ms,s.closed_at_ms,s.rr_net,s.formed_at_ms,
+                       s.entry_price,s.entry_fill_px,s.sl_price,s.tp1_price,s.tp2_price,s.cost_pct,s.decision_policy_id,
+                       b.outcome_policy_id,COALESCE(b.risk_scale,CASE WHEN s.logic_version>=21 AND (
+                           json_extract(s.setup_json,'$.structure_tf')='15m' OR
+                           json_extract(s.setup_json,'$.counter_trend')=1) THEN 0.5 ELSE 1.0 END) AS risk_scale,
+                       (json_extract(s.setup_json,'$.geometry.exit_policy.mode')='tp1_full' OR
+                        s.tp1_price=s.tp2_price) AS tp1_full
                 FROM outcomes_ab o JOIN signals s USING(signal_id)
+                JOIN trades_outcomes a ON a.signal_id=s.signal_id AND a.track_type='TRACK_A_BE'
+                JOIN trades_outcomes b ON b.signal_id=s.signal_id AND b.track_type='TRACK_B_HOLD'
+                     AND b.outcome_policy_id IS a.outcome_policy_id
                 WHERE {where} ORDER BY COALESCE(o.track_b_exit_ts_ms,o.track_a_exit_ts_ms),s.signal_id
             """, params),
             pool.fetch_all(f"""
                 SELECT COUNT(DISTINCT o.signal_id) AS n,
                        AVG(o.pnl_r_net) AS mean_r,
-                       SUM(CASE WHEN o.exit_reason IN ('BE','AMBIGUOUS_BE') THEN 1 ELSE 0 END) AS be_exits,
+                       SUM(CASE WHEN o.exit_reason IN (SELECT value FROM json_each(?)) THEN 1 ELSE 0 END) AS be_exits,
                        SUM(CASE WHEN o.exit_reason='TP2' THEN 1 ELSE 0 END) AS tp2_exits,
                        SUM(CASE WHEN o.exit_reason IN ('SL','AMBIGUOUS_SL') THEN 1 ELSE 0 END) AS sl_exits,
                        SUM(CASE WHEN o.exit_reason LIKE 'AMBIGUOUS%' THEN 1 ELSE 0 END) AS ambiguous_intrabar_count
                 FROM trades_outcomes o JOIN signals s USING(signal_id)
                 WHERE o.track_type='TRACK_C_BE_1R' AND {where}
-            """, params),
+            """, (json.dumps(BE_EXIT_REASONS), *params)),
             pool.fetch_all(f"""
                 SELECT e.signal_id,
                        MIN(CASE WHEN e.kind='TP1_PARTIAL' THEN e.event_ts_ms END) AS tp1_partial,
@@ -1660,13 +1694,15 @@ def create_app(
                        if app.state.reject_diagnostics is not None else await read_snapshot(pool, "system", "rejects"))
         by_version = {}
         for row in outcomes:
-            key = row["logic_version"], row["strategy_id"], row["direction"]
+            key = (row["logic_version"], row["strategy_id"], row["direction"],
+                   row["decision_policy_id"], row["outcome_policy_id"])
             by_version.setdefault(key, []).append(row)
         cohorts = [
             {"logic_version": version, "strategy_id": strategy, "direction": side, "n": len(rows),
+             "decision_policy_id": decision, "outcome_policy_id": outcome,
              "track_a_mean_r": _mean(row["track_a_r"] for row in rows),
              "track_b_mean_r": _mean(row["track_b_r"] for row in rows)}
-            for (version, strategy, side), rows in by_version.items()
+            for (version, strategy, side, decision, outcome), rows in by_version.items()
         ]
         failure_matrix = {}
         for row in failures:
@@ -1677,12 +1713,14 @@ def create_app(
         recent_rows = await pool.fetch_all(f"""
             SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.logic_version,s.formed_at_ms,
                    s.entered_at_ms,s.closed_at_ms,s.entry_price,s.entry_fill_px,s.sl_price,s.tp1_price,s.tp2_price,
-                   s.rr_net,s.setup_json,s.terminal_reason,
+                   s.rr_net,s.setup_json,s.terminal_reason,s.decision_policy_id,s.fill_evidence,s.markouts_json,
+                   b.outcome_policy_id,b.funding_carry_pct,b.funding_carry_r,b.pnl_r_net_with_carry,
                    w.state AS vst_state,w.position_status AS vst_position_status,w.entry_order_status AS vst_entry_order_status,
                    w.reason AS vst_reason,w.realized_pnl_usdt AS vst_pnl_usdt,w.vst_fill_px AS vst_fill_px,
                    w.filled_qty AS vst_filled_qty,w.execution_json AS vst_execution_json
             FROM signals s
             LEFT JOIN working_trades w ON w.signal_id=s.signal_id AND w.source='bingx_vst'
+            LEFT JOIN trades_outcomes b ON b.signal_id=s.signal_id AND b.track_type='TRACK_B_HOLD'
             WHERE {where}
             ORDER BY s.formed_at_ms DESC
             LIMIT 40
@@ -1696,8 +1734,11 @@ def create_app(
                 "symbol": row["symbol"],
                 "strategy_id": row["strategy_id"],
                 "direction": row["direction"],
-                "state": row["state"],
+                "state": "CENSORED_AFTER_ENTRY" if row["terminal_reason"] == "CENSORED_AFTER_ENTRY" else row["state"],
                 "logic_version": row["logic_version"],
+                **{key: row[key] for key in ("decision_policy_id", "outcome_policy_id", "fill_evidence",
+                                             "funding_carry_pct", "funding_carry_r", "pnl_r_net_with_carry")},
+                **(json.loads(row["markouts_json"]) if row["markouts_json"] else {}),
                 "tf": setup.get("structure_tf"),
                 "setup_kind": setup.get("setup_kind"),
                 "formed_at_ms": row["formed_at_ms"],
@@ -1715,6 +1756,8 @@ def create_app(
             })
         return _safe({"strategies": strategy_stats, "strategy_cohorts": cohorts, "equity_curve": equity,
                       "logic_version": version, "signal_logic_version": SIGNAL_LOGIC_VERSION,
+                      "decision_policy_id": decision_policy_id, "outcome_policy_id": outcome_policy_id,
+                      "policy_cohorts": policy_cohorts,
                       "excluded_ambiguous": 0, "publication_cohorts": publication,
                       "calendar_cohorts": calendar_cohorts, "session_cohorts": session_cohorts,
                       "cohort_summary": summary, "since_ms": cutoff, "source": "candle_simulation",

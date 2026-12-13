@@ -9,9 +9,19 @@ def _bounds(row):
         return None
     if not (row.get("track_b_exit_reason") or "").startswith("AMBIGUOUS_"):
         return result, result
-    # Without intraminute ordering, SL and the intended final target bound
-    # the unresolved trade. Preserve worse observed gap fills.
-    return min(result, -1.0), max(result, row.get("rr_net") or result)
+    fill, stop = row.get("entry_fill_px") or row.get("entry_price"), row.get("sl_price")
+    target = row.get("tp1_price") if row.get("tp1_full") else row.get("tp2_price")
+    cost, scale = row.get("cost_pct"), row.get("risk_scale")
+    if (fill is None or fill <= 0 or stop is None or target is None
+            or cost is None or scale is None or scale <= 0):
+        return result, result
+    sign = 1 if row["direction"] == "LONG" else -1
+    risk = abs(fill - stop) / fill + cost
+    if risk <= 0:
+        return result, result
+    stop_r = (sign * (stop - fill) / fill - cost) / risk * scale
+    target_r = (sign * (target - fill) / fill - cost) / risk * scale
+    return min(result, stop_r), max(result, target_r)
 
 
 def episode_statistics(rows):
@@ -33,7 +43,7 @@ def episode_statistics(rows):
     ambiguous = sum(any((row.get(key) or "").startswith("AMBIGUOUS_")
                         for key in ("track_b_exit_reason", "track_a_exit_reason")) for row in rows)
     return {
-        "n": len(rows), "n_eff": len(episodes),
+        "n": len(rows), "n_eff": len(episodes), "episode_count": len(episodes),
         "episodes": [{"trades": len(items), "expectancy_pess": fmean(low for low, _ in items),
                       "expectancy_opt": fmean(high for _, high in items)} for items in episodes],
         "ambiguous_rate": ambiguous / len(rows) if rows else None,

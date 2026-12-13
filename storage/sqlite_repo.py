@@ -1019,7 +1019,12 @@ CREATE TABLE IF NOT EXISTS macro_rebound_outcomes (
     @staticmethod
     def _migrate_outcome_provenance(connection: sqlite3.Connection) -> None:
         for table, definitions in (
-            ("trades_outcomes", (("outcome_revision", "INTEGER"), ("data_watermark_ms", "INTEGER"))),
+            ("signals", (("decision_policy_id", "TEXT"), ("model_entry_at_open", "INTEGER"),
+                         ("fill_evidence", "TEXT"), ("markouts_json", "TEXT"))),
+            ("trades_outcomes", (("outcome_revision", "INTEGER"), ("data_watermark_ms", "INTEGER"),
+                                 ("outcome_policy_id", "TEXT"), ("risk_scale", "REAL"),
+                                 ("funding_carry_pct", "REAL"), ("funding_carry_r", "REAL"),
+                                 ("pnl_r_net_with_carry", "REAL"))),
             ("pump_dump_outcomes", (("net_ret_close_pct", "REAL"), ("intrabar_exit_ambiguous", "INTEGER"))),
             ("macro_rebound_events", (("first_ts_ms", "INTEGER"), ("available_at_ms", "INTEGER"),
                                       ("available_price", "REAL"), ("long_liquidations_json", "TEXT"))),
