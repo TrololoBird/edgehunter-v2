@@ -218,6 +218,9 @@ class ParquetRecorder:
         self._worker: Optional[asyncio.Task[None]] = None
         self._write_lock = asyncio.Lock()
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-parquet")
+        self._active_write: asyncio.Future[tuple[int, int]] | None = None
+        self._active_write_records = 0
+        self._active_write_queued = False
         self.pending_records = 0
         self._closing = asyncio.Event()
         self._stop_compaction = threading.Event()
@@ -332,13 +335,22 @@ class ParquetRecorder:
                 await self._worker
             await marker
 
-    async def close(self) -> None:
+    async def close(self, *, timeout_s: float = 20) -> None:
         self._closing.set()
         self._stop_compaction.set()
         try:
-            if self._worker is not None:
-                await self._enqueue(None)
-                await self._worker
+            async with asyncio.timeout(timeout_s):
+                if self._worker is not None:
+                    await self._enqueue(None)
+                    await asyncio.shield(self._worker)
+                if self._active_write is not None:
+                    await asyncio.shield(self._active_write)
+        except TimeoutError:
+            inflight = self._active_write_records if self._active_write and not self._active_write.done() else 0
+            unconfirmed = self.pending_records + (0 if self._active_write_queued else inflight)
+            logger.error("Parquet shutdown deadline %.1fs exceeded: unconfirmed_records=%d active_write_records=%d",
+                         timeout_s, unconfirmed, inflight)
+            raise
         finally:
             if self._worker is not None and not self._worker.done():
                 self._worker.cancel()
@@ -370,7 +382,7 @@ class ParquetRecorder:
                 if len(batch) < self.batch_size:
                     continue
             if batch:
-                await self._write(batch)
+                await self._write(batch, queued=True)
                 self.pending_records -= len(batch)
                 for _ in batch:
                     self.queue.task_done()
@@ -395,10 +407,21 @@ class ParquetRecorder:
             if not item.done():
                 item.set_result(None)
 
-    async def _write(self, batch: list[ParquetRecord]) -> None:
+    async def _write(self, batch: list[ParquetRecord], *, queued: bool = False) -> None:
         async with self._write_lock:
+            if self._closing.is_set() and not queued:
+                raise RuntimeError("Parquet writer is closing")
             loop = asyncio.get_running_loop()
-            written, failed = await loop.run_in_executor(self._pool, self._write_sync, batch)
+            future = loop.run_in_executor(self._pool, self._write_sync, batch)
+            self._active_write = future
+            self._active_write_records = len(batch)
+            self._active_write_queued = queued
+            try:
+                written, failed = await asyncio.shield(future)
+            finally:
+                if future.done():
+                    self._active_write = None
+                    self._active_write_records = 0
             self.failed_records += failed
             if failed:
                 self.write_failures += 1

@@ -202,6 +202,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             str, tuple[dict[str, str], BinanceFuturesHotStream | BinanceSpotTradesStream, asyncio.Task]
         ] = {}
         self._stream_updates: dict[str, int] = {}
+        self._last_hot_refresh_ms: int | None = None
         self.binance_oi_cycle_ms: int | None = None
         self._spot_seed_cutoffs: dict[str, int] = {}
         self._unseeded_spot_minutes: dict[str, dict[int, tuple[float, float]]] = {}
@@ -397,6 +398,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 "binance_oi_stale": oi_stale, "spot_expected": len(spot_expected),
                 "futures_trade_stale": futures_trade_stale, "spot_trade_stale": spot_trade_stale,
                 "spot_feed_stale": spot_feed_stale, "binance_oi_cycle_ms": self.binance_oi_cycle_ms,
+                "hot_refresh_completed_ms": self._last_hot_refresh_ms,
                 "bingx_books": self.bingx_book_summary(as_of_ms),
                 "clock_offset_ms": self.clock_offset_ms}
 
@@ -1905,6 +1907,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 except Exception as exc:
                     logger.warning("HOT refresh %s skipped: %s", symbol, type(exc).__name__)
                 await asyncio.sleep(0.15)
+            self._last_hot_refresh_ms = now_ms()
 
     async def _refresh_public_context(self) -> None:
         cycle = 0

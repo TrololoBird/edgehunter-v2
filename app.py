@@ -472,7 +472,7 @@ class EdgeHunterApp:
             finally:
                 self.feed = None
         try:
-            await asyncio.wait_for(self.recorder.close(), timeout=20.0)
+            await self.recorder.close(timeout_s=20)
         except TimeoutError:
             self._record_error("parquet_close_timeout", TimeoutError(
                 f"Parquet drain exceeded 20s; pending_records={self.recorder.pending_records}"
@@ -2874,14 +2874,15 @@ async def _run(mode: str) -> None:
 def main() -> None:
     log_listener = setup_nonblocking_logging(os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
     try:
-        try:
-            import uvloop
-            uvloop.install()
-        except ImportError:
-            pass
         parser = argparse.ArgumentParser()
         parser.add_argument("--mode", choices=("all", "engine", "delivery"), default="all")
-        asyncio.run(_run(parser.parse_args().mode))
+        mode = parser.parse_args().mode
+        try:
+            import uvloop
+        except ImportError:
+            asyncio.run(_run(mode))
+        else:
+            uvloop.run(_run(mode))
     finally:
         log_listener.stop()
 

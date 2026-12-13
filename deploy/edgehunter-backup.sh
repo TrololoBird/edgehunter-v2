@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Online SQLite journal backup. The Parquet archive has its own lifecycle.
 set -euo pipefail
 umask 077
 
@@ -46,25 +47,33 @@ if not active:
     raise SystemExit(f"Не определён путь активной базы {key}")
 
 active_db = (app / active).resolve(strict=True)
-sources = dict.fromkeys((active_db, app / "data/signals_v2.db", app / "data/demo_trades_v2.db"))
-for source in sources:
-    if source != active_db and not source.exists():
+sources = (
+    ("active", active_db), ("legacy-signals", app / "data/signals_v2.db"),
+    ("legacy-demo", app / "data/demo_trades_v2.db"),
+)
+seen = set()
+for role, source in sources:
+    source = source.resolve()
+    if source in seen or not source.is_file():
         continue
-    destination = staging / source.name
-    with sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True) as src:
+    seen.add(source)
+    destination = staging / (role + "-" + source.name)
+    with sqlite3.connect(source.as_uri() + "?mode=ro", uri=True) as src:
+        src.execute("PRAGMA query_only=ON")
         with sqlite3.connect(destination) as dst:
             src.backup(dst)
             if dst.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise RuntimeError(f"Проверка резервной копии не прошла: {source.name}")
-    with destination.open("rb") as stream, gzip.open(destination.with_suffix(".db.gz"), "wb") as archive:
+    with destination.open("rb") as stream, gzip.open(staging / (destination.name + ".gz"), "wb") as archive:
         shutil.copyfileobj(stream, archive)
     destination.unlink()
 PY
 
-for archive in "$STAGING"/*.db.gz; do
+for archive in "$STAGING"/*.gz; do
   gzip -t "$archive"
   mv -f -- "$archive" "$DST/"
 done
+printf 'Online SQLite journal backup saved in %s\n' "$DST"
 STATE="$APP/data/scanner_state_v2.json"
 [ ! -f "$STATE" ] || cp -p "$STATE" "$DST/"
 find /var/backups/edgehunter -mindepth 1 -maxdepth 1 -type d -mtime +7 -exec rm -rf {} +
