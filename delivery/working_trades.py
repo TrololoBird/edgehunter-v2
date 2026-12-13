@@ -9,11 +9,19 @@ from strategies.fsm import REJECT_REASONS_RU
 
 ADMITTED = """COALESCE(s.admitted_at_ms, MAX(s.formed_at_ms, COALESCE(s.triggered_at_ms,0),
               COALESCE(CAST(SUBSTR(s.snapshot_ref,10) AS INTEGER),0)))"""
-LIFECYCLE_FIELDS = """s.structural_candle_close_ms,s.admitted_at_ms,s.tg_ack_ms,s.first_touch_ms,
+LIFECYCLE_FIELDS = """s.structural_candle_close_ms,s.evaluation_started_at_ms,
+    (SELECT MIN(d.created_at_ms) FROM delivery_outbox d WHERE d.dedup_key='course:'||s.signal_id)
+        AS root_outbox_created_at_ms,s.admitted_at_ms,s.tg_ack_ms,s.first_touch_ms,
     s.first_touch_exchange,s.first_touch_source,s.vst_attempt_ms,s.vst_mark_price,s.vst_touched_before_submit,
     s.vst_response_ms,s.vst_first_fill_ms,s.vst_full_fill_ms,s.vst_avg_fill_price,s.terminal_reason"""
 TIMELINESS_COUNTS = ("proven_before_touch", "proven_late", "no_touch_observed", "unknown")
 LIFECYCLE_COUNTS = ("admitted", *TIMELINESS_COUNTS, "model_filled", "vst_accepted", "vst_filled")
+ENTRY_EVIDENCE = ("agg_trade_confirmed", "trade_through_2ticks", "touch_only_ohlc", "next_open_model", "unknown")
+ENTRY_EVIDENCE_SQL = """CASE
+    WHEN s.fill_evidence IN ('agg_trade_confirmed','trade_through_2ticks','touch_only_ohlc')
+        THEN s.fill_evidence
+    WHEN json_extract(s.setup_json,'$.entry_mode')='next_open' THEN 'next_open_model'
+    ELSE 'unknown' END"""
 SIGNALS = f"""
     SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,
            CASE WHEN s.terminal_reason='CENSORED_AFTER_ENTRY' THEN s.terminal_reason ELSE s.state END AS state,s.logic_version,
@@ -63,6 +71,11 @@ def outcome_cohort(where, params, policy):
 
 
 async def lifecycle_summary(pool, where, params):
+    evidence_columns = ", ".join(
+        f"COUNT(DISTINCT CASE WHEN s.entered_at_ms IS NOT NULL AND ({ENTRY_EVIDENCE_SQL})='{name}' "
+        f"THEN s.signal_id END) AS model_{name}"
+        for name in ENTRY_EVIDENCE
+    )
     rows = await pool.fetch_all(f"""
         SELECT s.logic_version,s.strategy_id,json_extract(s.setup_json,'$.structure_tf') AS tf,
                json_extract(s.setup_json,'$.profile_method') AS profile_method,
@@ -79,8 +92,11 @@ async def lifecycle_summary(pool, where, params):
                    AND s.tg_ack_ms >= s.first_touch_ms-60000 AND s.tg_ack_ms < s.first_touch_ms
                ) THEN s.signal_id END) AS unknown,
                COUNT(DISTINCT CASE WHEN s.entered_at_ms IS NOT NULL THEN s.signal_id END) AS model_filled,
+               {evidence_columns},
                COUNT(DISTINCT CASE WHEN o.order_id IS NOT NULL THEN s.signal_id END) AS vst_accepted,
-               COUNT(DISTINCT CASE WHEN s.vst_first_fill_ms IS NOT NULL OR w.entered_at_ms IS NOT NULL
+               COUNT(DISTINCT CASE WHEN (o.filled_qty>0 AND o.fill_price>0) OR (w.filled_qty>0 AND w.vst_fill_px>0)
+                    OR EXISTS (SELECT 1 FROM vst_fills f WHERE f.signal_id=s.signal_id AND f.quantity>0
+                               AND f.order_id=COALESCE(o.order_id,w.entry_order_id))
                     THEN s.signal_id END) AS vst_filled
         FROM signals s LEFT JOIN vst_demo_orders o USING(signal_id)
         LEFT JOIN working_trades w ON w.signal_id=s.signal_id AND w.source='bingx_vst'
@@ -91,7 +107,9 @@ async def lifecycle_summary(pool, where, params):
     counts = {name: sum(row[name] for row in rows) for name in LIFECYCLE_COUNTS}
     timely = {name: counts[name] for name in TIMELINESS_COUNTS}
     compared = timely["proven_before_touch"] + timely["proven_late"]
-    return {"lifecycle_counts": {**counts, "tg_timely": timely["proven_before_touch"]},
+    evidence = {name: sum(row[f"model_{name}"] for row in rows) for name in ENTRY_EVIDENCE}
+    return {"lifecycle_counts": {**counts, "tg_timely": timely["proven_before_touch"],
+                                 "model_entries_by_evidence": evidence, "telegram_touch_timing": timely},
             "lifecycle_cohorts": [{**row, "tg_timely": row["proven_before_touch"]} for row in rows],
             "timely": {**timely, "admitted_denominator": counts["admitted"], "compared_denominator": compared,
                        "proven_before_touch_rate": timely["proven_before_touch"] / compared if compared else None}}

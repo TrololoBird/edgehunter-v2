@@ -83,13 +83,19 @@ def test_lifecycle_requires_both_timestamps(tmp_path):
     with sqlite3.connect(path) as db:
         db.executescript("""
             CREATE TABLE signals (signal_id TEXT, logic_version INT, strategy_id TEXT, setup_json TEXT,
-              tg_ack_ms INT, first_touch_ms INT, entered_at_ms INT, vst_first_fill_ms INT, first_touch_source TEXT);
-            CREATE TABLE vst_demo_orders (signal_id TEXT, order_id TEXT);
-            CREATE TABLE working_trades (signal_id TEXT, source TEXT, entered_at_ms INT);
-            INSERT INTO signals VALUES ('before',25,'S','{}',1,2,NULL,NULL,'agg_trade'),
-              ('equal',25,'S','{}',2,2,NULL,NULL,'agg_trade'),('no_touch',25,'S','{}',1,NULL,NULL,NULL,NULL),
-              ('unknown',25,'S','{}',NULL,2,NULL,NULL,'agg_trade'),
-              ('bounded',25,'S','{}',90100,120000,NULL,NULL,'candle_close_bound');
+              tg_ack_ms INT, first_touch_ms INT, entered_at_ms INT, vst_first_fill_ms INT, first_touch_source TEXT,
+              fill_evidence TEXT);
+            CREATE TABLE vst_demo_orders (signal_id TEXT, order_id TEXT, filled_qty REAL, fill_price REAL);
+            CREATE TABLE working_trades (signal_id TEXT, source TEXT, entered_at_ms INT,
+              filled_qty REAL, vst_fill_px REAL, entry_order_id TEXT);
+            CREATE TABLE vst_fills (signal_id TEXT, order_id TEXT, quantity REAL);
+            INSERT INTO signals VALUES ('before',25,'S','{}',1,2,NULL,NULL,'agg_trade',NULL),
+              ('equal',25,'S','{}',2,2,NULL,NULL,'agg_trade',NULL),('no_touch',25,'S','{}',1,NULL,NULL,NULL,NULL,NULL),
+              ('unknown',25,'S','{}',NULL,2,NULL,NULL,'agg_trade',NULL),
+              ('bounded',25,'S','{}',90100,120000,NULL,NULL,'candle_close_bound',NULL);
+            UPDATE signals SET entered_at_ms=10,fill_evidence='touch_only_ohlc' WHERE signal_id='before';
+            INSERT INTO vst_demo_orders VALUES ('equal','partial',0,0), ('before','accepted',0,0);
+            INSERT INTO vst_fills VALUES ('equal','partial',0.1);
         """)
 
     async def check():
@@ -97,6 +103,8 @@ def test_lifecycle_requires_both_timestamps(tmp_path):
         await pool.open()
         try:
             summary = await lifecycle_summary(pool, "1=1", ())
+            assert summary["lifecycle_counts"]["model_entries_by_evidence"]["touch_only_ohlc"] == 1
+            assert summary["lifecycle_counts"]["vst_filled"] == 1
             assert summary["timely"] == {
                 "proven_before_touch": 1, "proven_late": 1, "no_touch_observed": 1, "unknown": 2,
                 "admitted_denominator": 5, "compared_denominator": 2, "proven_before_touch_rate": .5,

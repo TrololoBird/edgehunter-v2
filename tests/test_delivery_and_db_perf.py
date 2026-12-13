@@ -6,7 +6,7 @@ from delivery import web_api
 
 def test_sqlite_indexes_and_explain_query_plans(repo):
     with sqlite3.connect(repo.db_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 14
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 15
         eqp_signals = db.execute(
             "EXPLAIN QUERY PLAN SELECT signal_id FROM signals WHERE logic_version=15 ORDER BY formed_at_ms DESC"
         ).fetchall()

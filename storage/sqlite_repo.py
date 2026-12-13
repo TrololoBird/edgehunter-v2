@@ -13,6 +13,7 @@ from typing import Any, Iterator, Optional
 from storage.microstructure_events import SCHEMA as MICROSTRUCTURE_SCHEMA
 from storage.microstructure_events import extend_phase_schema
 from storage.microstructure_events import migrate as migrate_microstructure
+from core.types import OUTCOME_POLICY_ID
 from storage import trade_journal
 from storage.db_executor import SQLiteWriter
 from storage.repos import liquidation_history, runtime
@@ -689,15 +690,18 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 14:
+            if version > 15:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
             _execute_schema(connection, liquidation_history.SCHEMA)
             liquidation_columns = {row["name"] for row in connection.execute("PRAGMA table_info(liquidation_executions)")}
             for field in ("price_kind", "qty_source"):
                 if field not in liquidation_columns:
                     connection.execute(f"ALTER TABLE liquidation_executions ADD COLUMN {field} TEXT")
+            if version == 15:
+                return
             if version == 14:
                 self._migrate_outcome_provenance(connection)
+                self._migrate_model_policy_v15(connection)
                 return
             if version:
                 if version == 1:
@@ -725,7 +729,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                     self._migrate_radar_replies_v13(connection)
                 self._migrate_nullable_pump_outcomes_v14(connection)
                 self._migrate_outcome_provenance(connection)
-                connection.execute("PRAGMA user_version=14")
+                self._migrate_model_policy_v15(connection)
                 return
             _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
             event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
@@ -817,7 +821,37 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             self._migrate_radar_replies_v13(connection)
             self._migrate_nullable_pump_outcomes_v14(connection)
             self._migrate_outcome_provenance(connection)
-            connection.execute("PRAGMA user_version=14")
+            self._migrate_model_policy_v15(connection)
+
+    @staticmethod
+    def _migrate_model_policy_v15(connection: sqlite3.Connection) -> None:
+        connection.execute("ALTER TABLE signals ADD COLUMN model_outcome_policy_id TEXT")
+        connection.execute("ALTER TABLE signals ADD COLUMN evaluation_started_at_ms INTEGER")
+        conflict = connection.execute("""
+            SELECT s.signal_id FROM signals s JOIN trades_outcomes o USING(signal_id)
+            WHERE s.state IN ('PENDING','IN_TRADE')
+            GROUP BY s.signal_id
+            HAVING COUNT(DISTINCT o.outcome_policy_id) +
+                MAX(o.outcome_policy_id IS NULL) > 1
+            ORDER BY s.signal_id LIMIT 1
+        """).fetchone()
+        if conflict is not None:
+            raise ValueError(f"Conflicting outcome policies for active signal {conflict[0]}")
+        connection.execute("""
+            UPDATE signals AS s SET model_outcome_policy_id=(
+                SELECT MIN(o.outcome_policy_id) FROM trades_outcomes o
+                WHERE o.signal_id=s.signal_id
+                HAVING COUNT(*)=COUNT(o.outcome_policy_id) AND COUNT(DISTINCT o.outcome_policy_id)=1
+            )
+            WHERE EXISTS (SELECT 1 FROM trades_outcomes o WHERE o.signal_id=s.signal_id)
+        """)
+        connection.execute("""
+            UPDATE signals AS s SET model_outcome_policy_id=?
+            WHERE s.state IN ('PENDING','IN_TRADE')
+              AND json_extract(s.setup_json,'$.setup_kind') IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM trades_outcomes o WHERE o.signal_id=s.signal_id)
+        """, (OUTCOME_POLICY_ID,))
+        connection.execute("PRAGMA user_version=15")
 
     @staticmethod
     def _migrate_nullable_pump_outcomes_v14(connection: sqlite3.Connection) -> None:

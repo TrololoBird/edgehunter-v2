@@ -191,6 +191,14 @@ class JournalRepository:
         track_c: dict[str, Any] | None, close_signal: bool, events, data_watermark_ms: int | None,
     ) -> None:
         with self._connection() as connection:
+            policy = connection.execute(
+                "SELECT model_outcome_policy_id FROM signals WHERE signal_id=?", (signal_id,),
+            ).fetchone()
+            if policy is not None and policy[0] is not None and any(
+                outcome is not None and outcome.get("outcome_policy_id") != policy[0]
+                for outcome in (track_a, track_b, track_c)
+            ):
+                raise ValueError(f"Outcome policy mismatch for {signal_id}")
             historical_timeout = close_signal and track_c is not None and connection.execute("""
                 SELECT COUNT(DISTINCT track) = 2 FROM trade_events
                 WHERE signal_id=? AND source=? AND kind='TRACK_CLOSED'

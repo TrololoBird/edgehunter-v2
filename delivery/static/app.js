@@ -1973,8 +1973,14 @@
   }
   const metricsGrid = entries => entries.map(([label, value]) => `<div class="metric-card"><small>${esc(label)}</small><strong>${esc(value)}</strong></div>`).join('');
   const lifecycleMetrics = (x = {}) => [
-    ['Допущено', x.admitted], ['Telegram до первого касания', x.proven_before_touch], ['Telegram при касании или позже', x.proven_late],
-    ['Касание не наблюдалось', x.no_touch_observed], ['Время публикации неизвестно', x.unknown], ['Модельный вход', x.model_filled],
+    ['Допущено', x.admitted], ['Telegram до первого касания',
+      x.proven_before_touch == null ? '—' : `${x.proven_before_touch} / ${x.proven_before_touch + (x.proven_late ?? 0)}`], ['Telegram при касании или позже', x.proven_late],
+    ['Касание не наблюдалось', x.no_touch_observed], ['Порядок публикации и касания неизвестен', x.unknown],
+    ...Object.entries({agg_trade_confirmed: 'Цена подтверждена сделкой Binance',
+      trade_through_2ticks: 'Проход на два тика', touch_only_ohlc: 'Касание по OHLC',
+      next_open_model: 'Модель по открытию', unknown: 'Подтверждение модельного входа неизвестно'})
+      .filter(([key]) => key in (x.model_entries_by_evidence ?? {}))
+      .map(([key, label]) => [label, x.model_entries_by_evidence[key]]),
     ['VST принял', x.vst_accepted], ['VST исполнил', x.vst_filled],
   ];
   const elapsed = (start, end, bound = false) => Number.isFinite(start) && Number.isFinite(end)

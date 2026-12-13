@@ -6,7 +6,7 @@ import sqlite3
 import time
 from dataclasses import asdict
 from typing import Any, Optional
-from core.types import SignalPlan, Zone
+from core.types import OUTCOME_POLICY_ID, SignalPlan, Zone
 from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
 from snapshot.store import TIMEFRAME_MS
 from engine.course_structure import TF_RANK
@@ -142,8 +142,8 @@ class SignalsRepository:
                                     version, snapshot, (zone.low, zone.high), structure=zone.structure)
             if plan.setup_kind:
                 connection.execute("""
-                    UPDATE signals SET structural_candle_close_ms=?,admitted_at_ms=? WHERE signal_id=?
-                """, (plan.formed_at_ms, time.time_ns() // 1_000_000, plan.signal_id))
+                    UPDATE signals SET structural_candle_close_ms=?,admitted_at_ms=?,evaluation_started_at_ms=? WHERE signal_id=?
+                """, (plan.formed_at_ms, time.time_ns() // 1_000_000, as_of_ms, plan.signal_id))
             return None
 
     async def signal_blocker(self, zone: Zone, plan: SignalPlan) -> Optional[str]:
@@ -249,14 +249,15 @@ class SignalsRepository:
                 signal_id, symbol, strategy_id, direction, state, formed_at_ms,
                 triggered_at_ms, entered_at_ms, closed_at_ms, entry_price, sl_price,
                 tp1_price, tp2_price, cost_pct, rr_net, zone_id, tg_topic_id,
-                tg_root_msg_id, reject_reason, snapshot_ref, logic_version, setup_json, decision_policy_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                tg_root_msg_id, reject_reason, snapshot_ref, logic_version, setup_json, decision_policy_id, model_outcome_policy_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 plan.signal_id, plan.symbol, plan.strategy_id, plan.direction, plan.state,
                 plan.formed_at_ms, plan.triggered_at_ms, entered, closed, plan.entry,
                 plan.sl, plan.tp1, plan.tp2, plan.cost_pct, plan.rr_net, plan.zone_id,
                 topic, root, plan.reject_reason, snapshot, logic_version, setup,
                 DECISION_POLICY_ID if plan.setup_kind else None,
+                OUTCOME_POLICY_ID if plan.setup_kind else None,
             ),
         )
 

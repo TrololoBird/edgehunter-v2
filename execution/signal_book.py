@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from dataclasses import dataclass, field, replace
 from typing import Any, Optional, Sequence
 
-from core.types import BE_EXIT_REASONS, Candle, SignalPlan, course_exit_policy
+from core.types import BE_EXIT_REASONS, OUTCOME_POLICY_ID, Candle, SignalPlan, course_exit_policy
 from snapshot.store import TIMEFRAME_MS
 from strategies.course import min_target_net_r
 from strategies.fsm import pending_deadline_ms
@@ -15,7 +16,7 @@ from strategies.fsm import pending_deadline_ms
 MINUTE_MS = TIMEFRAME_MS["1m"]
 PLAN_TIMEFRAME_MS = TIMEFRAME_MS["15m"]
 TRADE_TTL_MS = 12 * PLAN_TIMEFRAME_MS
-OUTCOME_POLICY_ID = "signal_book_w4"
+
 TRADE_TTL_BY_TF_V18 = {
     "15m": 48 * TIMEFRAME_MS["15m"],  # 12 hours
     "1h": 48 * TIMEFRAME_MS["1h"],    # 48 hours
@@ -256,6 +257,10 @@ class SignalBook:
         trade_paths=None, entry_flow=None, funding_history=None, tick_size=None,
     ) -> None:
         """Reconstruct an active signal from a contiguous, causal sequence of closed bars."""
+        policy_id = row.get("model_outcome_policy_id")
+        if policy_id not in (OUTCOME_POLICY_ID, None):
+            logging.getLogger(__name__).error("Unknown outcome policy %s for %s", policy_id, row["signal_id"])
+            return
         plan = SignalPlan(
             row["signal_id"], row["symbol"], row["strategy_id"], row["direction"], row["state"],
             row["formed_at_ms"], row["triggered_at_ms"], row["entry_price"], row["sl_price"],
@@ -373,7 +378,7 @@ class SignalBook:
                             plan, entered, fill, ttl,
                             v18_plus=_is_v18_or_newer(row),
                             v21_plus=_is_v21_or_newer(row),
-                            policy_id=OUTCOME_POLICY_ID if plan.setup_kind else None,
+                            policy_id=policy_id,
                             funding_history=funding_history,
                         )
                         kwargs = {"entry_fill_px": fill} if plan.setup_kind else {}
@@ -406,7 +411,7 @@ class SignalBook:
                         plan, entered, fill, ttl,
                         v18_plus=_is_v18_or_newer(row),
                         v21_plus=_is_v21_or_newer(row),
-                        policy_id=OUTCOME_POLICY_ID if plan.setup_kind else None,
+                        policy_id=policy_id,
                         funding_history=funding_history,
                     )
                 if entered is not None:

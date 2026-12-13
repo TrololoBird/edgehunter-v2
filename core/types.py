@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from typing import Literal, Optional, TypedDict
 
+OUTCOME_POLICY_ID = "signal_book_w4"
 FLAT_R_EPS = 0.005
 BE_EXIT_REASONS = ("BE", "TRAP_BE_EXIT", "STRUCTURE_BE", "AMBIGUOUS_BE")
 

@@ -91,6 +91,13 @@ def test_stats_exposes_markouts_and_filters_policy_cohorts(tmp_path, repo):
                    "outcome_policy_id": "signal_book_w4", "pnl_r_net": .5, "funding_carry_r": -.05,
                    "pnl_r_net_with_carry": .45}
         legacy = {**outcome, "outcome_policy_id": None, "exit_reason": "SL", "pnl_r_net": -1}
+        with pytest.raises(ValueError, match="Outcome policy mismatch"):
+            await repo.record_ab_outcomes(signal_id=plan.signal_id, track_a=outcome, track_b=outcome,
+                                          track_c=legacy, close_signal=True)
+        assert (await repo.get_signal(plan.signal_id))["state"] == "IN_TRADE"
+        with sqlite3.connect(repo.db_path) as db:
+            assert db.execute("SELECT COUNT(*) FROM trades_outcomes").fetchone() == (0,)
+            db.execute("UPDATE signals SET model_outcome_policy_id=NULL WHERE signal_id=?", (plan.signal_id,))
         await repo.record_ab_outcomes(signal_id=plan.signal_id, track_a=outcome, track_b=outcome,
                                       track_c=legacy, close_signal=True)
         conflict = {**outcome, "exit_reason": "TP2", "exit_ts_ms": stamp + 1_020_000}
@@ -126,3 +133,29 @@ def test_stats_exposes_markouts_and_filters_policy_cohorts(tmp_path, repo):
         assert [row[f"markout_{n}m_bps"] for n in (1, 5, 15)] == pytest.approx([30, 50, 10])
         assert row["pnl_r_net_with_carry"] == .45
         assert client.get("/api/stats?decision_policy_id=legacy").json()["recent_trades"] == []
+
+
+def test_alert_replay_counts_target_before_available_entry(tmp_path):
+    from snapshot.history_provider import CandleHistoryProvider
+    from storage.parquet_recorder import ParquetRecorder
+    from tools.replay_alert_availability import evaluate
+
+    async def write():
+        recorder = ParquetRecorder(tmp_path)
+        try:
+            await recorder.record_candles("BTCUSDT", "1m", [
+                Candle(60_000, 101, 102, 99.5, 101, 5),
+                Candle(120_000, 102, 104, 101, 103, 5),
+            ])
+        finally:
+            await recorder.close()
+
+    asyncio.run(write())
+    row = {"family": "pump_dump", "symbol": "BTCUSDT", "direction": "LONG", "ts_ms": 60_000,
+           "tg_ack_ms": 119_000, "entry_price": 100, "sl_price": 98, "tp1_price": 103, "spread_bps": 2}
+    history = CandleHistoryProvider(tmp_path)
+    baseline = evaluate(history, row, 120_000, published=False)
+    published = evaluate(history, row, 120_000, published=True)
+    assert baseline["failure_tag"] == "TP1_FIRST"
+    assert published["failure_tag"] == "MISSED_TP1_BEFORE_ENTRY"
+    assert evaluate(history, row, 120_000, published=True) == published
