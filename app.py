@@ -122,6 +122,7 @@ from engine.analyzer import (
     analyze_market,
 )
 from snapshot.history_provider import CandleHistoryProvider
+from storage.course_decision_archive import CourseDecisionArchive
 from storage.parquet_recorder import (
     ParquetRecorder,
     read_closed_candles,
@@ -159,6 +160,11 @@ class EdgeHunterApp:
         self.external_feeds = ExternalFeeds(macro=MacroFeed(self.settings.macro_endpoints or None))
         self.external_snapshot: Any = None
         self.reject_diagnostics = StrategyRejectDiagnostics()
+        self.course_archive = CourseDecisionArchive(
+            self.parquet_path.parent / "course_audit",
+            enabled=os.getenv("EDGEHUNTER_COURSE_AUDIT", "") == "1",
+        )
+        self._course_global_gaps: Counter[str] = Counter()
         self.feed: Optional[MarketFeed] = None
         self.bot: Optional[TelegramBot] = None
         self.integrations: dict[str, Any] = {}
@@ -294,6 +300,7 @@ class EdgeHunterApp:
             key = row["signal_type"]
             state.cooldowns[key] = max(row["ts_ms"], state.cooldowns.get(key, 0))
         await self.recorder.start()
+        self.course_archive.start()
         self.feed = MarketFeed(top_n=self.top_n, minute_alert_config=self.minute_alert_config)
         active = await self.repo.active_signals()
         self.feed.trade_touches.set_active_signals((row["symbol"], row["signal_id"]) for row in active)
@@ -460,6 +467,10 @@ class EdgeHunterApp:
                 if error is not None:
                     self._record_error(f"task:{task.get_name()}", error)
         self._tasks.clear()
+        try:
+            await self.course_archive.close()
+        except TimeoutError as exc:
+            self._record_error("course_audit_close", exc)
         try:
             await self.external_feeds.__aexit__(None, None, None)
         except Exception as exc:
@@ -2222,14 +2233,18 @@ class EdgeHunterApp:
                             admit_course=self._admit_course, retire_pending=self._retire_course_pending,
                             coin_states=self.coin_states, level_engine=self._level_engine,
                             publish_snapshot=self._publish_coin_snapshot,
-                            bar_decisions=self._course_bar_decisions)
-                        for skips in self._course_readiness_skips.values():
-                            skips.update(result.get("course_data_gaps", ()))
+                            bar_decisions=self._course_bar_decisions,
+                            archive_decisions=self.course_archive.submit if self.course_archive.enabled else None)
+                        gaps = result.get("course_data_gaps", ())
+                        self._course_global_gaps.update(gaps)
+                        for tf in result.get("course_affected_tfs", ()):
+                            self._course_readiness_skips[tf].update(gaps)
                         strategy_counts = result.get("strategy_results_by_strategy", {})
                         self.reject_diagnostics.record(
                             snapshot.as_of_ms, strategy_counts,
                             result.get("degraded_fields_by_strategy", {}),
                             result.get("structure_decisions", ()),
+                            result.get("course_structure_counts"),
                         )
                     except Exception as exc:
                         self._record_error("strategy_evaluation", exc, symbol=symbol, as_of_ms=now_ms)
@@ -2429,6 +2444,8 @@ class EdgeHunterApp:
                     **self._loop_lag.metrics(lag_now),
                     "signal_logic_version": SIGNAL_LOGIC_VERSION,
                     "vst_mode": self.settings.vst_mode,
+                    "course_audit": self.course_archive.status(),
+                    "course_global_data_gaps": dict(self._course_global_gaps),
                     "course_readiness_skips": {tf: dict(counts) for tf, counts in self._course_readiness_skips.items()},
                     "rest_circuit_breaker_openings": {
                         venue: breaker.openings for venue, breaker in self.feed.transport.rest_breakers.items()

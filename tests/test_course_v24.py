@@ -28,18 +28,18 @@ def sample(tf, kind, direction, freshness="FRESH", retest=False):
 def test_symmetric_adverse_flush_limit_and_market(direction, z, btc):
     snapshot, zone = sample("1h", "PP_TRUE", direction)
     anomalies = [{"kind": "price_z", "ts_ms": snapshot.as_of_ms, "z_score": z}]
-    assert course_decisions(snapshot, [zone], {}, recent_anomalies=anomalies)[0][2] != "COURSE_ADVERSE_FLUSH"
-    assert course_decisions(snapshot, [zone], {}, btc_dp15=btc)[0][2] != "COURSE_ADVERSE_FLUSH"
+    assert course_decisions(snapshot, [zone], {}, recent_anomalies=anomalies)[0].final_reason != "COURSE_ADVERSE_FLUSH"
+    assert course_decisions(snapshot, [zone], {}, btc_dp15=btc)[0].final_reason != "COURSE_ADVERSE_FLUSH"
     market, retested = sample("1h", "PP_TRUE", direction, retest=True)
-    assert course_decisions(market, [retested], {}, recent_anomalies=anomalies)[0][2] == "COURSE_ADVERSE_FLUSH"
+    assert course_decisions(market, [retested], {}, recent_anomalies=anomalies)[0].final_reason == "COURSE_ADVERSE_FLUSH"
 
 
 def test_neutral_15m_and_4h_early_reach_confirmation():
     snapshot, zone = sample("15m", "PP_TRUE", "LONG")
-    assert course_decisions(snapshot, [zone], {"1h": 0, "4h": 0})[0][2] != "COURSE_WATCH_CONFIRMATION"
-    assert course_decisions(snapshot, [zone], {"1h": 0, "4h": -1})[0][2] != "COURSE_HTF_CONFLICT"
+    assert course_decisions(snapshot, [zone], {"1h": 0, "4h": 0})[0].final_reason != "COURSE_WATCH_CONFIRMATION"
+    assert course_decisions(snapshot, [zone], {"1h": 0, "4h": -1})[0].final_reason != "COURSE_HTF_CONFLICT"
     snapshot, zone = sample("4h", "PP_EARLY", "LONG")
-    assert course_decisions(snapshot, [zone], {})[0][2] != "COURSE_PP_EARLY_REQUIRES_CONFIRMATION"
+    assert course_decisions(snapshot, [zone], {})[0].final_reason != "COURSE_PP_EARLY_REQUIRES_CONFIRMATION"
 
 
 def test_pre_base_swing_respects_both_distances():
@@ -97,7 +97,7 @@ def test_course_rejects_cumulative_funding_at_v24_1_boundary(funding):
     snapshot, zone = sample("1h", "PP_TRUE", "LONG")
     assert course_decisions(snapshot, [zone], {}, phase_context={
         "funding_8h": -.000765173, "funding_24h": funding,
-    })[0][2] == "COURSE_PUMP_DUMP_REGIME"
+    })[0].final_reason == "COURSE_PUMP_DUMP_REGIME"
 
 
 def test_partial_senior_alignment_and_context_penalties_are_accounted():
@@ -108,3 +108,13 @@ def test_partial_senior_alignment_and_context_penalties_are_accounted():
     assert factors["htf"] == 15
     assert factors["flow"] == -10 and factors["context_penalties"] == -20
     assert score == sum(factors.values()) == 45
+
+
+def test_missing_quarter_anchor_is_reported_without_an_admission_candidate():
+    from strategies.course import CourseBarDecisions
+
+    snapshot, zone = sample("1h", "PP_TRUE", "LONG")
+    decision, = course_decisions(snapshot, [zone], {}, bar_decisions=CourseBarDecisions())
+    assert decision.evaluation_status == "not_evaluated"
+    assert decision.final_reason == "COURSE_NO_15M_ANCHOR"
+    assert decision.plan is None

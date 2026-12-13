@@ -20,6 +20,7 @@ from engine.course_structure import (
     structure_bounds,
 )
 from snapshot.store import TIMEFRAME_MS
+from strategies.course_decision import CourseDecision
 from strategies.course_context import (
     cme_weekend, course_score_route, indicator_context, normalized_flow_score, score_course, session_tag_utc,
     trapped_open_interest,
@@ -582,7 +583,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                      oi_quantities: tuple[tuple[int, float], ...] = (), spot_quote_vol_15m: float = 0,
                      bar_decisions: CourseBarDecisions | None = None,
                      bar_flow: tuple[float | None, float | None, float] | None = None,
-                     ) -> list[tuple[Zone, SignalPlan | None, str | None]]:
+                     ) -> list[CourseDecision]:
     if diagnostics is None:
         diagnostics = {}
     grouped = {tf: closed_series(snapshot, tf) for tf in TRADE_TFS}
@@ -1101,7 +1102,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             metrics["geometry"]["zone_tier"] = tier
         return plan, reason
 
-    def live_veto(zone, plan, bar_reason, metrics):
+    def live_veto(zone, plan, bar_reason, metrics, codes):
         if (not price or not math.isfinite(price) or price <= 0 or snapshot.price_ts_ms is None
                 or not 0 <= snapshot.as_of_ms - snapshot.price_ts_ms <= 60_000):
             return "COURSE_STALE_PRICE"
@@ -1126,12 +1127,16 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             return "COURSE_ADVERSE_FLUSH"
         funding_24h = regime.get("funding_24h")
         move_24h, funding_8h = regime.get("move_24h_pct"), regime.get("binance_funding_8h", regime.get("funding_8h"))
-        if (regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP",
-                                    "PUMP_QUALIFIED", "DUMP_QUALIFIED"}
-                or (move_24h is not None and abs(move_24h) >= 30)
-                or regime.get("funding_interval_h", regime.get("funding_hours")) == 1
-                or (funding_8h is not None and abs(funding_8h) >= 0.0008)
-                or (funding_24h is not None and abs(funding_24h) >= 0.004)):
+        regime_codes = (
+            ("PHASE", regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX",
+                                            "DUMP_START", "DUMP", "PUMP_QUALIFIED", "DUMP_QUALIFIED"}),
+            ("MOVE_24H", move_24h is not None and abs(move_24h) >= 30),
+            ("FUNDING_INTERVAL", regime.get("funding_interval_h", regime.get("funding_hours")) == 1),
+            ("FUNDING_8H", funding_8h is not None and abs(funding_8h) >= 0.0008),
+            ("FUNDING_24H", funding_24h is not None and abs(funding_24h) >= 0.004),
+        )
+        if any(active for _, active in regime_codes):
+            codes.extend(f"COURSE_REGIME_{name}" for name, active in regime_codes if active)
             return "COURSE_PUMP_DUMP_REGIME"
         if freshness == "USED":
             return "COURSE_USED_LEVEL"
@@ -1175,6 +1180,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             limit_gated = (bar_decisions is not None and tf in {"1h", "4h"} and atr is not None
                            and entry_mode(zone, grouped[tf], atr)[0] == "limit")
             if limit_gated and cache is None:
+                decisions.append(CourseDecision(zone, None, None, (), "COURSE_NO_15M_ANCHOR", "not_evaluated"))
                 continue
             evaluation_price = bars_15m[-1].close if limit_gated else price
             if evaluation_price is None or not math.isfinite(evaluation_price) or evaluation_price <= 0:
@@ -1182,9 +1188,15 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             plan, bar_reason = evaluate(zone, evaluation_price, closed_anchor=limit_gated)
             if limit_gated:
                 diagnostics[zone.zone_id]["limit_bar_close_ms"] = bar_close
-            reason = live_veto(zone, plan, bar_reason, diagnostics[zone.zone_id])
-            decisions.append((zone, plan if reason == bar_reason else None, reason))
+            codes: list[str] = []
+            reason = live_veto(zone, plan, bar_reason, diagnostics[zone.zone_id], codes)
+            if reason is not None and reason != bar_reason and not codes:
+                codes.append(reason)
+            decisions.append(CourseDecision(
+                zone, plan if reason == bar_reason else None, bar_reason, tuple(codes), reason,
+                "passed" if reason is None else "rejected",
+            ))
     return sorted(decisions, key=lambda item: (
-        item[2] is not None, -TF_RANK[item[0].structure.timeframe],
-        abs((price or 0) - item[0].structure.poc), -item[0].structure.breakout_at_ms,
+        item.final_reason is not None, -TF_RANK[item.zone.structure.timeframe],
+        abs((price or 0) - item.zone.structure.poc), -item.zone.structure.breakout_at_ms,
     ))

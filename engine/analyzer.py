@@ -376,6 +376,7 @@ async def analyze_market(
     level_engine=None,
     publish_snapshot=None,
     bar_decisions=None,
+    archive_decisions=None,
 ) -> dict[str, Any]:
     # Copy all mutable deques/lists/dicts on the event loop before handing work to a background thread.
     snapshot = _freeze_snapshot(snapshot)
@@ -518,12 +519,21 @@ async def analyze_market(
 
     if state.data_gaps:
         await publish([])
+        if archive_decisions is not None and in_core:
+            archive_decisions(snapshot, selection, phase_copy, None, (), (), univ_status, state.data_gaps)
         strategies = tuple(dict.fromkeys(COURSE_STRATEGIES.values()))
         return {
             "zone_count": len(selection.zones),
             "structure_levels": selection.structure_levels,
             "anomaly_count": len(anomalies),
             "course_data_gaps": state.data_gaps if in_core else (),
+            "course_structure_counts": selection.structure_counts if in_core else {},
+            "course_affected_tfs": tuple(
+                tf for tf in ("15m", "1h", "4h") if in_core and any(
+                    z.is_active and z.structure.timeframe == tf and z.structure.kind in COURSE_STRATEGIES
+                    for z in selection.structure_levels
+                )
+            ),
             "strategy_results": {"DATA_DEGRADED": len(strategies)},
             "strategy_results_by_strategy": {strategy: {"DATA_DEGRADED": 1} for strategy in strategies},
             "degraded_fields_by_strategy": {
@@ -580,12 +590,13 @@ async def analyze_market(
             "top_magnet": state.liquidation.top_magnet,
             "bottom_magnet": state.liquidation.bottom_magnet,
         }
+        course_phase = {
+            **(phase_copy or {}),
+            "funding_24h": state.context_tags.get("funding_cum_24h"),
+            "funding_crowded_tag": state.context_tags.get("funding_crowded_tag"),
+        }
         evaluation, diagnostics = await asyncio.to_thread(
-            _compute_course_stage, snapshot, selection, {
-                **(phase_copy or {}),
-                "funding_24h": state.context_tags.get("funding_cum_24h"),
-                "funding_crowded_tag": state.context_tags.get("funding_crowded_tag"),
-            }, admission_context,
+            _compute_course_stage, snapshot, selection, course_phase, admission_context,
         )
 
     if retire_pending is not None:
@@ -594,16 +605,20 @@ async def analyze_market(
     strategy_results: Counter[str] = Counter()
     strategy_results_by_strategy: dict[str, Counter[str]] = {}
     snapshot_decisions: list[dict[str, Any]] = []
-    for zone, plan, reason in evaluation:
+    for decision in evaluation:
+        zone, plan, reason = decision.zone, decision.plan, decision.final_reason
         await asyncio.sleep(0)
         strategy = COURSE_STRATEGIES[zone.structure.kind]
         metrics = diagnostics.get(zone.zone_id, {})
-        if repo is not None:
+        admission_status = "not_evaluated"
+        if repo is not None and decision.evaluation_status != "not_evaluated":
             reason = await admit_course_candidate(
                 repo, zone, plan, reason, as_of_ms,
                 lambda: _build_plan_context(snapshot, selection, state, diagnostics, plan, zone),
                 admit=admit_course,
             )
+            if decision.final_reason is None:
+                admission_status = "rejected" if reason else "passed"
         if plan is not None and reason:
             metrics["zone_tier"] = course_zone_tier(reason)
             if isinstance(metrics.get("geometry"), dict):
@@ -612,6 +627,12 @@ async def analyze_market(
             record_course_rejection(snapshot, zone, strategy, reason, metrics)
         snapshot_decisions.append({
             "zone_id": zone.zone_id,
+            "tf": zone.structure.timeframe,
+            "geometry_result": decision.geometry_result,
+            "live_veto_codes": decision.live_veto_codes,
+            "evaluation_status": decision.evaluation_status,
+            "admission_status": admission_status,
+            "admission_reason": reason if admission_status == "rejected" else None,
             "direction": zone.structure.direction,
             "strategy_id": strategy,
             "reject_reason": reason,
@@ -628,11 +649,15 @@ async def analyze_market(
         strategy_results[code] += 1
         strategy_results_by_strategy.setdefault(strategy, Counter())[code] += 1
 
+    if archive_decisions is not None and in_core:
+        archive_decisions(snapshot, selection, course_phase, admission_context, evaluation,
+                          snapshot_decisions, univ_status, ())
     await publish(snapshot_decisions)
     return {
         "zone_count": len(selection.zones),
         "structure_levels": selection.structure_levels,
         "anomaly_count": len(anomalies),
+        "course_structure_counts": selection.structure_counts if in_core else {},
         "strategy_results": dict(strategy_results),
         "strategy_results_by_strategy": {
             strategy: dict(counts) for strategy, counts in strategy_results_by_strategy.items()

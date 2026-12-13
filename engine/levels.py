@@ -66,6 +66,7 @@ class LevelSelection:
     score_breakdown: tuple[tuple[str, tuple[tuple[str, float], ...]], ...]
     structure_levels: tuple[Zone, ...] = ()
     structure_trends: Optional[dict[str, int]] = None
+    structure_counts: Optional[dict[str, dict[str, int]]] = None
 
 
 class LevelEngine:
@@ -88,16 +89,16 @@ class LevelEngine:
         self._geometry_cache = OrderedDict()
         self._geometry_lock = threading.Lock()
 
-    def _geometry(self, snapshot):
+    def _geometry(self, snapshot, counts):
         if not self._geometry_cache_size:
-            return course_levels(snapshot)
+            return course_levels(snapshot, counts=counts)
         key = (snapshot.symbol, snapshot.source_venue)
         with self._geometry_lock:
             existing = self._geometry_cache.get(key)
             local_cache = dict(existing) if existing is not None else {}
             if existing is not None:
                 self._geometry_cache.move_to_end(key)
-        result = course_levels(snapshot, geometry_cache=local_cache)
+        result = course_levels(snapshot, geometry_cache=local_cache, counts=counts)
         with self._geometry_lock:
             merged = self._geometry_cache.get(key)
             if merged is not None:
@@ -117,7 +118,8 @@ class LevelEngine:
 
     def _course_selection(self, snapshot: MarketSnapshot, stop_atr: float, min_rr: float,
                        cost_pct: Optional[float]) -> LevelSelection:
-        structures, trends = self._geometry(snapshot)
+        counts = {}
+        structures, trends = self._geometry(snapshot, counts)
         nearby = sorted(structures, key=lambda zone: (
             max(zone.low - snapshot.price, snapshot.price - zone.high, 0.0) if snapshot.price else 0.0,
             -TF_RANK[zone.structure.timeframe],
@@ -138,7 +140,7 @@ class LevelEngine:
         zones = tuple(display)
         corridor = self._corridor(snapshot, zones, self._atr(snapshot), stop_atr, min_rr, cost_pct)
         return LevelSelection(zones, len(structures), len(structures), 0, len(zones) >= self.min_zones,
-                              corridor.is_narrow_corridor, corridor, (), tuple(structures), dict(trends))
+                              corridor.is_narrow_corridor, corridor, (), tuple(structures), dict(trends), counts)
 
     @staticmethod
     def course_chart_zones(snapshot: MarketSnapshot, structures: Sequence[Zone], timeframe: str) -> tuple[Zone, ...]:

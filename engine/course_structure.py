@@ -802,7 +802,7 @@ def stop_volume_levels(symbol: str, tf: str, bars: tuple[Candle, ...],
             break
     return levels
 
-def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None) -> tuple[list[Zone], dict[str, int]]:
+def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None, counts=None) -> tuple[list[Zone], dict[str, int]]:
     rows = {tf: closed_series(snapshot, tf) for tf in STRUCTURE_TFS}
     minutes = {
         bar.ts_ms: bar for bar in snapshot.candles_1m or ()
@@ -855,10 +855,22 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None) -> tuple[lis
 
         levels.extend(cached(tf, "structure", (bars[-1].ts_ms, bars, senior, minute_revision(tf, bars)), structures))
     atrs = {tf: atr14(bars) or 0 for tf, bars in rows.items()}
-    levels = [zone for zone in levels if compact_zone(
-        zone.structure.timeframe, zone.structure.base_low, zone.structure.base_high, atrs[zone.structure.timeframe],
-    )]
+    def retain_compact(candidates):
+        result = []
+        for zone in candidates:
+            meta = zone.structure
+            count = counts.setdefault(meta.timeframe, {}) if counts is not None else None
+            if count is not None:
+                count["built"] = count.get("built", 0) + 1
+            if compact_zone(meta.timeframe, meta.base_low, meta.base_high, atrs[meta.timeframe]):
+                result.append(zone)
+            elif count is not None:
+                count["noncompact"] = count.get("noncompact", 0) + 1
+        return result
+
+    levels = retain_compact(levels)
     parents = sorted(levels, key=lambda z: (z.structure.breakout_at_ms, z.zone_id), reverse=True)
+    stop_levels = []
     for tf in ("5m", "15m", "1h", "4h"):
         bars = rows[tf]
         if not bars:
@@ -872,11 +884,9 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None) -> tuple[lis
              z.structure.invalidated_at_ms if (z.structure.invalidated_at_ms or end + 1) <= end else None)
             for z in eligible
         )
-        levels.extend(cached(tf, "stop_volume", (end, bars, parent_geometry, minute_revision(tf, bars)),
+        stop_levels.extend(cached(tf, "stop_volume", (end, bars, parent_geometry, minute_revision(tf, bars)),
                              lambda: stop_volume_levels(snapshot.symbol, tf, bars, eligible, minutes)))
-    levels = [zone for zone in levels if compact_zone(
-        zone.structure.timeframe, zone.structure.base_low, zone.structure.base_high, atrs[zone.structure.timeframe],
-    )]
+    levels.extend(retain_compact(stop_levels))
     pp_confirmations = {}
     for zone in levels:
         meta = zone.structure
@@ -891,6 +901,9 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None) -> tuple[lis
                              for stamp in pp_confirmations.get((tf, opposite), ())
                              if stamp > meta.breakout_at_ms), default=None)
         if superseded_at is not None and (meta.invalidated_at_ms is None or superseded_at < meta.invalidated_at_ms):
+            if counts is not None:
+                count = counts.setdefault(meta.timeframe, {})
+                count["superseded"] = count.get("superseded", 0) + 1
             levels[index] = replace(zone, is_active=False, structure=replace(
                 meta, invalidated=True, invalidated_at_ms=superseded_at))
     rank = {kind: index for index, kind in enumerate(LEVEL_PRIORITY)}
@@ -905,6 +918,9 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None) -> tuple[lis
         prices = accepted.setdefault((meta.timeframe, meta.direction), [])
         if any(abs(meta.poc - price) <= LEVEL_CLUSTER_ATR * atrs[meta.timeframe] for price in prices):
             shadowed.add(zone.zone_id)
+            if counts is not None:
+                count = counts.setdefault(meta.timeframe, {})
+                count["clustered"] = count.get("clustered", 0) + 1
         else:
             prices.append(meta.poc)
     return [level for level in levels if level.zone_id not in shadowed], trends

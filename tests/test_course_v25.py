@@ -124,8 +124,8 @@ def test_closed_bar_plan_stays_stable_and_active_signal_veto_is_rechecked(tmp_pa
             market, [zone, target], {"1d": -1, "4h": 1}, bar_decisions=cache, diagnostics=details,
             bar_flow=(20_000, 30_000, 100_000), oi_quantities=quantities, **live_context,
         )
-        _, plan, reason = next(item for item in results if item[0].zone_id == zone.zone_id)
-        return plan, reason, details["z"]
+        result = next(item for item in results if item.zone.zone_id == zone.zone_id)
+        return result.plan, result.final_reason, details["z"]
 
     async def check():
         repo = SQLiteRepo(tmp_path / "course.db")

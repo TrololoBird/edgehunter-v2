@@ -16,7 +16,7 @@ class StrategyRejectDiagnostics:
         if window_ms <= 0:
             raise ValueError("window_ms должен быть положительным")
         self.window_ms = window_ms
-        self._buckets: deque[tuple[int, dict[str, Counter[str]], dict[str, Counter[str]]]] = deque()
+        self._buckets: deque[tuple[int, dict[str, Counter[str]], dict[str, Counter[str]], Counter[str]]] = deque()
         self._latest_zone_decisions: OrderedDict[str, tuple[int, str | None]] = OrderedDict()
         self.last_run_ms: int | None = None
 
@@ -26,16 +26,19 @@ class StrategyRejectDiagnostics:
         counts: Mapping[str, Mapping[str, int]],
         degraded_fields: Mapping[str, Mapping[str, int]] | None = None,
         zone_decisions: Iterable[Mapping[str, object]] = (),
+        structure_counts: Mapping[str, Mapping[str, int]] | None = None,
     ) -> None:
         if self._buckets and ts_ms < self._buckets[-1][0]:
             return
         if self._buckets and ts_ms == self._buckets[-1][0]:
             bucket = self._buckets[-1][1]
             field_bucket = self._buckets[-1][2]
+            stages = self._buckets[-1][3]
         else:
             bucket = {}
             field_bucket = {}
-            self._buckets.append((ts_ms, bucket, field_bucket))
+            stages = Counter()
+            self._buckets.append((ts_ms, bucket, field_bucket, stages))
         for strategy, reasons in counts.items():
             counter = bucket.setdefault(strategy, Counter())
             for reason, count in reasons.items():
@@ -46,7 +49,13 @@ class StrategyRejectDiagnostics:
             for name, count in fields.items():
                 if count > 0:
                     counter[name] += int(count)
+        for tf, by_stage in (structure_counts or {}).items():
+            for stage, n in by_stage.items():
+                stages[f"{tf}.{stage}"] += n
         for decision in zone_decisions:
+            if tf := decision.get("tf"):
+                stages[f"{tf}.evaluation.{decision.get('evaluation_status', 'unknown')}"] += 1
+                stages[f"{tf}.admission.{decision.get('admission_status', 'unknown')}"] += 1
             zone_id = str(decision["zone_id"])
             reason = decision.get("reject_reason")
             self._latest_zone_decisions[zone_id] = (ts_ms, str(reason) if reason else None)
@@ -69,7 +78,9 @@ class StrategyRejectDiagnostics:
         unique = Counter(reason for _, reason in self._latest_zone_decisions.values() if reason is not None)
         totals: dict[str, Counter[str]] = {}
         degraded_by_strategy: dict[str, Counter[str]] = {}
-        for _, strategies, fields_by_strategy in self._buckets:
+        stage_totals: Counter[str] = Counter()
+        for _, strategies, fields_by_strategy, stages in self._buckets:
+            stage_totals.update(stages)
             for strategy, reasons in strategies.items():
                 totals.setdefault(strategy, Counter()).update(reasons)
             for strategy, fields in fields_by_strategy.items():
@@ -101,6 +112,7 @@ class StrategyRejectDiagnostics:
             degraded_by_field.update(fields)
         return {
             "window_ms": self.window_ms,
+            "decision_stages": dict(stage_totals),
             "last_run_ms": self.last_run_ms,
             "evaluations": total_evaluations,
             "matched": total_matched,
