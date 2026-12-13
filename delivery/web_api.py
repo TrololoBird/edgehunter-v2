@@ -32,7 +32,8 @@ from delivery.runtime_view import (
 )
 from snapshot.history_provider import CandleHistoryProvider
 from delivery.working_trades import (
-    LIFECYCLE_FIELDS, SIGNALS, cohort_filter, lifecycle_summary, model_summary, read_working_trades, vst_summary,
+    LIFECYCLE_FIELDS, SIGNALS, cohort_filter, lifecycle_summary, model_summary, outcome_cohort, read_working_trades,
+    vst_summary,
 )
 from data.external_feeds import MACRO_SOURCES
 from data.feed_values import now_ms as _shared_now_ms, set_clock_offset_ms
@@ -1626,13 +1627,7 @@ def create_app(
         if decision_policy_id not in (None, "all"):
             where += " AND s.decision_policy_id IS ?"
             params = (*params, None if decision_policy_id == "legacy" else decision_policy_id)
-        if outcome_policy_id not in (None, "all"):
-            where += """ AND (
-                NOT EXISTS (SELECT 1 FROM trades_outcomes saved WHERE saved.signal_id=s.signal_id)
-                OR EXISTS (SELECT 1 FROM trades_outcomes saved WHERE saved.signal_id=s.signal_id
-                           AND saved.outcome_policy_id IS ?)
-            )"""
-            params = (*params, None if outcome_policy_id == "legacy" else outcome_policy_id)
+        selected, selected_params = outcome_cohort(where, params, outcome_policy_id)
         lifecycle = await lifecycle_summary(pool, where, params)
         vst_rows = await pool.fetch_all(f"""
             SELECT w.state,w.entered_at_ms,w.position_status,w.realized_pnl_usdt,w.entry_order_status
@@ -1645,7 +1640,7 @@ def create_app(
                           "cohort_summary": vst, "bingx_vst": vst, **await logic_versions(), **lifecycle})
         plans, all_outcomes, track_c_rows, hit_rows, missed_gaps, failures = await asyncio.gather(
             pool.fetch_all(SIGNALS + f" WHERE {where}", params),
-            pool.fetch_all(f"""
+            pool.fetch_all(f"""{selected}
                 SELECT o.*,s.strategy_id,s.direction,s.logic_version,s.entered_at_ms,s.closed_at_ms,s.rr_net,s.formed_at_ms,
                        s.entry_price,s.entry_fill_px,s.sl_price,s.tp1_price,s.tp2_price,s.cost_pct,s.decision_policy_id,
                        b.outcome_policy_id,COALESCE(b.risk_scale,CASE WHEN s.logic_version>=21 AND (
@@ -1653,22 +1648,22 @@ def create_app(
                            json_extract(s.setup_json,'$.counter_trend')=1) THEN 0.5 ELSE 1.0 END) AS risk_scale,
                        (json_extract(s.setup_json,'$.geometry.exit_policy.mode')='tp1_full' OR
                         s.tp1_price=s.tp2_price) AS tp1_full
-                FROM outcomes_ab o JOIN signals s USING(signal_id)
-                JOIN trades_outcomes a ON a.signal_id=s.signal_id AND a.track_type='TRACK_A_BE'
-                JOIN trades_outcomes b ON b.signal_id=s.signal_id AND b.track_type='TRACK_B_HOLD'
+                FROM outcomes_ab o JOIN selected_signals s USING(signal_id)
+                JOIN selected_outcomes a ON a.signal_id=s.signal_id AND a.track_type='TRACK_A_BE'
+                JOIN selected_outcomes b ON b.signal_id=s.signal_id AND b.track_type='TRACK_B_HOLD'
                      AND b.outcome_policy_id IS a.outcome_policy_id
-                WHERE {where} ORDER BY COALESCE(o.track_b_exit_ts_ms,o.track_a_exit_ts_ms),s.signal_id
-            """, params),
-            pool.fetch_all(f"""
+                ORDER BY COALESCE(o.track_b_exit_ts_ms,o.track_a_exit_ts_ms),s.signal_id
+            """, selected_params),
+            pool.fetch_all(f"""{selected}
                 SELECT COUNT(DISTINCT o.signal_id) AS n,
                        AVG(o.pnl_r_net) AS mean_r,
                        SUM(CASE WHEN o.exit_reason IN (SELECT value FROM json_each(?)) THEN 1 ELSE 0 END) AS be_exits,
                        SUM(CASE WHEN o.exit_reason='TP2' THEN 1 ELSE 0 END) AS tp2_exits,
                        SUM(CASE WHEN o.exit_reason IN ('SL','AMBIGUOUS_SL') THEN 1 ELSE 0 END) AS sl_exits,
                        SUM(CASE WHEN o.exit_reason LIKE 'AMBIGUOUS%' THEN 1 ELSE 0 END) AS ambiguous_intrabar_count
-                FROM trades_outcomes o JOIN signals s USING(signal_id)
-                WHERE o.track_type='TRACK_C_BE_1R' AND {where}
-            """, (json.dumps(BE_EXIT_REASONS), *params)),
+                FROM selected_outcomes o
+                WHERE o.track_type='TRACK_C_BE_1R'
+            """, (*selected_params, json.dumps(BE_EXIT_REASONS))),
             pool.fetch_all(f"""
                 SELECT e.signal_id,
                        MIN(CASE WHEN e.kind='TP1_PARTIAL' THEN e.event_ts_ms END) AS tp1_partial,
@@ -1684,20 +1679,18 @@ def create_app(
                 FROM trade_events e JOIN signals s USING(signal_id)
                 WHERE e.source='candle_simulation' AND e.kind='MISSED' AND s.state='MISSED' AND {where}
             """, params),
-            pool.fetch_all(f"""
-                WITH unique_plans AS (
+            pool.fetch_all(f"""{selected}, unique_plans AS (
                     SELECT DISTINCT s.strategy_id,tag.value AS reason,s.signal_id,s.symbol,s.direction,
                            json_extract(s.setup_json,'$.structure_tf') AS tf,
                            COALESCE(s.closed_at_ms,s.formed_at_ms) AS event_ms
-                    FROM trades_outcomes o JOIN signals s USING(signal_id),json_each(o.diagnostic_tags_json) tag
-                    WHERE {where}
+                    FROM selected_outcomes o JOIN selected_signals s USING(signal_id),json_each(o.diagnostic_tags_json) tag
                 ), ranked AS (
                     SELECT *, COUNT(*) OVER (PARTITION BY strategy_id,reason) AS n,
                            ROW_NUMBER() OVER (PARTITION BY strategy_id,reason
                                ORDER BY event_ms DESC,signal_id) AS rank FROM unique_plans
                 )
                 SELECT * FROM ranked WHERE rank <= 5 ORDER BY strategy_id,reason,rank
-            """, params),
+            """, selected_params),
         )
         outcomes = all_outcomes
         calendar_groups = {"WEEKDAY": [], "WEEKEND": []}
@@ -1765,7 +1758,7 @@ def create_app(
                 "strategy_id": row["strategy_id"], "reason": row["reason"], "n": row["n"], "trades": [],
             })
             item["trades"].append({key: row[key] for key in ("signal_id", "symbol", "direction", "tf")})
-        recent_rows = await pool.fetch_all(f"""
+        recent_rows = await pool.fetch_all(f"""{selected}
             SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.logic_version,s.formed_at_ms,
                    s.entered_at_ms,s.closed_at_ms,s.entry_price,s.entry_fill_px,s.sl_price,s.tp1_price,s.tp2_price,
                    s.rr_net,s.setup_json,s.terminal_reason,s.decision_policy_id,s.fill_evidence,s.markouts_json,
@@ -1774,13 +1767,12 @@ def create_app(
                    w.state AS vst_state,w.position_status AS vst_position_status,w.entry_order_status AS vst_entry_order_status,
                    w.reason AS vst_reason,w.realized_pnl_usdt AS vst_pnl_usdt,w.vst_fill_px AS vst_fill_px,
                    w.filled_qty AS vst_filled_qty,w.execution_json AS vst_execution_json
-            FROM signals s
+            FROM selected_signals s
             LEFT JOIN working_trades w ON w.signal_id=s.signal_id AND w.source='bingx_vst'
-            LEFT JOIN trades_outcomes b ON b.signal_id=s.signal_id AND b.track_type='TRACK_B_HOLD'
-            WHERE {where}
+            LEFT JOIN selected_outcomes b ON b.signal_id=s.signal_id AND b.track_type='TRACK_B_HOLD'
             ORDER BY s.formed_at_ms DESC
             LIMIT 40
-        """, params)
+        """, selected_params)
         recent_trades: list[dict[str, Any]] = []
         for row in recent_rows:
             setup = json.loads(row.pop("setup_json") or "null") or {}

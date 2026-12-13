@@ -90,13 +90,36 @@ def test_stats_exposes_markouts_and_filters_policy_cohorts(tmp_path, repo):
         outcome = {"exit_ts_ms": stamp + 960_000, "exit_price": 101, "exit_reason": "TIME_STOP",
                    "outcome_policy_id": "signal_book_w4", "pnl_r_net": .5, "funding_carry_r": -.05,
                    "pnl_r_net_with_carry": .45}
-        await repo.record_ab_outcomes(signal_id=plan.signal_id, track_a=outcome, track_b=outcome, close_signal=True)
+        legacy = {**outcome, "outcome_policy_id": None, "exit_reason": "SL", "pnl_r_net": -1}
+        await repo.record_ab_outcomes(signal_id=plan.signal_id, track_a=outcome, track_b=outcome,
+                                      track_c=legacy, close_signal=True)
+        conflict = {**outcome, "exit_reason": "TP2", "exit_ts_ms": stamp + 1_020_000}
+        await repo.record_ab_outcomes(signal_id=plan.signal_id, track_a=None, track_b=None, track_c=conflict, close_signal=False, events=[{
+            "kind": "TRACK_CLOSED", "track": "TRACK_C_BE_1R", "event_ts_ms": conflict["exit_ts_ms"],
+            "price": conflict["exit_price"], "reason": conflict["exit_reason"],
+        }])
+        with sqlite3.connect(repo.db_path) as db:
+            assert db.execute("SELECT reason FROM trade_events WHERE track='TRACK_C_BE_1R' "
+                              "AND kind='TRACK_CLOSED'").fetchall() == [("SL",)]
+        other_zone = replace(zone, zone_id="z2", symbol="ETHUSDT")
+        other = replace(plan, signal_id="open", zone_id=other_zone.zone_id, symbol=other_zone.symbol)
+        assert await repo.admit_signal(other_zone, other, stamp, lambda: {"data_complete": True}) is None
 
     asyncio.run(exercise())
     app = create_app(db_path=repo.db_path, parquet_dir=tmp_path, initialize_db=False, projections_only=True)
     with TestClient(app) as client:
         data = client.get("/api/stats?outcome_policy_id=signal_book_w4").json()
-        row, = data["recent_trades"]
+        assert data["track_c_be_1r"]["n"] == 0
+        legacy = client.get("/api/stats?outcome_policy_id=legacy").json()
+        assert legacy["track_c_be_1r"]["n"] == 1
+        assert all(row["model_pnl_r"] is None for row in legacy["recent_trades"])
+        assert not legacy["equity_curve"]
+        all_policies = client.get("/api/stats?outcome_policy_id=all").json()
+        assert all_policies["track_c_be_1r"]["n"] == 1
+        assert {x["lifecycle_counts"]["admitted"] for x in (data, legacy, all_policies)} == {2}
+        assert {x["lifecycle_counts"]["vst_filled"] for x in (data, legacy, all_policies)} == {0}
+        assert any(row["signal_id"] == "open" and row["model_pnl_r"] is None for row in data["recent_trades"])
+        row = next(row for row in data["recent_trades"] if row["signal_id"] == "wave4")
         assert row["decision_policy_id"] == "course_v25_w4"
         assert row["outcome_policy_id"] == "signal_book_w4"
         assert row["fill_evidence"] == "trade_through_2ticks"

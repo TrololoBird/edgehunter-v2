@@ -197,7 +197,8 @@ class JournalRepository:
                   AND reason='TIME_STOP' AND track IN ('TRACK_A_BE','TRACK_B_HOLD')
             """, (signal_id, trade_journal.MODEL)).fetchone()[0]
             trade_journal.sync_model(connection, signal_id, state_event=False)
-            trade_journal.write_events(connection, signal_id, trade_journal.MODEL, events)
+            trade_journal.write_events(connection, signal_id, trade_journal.MODEL,
+                                       (e for e in events if e["kind"] != "TRACK_CLOSED"))
             if close_signal:
                 assert track_a is not None and track_b is not None
                 exits = [track_a["exit_ts_ms"], track_b["exit_ts_ms"]]
@@ -235,7 +236,7 @@ class JournalRepository:
                 if outcome is None:
                     continue
                 vst_fields = vst_exec if track_type == "TRACK_B_HOLD" and vst_exec is not None else (None, None, None, None)
-                connection.execute(
+                changed = connection.execute(
                     """INSERT INTO trades_outcomes (
                         signal_id, track_type, exit_ts_ms, exit_price, exit_reason,
                         pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id,
@@ -278,6 +279,8 @@ class JournalRepository:
                     ),
                 )
 
+                if not changed.rowcount:
+                    continue
                 trade_journal.write_events(connection, signal_id, trade_journal.MODEL, ({
                     "kind": "TRACK_CLOSED", "track": track_type, "event_ts_ms": outcome["exit_ts_ms"],
                     "price": outcome["exit_price"], "reason": outcome["exit_reason"],

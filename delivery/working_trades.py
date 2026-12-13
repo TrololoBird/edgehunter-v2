@@ -48,6 +48,20 @@ def cohort_filter(*, since_ms=None, logic_version=None, strategy_id=None, tf=Non
     return (" AND ".join(clause for clause, _ in choices) or "1=1", tuple(value for _, value in choices))
 
 
+def outcome_cohort(where, params, policy):
+    outcome_filter = ""
+    if policy not in (None, "all"):
+        outcome_filter = "WHERE o.outcome_policy_id IS ?"
+        params = (*params, None if policy == "legacy" else policy)
+    return f"""
+        WITH selected_signals AS (SELECT s.* FROM signals s WHERE {where}),
+        selected_outcomes AS (
+            SELECT o.* FROM trades_outcomes o JOIN selected_signals USING(signal_id)
+            {outcome_filter}
+        )
+    """, params
+
+
 async def lifecycle_summary(pool, where, params):
     rows = await pool.fetch_all(f"""
         SELECT s.logic_version,s.strategy_id,json_extract(s.setup_json,'$.structure_tf') AS tf,
