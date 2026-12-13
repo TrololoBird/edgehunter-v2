@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS liquidation_executions (
     price REAL NOT NULL,
     notional_usd REAL NOT NULL,
     occurrences INTEGER NOT NULL,
+    price_kind TEXT,
+    qty_source TEXT,
     PRIMARY KEY(symbol, ts_ms, venue, side, price, notional_usd)
 ) WITHOUT ROWID;
 """
@@ -69,13 +71,15 @@ def save(db: sqlite3.Connection, symbol: str, stamp: int, payload_json: str,
 
     cutoff = max(stamp - WINDOW_MS, last_saved_ms - 2_000)
     # The overlap permits late arrivals while an identical replay keeps its original multiplicity.
-    rows = Counter(
-        (row.ts_ms, row.venue, row.side, round(row.price, 8), round(row.notional_usd, 2))
-        for row in events
-        if row.venue and cutoff <= row.ts_ms <= stamp
-        and math.isfinite(row.price) and row.price > 0
-        and math.isfinite(row.notional_usd) and row.notional_usd > 0
-    )
+    rows: Counter = Counter()
+    provenance = {}
+    for row in events:
+        if (row.venue and cutoff <= row.ts_ms <= stamp
+                and math.isfinite(row.price) and row.price > 0
+                and math.isfinite(row.notional_usd) and row.notional_usd > 0):
+            key = row.ts_ms, row.venue, row.side, round(row.price, 8), round(row.notional_usd, 2)
+            rows[key] += 1
+            provenance[key] = (row.price_kind, row.qty_source)
     if not rows:
         return last_saved_ms, last_cleanup_ms
 
@@ -90,8 +94,11 @@ def save(db: sqlite3.Connection, symbol: str, stamp: int, payload_json: str,
         if rounded != (price, usd):
             legacy[ts, venue, side, *rounded] += count
     db.executemany("""
-        INSERT INTO liquidation_executions VALUES(?,?,?,?,?,?,?)
+        INSERT INTO liquidation_executions
+          (symbol,ts_ms,venue,side,price,notional_usd,occurrences,price_kind,qty_source)
+        VALUES(?,?,?,?,?,?,?,?,?)
         ON CONFLICT DO UPDATE SET occurrences=excluded.occurrences
         WHERE excluded.occurrences > liquidation_executions.occurrences
-    """, [(symbol, *key, count - legacy[key]) for key, count in rows.items() if count > legacy[key]])
+    """, [(symbol, *key, count - legacy[key], *provenance[key])
+          for key, count in rows.items() if count > legacy[key]])
     return max(last_saved_ms, max(key[0] for key in rows)), last_cleanup_ms

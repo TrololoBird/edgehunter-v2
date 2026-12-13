@@ -164,7 +164,8 @@ class UniverseManager:
     def _symbol_caches(self):
         return (self._minute_history, self._minute_baselines, self._minute_gaps, self._on_demand_at,
                 self._mark_index, self._outside_universe_since, self._minute_ws_closed, self._minute_ticker_24h,
-                self._ls_ratio_history, self._funding_history, self._basis_history, self._public_context_at,
+                self._ls_ratio_history, self._funding_history, self._mark_index_basis_history,
+                self._premium_index_history, self._public_context_at,
                 self._binance_oi_qty, self._leverage_tiers, self._alert_live_oi, self._alert_history,
                 self._alert_oi_locks, self._ticker_updates, self._radar_funding, self._bingx_book_history,
                 self._pin_no_slot_symbols)

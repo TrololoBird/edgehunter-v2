@@ -80,6 +80,7 @@ def venues_mask(venues: Sequence[str]) -> int:
 _LIQ_DTYPE = np.dtype([
     ("ts_ms", "<i8"), ("price", "<f8"), ("notional_usd", "<f8"),
     ("side", "i1"), ("layer", "u1"), ("venue", "U24"),
+    ("price_kind", "U16"), ("qty_source", "U24"),
 ])
 
 
@@ -129,6 +130,8 @@ class LiquidationPoint:
     side: str
     layer: str
     venue: str | None = None
+    price_kind: str | None = None
+    qty_source: str | None = None
 
 
 class CandleRingBuffer:
@@ -715,6 +718,7 @@ class SnapshotStore:
     def append_liquidation(
         self, symbol: str, *, ts_ms: int, price: float, notional_usd: float,
         side: str, layer: str = "cex_est", venue: str | None = None,
+        price_kind: str | None = None, qty_source: str | None = None,
     ) -> None:
         if ts_ms < 0 or not all(math.isfinite(value) and value > 0 for value in (price, notional_usd)):
             raise ValueError("Цена и номинал ликвидации должны быть конечными и положительными")
@@ -724,7 +728,7 @@ class SnapshotStore:
         head = self._liq_heads[symbol]
         self._liquidations[symbol][head] = (
             ts_ms, price, notional_usd, 1 if side == "long" else -1,
-            1 if layer == "hyperliquid_fact" else 0, venue or "",
+            1 if layer == "hyperliquid_fact" else 0, venue or "", price_kind or "", qty_source or "",
         )
         self._liq_heads[symbol] = (head + 1) % self._liq_capacity
         self._liq_counts[symbol] = min(self._liq_counts[symbol] + 1, self._liq_capacity)
@@ -1029,13 +1033,14 @@ class SnapshotStore:
                 int(row["ts_ms"]), float(row["price"]), float(row["notional_usd"]),
                 "long" if row["side"] == 1 else "short",
                 "hyperliquid_fact" if row["layer"] == 1 else "cex_est", str(row["venue"]) or None,
+                str(row["price_kind"]) or None, str(row["qty_source"]) or None,
             ))
         return tuple(result)
 
     def evict_symbol(self, symbol: str) -> None:
         for name in ("_candles", "_flows", "_oi_flows", "_books", "_book_heads", "_latest_books", "_liquidations",
                      "_liq_heads", "_liq_counts", "_metadata", "_last_market", "_market_aux_ts",
-                     "_flow_cvd_live", "_live_minutes", "_derivatives", "_flow_aux"):
+                     "_flow_cvd_live", "_live_minutes", "_derivatives", "_flow_aux", "_chart_flows"):
             getattr(self, name).pop(symbol, None)
         for tf in TIMEFRAME_MS:
             self._atr_cache.pop((symbol, tf), None)

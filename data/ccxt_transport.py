@@ -263,6 +263,8 @@ class Liquidation:
     price: float
     notional_usd: float
     side: str
+    price_kind: str | None = None
+    qty_source: str | None = None
 
 
 def normalize_liquidation(instrument: InstrumentId, row: dict[str, Any]) -> Liquidation | None:
@@ -279,7 +281,10 @@ def normalize_liquidation(instrument: InstrumentId, row: dict[str, Any]) -> Liqu
         return None
     if ts_ms <= 0 or not math.isfinite(price) or price <= 0 or not math.isfinite(value) or value <= 0:
         return None
-    return Liquidation(instrument, ts_ms, price, value, "long" if row["side"] == "sell" else "short")
+    return Liquidation(
+        instrument, ts_ms, price, value, "long" if row["side"] == "sell" else "short",
+        row.get("price_kind"), row.get("qty_source"),
+    )
 
 
 class _BingXSwapOnly:
@@ -299,6 +304,43 @@ class _BinanceClosedCandles:
             self.on_live_candle(row)
 
 
+class _BatchedLiquidations:
+    on_liquidation_frame = None
+
+    def handle_liquidation(self, client, message):
+        raw_rows = message.get("data")
+        if not isinstance(raw_rows, list):
+            return super().handle_liquidation(client, message)
+        rows = []
+        by_symbol = defaultdict(list)
+        for raw in raw_rows:
+            if not isinstance(raw, dict):
+                continue
+            if self.id == "okx":
+                details = raw.get("details")
+                if not isinstance(details, list):
+                    continue
+                entries = ({**raw, "details": [detail]} for detail in details if isinstance(detail, dict))
+            else:
+                entries = (raw,)
+            for entry in entries:
+                row = self.parse_ws_liquidation(entry)
+                row.update(
+                    price_kind="bankruptcy",
+                    qty_source="reported_size" if self.id == "okx" else "executed_size",
+                    frame_index=len(rows),
+                )
+                rows.append(row)
+                by_symbol[row.get("symbol")].append(row)
+        if not rows:
+            return
+        if self.on_liquidation_frame is not None:
+            self.on_liquidation_frame(rows)
+        client.resolve(rows, "liquidations")
+        for symbol, batch in by_symbol.items():
+            client.resolve(batch, "liquidations::" + symbol)
+
+
 class MultiExchangeTransport:
     def __init__(self, venues=VENUES, *, include_spot: bool = True) -> None:
         self.clients: dict[str, Any] = {}
@@ -316,7 +358,10 @@ class MultiExchangeTransport:
         self.catalog_updated = asyncio.Event()
         self._liquidations_seen: dict[tuple, float] = {}
         for venue in venues:
-            mixin = {"bingx": (_BingXSwapOnly,), "binanceusdm": (_BinanceClosedCandles,)}.get(venue, ())
+            mixin = {
+                "bingx": (_BingXSwapOnly,), "binanceusdm": (_BinanceClosedCandles,),
+                "bybit": (_BatchedLiquidations,), "okx": (_BatchedLiquidations,),
+            }.get(venue, ())
             adapter = type(f"Budgeted{venue}", (_BudgetedClient, *mixin, getattr(pro, venue)), {})
             opts: dict[str, Any] = {
                 "defaultType": "swap",
@@ -368,6 +413,7 @@ class MultiExchangeTransport:
         return total
 
     async def reload_secondary_catalogs(self) -> None:
+        catalog_changed = False
         for venue in tuple(self.clients):
             if venue == BINANCE_VENUE:
                 continue
@@ -379,7 +425,11 @@ class MultiExchangeTransport:
                     instrument = InstrumentId.from_market(venue, market)
                     if instrument is not None:
                         instruments[instrument.native_id] = instrument
-                if instruments:
+                previous = self.instruments.get(venue, {})
+                if instruments and instruments != previous:
+                    added = instruments.keys() - previous.keys()
+                    removed = previous.keys() - instruments.keys()
+                    changed = {key for key in instruments.keys() & previous.keys() if instruments[key] != previous[key]}
                     self.instruments[venue] = instruments
                     by_asset = defaultdict(list)
                     for asset, contracts in self.by_asset.items():
@@ -387,8 +437,13 @@ class MultiExchangeTransport:
                     for instrument in instruments.values():
                         by_asset[instrument.asset].append(instrument)
                     self.by_asset = by_asset
+                    catalog_changed = True
+                    logger.info("CCXT %s secondary catalog diff added=%s removed=%s changed=%s",
+                                venue, sorted(added), sorted(removed), sorted(changed))
             except Exception as error:
                 logger.warning("CCXT %s secondary catalog reload failed: %s", venue, type(error).__name__)
+        if catalog_changed:
+            self.catalog_updated.set()
 
     async def __aenter__(self) -> MultiExchangeTransport:
         for client in self.clients.values():
@@ -583,7 +638,7 @@ class MultiExchangeTransport:
         return await self.rest("hyperliquid", "fetch_positions", None, {"user": address}, weight=2)
 
     async def hyperliquid_predicted_fundings(self) -> dict[str, dict[str, float]]:
-        rows = await self.rest("hyperliquid", "publicPostInfo", {"type": "predictedFundings"}, weight=2)
+        rows = await self.rest("hyperliquid", "publicPostInfo", {"type": "predictedFundings"}, weight=20)
         out: dict[str, dict[str, float]] = {}
         for entry in rows or ():
             if not isinstance(entry, (list, tuple)) or len(entry) < 2:
@@ -614,7 +669,7 @@ class MultiExchangeTransport:
         details = await self.rest(
             "hyperliquid", "publicPostInfo",
             {"type": "vaultDetails", "vaultAddress": vault_address},
-            weight=2,
+            weight=20,
         )
         rel = (details or {}).get("relationship") or {}
         children = ((rel.get("data") or {}).get("childAddresses")) or ()
@@ -807,7 +862,8 @@ class MultiExchangeTransport:
             event = normalize_liquidation(instrument, row)
             if event is None:
                 continue
-            key = (instrument, row.get("id") or (event.ts_ms, event.side, event.price, event.notional_usd))
+            key = (instrument, row.get("id") or (event.ts_ms, event.side, event.price, event.notional_usd,
+                                                  row.get("frame_index")))
             if key not in self._liquidations_seen:
                 self._liquidations_seen[key] = now
                 result.append(event)

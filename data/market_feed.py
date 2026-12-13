@@ -62,19 +62,22 @@ MAX_CLOCK_RTT_MS = 1_000
 PUBLIC_CONTEXT_REFRESH_S = 900.0
 HLP_VAULT_ADDRESS = "0xdfc24b077bc1425ad1dea75bcb6f8158e10df303"
 HL_PUBLIC_POLL_SECONDS = 180.0
+HL_PREDICTED_FUNDING_TTL_S = 2 * HL_PUBLIC_POLL_SECONDS
 
 
 def _symbol_chunks(symbols: list[str], size: int = 25) -> list[list[str]]:
     return [symbols[i:i + size] for i in range(0, len(symbols), size)]
 
 
-def put_drop_oldest(queue: asyncio.Queue, item: object) -> int:
+def put_drop_oldest(queue: asyncio.Queue, item: object, *, on_drop=None) -> int:
     """Return the number of dropped items when the event queue reaches capacity."""
     dropped = 0
     if queue.full():
-        queue.get_nowait()
+        evicted = queue.get_nowait()
         queue.task_done()
         dropped = 1
+        if on_drop is not None:
+            on_drop(evicted)
     queue.put_nowait(item)
     return dropped
 
@@ -211,6 +214,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._premium_index_history: dict[str, dict[int, float]] = {}
         self._public_context_at: dict[str, float] = {}
         self._hl_predicted_fundings: dict[str, dict[str, float]] = {}
+        self._hl_predicted_fundings_at = -math.inf
         self._hlp_positions: dict[str, float] = {}
         self._hlp_targets: tuple[str, ...] | None = None
         self._public_sem = asyncio.Semaphore(5)
@@ -242,6 +246,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._minute_analytics_task: asyncio.Task | None = None
         self.minute_events = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
         self.phase_closes = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
+        self.on_phase_close_dropped = None
         self.structure_closes: asyncio.Queue[str] = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
         self.minute_counts = Counter()
         self.queue_drops: Counter = Counter({"minute_events": 0, "phase_closes": 0, "structure_closes": 0})
@@ -808,6 +813,8 @@ class MarketFeed(UniverseManager, GapRecovery):
         return tuple(self._mark_index_basis_history.get(symbol, ()))
 
     def predicted_fundings(self, symbol: str) -> dict[str, float]:
+        if time.monotonic() - self._hl_predicted_fundings_at >= HL_PREDICTED_FUNDING_TTL_S:
+            return {}
         return dict(self._hl_predicted_fundings.get(self._hl_coin_key(symbol), ()))
 
     def hlp_position_usd(self, symbol: str) -> float | None:
@@ -837,10 +844,10 @@ class MarketFeed(UniverseManager, GapRecovery):
         while not self._stop.is_set():
             try:
                 pf_raw = await self.transport.hyperliquid_predicted_fundings()
-                if pf_raw:
-                    self._hl_predicted_fundings = {
-                        self._normalize_hl_coin(coin): vals for coin, vals in pf_raw.items()
-                    }
+                self._hl_predicted_fundings = {
+                    self._normalize_hl_coin(coin): vals for coin, vals in pf_raw.items()
+                }
+                self._hl_predicted_fundings_at = time.monotonic()
             except Exception as exc:
                 self._rest_errors += 1
                 log_rest_failure(logger, "hyperliquid", "predictedFundings", exc)
@@ -1644,7 +1651,8 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._minute_closed_event.set()
         else:
             btc_history = tuple(self._minute_history.get("BTCUSDT", ()))
-            results = self._evaluate_closed_minute_batch([work_item], btc_history, self.minute_alert_config)
+            results, failures = self._evaluate_closed_minute_batch([work_item], btc_history, self.minute_alert_config)
+            self.minute_counts["minute_processing_errors"] += failures
             self._apply_closed_minute_results(results)
 
     def _install_warmed_minute_history(self, symbol, rows, *, cutoff):
@@ -1822,9 +1830,9 @@ class MarketFeed(UniverseManager, GapRecovery):
     def _publish_structure_close(self, symbol: str, timeframe: str, close_ms: int) -> None:
         self._put_event("structure_closes", self.structure_closes, symbol)
         if timeframe == "15m":
-            self._put_event("phase_closes", self.phase_closes, (symbol, close_ms))
+            self.enqueue_phase_close((symbol, close_ms))
         elif timeframe == "5m":
-            self._put_event("phase_closes", self.phase_closes, (symbol, close_ms, "5m"))
+            self.enqueue_phase_close((symbol, close_ms, "5m"))
 
     def _on_closed_candle(self, row: dict) -> None:
         symbol, timeframe = row["s"], row["i"]
@@ -1847,9 +1855,9 @@ class MarketFeed(UniverseManager, GapRecovery):
                     if r_live is not None and r_live.ts_ms <= ts:
                         self._live_candles.pop((symbol, tf), None)
                     if tf == "15m":
-                        self._put_event("phase_closes", self.phase_closes, (symbol, close_ms))
+                        self.enqueue_phase_close((symbol, close_ms))
                     elif tf == "5m":
-                        self._put_event("phase_closes", self.phase_closes, (symbol, close_ms, "5m"))
+                        self.enqueue_phase_close((symbol, close_ms, "5m"))
                 if rolled:
                     self._put_event("structure_closes", self.structure_closes, symbol)
             elif inserted and timeframe != "1m":
@@ -1863,20 +1871,24 @@ class MarketFeed(UniverseManager, GapRecovery):
                 return
             except asyncio.TimeoutError:
                 pass
-            self.prune_hot()
-            now_m = time.monotonic()
-            if now_m - last_refresh < 35.0:
+            try:
+                self.prune_hot()
+                now_m = time.monotonic()
+                if now_m - last_refresh < 35.0:
+                    continue
+                last_refresh = now_m
+                self.evict_idle_symbols()
+            except Exception:
+                logger.exception("HOT refresh housekeeping failed")
                 continue
-            last_refresh = now_m
-            self.evict_idle_symbols()
             active = [s for s in self.hot_symbols if s not in self.symbols]
             for symbol in active:
                 if self._stop.is_set():
                     return
-                instrument = self.transport.instruments.get(BINANCE, {}).get(symbol)
-                if instrument is None:
-                    continue
                 try:
+                    instrument = self.transport.instruments.get(BINANCE, {}).get(symbol)
+                    if instrument is None:
+                        continue
                     book_res = await self.transport.rest(
                         BINANCE, "fetch_order_book", instrument.symbol, 20, weight=2,
                     )
@@ -1891,7 +1903,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                             await self._load_oi(symbol)
                         await self._hydrate_public_context(symbol, full=True)
                 except Exception as exc:
-                    logger.debug("Hot refresh %s skipped: %s", symbol, exc)
+                    logger.warning("HOT refresh %s skipped: %s", symbol, type(exc).__name__)
                 await asyncio.sleep(0.15)
 
     async def _refresh_public_context(self) -> None:
@@ -2013,8 +2025,10 @@ class MarketFeed(UniverseManager, GapRecovery):
     def _put_event(self, name: str, queue: asyncio.Queue, item: object) -> None:
         self.queue_drops[name] += put_drop_oldest(queue, item)
 
-    def _enqueue(self, name: str, item: object) -> None:
-        self._put_event(name, getattr(self, name), item)
+    def enqueue_phase_close(self, item: object) -> None:
+        self.queue_drops["phase_closes"] += put_drop_oldest(
+            self.phase_closes, item, on_drop=self.on_phase_close_dropped,
+        )
 
     def _bingx_book_frame(self, symbol: str, stamp: int) -> dict:
         if symbol not in self._bingx_book_symbols:
@@ -2071,7 +2085,6 @@ class MarketFeed(UniverseManager, GapRecovery):
     def _picows_connected(self, key: str) -> None:
         self._stream_conn_counts[key] += 1
         self._stream_keys.add(key)
-        self._record_stream_update(key, now_ms())
 
     def _picows_disconnected(self, key: str) -> None:
         if self._stream_conn_counts[key] > 0:
@@ -2084,8 +2097,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._agg_trade_waiting.update((venue, symbol) for symbol, shard in streams.items()
                                            if shard == key and (venue, symbol) in self._trade_cursors)
 
-    def _picows_heartbeat(self, key: str) -> None:
-        self._stream_keys.add(key)
+    def _picows_data_frame(self, key: str) -> None:
         self._record_stream_update(key, now_ms())
 
     def _on_picows_macro_kline(self, row: dict, _event_ms: int | None) -> None:
@@ -2186,13 +2198,15 @@ class MarketFeed(UniverseManager, GapRecovery):
         if raw_side not in {"BUY", "SELL"}:
             return
         ap = number(order.get("ap"))
-        price = ap if ap is not None and ap > 0 else number(order.get("p"))
+        if ap is None or ap <= 0:
+            return
+        price = ap
         # Prefer the last fill over the accumulated fill on partial executions.
         qty = number(order.get("l"))
+        qty_source = "last_fill"
         if qty is None or qty <= 0:
             qty = number(order.get("z"))
-        if qty is None or qty <= 0:
-            qty = number(order.get("q"))
+            qty_source = "cumulative_fill"
         ts_val = order.get("T") or msg.get("E")
         if price is None or price <= 0 or qty is None or qty <= 0 or ts_val is None:
             return
@@ -2207,6 +2221,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self.store.append_liquidation(
             name, ts_ms=ts_ms, price=price, notional_usd=price * qty,
             side="long" if raw_side == "SELL" else "short", venue=BINANCE,
+            price_kind="avg_fill", qty_source=qty_source,
         )
         self.received[BINANCE, "liquidation_events"] += 1
         self._messages += 1
@@ -2377,7 +2392,8 @@ class MarketFeed(UniverseManager, GapRecovery):
                 market = self.transport.instruments[BINANCE][name]
                 price = event.price / event.instrument.multiplier * market.multiplier
                 self.store.append_liquidation(name, ts_ms=event.ts_ms, price=price,
-                                              notional_usd=event.notional_usd, side=event.side, venue=venue)
+                                              notional_usd=event.notional_usd, side=event.side, venue=venue,
+                                              price_kind=event.price_kind, qty_source=event.qty_source)
                 self.received[venue, "liquidation_events"] += 1
 
     async def _poll_derivatives(self, venue, instruments, names):
@@ -2385,7 +2401,9 @@ class MarketFeed(UniverseManager, GapRecovery):
         while not self._stop.is_set():
             cycle_start = time.monotonic()
             try:
-                rates = await self.transport.rest(venue, "fetch_funding_rates", weight=10)
+                rates = await self.transport.rest(
+                    venue, "fetch_funding_rates", weight=20 if venue == "hyperliquid" else 10,
+                )
             except Exception as exc:
                 rates = {}
                 self._rest_errors += 1
@@ -2393,11 +2411,11 @@ class MarketFeed(UniverseManager, GapRecovery):
             rates_observed_at = now_ms()
             intervals = None
             bulk_oi = None
-            skip_single_oi = False
+            skip_single_oi = venue == "hyperliquid"
             try:
                 if venue == BINANCE:
                     intervals = await self.transport.rest(venue, "fetch_funding_intervals")
-                if venue in {"hyperliquid", "okx"}:
+                if venue == "okx":
                     bulk_oi = await self.transport.rest(
                         venue, "fetch_open_interests", [i.symbol for i in instruments], weight=20)
                     if not isinstance(bulk_oi, dict):
@@ -2424,14 +2442,12 @@ class MarketFeed(UniverseManager, GapRecovery):
                 name = names[instrument.symbol]
                 try:
                     rate = rates.get(instrument.symbol) or {}
-                    hours = funding_hours(rate)
+                    hours = funding_hours(rate, venue=venue)
                     if venue == BINANCE and hours is None and intervals is not None:
                         hours = funding_hours(intervals.get(instrument.symbol, {}))
                         if hours is None and instrument.symbol not in intervals:
                             hours = 8.0
-                    next_funding = number((rate.get("info") or {}).get("nextFundingTime"))
-                    if not next_funding:
-                        next_funding = number(rate.get("nextFundingTimestamp"))
+                    next_funding = next_funding_time(rate, venue=venue)
                     funding_rate = number(rate.get("fundingRate"))
                     if funding_rate is not None:
                         # Funding has its own clock, including when the OI endpoint fails.
@@ -2452,6 +2468,9 @@ class MarketFeed(UniverseManager, GapRecovery):
                         row = {"openInterestValue": raw.get("openInterestValue"),
                                "openInterestAmount": raw.get("openInterest"),
                                "timestamp": rate.get("timestamp") or rates_observed_at}
+                    elif venue == "hyperliquid":
+                        row = {"openInterestAmount": (rate.get("info") or {}).get("openInterest"),
+                               "timestamp": rates_observed_at}
                     elif venue == BINANCE:
                         point = live_oi[instrument]
                         if isinstance(point, Exception):
@@ -2761,7 +2780,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 options = dict(
                     shard_keys=(key,),
                     on_connected=self._picows_connected, on_disconnected=self._picows_disconnected,
-                    on_heartbeat=self._picows_heartbeat, chunk_size=TRADE_SHARD_SIZE,
+                    on_data_frame=self._picows_data_frame, chunk_size=TRADE_SHARD_SIZE,
                 )
                 stream: BinanceFuturesHotStream | BinanceSpotTradesStream
                 if venue == BINANCE:
@@ -2785,7 +2804,6 @@ class MarketFeed(UniverseManager, GapRecovery):
     async def _maintain_secondary_ws(self) -> None:
         last_dns_clear = time.monotonic()
         last_catalog_reload = time.monotonic()
-        last_bingx_reset = 0.0
         while not self._stop.is_set():
             await asyncio.sleep(30.0)
             now_mono = time.monotonic()
@@ -2795,17 +2813,42 @@ class MarketFeed(UniverseManager, GapRecovery):
             if now_mono - last_catalog_reload >= 4 * 3600.0:
                 await self.transport.reload_secondary_catalogs()
                 last_catalog_reload = now_mono
-            bingx = self.transport.clients.get("bingx")
-            if bingx is not None and self._bingx_book_symbols and now_mono - last_bingx_reset >= 120.0:
-                last_seen = max((self._last_book.get(("bingx", sym), 0.0) for sym in self._bingx_book_symbols), default=0.0)
-                if last_seen > 0.0 and now_mono - last_seen > 60.0:
-                    logger.warning("BingX orderbook silent for %.0fs; recycling BingX WS client", now_mono - last_seen)
-                    last_bingx_reset = now_mono
-                    try:
-                        async with asyncio.timeout(10.0):
-                            await bingx.close_ws_clients()
-                    except Exception as exc:
-                        logger.warning("BingX WS recycle failed: %s", type(exc).__name__)
+
+    async def _run_bingx_generation(self, client, specs, spawn) -> None:
+        generation = 0
+        while not self._stop.is_set():
+            generation += 1
+            started = time.monotonic()
+            jobs = [spawn("bingx", key, *spec) for key, spec in specs]
+            try:
+                while not self._stop.is_set():
+                    done, _ = await asyncio.wait(jobs, timeout=30, return_when=asyncio.FIRST_COMPLETED)
+                    current = time.monotonic()
+                    stale = sorted(
+                        symbol for symbol in self._bingx_book_symbols
+                        if current - max(started, self._last_book.get(("bingx", symbol), 0.0)) > 60
+                    )
+                    if done or stale:
+                        logger.warning("Recycling BingX WS generation=%d stopped=%d stale_books=%s",
+                                       generation, len(done), ",".join(stale))
+                        break
+            finally:
+                for job in jobs:
+                    job.cancel()
+                await asyncio.gather(*jobs, return_exceptions=True)
+                try:
+                    async with asyncio.timeout(10):
+                        await client.close_ws_clients()
+                except Exception as exc:
+                    logger.warning("BingX WS close failed: %s", type(exc).__name__)
+                    client.clients.clear()
+                client.orderbooks.clear()
+                for symbol in self._bingx_book_symbols:
+                    self._last_book.pop(("bingx", symbol), None)
+                    self._bingx_book_history.pop(symbol, None)
+                    self._secondary_market.pop(("bingx", symbol, "book"), None)
+            if time.monotonic() - started < 5:
+                await asyncio.sleep(5)
 
     async def _run_radar_minutes(self) -> None:
         chunk_size = 180
@@ -2817,7 +2860,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 on_kline=self._on_firehose_kline,
                 on_connected=self._picows_connected,
                 on_disconnected=self._picows_disconnected,
-                on_heartbeat=self._picows_heartbeat,
+                on_data_frame=self._picows_data_frame,
                 chunk_size=chunk_size,
                 shard_keys=tuple(f"binanceusdm:minute:radar:{index}"
                                  for index in range(math.ceil(len(radar) / chunk_size))),
@@ -2854,8 +2897,10 @@ class MarketFeed(UniverseManager, GapRecovery):
         if added:
             jobs.append(self._start_task(self.prime_history(symbols=added)))
 
-        def start(venue, kind, method, args, consume):
-            key = f"{venue}:{kind}:{len(jobs)}"
+        bingx_specs = []
+        next_key = 0
+
+        def spawn(venue, key, kind, method, args, consume):
             self._scheduled_stream_keys.add(key)
 
             async def run_stream():
@@ -2863,9 +2908,20 @@ class MarketFeed(UniverseManager, GapRecovery):
                     await self._watch(venue, kind, key, method, args, consume)
                 finally:
                     self._scheduled_stream_keys.discard(key)
+                    self._stream_keys.discard(key)
+                    self._stream_updates.pop(key, None)
 
-            jobs.append(self._start_task(run_stream()))
-            return key
+            return self._start_task(run_stream())
+
+        def start(venue, kind, method, args, consume):
+            nonlocal next_key
+            next_key += 1
+            key = f"{venue}:{kind}:{next_key}"
+            spec = (kind, method, args, consume)
+            if venue == "bingx":
+                bingx_specs.append((key, spec))
+            else:
+                jobs.append(spawn(venue, key, *spec))
 
         binance = self.transport.clients[BINANCE]
         binance.on_closed_candle = self._on_closed_candle
@@ -2891,22 +2947,26 @@ class MarketFeed(UniverseManager, GapRecovery):
                     continue
                 jobs.append(self._start_task(self._poll_derivatives(venue, instruments, names)))
                 if venue != BINANCE:
-                    if client.has.get("watchLiquidationsForSymbols"):
-                        chunks = [symbols] if venue == "okx" else _symbol_chunks(symbols, 25)
+                    if venue == "okx" and client.has.get("watchLiquidationsForSymbols"):
+                        client.on_liquidation_frame = lambda rows, n=names: self._liquidations("okx", rows, n)
+                        start(venue, "liquidations", client.watch_liquidations_for_symbols, (None,), lambda _: None)
+                    elif venue == "bybit" and client.has.get("watchLiquidations"):
+                        by_core = {ref: market for market, ref in names.items()}
+                        priority = dict.fromkeys((*BYBIT_LIQUIDATION_PRIORITY, *self.symbols))
+                        selected = [by_core[ref] for ref in priority if ref in by_core][:12]
+                        selected_names = {market: names[market] for market in selected}
+                        client.on_liquidation_frame = lambda rows, n=selected_names: self._liquidations("bybit", rows, n)
+                        logger.info("WS Bybit allLiquidation symbols=%d", len(selected))
+                        for market in selected:
+                            start(venue, "liquidations", client.watch_liquidations,
+                                  (market, None, None, {"method": "allLiquidation"}), lambda _: None)
+                    elif client.has.get("watchLiquidationsForSymbols"):
+                        chunks = _symbol_chunks(symbols, 25)
                         logger.info("WS batched watch_liquidations_for_symbols venue=%s chunks=%d symbols=%d",
                                     venue, len(chunks), len(symbols))
                         for chunk in chunks:
                             start(venue, "liquidations", client.watch_liquidations_for_symbols, (chunk,),
                                   lambda rows, v=venue, n=names: self._liquidations(v, rows, n))
-                    elif venue == "bybit" and client.has.get("watchLiquidations"):
-                        by_core = {ref: market for market, ref in names.items()}
-                        priority = dict.fromkeys((*BYBIT_LIQUIDATION_PRIORITY, *self.symbols))
-                        selected = [by_core[ref] for ref in priority if ref in by_core][:12]
-                        logger.info("WS Bybit allLiquidation symbols=%d", len(selected))
-                        for market in selected:
-                            start(venue, "liquidations", client.watch_liquidations,
-                                  (market, None, None, {"method": "allLiquidation"}),
-                                  lambda rows, n=names: self._liquidations("bybit", rows, n))
                     if client.has.get("watchTickers"):
                         chunk_size = len(symbols) if venue == "hyperliquid" else (10 if venue == "bybit" else 25)
                         chunks = _symbol_chunks(symbols, max(1, chunk_size))
@@ -2934,12 +2994,16 @@ class MarketFeed(UniverseManager, GapRecovery):
                         ),
                     )
                     self._start_secondary(start, venue, client, ordered_syms[:3], names)
+            if bingx_specs:
+                jobs.append(self._start_task(self._run_bingx_generation(
+                    self.transport.clients["bingx"], bingx_specs, spawn,
+                )))
             firehose = BinanceMinuteFirehose(
                 self.symbols,
                 on_kline=self._on_firehose_kline,
                 on_connected=self._picows_connected,
                 on_disconnected=self._picows_disconnected,
-                on_heartbeat=self._picows_heartbeat,
+                on_data_frame=self._picows_data_frame,
                 chunk_size=180,
             )
             global_stream = BinanceGlobalStream(
@@ -2948,7 +3012,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 on_force_order=self._on_picows_force_order,
                 on_connected=self._picows_connected,
                 on_disconnected=self._picows_disconnected,
-                on_heartbeat=self._picows_heartbeat,
+                on_data_frame=self._picows_data_frame,
             )
             for stream in (firehose, global_stream):
                 self._scheduled_stream_keys.update(stream.shard_keys)
@@ -2958,7 +3022,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 on_depth20=self._on_picows_depth20,
                 on_connected=lambda k: self._picows_connected(k),
                 on_disconnected=self._picows_disconnected,
-                on_heartbeat=lambda k: self._picows_heartbeat(k),
+                on_data_frame=lambda k: self._picows_data_frame(k),
                 chunk_size=180,
             )
             for key in futures_depth.shard_keys:
@@ -2970,6 +3034,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 on_kline=self._on_picows_macro_kline,
                 on_connected=lambda k: self._picows_connected(k),
                 on_disconnected=self._picows_disconnected,
+                on_data_frame=self._picows_data_frame,
                 chunk_size=90,
             )
             for key in macro_klines.shard_keys:
@@ -2997,6 +3062,9 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._direct_streams = ()
             binance.on_closed_candle = None
             binance.on_live_candle = None
+            for venue in ("okx", "bybit"):
+                if (client := self.transport.clients.get(venue)) is not None:
+                    client.on_liquidation_frame = None
             for job in jobs:
                 job.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)
@@ -3049,9 +3117,17 @@ class MarketFeed(UniverseManager, GapRecovery):
                       lambda row, sym=symbol: put(sym, "ticker", row))
 
 
-def funding_hours(rate):
+def funding_hours(rate, *, venue=None):
+    info = rate.get("info") or {}
+    if venue == "bybit" and (hours := number(info.get("fundingIntervalHour"))) is not None and hours > 0:
+        return hours
     value = rate.get("interval")
     if isinstance(value, str) and value.endswith("h"):
         return number(value[:-1])
-    info = rate.get("info") or {}
     return number(info.get("fundingIntervalHours"))
+
+
+def next_funding_time(rate, *, venue):
+    return (number((rate.get("info") or {}).get("nextFundingTime"))
+            or number(rate.get("nextFundingTimestamp"))
+            or (number(rate.get("fundingTimestamp")) if venue == "hyperliquid" else None))

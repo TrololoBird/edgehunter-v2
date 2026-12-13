@@ -187,7 +187,7 @@ class EdgeHunterApp:
         self._priority_hot: dict[str, None] = {}
         self._last_pump_archive_check = None
         self._phase_waiting_oi: dict[str, tuple[int, dict[str, Any], tuple[bool, bool]]] = {}
-        self._phase_oi_queued: set[str] = set()
+        self._phase_oi_queued: dict[str, int] = {}
         self._breakout_pending = asyncio.Event()
         self._zone_watches: dict[str, dict[str, ZoneWatch]] = {}
         self._terminal_zones: dict[str, set[str]] = {}
@@ -294,6 +294,7 @@ class EdgeHunterApp:
         self.history = CandleHistoryProvider(self.parquet_path, self.feed.store)
         self.feed.on_recovered_candles = self._archive_recovered_candles
         self.feed.on_binance_oi_update = self._phase_oi_updated
+        self.feed.on_phase_close_dropped = self._phase_close_dropped
         await self.feed.__aenter__()
         await self.feed._sync_binance_clock()
         self._process_start_ms = _exchange_now_ms()
@@ -889,7 +890,7 @@ class EdgeHunterApp:
                 pd_st = self.pump_dump_engine.states.get(symbol)
                 if (pd_st is not None and pd_st.phase in {"PUMP_QUALIFIED", "EXPANSION", "PREP", "SHAKEOUT", "CLIMAX"}
                         and pd_st.local_hl_5m is not None and bar.close < pd_st.local_hl_5m):
-                    put_drop_oldest(self.feed.phase_closes, (symbol, bar.ts_ms + MINUTE, "breakout_short"))
+                    self.feed.enqueue_phase_close((symbol, bar.ts_ms + MINUTE, "breakout_short"))
             if symbol in self.feed.symbols:
                 self._schedule_strategy(symbol)
             if channel == "internal_trigger":
@@ -1321,7 +1322,7 @@ class EdgeHunterApp:
                         if symbol in self.feed.pinned_symbols:
                             self.feed.pinned_symbols[symbol]["warmup_state"] = "READY"
                             self.feed.pinned_symbols[symbol]["missing_fields"] = ()
-                        put_drop_oldest(self.feed.phase_closes, symbol)
+                        self.feed.enqueue_phase_close(symbol)
                         return
                     await asyncio.sleep(0.25)
         except TimeoutError:
@@ -1580,9 +1581,16 @@ class EdgeHunterApp:
 
     def _phase_oi_updated(self, symbol: str, stamp: int) -> None:
         pending = self._phase_waiting_oi.get(symbol)
-        if pending is not None and symbol not in self._phase_oi_queued and pending[0] - 14_700_000 <= stamp < pending[0] + TIMEFRAME_MS["15m"]:
-            self._phase_oi_queued.add(symbol)
-            put_drop_oldest(self.feed.phase_closes, (symbol, pending[0], True))
+        if (pending is not None and self._phase_oi_queued.get(symbol) != pending[0]
+                and pending[0] - 14_700_000 <= stamp < pending[0] + TIMEFRAME_MS["15m"]):
+            self._phase_oi_queued[symbol] = pending[0]
+            self.feed.enqueue_phase_close((symbol, pending[0], True))
+
+    def _phase_close_dropped(self, item: object) -> None:
+        if isinstance(item, tuple) and len(item) == 3 and item[2] is True:
+            symbol, anchor, _ = item
+            if self._phase_oi_queued.get(symbol) == anchor:
+                self._phase_oi_queued.pop(symbol, None)
 
     async def _evaluate_phase_5m(self, symbol: str, closed_at: int | None, trigger_kind: str) -> None:
         assert self.feed is not None
@@ -1665,9 +1673,10 @@ class EdgeHunterApp:
                         None, asdict(st), self.pump_dump_engine.config.config_hash, delivery_status="NOT_QUEUED",
                     )
         for symbol in self.feed.symbols:
-            put_drop_oldest(self.feed.phase_closes, symbol)
+            self.feed.enqueue_phase_close(symbol)
         while not self._stop.is_set():
             item = await self.feed.phase_closes.get()
+            self.feed.phase_closes.task_done()
             if isinstance(item, tuple) and len(item) == 3 and isinstance(item[2], str):
                 try:
                     await self._evaluate_phase_5m(item[0], item[1], item[2])
@@ -1678,7 +1687,7 @@ class EdgeHunterApp:
             symbol, closed_at = item[:2] if isinstance(item, tuple) else (item, None)
             is_oi_retry = isinstance(item, tuple) and len(item) == 3
             if is_oi_retry:
-                self._phase_oi_queued.discard(symbol)
+                self._phase_close_dropped(item)
             try:
                 now_ms = _exchange_now_ms()
                 gaps = self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True)

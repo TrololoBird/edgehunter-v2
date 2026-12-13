@@ -37,13 +37,13 @@ class _WSListener(picows.WSListener):
         self,
         on_message: Callable[[object], None],
         on_error: Callable[[str], None],
-        on_heartbeat: Callable[[], None] | None = None,
+        on_data_frame: Callable[[], None] | None = None,
         *, timestamp_messages: bool = False,
     ) -> None:
         self._on_message = on_message
         self._timestamp_messages = timestamp_messages
         self._on_error = on_error
-        self._on_heartbeat = on_heartbeat
+        self._on_data_frame = on_data_frame
         self._buf = bytearray()
         self._received_ms = None
         self._discard_fragments = False
@@ -62,9 +62,11 @@ class _WSListener(picows.WSListener):
             self._acknowledgements.pop(request_id, None)
 
     def on_ws_frame(self, transport: picows.WSTransport, frame: picows.WSFrame) -> None:
+        if frame.msg_type == picows.WSMsgType.CLOSE:
+            transport.send_close(frame.get_close_code(), frame.get_close_message())
+            transport.disconnect()
+            return
         if frame.msg_type in (picows.WSMsgType.PING, picows.WSMsgType.PONG):
-            if self._on_heartbeat is not None:
-                self._on_heartbeat()
             return
         if frame.msg_type not in (picows.WSMsgType.TEXT, picows.WSMsgType.BINARY, picows.WSMsgType.CONTINUATION):
             return
@@ -105,8 +107,8 @@ class _WSListener(picows.WSListener):
                     ack.set_exception(RuntimeError(f"Binance subscription rejected: {msg.get('code', msg.get('error'))}"))
             return
         try:
-            if self._on_heartbeat is not None:
-                self._on_heartbeat()
+            if self._on_data_frame is not None:
+                self._on_data_frame()
             if self._received_ms is not None and isinstance(msg, dict):
                 msg["_edgehunter_received_ms"] = self._received_ms
             self._on_message(msg)
@@ -114,13 +116,28 @@ class _WSListener(picows.WSListener):
             self._on_error("callback")
 
 
+async def _close_socket(transport: picows.WSTransport) -> None:
+    try:
+        transport.send_close(picows.WSCloseCode.GOING_AWAY)
+        async with asyncio.timeout(1):
+            await transport.wait_disconnected()
+    except TimeoutError:
+        logger.debug("Binance WS close handshake timed out")
+    except Exception:
+        logger.debug("Binance WS transport closed with an error", exc_info=True)
+    finally:
+        transport.disconnect(graceful=False)
+
+
 async def _retire_socket(transport, delay: float, on_close: Callable[[], None] | None = None) -> None:
     try:
         await asyncio.sleep(delay)
     finally:
-        transport.disconnect()
-        if on_close is not None:
-            on_close()
+        try:
+            await _close_socket(transport)
+        finally:
+            if on_close is not None:
+                on_close()
 
 
 async def _subscribe_batched(listener: _WSListener, transport, params: Sequence[str]) -> None:
@@ -138,7 +155,7 @@ async def _run_socket(
     url: str,
     shard_key: str | None = None,
     on_message: Callable[[object], None],
-    on_heartbeat: Callable[[], None] | None = None,
+    on_data_frame: Callable[[], None] | None = None,
     on_connected: Callable[[], None] | None = None,
     on_disconnected: Callable[[], None] | None = None,
 ) -> None:
@@ -154,7 +171,7 @@ async def _run_socket(
             tasks: tuple[asyncio.Task, ...] = ()
             try:
                 listener = _WSListener(
-                    on_message, stream._message_failed, on_heartbeat=on_heartbeat,
+                    on_message, stream._message_failed, on_data_frame=on_data_frame,
                     timestamp_messages=isinstance(stream, BinanceMinuteFirehose),
                 )
                 updates = stream._subscription_updates.get(shard_key or "")
@@ -229,7 +246,7 @@ async def _run_socket(
                 if connected and on_disconnected is not None:
                     on_disconnected()
                 if transport is not None:
-                    transport.disconnect()
+                    await _close_socket(transport)
                 for task in tasks:
                     if not task.done():
                         task.cancel()
@@ -244,7 +261,7 @@ async def _run_socket(
                     delay = min(30.0, delay * 2)
     finally:
         if predecessor is not None:
-            predecessor.disconnect()
+            await _close_socket(predecessor)
             if predecessor_connected and on_disconnected is not None:
                 on_disconnected()
         for task in retiring:
@@ -266,7 +283,7 @@ class BinanceShardedWS:
         shard_keys: Sequence[str] | None = None,
         on_connected: Callable[[str], None] | None = None,
         on_disconnected: Callable[[str], None] | None = None,
-        on_heartbeat: Callable[[str], None] | None = None,
+        on_data_frame: Callable[[str], None] | None = None,
         rotate_after_s: float = _ROTATE_AFTER_S,
         overlap_s: float = _OVERLAP_S,
     ) -> None:
@@ -274,7 +291,7 @@ class BinanceShardedWS:
         self._stream_prefix = stream_prefix
         self._on_connected = on_connected
         self._on_disconnected = on_disconnected
-        self._on_heartbeat = on_heartbeat
+        self._on_data_frame = on_data_frame
         self._chunk_size = max(1, min(chunk_size, max_chunk_size))
         self._rotate_after_s = rotate_after_s
         self._overlap_s = overlap_s
@@ -327,7 +344,7 @@ class BinanceShardedWS:
             url=url,
             shard_key=shard_key,
             on_message=lambda msg, k=shard_key: self._dispatch_message(k, msg),
-            on_heartbeat=(lambda k=shard_key: self._on_heartbeat(k)) if self._on_heartbeat is not None else None,
+            on_data_frame=(lambda k=shard_key: self._on_data_frame(k)) if self._on_data_frame is not None else None,
             on_connected=(lambda k=shard_key: self._on_connected(k)) if self._on_connected is not None else None,
             on_disconnected=(lambda k=shard_key: self._on_disconnected(k)) if self._on_disconnected is not None else None,
         )

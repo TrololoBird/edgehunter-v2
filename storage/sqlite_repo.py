@@ -660,6 +660,10 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             if version > 14:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
             _execute_schema(connection, liquidation_history.SCHEMA)
+            liquidation_columns = {row["name"] for row in connection.execute("PRAGMA table_info(liquidation_executions)")}
+            for field in ("price_kind", "qty_source"):
+                if field not in liquidation_columns:
+                    connection.execute(f"ALTER TABLE liquidation_executions ADD COLUMN {field} TEXT")
             if version == 14:
                 self._migrate_outcome_provenance(connection)
                 return
