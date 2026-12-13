@@ -8,6 +8,7 @@ import html
 import io
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -24,6 +25,7 @@ MINUTE_ALERT_TOPIC = "Паттерны"
 logger = logging.getLogger(__name__)
 _HTML_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9]*)(?:\s[^>]*)?>")
 _HTML_VOID_TAGS = {"br", "hr", "img", "meta", "input", "source", "area", "base", "embed", "link", "param", "track", "wbr"}
+_CAPTION_PART = re.compile(rf"{_HTML_TAG_RE.pattern}|&(?:#[xX][0-9a-fA-F]+|#\d+|[A-Za-z]\w*);|.", re.DOTALL)
 
 
 def caption_units(text: str) -> int:
@@ -49,6 +51,12 @@ class TelegramPermanentError(RuntimeError):
 
 class TelegramConflictError(RuntimeError):
     """HTTP/API 409 Conflict from getUpdates (duplicate polling instance)."""
+
+
+class TelegramRetryAfter(RuntimeError):
+    def __init__(self, seconds: float) -> None:
+        self.seconds = max(0.1, seconds)
+        super().__init__("Telegram attempt deferred before send")
 
 
 class TelegramBot:
@@ -110,19 +118,13 @@ class TelegramBot:
         caption = cls._close_html(caption)
         if caption_units(caption) <= limit:
             return caption
-        prefix = caption[:max(0, limit - 1)]
-        while True:
-            # Do not leave a partial HTML tag at the cut point.
-            if prefix.rfind("<") > prefix.rfind(">"):
-                prefix = prefix[:prefix.rfind("<")]
-            if prefix.rfind("&") > prefix.rfind(";") and prefix.rfind("&") > prefix.rfind(">"):
-                prefix = prefix[:prefix.rfind("&")]
-            suffix = "".join(f"</{name}>" for name in reversed(cls._open_html_tags(prefix)))
-            if len(prefix) + 1 + len(suffix) <= limit:
-                return prefix + "…" + suffix
-            if not prefix:
-                return "…"[:limit]
-            prefix = prefix[:-1]
+        width, end = 0, 0
+        for match in _CAPTION_PART.finditer(caption):
+            width += caption_units(match[0])
+            if width >= limit:
+                break
+            end = match.end()
+        return cls._close_html(caption[:end] + "…")
 
     @staticmethod
     def reply_parameters(message_id: int) -> dict[str, Any]:
@@ -164,7 +166,7 @@ class TelegramBot:
             return MINUTE_ALERT_TOPIC
         return "RADAR_CONTEXT" if self.topic_id("RADAR_CONTEXT") else None
 
-    async def _throttle(self, chat_id: str | None = None, *, urgent: bool = False) -> None:
+    async def _throttle(self, chat_id: str | None = None, *, urgent: bool = False, defer: bool = False) -> None:
         async with self._rate_lock:
             now = time.monotonic()
             chat = str(chat_id if chat_id is not None else self.chat_id)
@@ -174,6 +176,8 @@ class TelegramBot:
             if len(recent) >= cap:
                 delay = max(delay, 60 - (now - recent[0]))
             if delay:
+                if defer:
+                    raise TelegramRetryAfter(delay)
                 await asyncio.sleep(delay)
                 now = time.monotonic()
                 recent = [stamp for stamp in recent if now - stamp < 60]
@@ -194,7 +198,8 @@ class TelegramBot:
         return status
 
     async def _post(self, method: str, payload: dict[str, Any], *, photo: Optional[bytes] = None,
-                    urgent: bool = False, deadline_monotonic: float | None = None) -> dict[str, Any]:
+                    urgent: bool = False, deadline_monotonic: float | None = None,
+                    fallback_retry: bool = False) -> dict[str, Any]:
         if not self.token or not self.chat_id:
             raise RuntimeError("Не настроены Telegram token/chat id")
         if self._session is None:
@@ -202,71 +207,68 @@ class TelegramBot:
                 timeout=aiohttp.ClientTimeout(total=self.timeout_s, connect=5.0, sock_read=10.0),
             )
         url = f"https://api.telegram.org/bot{self.token}/{method}"
-        for attempt in range(4):
-            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-                raise asyncio.TimeoutError("transport TTL expired before attempt")
-            await self._throttle(str(payload.get("chat_id") or self.chat_id), urgent=urgent)
+        remaining = (deadline_monotonic - time.monotonic()) if deadline_monotonic is not None else self.timeout_s
+        if remaining <= 0:
+            raise TelegramRetryAfter(0.1)
+        if not fallback_retry:
+            await self._throttle(str(payload.get("chat_id") or self.chat_id), urgent=urgent, defer=True)
+        fields: dict[str, Any] = {"json": payload}
+        if photo is not None:
+            form = aiohttp.FormData()
+            for key, value in payload.items():
+                form.add_field(key, json.dumps(value) if isinstance(value, dict) else str(value))
+            form.add_field("photo", io.BytesIO(photo), filename="card.png", content_type="image/png")
+            fields = {"data": form}
+        limit = min(remaining, self.timeout_s, 10.0)
+        try:
+            async with self._session.post(
+                url, **fields, allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=limit, connect=min(5.0, limit)),
+            ) as response:
+                status = response.status
+                retry_header = response.headers.get("Retry-After")
+                try:
+                    data = await response.json(content_type=None)
+                except (ValueError, aiohttp.ContentTypeError, TimeoutError, aiohttp.ClientPayloadError):
+                    if status != 429:
+                        raise
+                    data = None
+        except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError) as exc:
+            raise TelegramRetryAfter(2) from exc
+        data = data if isinstance(data, dict) else {}
+        params = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
+        code = data.get("error_code", status)
+        if status == 429 or code == 429:
             try:
-                if photo is None:
-                    async with self._session.post(url, json=payload) as response:
-                        status = response.status
-                        retry_hdr = response.headers.get("Retry-After")
-                        try:
-                            data = await response.json(content_type=None)
-                        except (ValueError, aiohttp.ContentTypeError):
-                            data = None
-                else:
-                    form = aiohttp.FormData()
-                    for key, value in payload.items():
-                        form.add_field(key, json.dumps(value) if isinstance(value, dict) else str(value))
-                    form.add_field("photo", io.BytesIO(photo), filename="card.png", content_type="image/png")
-                    async with self._session.post(url, data=form) as response:
-                        status = response.status
-                        retry_hdr = response.headers.get("Retry-After")
-                        try:
-                            data = await response.json(content_type=None)
-                        except (ValueError, aiohttp.ContentTypeError):
-                            data = None
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                if attempt >= 3:
-                    raise
-                backoff = (1.0, 2.0, 2.0)[attempt]
-                if deadline_monotonic is not None and time.monotonic() + backoff >= deadline_monotonic:
-                    raise asyncio.TimeoutError("transport TTL expired during network retry") from exc
-                await asyncio.sleep(backoff)
-                logger.warning("Telegram %s network retry %d/3 (%s)", method, attempt + 1, type(exc).__name__)
-                continue
-            if not isinstance(data, dict):
-                if status == 429 and attempt < 3:
-                    retry = max(1.0, float(retry_hdr or 1.0))
-                    if deadline_monotonic is not None and time.monotonic() + retry >= deadline_monotonic:
-                        raise asyncio.TimeoutError("transport TTL expired on HTTP 429 Retry-After")
-                    await asyncio.sleep(retry)
-                    continue
-                if status >= 500 and attempt < 3:
-                    backoff = (1.0, 2.0, 2.0)[attempt]
-                    if deadline_monotonic is not None and time.monotonic() + backoff >= deadline_monotonic:
-                        raise asyncio.TimeoutError("transport TTL expired on HTTP 5xx")
-                    await asyncio.sleep(backoff)
-                    continue
-                raise RuntimeError(f"Telegram HTTP {status} non-JSON response")
-            if data.get("ok"):
-                return data["result"]
-            params = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
-            if params.get("migrate_to_chat_id") is not None:
-                logger.error("Telegram chat migrated to chat_id=%s (update config)", params["migrate_to_chat_id"])
-            error_code = data.get("error_code")
-            if (status == 429 or error_code == 429) and attempt < 3:
-                retry = max(1.0, float(params.get("retry_after") or retry_hdr or 1))
-                if deadline_monotonic is not None and time.monotonic() + retry >= deadline_monotonic:
-                    raise asyncio.TimeoutError("transport TTL expired on 429 retry_after")
-                await asyncio.sleep(retry)
-                continue
-            desc = str(data.get("description") or "")
-            if error_code in (400, 403):
-                raise TelegramPermanentError(error_code, desc)
-            raise RuntimeError(f"Telegram API error {error_code}: {desc}")
-        raise RuntimeError("Telegram retries exhausted")
+                retry = float(params.get("retry_after") or retry_header or 1.0)
+            except (ValueError, TypeError):
+                retry = 1.0
+            raise TelegramRetryAfter(max(1.0, retry) if math.isfinite(retry) else 1.0)
+        if data.get("ok") and isinstance(result := data.get("result"), dict) and "message_id" in result:
+            return {**result, "_actual_chat_id": (result.get("chat") or {}).get("id", payload["chat_id"]),
+                    "_actual_thread_id": result.get("message_thread_id", payload.get("message_thread_id"))}
+        if isinstance(code, int) and 400 <= code < 500:
+            raise TelegramPermanentError(code, str(data.get("description") or ""))
+        raise RuntimeError(f"Telegram returned an unconfirmed result (HTTP {status})")
+
+    async def _send_with_topic_fallback(self, method, payload, *, text_field, topic, limit, **kwargs):
+        try:
+            return await self._post(method, payload, **kwargs)
+        except TelegramPermanentError as exc:
+            thread = payload.get("message_thread_id")
+            message = exc.description.lower()
+            if exc.error_code != 400 or thread is None or ("thread" not in message and "topic" not in message):
+                raise
+            fallback = self.topic_id("RADAR_CONTEXT") if topic != "RADAR_CONTEXT" else None
+            moved = dict(payload)
+            if fallback and fallback != thread:
+                moved["message_thread_id"] = fallback
+                note = "\n<i>[Перенесено: резервный топик]</i>"
+            else:
+                moved.pop("message_thread_id", None)
+                note = "\n<i>[Перенесено: общий чат]</i>"
+            moved[text_field] = self.trim_caption(payload[text_field] + note, limit)
+            return await self._post(method, moved, fallback_retry=True, **kwargs)
 
     async def send(self, text: str, *, topic: str | int | None, reply_to: Optional[int] = None,
                    parse_mode: str = "HTML", chat_id: Optional[str] = None,
@@ -279,32 +281,24 @@ class TelegramBot:
             payload["message_thread_id"] = thread_id
         if reply_to is not None:
             payload["reply_parameters"] = self.reply_parameters(reply_to)
-        try:
-            return await self._post("sendMessage", payload, urgent=urgent, deadline_monotonic=deadline_monotonic)
-        except RuntimeError as exc:
-            msg = str(exc).lower()
-            if thread_id is not None and ("thread" in msg or "topic" in msg):
-                fallback_thread = self.topic_id("RADAR_CONTEXT") if topic != "RADAR_CONTEXT" else None
-                fb_payload = dict(payload)
-                if fallback_thread and fallback_thread != thread_id:
-                    fb_payload["message_thread_id"] = fallback_thread
-                    note = "\n<i>[Перенесено: резервный топик]</i>"
-                else:
-                    fb_payload.pop("message_thread_id", None)
-                    note = "\n<i>[Перенесено: общий чат]</i>"
-                fb_payload["text"] = self.trim_caption(text + note, 4096)
-                return await self._post("sendMessage", fb_payload, urgent=urgent, deadline_monotonic=deadline_monotonic)
-            raise
+        return await self._send_with_topic_fallback(
+            "sendMessage", payload, text_field="text", topic=topic, limit=4096,
+            urgent=urgent, deadline_monotonic=deadline_monotonic,
+        )
 
     async def send_card(self, photo: bytes, caption: str, *, topic: str | int,
-                        reply_to: Optional[int] = None) -> dict[str, Any]:
+                        reply_to: Optional[int] = None, urgent: bool = False,
+                        deadline_monotonic: float | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"chat_id": self.chat_id, "caption": self.trim_caption(caption), "parse_mode": "HTML"}
         thread_id = self.topic_id(topic)
         if thread_id is not None:
             payload["message_thread_id"] = thread_id
         if reply_to is not None:
             payload["reply_parameters"] = self.reply_parameters(reply_to)
-        return await self._post("sendPhoto", payload, photo=photo)
+        return await self._send_with_topic_fallback(
+            "sendPhoto", payload, text_field="caption", topic=topic, limit=1024,
+            photo=photo, urgent=urgent, deadline_monotonic=deadline_monotonic,
+        )
 
     async def send_trade_followup(
         self, *, chat_id: str, topic_id: int | None, reply_to: int, text: str,
@@ -321,8 +315,8 @@ class TelegramBot:
         }
         if topic_id is not None:
             payload["message_thread_id"] = topic_id
-        await self._throttle(chat_id)
         try:
+            await self._throttle(chat_id, defer=True)
             async with self._session.post(
                 f"https://api.telegram.org/bot{self.token}/sendMessage", json=payload, allow_redirects=False,
             ) as response:
@@ -336,7 +330,9 @@ class TelegramBot:
                 data = await response.json()
                 if not isinstance(data, dict):
                     return FollowupResult("AMBIGUOUS_VERIFY")
-        except aiohttp.ClientConnectorError:
+        except TelegramRetryAfter as exc:
+            return FollowupResult("RETRY", retry_after_s=math.ceil(exc.seconds))
+        except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError):
             return FollowupResult("RETRY", retry_after_s=15)
         except (aiohttp.ClientError, TimeoutError, ValueError):
             return FollowupResult("AMBIGUOUS_VERIFY")
@@ -359,7 +355,8 @@ class TelegramBot:
         return FollowupResult("AMBIGUOUS_VERIFY")
 
     async def publish_trade_event(self, signal_id: str, text: str, *, topic: str = "Коллы дня",
-                                  first: bool = False, photo: bytes | None = None) -> dict[str, Any]:
+                                  first: bool = False, photo: bytes | None = None,
+                                  deadline_monotonic: float | None = None) -> dict[str, Any]:
         root = None
         if not first and self.repository is not None:
             signal = await self.repository.get_signal(signal_id)
@@ -367,7 +364,7 @@ class TelegramBot:
         text = self._close_html(text)
         split = photo is not None and caption_units(text) > 1024
         if photo is None:
-            result = await self.send(text, topic=topic, reply_to=root)
+            result = await self.send(text, topic=topic, reply_to=root, deadline_monotonic=deadline_monotonic)
         else:
             summary, marker, details = text.partition("<b>Факторы курса</b>")
             compact = split and bool(marker) and caption_units(summary.rstrip()) <= 1024
@@ -378,16 +375,24 @@ class TelegramBot:
                 text = marker + details
             else:
                 caption = self.trim_caption(summary.rstrip())
-            result = await self.send_card(photo, caption, topic=topic, reply_to=root)
+            result = await self.send_card(photo, caption, topic=topic, reply_to=root,
+                                          deadline_monotonic=deadline_monotonic)
         message_id = result["message_id"]
+        chat = result.get("_actual_chat_id") or (result.get("chat") or {}).get("id", self.chat_id)
+        thread = result.get("_actual_thread_id", result.get("message_thread_id", self.topic_id(topic)))
         if first and self.repository is not None:
-            chat = (result.get("chat") or {}).get("id", self.chat_id)
             await self.repository.set_signal_telegram_root(
-                signal_id, self.topic_id(topic), message_id, chat_id=str(chat),
+                signal_id, thread, message_id, chat_id=str(chat),
                 published_at_ms=time.time_ns() // 1_000_000,
             )
         if split:
-            await self.send(text, topic=topic, reply_to=message_id)
+            if first and self.repository is not None:
+                await self.repository.enqueue_delivery({
+                    "_delivery_key": f"course-details:{signal_id}", "text": text, "topic": None,
+                    "chat_id": str(chat), "topic_id": thread, "reply_to": message_id,
+                })
+            else:
+                await self.send(text, topic=None, chat_id=str(chat), topic_id=thread, reply_to=message_id)
         return result
 
     async def handle_command(self, text: str) -> Any:

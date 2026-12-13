@@ -349,8 +349,8 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                 if delivery_key := payload.get("_delivery_key"):
                     existing = db.execute("""
                         SELECT id FROM delivery_outbox
-                        WHERE state IN ('PENDING','SENDING','SENT','AMBIGUOUS')
-                          AND json_extract(payload_json,'$._delivery_key')=?
+                        WHERE state IN ('PENDING','SENDING','SENT','AMBIGUOUS','AMBIGUOUS_VERIFY','SKIPPED_AMBIGUOUS')
+                          AND dedup_key=?
                         ORDER BY id DESC LIMIT 1
                     """, (delivery_key,)).fetchone()
                     if existing is not None:
@@ -414,8 +414,9 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                     """, (phase_ids[0], payload.get("topic"), payload.get("chat_id"),
                           payload.get("topic_id"))).fetchone()
                 outbox_id = db.execute("""
-                    INSERT INTO delivery_outbox(created_at_ms,payload_json,reply_outbox_id) VALUES(?,?,?)
-                """, (stamp, json.dumps(payload, allow_nan=False), parent["outbox_id"] if parent else None)).lastrowid
+                    INSERT INTO delivery_outbox(created_at_ms,payload_json,reply_outbox_id,dedup_key) VALUES(?,?,?,?)
+                """, (stamp, json.dumps(payload, allow_nan=False), parent["outbox_id"] if parent else None,
+                      payload.get("_delivery_key"))).lastrowid
                 if parent is not None:
                     db.execute("UPDATE microstructure_events SET episode_ms=? WHERE signal_id=?",
                                (parent["episode_ms"], phase_ids[0]))
@@ -441,9 +442,11 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
         return await self._run_write(write)
 
     async def claim_delivery(self) -> dict | None:
+        stamp = time.time_ns() // 1_000_000
         def has_pending() -> bool:
             try:
-                return bool(self._read_rows("SELECT 1 FROM delivery_outbox WHERE state='PENDING' LIMIT 1"))
+                return bool(self._read_rows("""SELECT 1 FROM delivery_outbox
+                    WHERE state='PENDING' AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms<=?) LIMIT 1""", (stamp,)))
             except sqlite3.OperationalError:
                 return True
 
@@ -456,13 +459,14 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                     UPDATE delivery_outbox SET state='SENDING',sending_started_at_ms=?
                     WHERE id=(
                         SELECT id FROM delivery_outbox WHERE state='PENDING'
+                        AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms<=?)
                         ORDER BY CASE WHEN json_valid(payload_json) THEN 1 - (json_extract(payload_json,'$._urgent') IS 1) ELSE 1 END, id
                         LIMIT 1
                     )
                     RETURNING id,created_at_ms,payload_json,sending_started_at_ms,
                         (SELECT parent.telegram_message_id FROM delivery_outbox parent
                          WHERE parent.id=delivery_outbox.reply_outbox_id AND parent.state='SENT') AS reply_message_id
-                """, (time.time_ns() // 1_000_000,)).fetchone()
+                """, (stamp, stamp)).fetchone()
                 if row:
                     self._update_linked_delivery(db, row["id"], "SENDING")
                 return dict(row) if row else None
@@ -490,13 +494,13 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
         def write():
             with self._connection() as db:
                 rows = db.execute("""
-                    UPDATE delivery_outbox SET state='AMBIGUOUS'
+                    UPDATE delivery_outbox SET state='AMBIGUOUS_VERIFY'
                     WHERE state='SENDING' AND (? IS NULL OR sending_started_at_ms IS NULL
                                               OR sending_started_at_ms<=?)
                     RETURNING id, payload_json
                 """, (cutoff_ms, cutoff_ms)).fetchall()
                 for row in rows:
-                    self._update_linked_delivery(db, row["id"], "AMBIGUOUS")
+                    self._update_linked_delivery(db, row["id"], "AMBIGUOUS_VERIFY")
                     if row["payload_json"]:
                         try:
                             payload = json.loads(row["payload_json"])
@@ -507,7 +511,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                             db.executemany("""
                                 UPDATE breakout_zone_watch SET
                                     status=CASE status WHEN 'RECLAIMED' THEN 'COMPLETED' ELSE 'BROKEN' END,
-                                    delivered_ms=NULL,delivery_reason='AMBIGUOUS'
+                                    delivered_ms=NULL,delivery_reason='AMBIGUOUS_VERIFY'
                                 WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
                             """, [(k[0], k[1]) for k in keys if isinstance(k, list) and len(k) == 2])
                 if cutoff_ms is None:
@@ -536,7 +540,13 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             linked = pending.intersection(trade_journal.normalize_followup_ids(ids))
             if row["state"] != "PENDING":
                 state = row["state"]
-                if state in {"AMBIGUOUS", "AMBIGUOUS_VERIFY", "RETRY", "SENDING"}:
+                if state == "AMBIGUOUS_VERIFY":
+                    db.executemany("""
+                        UPDATE trade_events SET tg_state='AMBIGUOUS_VERIFY',tg_retry_at_ms=? WHERE id=?
+                    """, [(time.time_ns() // 1_000_000 + 120_000, event_id) for event_id in linked])
+                    pending.difference_update(linked)
+                    continue
+                if state in {"AMBIGUOUS", "RETRY", "SENDING"}:
                     state = "SKIPPED_AMBIGUOUS"
                 db.executemany("""
                     UPDATE trade_events SET tg_state=?,tg_message_id=?,tg_retry_at_ms=NULL WHERE id=?
@@ -554,7 +564,8 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             with self._connection() as db:
                 row = db.execute("SELECT payload_json FROM delivery_outbox WHERE id=?", (row_id,)).fetchone()
                 changed = db.execute(
-                    "UPDATE delivery_outbox SET state=?,telegram_message_id=? WHERE id=? AND state='SENDING'",
+                    "UPDATE delivery_outbox SET state=?,telegram_message_id=?,next_attempt_at_ms=NULL,"
+                    "payload_json=json_remove(payload_json,'$.photo') WHERE id=? AND state='SENDING'",
                     (state, message_id, row_id),
                 )
                 if changed.rowcount:
@@ -584,6 +595,17 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                                     delivered_ms=?,delivery_reason=?
                                 WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
                             """, [(delivered, reason, k[0], k[1]) for k in keys if isinstance(k, list) and len(k) == 2])
+        await self._run_write(write)
+
+    async def defer_delivery(self, row_id: int, next_attempt_at_ms: int) -> None:
+        def write():
+            with self._connection() as db:
+                changed = db.execute("""
+                    UPDATE delivery_outbox SET state='PENDING',sending_started_at_ms=NULL,next_attempt_at_ms=?
+                    WHERE id=? AND state='SENDING'
+                """, (next_attempt_at_ms, row_id))
+                if changed.rowcount:
+                    self._update_linked_delivery(db, row_id, "PENDING")
         await self._run_write(write)
 
     async def sync_macro_events(self, events: list[dict], now_ms: int) -> None:
@@ -1018,6 +1040,23 @@ CREATE TABLE IF NOT EXISTS macro_rebound_outcomes (
 
     @staticmethod
     def _migrate_outcome_provenance(connection: sqlite3.Connection) -> None:
+        outbox_columns = {row["name"] for row in connection.execute("PRAGMA table_info(delivery_outbox)")}
+        if "next_attempt_at_ms" not in outbox_columns:
+            connection.execute("ALTER TABLE delivery_outbox ADD COLUMN next_attempt_at_ms INTEGER")
+        if "dedup_key" not in outbox_columns:
+            connection.execute("ALTER TABLE delivery_outbox ADD COLUMN dedup_key TEXT")
+            connection.execute("""
+                UPDATE delivery_outbox SET dedup_key=json_extract(payload_json,'$._delivery_key')
+                WHERE json_type(payload_json,'$._delivery_key')='text'
+            """)
+            connection.execute("""
+                UPDATE delivery_outbox SET payload_json=json_set(payload_json,'$._delivery_policy','muted')
+                WHERE state='PENDING' AND id IN (
+                    SELECT outbox_id FROM microstructure_events WHERE family='minute' AND kind='BREAKOUT'
+                )
+            """)
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_outbox_dedup_key ON delivery_outbox(dedup_key,state)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_outbox_next_attempt ON delivery_outbox(state,next_attempt_at_ms)")
         for table, definitions in (
             ("signals", (("decision_policy_id", "TEXT"), ("model_entry_at_open", "INTEGER"),
                          ("fill_evidence", "TEXT"), ("markouts_json", "TEXT"))),

@@ -7,12 +7,12 @@ from inspect import signature
 import logging
 import time
 
-from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot, TelegramPermanentError
+from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot, TelegramPermanentError, TelegramRetryAfter
 
 from storage.trade_journal import normalize_followup_ids
 
 logger = logging.getLogger(__name__)
-CLAIM_TIMEOUT_S = 300
+CLAIM_TIMEOUT_S = 12
 
 
 class TelegramOutbox(TelegramBot):
@@ -79,6 +79,8 @@ async def dispatch_outbox(bot, repo, settings, *, recover_claims: bool = True):
             payload = json.loads(row["payload_json"])
             if not isinstance(payload, dict):
                 raise ValueError("Outbox payload must be an object")
+            if not isinstance(payload.get("text"), str):
+                raise ValueError("Outbox text must be a string")
             followup_ids = normalize_followup_ids(payload.pop("_followup_ids", None))
             if payload.get("_operation") == "followup" and not followup_ids:
                 raise ValueError("Missing follow-up IDs")
@@ -87,8 +89,10 @@ async def dispatch_outbox(bot, repo, settings, *, recover_claims: bool = True):
                 if signal is None or signal["tg_root_msg_id"] or signal["state"] not in {"PENDING", "IN_TRADE"}:
                     await repo.finish_delivery(row["id"], "SKIPPED_INFO")
                     continue
-            title = payload.get("text", "").split("\n", 1)[0]
-            if "· пробой 1m" in title or ("Пробой " in title and " отменён" in title):
+            policy = payload.pop("_delivery_policy", "send")
+            if policy not in {"send", "muted"}:
+                raise ValueError("Invalid delivery policy")
+            if policy == "muted":
                 await repo.finish_delivery(row["id"], "telegram_muted")
                 continue
             zone_keys = payload.pop("_zone_alert_keys", ())
@@ -114,7 +118,7 @@ async def dispatch_outbox(bot, repo, settings, *, recover_claims: bool = True):
             elif reply_required:
                 await repo.finish_delivery(row["id"], "ROUTE_UNAVAILABLE")
                 continue
-            timeout_s = CLAIM_TIMEOUT_S if ttl_ms is None else max(0.05, (ttl_ms - age_ms) / 1000.0)
+            timeout_s = CLAIM_TIMEOUT_S if ttl_ms is None else min(CLAIM_TIMEOUT_S, max(0.05, (ttl_ms - age_ms) / 1000.0))
             deadline_m = time.monotonic() + timeout_s if ttl_ms is not None else None
             send_kwargs = dict(payload)
             if "urgent" not in send_kwargs and urgent:
@@ -133,15 +137,28 @@ async def dispatch_outbox(bot, repo, settings, *, recover_claims: bool = True):
         except TelegramPermanentError as exc:
             await repo.finish_delivery(row["id"], "FAILED")
             logger.warning("Telegram outbox permanent failure for row %s: %s", row["id"], type(exc).__name__)
-        except (Exception, asyncio.CancelledError) as exc:
+        except TelegramRetryAfter as exc:
+            retry_at = time.time_ns() // 1_000_000 + round(exc.seconds * 1000)
+            age_limit = min(ttl_ms, 10 * 60_000) if ttl_ms is not None else 10 * 60_000
+            if retry_at >= row["created_at_ms"] + age_limit:
+                await repo.finish_delivery(row["id"], "DISPATCH_SLA_BREACH" if ttl_ms is not None else "TRANSPORT_EXPIRED")
+            else:
+                await repo.defer_delivery(row["id"], retry_at)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
             await repo.finish_delivery(row["id"], "AMBIGUOUS")
-            if isinstance(exc, asyncio.CancelledError):
-                raise
             logger.warning("Telegram outbox result ambiguous for row %s: %s", row["id"], type(exc).__name__)
         else:
             if followup_ids:
                 retry_at = (time.time_ns() // 1_000_000 + result.retry_after_s * 1000
                             if result.retry_after_s is not None else None)
+                if result.status == "RETRY" and retry_at is not None:
+                    if retry_at < row["created_at_ms"] + 10 * 60_000:
+                        await repo.defer_delivery(row["id"], retry_at)
+                    else:
+                        await repo.finish_delivery(row["id"], "TRANSPORT_EXPIRED")
+                    continue
                 await repo.finish_delivery(row["id"], result.status, message_id=result.message_id, retry_at_ms=retry_at)
                 continue
             message_id = result.get("message_id") if isinstance(result, dict) else None

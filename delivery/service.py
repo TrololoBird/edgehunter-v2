@@ -82,6 +82,7 @@ class TelegramDelivery:
             set_clock_offset_ms(offset)
 
     async def publish_signals(self):
+        retry_after = {}
         while True:
             await self._sync_clock_from_health()
             stamp = _shared_now_ms()
@@ -91,12 +92,16 @@ class TelegramDelivery:
                     AND json_extract(payload_json,'$.coin_state.data_complete')=1
             """, (recent_snapshot_cutoff(stamp),))
             ready = {row["snapshot_key"]: json.loads(row["payload_json"]) for row in projections}
-            for row in await self.repo.unpublished_pending_signals(stamp - 600_000, eligible_symbols=tuple(ready)):
+            retry_after = {sid: deadline for sid, deadline in retry_after.items() if deadline > stamp}
+            for row in await self.repo.unpublished_pending_signals(
+                stamp - 600_000, eligible_symbols=tuple(ready), exclude_signal_ids=tuple(retry_after),
+            ):
                 try:
                     await self._publish(row, ready[row["symbol"]], stamp)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    retry_after[row["signal_id"]] = stamp + 15_000
                     logger.warning("Signal publication failed: %s", type(exc).__name__)
             await asyncio.sleep(5)
 
@@ -281,6 +286,7 @@ async def serve_delivery(db_path, parquet_path, port):
                      initialize_db=False, projections_only=True)
     server = uvicorn.Server(uvicorn.Config(
         app, host="127.0.0.1", port=port,
+        ws="websockets",
         ws_max_queue=32, ws_max_size=1_048_576,
         ws_ping_interval=20.0, ws_ping_timeout=20.0,
     ))
@@ -315,9 +321,8 @@ async def serve_delivery(db_path, parquet_path, port):
             claims_ready = asyncio.Event()
 
             async def outbox_worker():
-                if not claims_ready.is_set():
-                    await repo.recover_delivery_claims()
-                    claims_ready.set()
+                await repo.recover_delivery_claims()
+                claims_ready.set()
                 await dispatch_outbox(bot, repo, settings, recover_claims=False)
 
             async def followup_worker():

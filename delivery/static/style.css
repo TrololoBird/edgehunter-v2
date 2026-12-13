@@ -239,8 +239,11 @@ summary { cursor: pointer; }
 @media (max-width: 700px) {
   .live-status-bar { margin-left: auto; padding: 4px 8px; gap: 4px; }
   .live-status-bar .status-meta { display: none; }
-  .stats-filters label { flex: 1 1 135px; }
-  .stats-filters select, .stats-filters input { width: 100%; min-width: 0; }
+  .stats-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stats-filters label, .stats-filters select, .stats-filters input { width: 100%; min-width: 0; max-width: 100%; }
+  #view-diagnostics .panel-head { flex-wrap: wrap; }
+  #view-diagnostics .version-switch { max-width: 100%; flex-wrap: wrap; }
+  #view-diagnostics .metric-card strong { white-space: normal; overflow-wrap: anywhere; }
 }
 
 /* Terminal chart and its two shared axes. */
@@ -298,8 +301,9 @@ summary { cursor: pointer; }
 @media (max-width: 700px) {
   body:has(#view-terminal.active) .topbar { min-height: 0; padding: 5px 9px; position: static; }
   body:has(#view-terminal.active) .topbar .brand,
-  body:has(#view-terminal.active) .topbar .live-status-bar,
   body:has(#view-terminal.active) .topbar #symbol-list { display: none; }
+  body:has(#view-terminal.active) .topbar .live-status-bar { margin-left: 0; flex-wrap: wrap; max-width: 100%; }
+  body:has(#view-terminal.active) #engine-status { display: none; }
   body:has(#view-terminal.active) .market-select { width: auto; }
   body:has(#view-terminal.active) .market-select input { width: 120px; }
   body:has(#view-terminal.active) .market-select input,
@@ -307,7 +311,7 @@ summary { cursor: pointer; }
   body:has(#view-terminal.active) #tabs { padding-block: 2px; }
   #view-terminal .chart-panel { padding: 7px; }
   .chart-panel .chart-header { flex-wrap: wrap; }
-  .chart-identity { flex-basis: 100%; }
+  .chart-identity { flex-basis: 100%; flex-wrap: wrap; }
   .chart-identity h1 { font-size: 16px; }
   .chart-identity #quote-meta { font-size: 11px; }
   .chart-header .toolbar { width: 100%; }

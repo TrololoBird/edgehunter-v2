@@ -405,20 +405,29 @@ class SignalsRepository:
         await self._run_write(write)
 
     async def unpublished_pending_signals(self, since_ms: int, include_scalp: bool = True, *,
-                                          eligible_symbols: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
+                                          eligible_symbols: tuple[str, ...] | None = None,
+                                          exclude_signal_ids: tuple[str, ...] = ()) -> list[dict[str, Any]]:
         def read():
             with self._read_connection() as connection:
                 rows = [dict(row) for row in connection.execute(
                     """SELECT signal_id,symbol,strategy_id,direction,entry_price,sl_price,tp1_price,tp2_price,setup_json,state,entry_fill_px,rr_net
-                       FROM signals WHERE tg_root_msg_id IS NULL AND state IN ('PENDING','IN_TRADE')
-                       AND MAX(formed_at_ms, COALESCE(CAST(SUBSTR(snapshot_ref, 10) AS INTEGER), 0)) >= ?
+                       FROM signals s WHERE tg_root_msg_id IS NULL AND state IN ('PENDING','IN_TRADE')
+                       AND COALESCE(admitted_at_ms, MAX(formed_at_ms, COALESCE(CAST(SUBSTR(snapshot_ref, 10) AS INTEGER), 0))) >= ?
                        AND entry_price IS NOT NULL AND sl_price IS NOT NULL AND tp1_price IS NOT NULL
                        AND logic_version=?
                        AND (? IS NULL OR symbol IN (SELECT value FROM json_each(?)))
+                       AND signal_id NOT IN (SELECT value FROM json_each(?))
+                       AND json_valid(setup_json) AND json_extract(setup_json,'$.structure_tf') IN ('15m','1h','4h')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM delivery_outbox d WHERE d.dedup_key='course:' || s.signal_id
+                             AND (d.state IN ('PENDING','SENDING','SENT','AMBIGUOUS','AMBIGUOUS_VERIFY','SKIPPED_AMBIGUOUS')
+                                  OR (d.state='FAILED_PRE_SEND' AND COALESCE(d.sending_started_at_ms,d.created_at_ms)>?))
+                       )
                        ORDER BY CASE json_extract(setup_json,'$.structure_tf')
                                     WHEN '4h' THEN 0 WHEN '1h' THEN 1 ELSE 2 END,
-                                formed_at_ms""", (since_ms, SIGNAL_LOGIC_VERSION,
-                           eligible, eligible),
+                                COALESCE(admitted_at_ms,formed_at_ms) DESC LIMIT 10""",
+                    (since_ms, SIGNAL_LOGIC_VERSION, eligible, eligible, json.dumps(exclude_signal_ids),
+                     time.time_ns() // 1_000_000 - 15_000),
                 )]
                 result = []
                 for row in rows:

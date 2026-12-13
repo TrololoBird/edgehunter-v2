@@ -14,8 +14,8 @@
     return result === '—' ? result : `${result === '-0' ? '0' : result}%`;
   };
   const dateTime = (stamp, options) => stamp == null ? '—' : new Date(stamp).toLocaleString('ru-RU', options);
-  const fetchJson = async (url) => {
-    const r = await fetch(url);
+  const fetchJson = async (url, options) => {
+    const r = await fetch(url, options);
     if (!r.ok) {
       let detail = `${r.status} ${r.statusText}`;
       try {
@@ -34,7 +34,7 @@
     if (WRAPPED_ASSETS.has(base)) return `1000${base}USDT`;
     return `${base}USDT`;
   };
-  const api = (name) => fetchJson(`/api/${name}`);
+  const api = (name, options) => fetchJson(`/api/${name}`, options);
   function updateHtml(node, html) {
     if (node.renderedHtml === html) return false;
     node.innerHTML = html;
@@ -168,12 +168,19 @@
     }
     return pills.length ? `<div class="v18-badges">${pills.join('')}</div>` : '';
   }
-  function setWsStatus(connected, marketOk = false) {
+  function setWsStatus(connected) {
     const el = $('ws-status');
-    if (!el) return;
-    el.textContent = connected ? (marketOk ? 'WS подключён · LIVE' : 'WS подключён · свежесть не подтверждена')
-      : 'WS переподключается';
-    el.className = `status-pill ${connected && marketOk ? 'ok' : 'warn'}`;
+    el.textContent = connected ? 'WS подключён' : 'WS переподключается';
+    el.className = 'status-pill warn';
+  }
+  function setPriceStatus() {
+    const coin = state.coin;
+    const stamp = coin?.price_ts_ms;
+    const age = Number.isFinite(stamp) ? Math.max(0, Math.round((Date.now() - stamp) / 1000)) : null;
+    const live = coin?.price_source === 'binance_ticker' && Number.isFinite(coin.price) && age != null && age <= 12;
+    const el = $('price-status');
+    el.textContent = live ? `Цена LIVE · ${age} с` : age == null ? 'Возраст цены —' : `Цена · ${age} с`;
+    el.className = `status-pill ${live ? 'ok' : 'warn'}`;
   }
   function syncVersionSwitch(containerId, attr, value) {
     const box = $(containerId);
@@ -211,7 +218,7 @@
     const watch = zone.structure?.freshness === 'WEAKENED' ? '(набл.)' : '';
     return [side, tf, fvg, watch].filter(Boolean).join(' ');
   };
-  const STATS_PARAM_KEYS = ['period', 'logic_version', 'strategy_id', 'stats_tf', 'stats_symbol', 'stats_direction', 'profile_method', 'entry_mode'];
+  const STATS_PARAM_KEYS = ['period', 'logic_version', 'strategy_id', 'stats_tf', 'stats_symbol', 'stats_direction', 'profile_method', 'entry_mode', 'decision_policy_id'];
   function syncUrl({ push = false } = {}) {
     const url = new URL(location.href);
     for (const key of ['tab', 'symbol', 'tf', 'direction']) url.searchParams.set(key, state[key]);
@@ -222,7 +229,7 @@
       const form = $('stats-filters');
       if (form) {
         const filters = new FormData(form);
-        const mapping = { period: 'period', logic_version: 'logic_version', strategy_id: 'strategy_id', tf: 'stats_tf', symbol: 'stats_symbol', direction: 'stats_direction', profile_method: 'profile_method', entry_mode: 'entry_mode' };
+        const mapping = { period: 'period', logic_version: 'logic_version', strategy_id: 'strategy_id', tf: 'stats_tf', symbol: 'stats_symbol', direction: 'stats_direction', profile_method: 'profile_method', entry_mode: 'entry_mode', decision_policy_id: 'decision_policy_id' };
         for (const [field, param] of Object.entries(mapping)) {
           const val = String(filters.get(field) || '').trim();
           if (val && !(field === 'period' && val === 'all')) {
@@ -307,6 +314,7 @@
     syncVersionSwitch('stats-version-switch', 'data-stats-version', form.elements.logic_version?.value || currentLogicVersion);
     setField('strategy_id', params.get('strategy_id') ?? '');
     setField('tf', params.get('stats_tf') ?? '');
+    setField('decision_policy_id', params.get('decision_policy_id') ?? '');
     setField('symbol', params.get('stats_symbol') ?? '');
     setField('direction', params.get('stats_direction') ?? '');
     setField('profile_method', params.get('profile_method') ?? '');
@@ -443,12 +451,16 @@
     const request = { requested: Date.now(), data: cached?.data };
     liquidationArchive.set(symbol, request);
     api(`liquidations/history?symbol=${encodeURIComponent(symbol)}`).then(data => {
+      if (!Array.isArray(data?.frames) || !Array.isArray(data?.executions)) {
+        throw new Error('Некорректный ответ архива');
+      }
       request.data = data;
       if (state.symbol === symbol && heatEnabled() && state.coin) {
         drawCoin(state.coin, { preserveViewport: true });
       }
     }).catch(() => {
       request.failed = true;
+      request.data = null;
       if (state.symbol === symbol && heatEnabled()) refreshLiquidationHistory();
     });
   }
@@ -682,13 +694,17 @@
       const data = await api(`coin?${params}`);
       if (!current()) return;
       if (silent && state.coin?.as_of_ms === data.as_of_ms && state.coin?.scenario?.state === data.scenario?.state
-          && state.coin?.scenario?.signal_id === data.scenario?.signal_id) return;
+          && state.coin?.scenario?.signal_id === data.scenario?.signal_id
+          && state.coin?.candle_revision === data.candle_revision
+          && state.coin?.price_ts_ms === data.price_ts_ms && state.coin?.stale === data.stale) return;
+      if (state.coin?.symbol === symbol && state.coin.price_source === 'binance_ticker'
+          && state.coin.price_ts_ms > (data.price_ts_ms ?? 0)) {
+        Object.assign(data, {price: state.coin.price, price_ts_ms: state.coin.price_ts_ms, price_source: state.coin.price_source});
+      }
       coinPending = false;
       state.coin = data;
       drawCoin(data, { preserveViewport });
-      if (data.price != null && data.as_of_ms != null) {
-        renderQuote(data.price, data.as_of_ms);
-      }
+      renderQuote(data);
     } catch (error) {
       if (!current()) return;
       if (silent && state.coin) return;
@@ -701,9 +717,17 @@
     }
   }
 
-  function renderQuote(price, stamp) {
-    const priceText = state.coin?.tick_size ? fmtTickPrice(price, state.coin.tick_size) : fmtPrice(price);
-    $('quote-meta').textContent = `${priceText} · срез ${timeWithSeconds.format(stamp)} UTC · ${state.tf}`;
+  function renderQuote(coin) {
+    const price = fmtTickPrice(coin.price, coin.tick_size);
+    const sources = {binance_ticker: 'тикер Binance', binance_rest: 'Binance REST',
+      archive_state: 'архив состояния', final_candle: 'закрытая свеча', provisional_candle: 'открытая свеча'};
+    const priceClock = Number.isFinite(coin.price_ts_ms) ? ` ${timeWithSeconds.format(coin.price_ts_ms)} UTC` : '';
+    const analysis = !coin.on_demand_fallback && Number.isFinite(coin.as_of_ms)
+      ? `срез ${timeWithSeconds.format(coin.as_of_ms)} UTC` : 'срез —';
+    const coverage = {complete: 'Свечи полные', gapped: `Пропуски: ${coin.missing_closed_slots?.length ?? 0}`, empty: 'Свечей нет'};
+    $('quote-meta').textContent = [`${price} · ${sources[coin.price_source] ?? 'источник —'}${priceClock}`,
+      analysis, coverage[coin.bar_completeness] ?? 'Полнота —'].join(' · ');
+    setPriceStatus();
   }
 
   const CHART_RIGHT_GUTTER = 80;
@@ -752,6 +776,8 @@
       const bars = (data.candles || []).map(b => ({ time: Math.floor(b.ts_ms / 1000), open: b.open, high: b.high, low: b.low, close: b.close }));
       ch.main.setData(bars);
       ch.lastBarTime = bars.at(-1)?.time ?? -Infinity;
+      ch.lastFinalTime = (data.candles || []).filter(bar => bar.bar_status === 'final').at(-1)?.ts_ms / 1000;
+      if (!Number.isFinite(ch.lastFinalTime)) ch.lastFinalTime = -Infinity;
       const barTimes = new Set(bars.map(bar => bar.time));
       ch.barTimes = [...barTimes];
       const tradeMarkers = (events, source, color) => {
@@ -830,7 +856,7 @@
         && !(data.structure_decisions || []).some(d => d.zone_id === state.selectedZoneId)) {
       state.selectedZoneId = null;
     }
-    const activeScenario = selectedZoneScenario(data);
+    const activeScenario = selectedContext(data);
     drawTimeframeContext(data);
     drawZoneList(data);
     const isStale = data.freshness_status === 'STALE' || data.stale === true;
@@ -850,9 +876,11 @@
       }
     }
     drawScenarioStrip(activeScenario, data.scenario_direction, data.timeframe, data.tick_size, data);
-    drawScenario(activeScenario, data.checklist, data.scenario_direction, data.flow_anchor_issues, data.indicator_context, data.tick_size, data);
+    drawScenario(activeScenario, data.checklist, data.scenario_direction, data.flow_anchor_issues,
+      !state.selectedZoneId || activeScenario?.signal_id === data.scenario?.signal_id ? data.indicator_context : null,
+      data.tick_size, data);
     drawLiquidation(data.liquidation, data.coin_state?.liquidation_empty_reason);
-    drawRiskContext(data);
+    drawRiskContext(data, activeScenario);
     const impulse = data.post_impulse;
     $('post-impulse-panel').hidden = !impulse;
     $('post-impulse').textContent = impulse
@@ -861,9 +889,9 @@
   }
 
   function refreshCountdown() {
-    const plan = state.coin?.scenario?.plan;
-    const expires = state.coin?.scenario?.expires_at_ms;
-    if (!plan || !expires || state.coin?.scenario?.state !== 'PENDING') {
+    const context = selectedContext(state.coin);
+    const expires = context?.expires_at_ms;
+    if (!context?.plan || !expires || context?.state !== 'PENDING' || state.coin?.stale) {
       $('plan-countdown').textContent = '';
       return;
     }
@@ -871,8 +899,9 @@
     $('plan-countdown').textContent = remaining ? `до входа ${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')}` : 'Окно истекло';
   }
 
-  function drawRiskContext(data) {
-    const plan = data.scenario?.plan;
+  function drawRiskContext(data, context) {
+    const plan = context?.plan;
+    const samePlan = plan && context.signal_id && context.signal_id === data.scenario?.signal_id;
     const geometry = planGeometry(plan);
     const tags = data.coin_state?.context_tags || plan?.context_snapshot?.context_tags || {};
     const trend = tags.course_htf ?? data.course_htf ?? data.structure_trends ?? {};
@@ -881,7 +910,7 @@
     const atr = plan?.structure_atr || geometry.structure_atr;
     const distance = gap == null ? '—' : `${percent(100 * gap / plan.entry)}${atr ? ` / ${fmt(gap / atr, 2)} ATR` : ''}`;
     const rows = [
-      ['До Entry', distance, 'blue'], ['Course HTF', htf, ''],
+      ...(plan ? [['До Entry', distance, 'blue']] : []), ['Course HTF', htf, ''],
       ['BTC 15m', tags.btc_change_15m == null ? '—' : percent(tags.btc_change_15m), ''],
       ['Spot / Perp', (() => {
         if (tags.spot_perp_lead !== 'SPOT_PERP_ALIGNED') {
@@ -925,7 +954,7 @@
         'ATR', data.checklist_reasons.atr.join(' · '), 'amber-text',
       ]] : []),
       ...(data.thin_book_risk ? [['THIN_BOOK_RISK', 'Разреженная ликвидность', 'amber-text']] : []),
-      ...(data.sl_before_liq_magnet ? [['Стоп перед магнитом', fmtPrice(data.sl_before_liq_magnet.price), 'amber-text']] : []),
+      ...(samePlan && data.sl_before_liq_magnet ? [['Стоп перед магнитом', fmtPrice(data.sl_before_liq_magnet.price), 'amber-text']] : []),
       ...(tags.daily_keltner?.touched && data.scenario_direction === 'LONG' ? [['1D Keltner', 'Нижняя граница', 'green']] : []),
       ...(geometry.sniper_confluence ? [['SNIPER_CONFLUENCE', geometry.sniper_confluence.tf, 'blue']] : []),
       ...[
@@ -957,18 +986,18 @@
         `<div><span>${esc(label)}</span><b class="${style}">${esc(value)}</b></div>`).join(''));
     }
     const journal = $('terminal-journal');
-    const event = data.selected_pump_event;
+    const event = state.selectedZoneId ? null : data.selected_pump_event;
     const reviewId = event?.sl_price != null ? event.signal_id
-      : data.scenario?.plan && !chartScenarioVisible(data.scenario) ? data.scenario.signal_id : null;
+      : plan && !chartScenarioVisible(context) ? context.signal_id : null;
     const review = reviewId && reviewId !== state.reviewedSignalId
       ? `<button type="button" id="review-trade" data-signal-id="${esc(reviewId)}">Показать уровни на графике</button>` : '';
     updateHtml(journal, review + table(
       [['Источник','source'],['Событие','kind'],['Цена','price']],
-      [['Модель', data.model_events], ['VST', data.vst_events]].flatMap(([source, events]) =>
+      (samePlan ? [['Модель', data.model_events], ['VST', data.vst_events]] : []).flatMap(([source, events]) =>
         (events || []).slice(-5).map(event => ({source, kind: event.kind, price: fmtPrice(event.price)}))),
     ));
     const timeline = $('terminal-timeline');
-    const signalId = data.scenario?.signal_id || '';
+    const signalId = context?.signal_id || '';
     if (timeline.dataset.signalId !== signalId) {
       timeline.innerHTML = signalId ? timelineLink(signalId) : '';
       timeline.dataset.signalId = signalId;
@@ -1009,7 +1038,7 @@
     return pool.slice().sort((a, b) => (b.score || 0) - (a.score || 0))[0];
   }
 
-  function selectedZoneScenario(data) {
+  function selectedContext(data) {
     if (!data) return null;
     const base = data.scenario;
     const baseZoneId = base?.zone_id || base?.zone?.zone_id || null;
@@ -1030,7 +1059,8 @@
     }
     const dec = (data.structure_decisions || []).find(d => d.zone_id === targetId);
     const zone = (data.zones || []).find(z => z.zone_id === targetId) || null;
-    if (dec) return { ...dec, zone, reject_reason_ru: dec.reject_reason_ru || dec.reject_reason || null };
+    if (dec) return { ...dec, zone, plan: dec.signal_id && ['PENDING', 'IN_TRADE'].includes(dec.state) ? dec.plan : null,
+      reject_reason_ru: dec.reject_reason_ru || dec.reject_reason || null };
     if (zone) return { zone_id: zone.zone_id, zone, direction: zone.structure?.direction, freshness: zone.structure?.freshness, reject_reason_ru: 'Нет расчёта решения для этой зоны' };
     return base;
   }
@@ -1062,9 +1092,10 @@
       : allVisible.filter(zone => tierMap.get(zone.zone_id) === state.zoneTierFilter);
     $('zone-count').textContent = `${zones.length} зон`;
     const targetSide = state.direction === 'LONG' ? 'support' : 'resistance';
-    const activeId = state.selectedZoneId || selectedZoneScenario(data)?.zone_id || data.scenario?.zone_id || data.scenario?.zone?.zone_id || null;
+    const activeId = state.selectedZoneId || selectedContext(data)?.zone_id || data.scenario?.zone_id || data.scenario?.zone?.zone_id || null;
     const rows = zones.map(zone => {
-      const row = document.createElement('div');
+      const row = document.createElement('button');
+      row.type = 'button';
       const isSelected = Boolean(activeId && zone.zone_id === activeId);
       const tier = tierMap.get(zone.zone_id);
       const tierBadge = tier === 'WATCH_BY_FACT'
@@ -1076,6 +1107,7 @@
             : '';
       row.className = `zone-row${isSelected ? ' selected' : ''}`;
       row.setAttribute('data-zone-id', zone.zone_id);
+      row.setAttribute('aria-pressed', String(isSelected));
       row.style.cursor = 'pointer';
       if (isSelected) row.style.borderLeft = `3px solid ${C.blue}`;
       const sideBadge = zone.side === 'pivot' ? 'amber-text' : zone.side === targetSide ? (state.direction === 'LONG' ? 'green' : 'red') : 'muted';
@@ -1085,7 +1117,7 @@
         : '—';
       const sourcesText = (zone.sources || []).map(formatZoneSource).filter(Boolean).join(' · ');
       const metaText = [freshnessLabel(zone.structure?.freshness), zone.legacy ? 'Архив' : '', ...(zone.tags || [])].filter(Boolean).join(' · ');
-      row.innerHTML = `<div class="zone-main"><span class="tag ${sideBadge}">${esc(formatZoneLabel(zone))}</span>${tierBadge ? ` ${tierBadge}` : ''} <span class="price-range">${fmtTickPrice(zone.low, data.tick_size)} – ${fmtTickPrice(zone.high, data.tick_size)}</span> <span class="tag">· ${esc(distPct)}</span>${sourcesText ? ` <span class="tag">· ${esc(sourcesText)}</span>` : ''}${metaText ? ` <span class="tag">· ${esc(metaText)}</span>` : ''}</div><span class="muted">×${esc(zone.touches)}</span>`;
+      row.innerHTML = `<span class="zone-main"><span class="tag ${sideBadge}">${esc(formatZoneLabel(zone))}</span>${tierBadge ? ` ${tierBadge}` : ''} <span class="price-range">${fmtTickPrice(zone.low, data.tick_size)} – ${fmtTickPrice(zone.high, data.tick_size)}</span> <span class="tag">· ${esc(distPct)}</span>${sourcesText ? ` <span class="tag">· ${esc(sourcesText)}</span>` : ''}${metaText ? ` <span class="tag">· ${esc(metaText)}</span>` : ''}</span><span class="muted">×${esc(zone.touches)}</span>`;
       return row.outerHTML;
     });
     const listEl = $('zones-list');
@@ -1096,11 +1128,14 @@
         const row = ev.target.closest('[data-zone-id]');
         if (!row || !state.coin) return;
         state.selectedZoneId = row.getAttribute('data-zone-id');
-        const active = selectedZoneScenario(state.coin);
+        const active = selectedContext(state.coin);
         drawZoneList(state.coin);
         drawZoneLines(state.coin);
         drawScenarioStrip(active, state.coin.scenario_direction, state.coin.timeframe, state.coin.tick_size, state.coin);
-        drawScenario(active, state.coin.checklist, state.coin.scenario_direction, state.coin.flow_anchor_issues, state.coin.indicator_context, state.coin.tick_size, state.coin);
+        drawScenario(active, state.coin.checklist, state.coin.scenario_direction, state.coin.flow_anchor_issues,
+          active?.signal_id && active.signal_id === state.coin.scenario?.signal_id ? state.coin.indicator_context : null,
+          state.coin.tick_size, state.coin);
+        drawRiskContext(state.coin, active);
       });
     }
   }
@@ -1192,10 +1227,10 @@
     ch.chartData = data;
     setChartQuote(ch, data.price ?? data.candles?.at(-1)?.close);
     const mode = state.chartMode;
-    const scenario = selectedZoneScenario(data);
+    const scenario = selectedContext(data);
     const chartScenario = chartScenarioVisible(scenario) ? scenario
-      : chartScenarioVisible(data.scenario) ? data.scenario : null;
-    const pumpEvent = data.selected_pump_event;
+      : !state.selectedZoneId && chartScenarioVisible(data.scenario) ? data.scenario : null;
+    const pumpEvent = state.selectedZoneId ? null : data.selected_pump_event;
     const reviewedPumpEvent = pumpEvent && pumpEvent.signal_id === state.reviewedSignalId ? pumpEvent : null;
     const plan = reviewedPumpEvent || chartScenario?.plan;
     const linked = state.selectedZoneId ? scenario?.zone : chartScenario?.zone;
@@ -1361,7 +1396,7 @@
 
   function drawScenarioStrip(scenario, direction, timeframe, tickSize, coinData = null) {
     const strip = $('scenario-strip');
-    const event = coinData?.selected_pump_event;
+    const event = state.selectedZoneId ? null : coinData?.selected_pump_event;
     if (event) {
       const price = value => fmtTickPrice(value, tickSize);
       const title = event.signal_type === 'BSE_SHORT' ? 'BSE-SHORT · SHADOW · наблюдение'
@@ -1411,7 +1446,7 @@
 
   function drawScenario(scenario, checks, direction, anchorIssues, indicators, tickSize, coinData = null) {
     const isBlocked = coinData && (coinData.freshness_status === 'STALE' || coinData.stale === true || coinData.tracking_status === 'EVICTED');
-    const pump = coinData?.selected_pump_event;
+    const pump = state.selectedZoneId ? null : coinData?.selected_pump_event;
     if (pump?.plan?.shadow && pump.signal_id === state.reviewedSignalId) {
       $('scenario-state').textContent = `SHADOW · ${pump.signal_type}`;
       $('scenario-state').className = 'badge amber';
@@ -1552,20 +1587,22 @@
     try {
       const trade = await api(`working-trades/${encodeURIComponent(detail.dataset.tradeId)}`);
       const publication = {before_entry:'до входа', after_entry:'после входа', same_timestamp:'в момент входа'};
-      const published = trade.tg_published_at_ms == null ? '—' : `опубликован ${dateTime(trade.tg_published_at_ms)}`;
+      const published = trade.tg_published_at_ms == null ? '—' : `опубликован ${dateTime(trade.tg_published_at_ms, {timeZone: 'UTC'})} UTC`;
       const timing = publication[trade.publish_vs_entry] ?? (trade.state === 'PENDING' && trade.tg_published_at_ms != null ? 'ожидает входа' : '');
       const metrics = geometry => geometry ? `Риск ${percent(geometry.risk_pct)} · TP1 ${fmt(geometry.tp1_r, 2)}R · TP2 ${fmt(geometry.tp2_r, 2)}R` : '—';
       const columns = Object.entries(trade.sources || {}).map(([key, source]) => {
         const title = key === 'bingx_vst' ? 'BingX VST · демо' : 'Модель · 1m Binance';
         const status = key === 'bingx_vst' ? [source.entry_order_status, source.position_status].filter(Boolean).map(tradeState).join(' / ') : tradeState(source.state);
         return `<section><h4>${title} <span class="muted">${esc(status)}</span></h4><ol>${source.events.map(e =>
-          `<li><time>${dateTime(e.event_ts_ms)}</time><div><b>${esc(eventLabels[e.kind] || e.kind)}</b>
+          `<li><time>${dateTime(e.event_ts_ms, {timeZone: 'UTC'})} UTC</time><div><b>${esc(eventLabels[e.kind] || e.kind)}</b>
           ${e.track ? ` · ${esc(e.track)}` : ''}${e.price != null ? ` · ${fmtPrice(e.price)}` : ''}
           ${e.reason_ru ? `<div class="muted">${esc(e.reason_ru)}</div>` : ''}</div></li>`
         ).join('')}</ol></section>`;
       });
-      body.innerHTML = `<div class="timeline-meta"><span>План · ${metrics(trade.plan_geometry)}</span>
-        <span>Модель · ${metrics(trade.model_geometry)}</span><span>Telegram · ${esc([published, timing].filter(Boolean).join(' · '))}</span></div>
+      body.innerHTML = `<div class="timeline-meta"><span>План (RR до цели) · ${metrics(trade.plan_geometry)}</span>
+        <span>Модель (от fill) · ${metrics(trade.model_geometry)}</span><span>Telegram · ${esc([published, timing].filter(Boolean).join(' · '))}</span>
+        <span>ACK → touch · ${esc(elapsed(trade.tg_ack_ms, trade.first_touch_ms, trade.first_touch_source === 'candle_close_bound'))}</span>
+        <span>fill → ACK · ${esc(elapsed(trade.entered_at_ms, trade.tg_ack_ms))}</span></div>
         ${trade.missed_reason_ru ? `<p class="amber-text">${esc(trade.missed_reason_ru)}</p>` : ''}${columns.join('')}`;
       detail.dataset.loadedAt = String(Date.now());
     } catch (error) {
@@ -1648,11 +1685,19 @@
     return `<table><thead><tr>${headers.map(h => `<th>${esc(h[0])}</th>`).join('')}</tr></thead><tbody>${rows.map(row => `<tr>${headers.map(([label,key]) => `<td data-label="${esc(label)}">${htmlCols.has(key) ? (row[key] ?? '—') : esc(row[key])}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
   }
 
+  let funnelRequest = 0;
+  let funnelController;
   async function loadFunnel() {
+    const request = ++funnelRequest;
+    funnelController?.abort();
+    const controller = new AbortController();
+    funnelController = controller;
+    const current = () => request === funnelRequest && state.tab === 'scanner';
     try {
       const fVer = state.funnelVersion ?? currentLogicVersion;
       const fQuery = fVer && fVer !== 'all' ? `?logic_version=${encodeURIComponent(fVer)}` : '';
-      const data = await api(`funnel${fQuery}`);
+      const data = await api(`funnel${fQuery}`, {signal: controller.signal});
+      if (!current()) return;
       const d = data.diagnostics || {};
       const topRej = (d.top_rejections || []).slice(0, 6).map(r => `<span class="reject-chip"><b>${esc(r.code)}</b>: ${fmt(r.count, 0)} — ${esc(r.reason_ru || '')}</span>`).join('');
       $('funnel-diagnostics').innerHTML = `<div class="panel-head"><h1>Воронка и диагностика сигналов</h1><span class="muted">Окно оценок: ${d.window_ms ? `${Math.round(d.window_ms/60000)} мин` : '—'}</span></div><div class="stats-grid"><div class="metric-card"><small>Оценок с повторами</small><strong>${fmt(d.evaluations, 0)}</strong></div><div class="metric-card"><small>Уникальных зон</small><strong>${fmt(d.unique_zones?.evaluated, 0)}</strong></div><div class="metric-card"><small>Совпадений</small><strong>${fmt(d.matched, 0)}</strong></div><div class="metric-card"><small>Отклонено</small><strong>${fmt(d.rejected, 0)}</strong></div><div class="metric-card"><small>Активных в БД за всё время</small><strong>${fmt(['FORMING', 'PENDING', 'IN_TRADE'].reduce((count, stage) => count + (data.stage_counts?.[stage] || 0), 0), 0)}</strong></div></div>${topRej ? `<div class="reject-chips">${topRej}</div>` : ''}`;
@@ -1678,6 +1723,7 @@
         stages.renderedHtml = html;
       }
     } catch (error) {
+      if (!current() || error.name === 'AbortError') return;
       updateHtml($('funnel-content'), `<div class="empty red">Не удалось загрузить воронку: ${esc(error.message)}</div>`);
     }
   }
@@ -1742,8 +1788,8 @@
         '<h2>События структурных зон</h2><div class="table-wrap">' +
         table([['Время','time'],['Символ','symbol'],['Событие','stage'],['Уровень','level'],
           ['Экстремум прокола','extreme'],['Закрытие','close']],followups,new Set(['symbol'])) +
-        '</div><h2>Минутные импульсы</h2><p>Свежая минутная база у ' + (minute.ready || 0) +
-        ' из ' + (minute.subscribed || 0) + ' контрактов · CORE_HOT: ' + (minute.hot || 0) + '</p><div class="table-wrap">' +
+        '</div><h2>Минутные импульсы</h2><p>Свежая минутная база у ' + esc(minute.ready ?? 0) +
+        ' из ' + esc(minute.subscribed ?? 0) + ' контрактов · CORE_HOT: ' + esc(minute.hot ?? 0) + '</p><div class="table-wrap">' +
         table([['Время','time'],['Символ','symbol'],['Стадия','stage'],['Цена','price'],['Оборот USDT','vol'],
           ['RVOL 1м','rvol'],['Дельта','delta'],['До расчёта, с','calculation'],['До Telegram, с','delivery']],fast,new Set(['symbol'])) + '</div>';
       const rows = (data.signals || []).map(x => {
@@ -1812,8 +1858,12 @@
       $('pump-dump-content').innerHTML = '<h2>Движение по типам событий</h2>' + byType + table([['Время','ts'],['Символ','symbol'],['Сигнал','type'],['Цена','price'],['План','plan'],['Движение от базы','pump'],['RVOL','rvol'],['ΔOI 15m¹','oi15'],['OI/ADV','oi_adv'],['Funding 8h','f8h'],['Правила','score'],['Telegram','telegram'],['MFE / MAE / закрытие','outcome']], rows, new Set(['symbol','outcome'])) + '<p class="muted">¹ Binance для сигналов новой методики.</p>';
       const vrRes = await api('macro-rebound').catch(() => null);
       if ($('bots-v-rebound')) {
-        const vrRows = (vrRes?.events || vrRes?.items || []).map(v => ({
-          ts: dateTime(v.ts_ms),
+        if (!Array.isArray(vrRes?.events)) {
+          $('bots-v-rebound').textContent = 'Данные V-rebound недоступны';
+          return;
+        }
+        const vrRows = vrRes.events.map(v => ({
+          ts: `${dateTime(v.available_at_ms ?? v.ts_ms, {timeZone: 'UTC'})} UTC`,
           symbol: symBtn(v.symbol),
           subtype: v.subtype || '—',
           bounce: v.bounce_pct != null ? percent(v.bounce_pct, 2) : '—',
@@ -1831,36 +1881,47 @@
       $('pump-dump-content').innerHTML = `<div class="empty red">Не удалось загрузить детектор: ${esc(error.message)}</div>`;
     }
   }
-  let scalpItems = [];
+  let scalpItems = null;
   const scalpFilters = new Set();
   let scalpRequest = 0;
   async function loadScalp() {
     const request = ++scalpRequest;
-    const data = await api('scalp-map');
-    if (request !== scalpRequest) return;
-    const items = data.items || [];
-    if (JSON.stringify(items) === JSON.stringify(scalpItems)) return;
-    scalpItems = items;
-    $('symbol-list').replaceChildren(new Option('Пары', ''), ...scalpItems.map(item => new Option(item.symbol, item.symbol)));
-    const list = $('symbol-list');
-    list.value = [...list.options].some(option => option.value === state.symbol) ? state.symbol : '';
-    drawScalp();
+    try {
+      const data = await api('scalp-map');
+      if (request !== scalpRequest) return;
+      if (!Array.isArray(data?.items) || !data.items.every(item => typeof item?.symbol === 'string')) {
+        throw new Error('Некорректный ответ сканера');
+      }
+      const items = data.items;
+      if (JSON.stringify(items) === JSON.stringify(scalpItems)) return;
+      scalpItems = items;
+      $('symbol-list').replaceChildren(new Option('Пары', ''), ...items.map(item => new Option(item.symbol, item.symbol)));
+      const list = $('symbol-list');
+      list.value = [...list.options].some(option => option.value === state.symbol) ? state.symbol : '';
+      drawScalp();
+    } catch (error) {
+      if (request !== scalpRequest) return;
+      scalpItems = null;
+      $('scalp-count').textContent = '';
+      updateHtml($('scalp-content'), `<div class="empty red">Сканер недоступен: ${esc(error.message)}</div>`);
+    }
   }
 
   function drawScalp() {
-    const activeOnly = $('scalp-setup').value === 'active';
-    const maxDistance = Number($('scalp-distance').value) || Infinity;
+    if (scalpItems === null) return;
+    const scope = $('scalp-setup').value;
+    const distance = Number($('scalp-distance').value) || Infinity;
     const query = $('scalp-search').value.trim().toUpperCase();
-    const distance = scalpFilters.has('NEAR') ? Math.min(maxDistance, 1) : maxDistance;
-    const freshness = [...scalpFilters].filter(chip => chip !== 'NEAR');
+    const freshness = [...scalpFilters];
     const items = scalpItems.filter(item => {
       const geometry = planGeometry(item.setup?.plan);
       const checks = {
         FRESH: geometry.freshness === 'FRESH',
-        WATCH: Boolean(item.watch) || geometry.freshness === 'WEAKENED',
+        WATCH: Boolean(item.watch) && !item.setup,
         SNIPER: Boolean(geometry.sniper_confluence),
       };
-      return (!activeOnly || item.setup || item.watch) && (!freshness.length || freshness.some(chip => checks[chip]))
+      const matches = scope === 'active' ? Boolean(item.setup) : scope === 'watch' ? !item.setup && Boolean(item.watch) : true;
+      return matches && (!freshness.length || freshness.some(chip => checks[chip]))
         && (distance === Infinity || (item.zone_distance_atr != null && item.zone_distance_atr <= distance))
         && item.symbol.includes(query);
     });
@@ -1868,15 +1929,17 @@
     const open = new Set([...$('scalp-content').querySelectorAll('details[open]')].map(item => item.dataset.symbol));
     const rows = items.map(item => ({
       ...item,
-      symbol_link: item.setup || item.watch ? planLink({
-        symbol: item.symbol, signal_id: item.setup?.signal_id,
-        direction: item.setup?.direction ?? item.watch?.direction,
-        tf: item.setup?.plan.structure_tf ?? item.watch?.zone.structure?.timeframe,
+      symbol_link: item.setup ? planLink({
+        symbol: item.symbol, signal_id: item.setup.signal_id,
+        direction: item.setup.direction, tf: item.setup.plan?.structure_tf,
+      }) : item.watch ? planLink({
+        symbol: item.symbol, direction: item.watch.direction, tf: item.watch.zone?.structure?.timeframe,
       }) : symBtn(item.symbol),
+      scope: item.setup ? 'С планом' : item.watch ? 'Наблюдение' : '—',
       setup_label: item.setup ? [item.setup.direction, setupLabel(item.setup.plan.setup_kind, item.setup.strategy_id),
         freshnessLabel(planGeometry(item.setup.plan).freshness), planGeometry(item.setup.plan).sniper_confluence ? 'SNIPER' : '']
         .filter(Boolean).join(' · ') : item.watch ? [item.watch.direction, 'WATCH', courseScoreText(item.watch.course_score, item.watch.score_breakdown), humanRejectReason(item.watch.reject_reason_ru)].filter(Boolean).join(' · ') : '—',
-      zone: (item.setup || item.watch) ? formatZoneLabel((item.setup || item.watch).zone) : '—',
+      zone: item.setup?.zone ? formatZoneLabel(item.setup.zone) : item.watch?.zone ? formatZoneLabel(item.watch.zone) : '—',
       anomaly: item.latest_anomaly ? `${item.latest_anomaly.kind} · z ${fmt(item.latest_anomaly.z_score, 1)}` : '—',
       next: ({WATCH:'Ждёт закрытия с подтверждением', FORMING:'Условия ещё формируются',
         PENDING:`Ожидает входа ${fmtPrice(item.setup?.plan.entry)}`,IN_TRADE:'Вход зафиксирован'})[item.stage] || '—',
@@ -1891,12 +1954,12 @@
       return;
     }
     const desktop = table([['Пара','symbol_link'],['Цена','price'],['RVOL','rvol'],['Магнит','magnet'],
-      ['Сетап','setup_label'],['Зона','zone'],['Дистанция ATR','zone_distance_atr'],['Стадия','stage'],
+      ['Режим','scope'],['Сетап','setup_label'],['Зона','zone'],['Дистанция ATR','zone_distance_atr'],['Стадия','stage'],
       ['Аномалия','anomaly'],['ΔSpot CVD 15m','spot_cvd'],['ΔFutures CVD 15m','futures_cvd'],
       ['ΔOI Binance 15m, USD','oi_delta'],['Что дальше','next']], rows, new Set(['symbol_link']));
     const mobile = rows.map(row => `<article class="scalp-row">
       <div class="scalp-row-main">${row.symbol_link}<b>${esc(row.price)}</b>
-        <span>${esc(row.setup_label)}</span><span>${row.zone_distance_atr === '—' ? '—' : `${esc(row.zone_distance_atr)} ATR`}</span>
+        <span>${esc(row.scope)} · ${esc(row.setup_label)}</span><span>${row.zone_distance_atr === '—' ? '—' : `${esc(row.zone_distance_atr)} ATR`}</span>
         ${row.stage ? `<span class="muted">${esc(tradeState(row.stage))}</span>` : ''}
       </div>
       <details data-symbol="${esc(row.symbol)}"${open.has(row.symbol) ? ' open' : ''}>
@@ -1914,6 +1977,8 @@
     ['Касание не наблюдалось', x.no_touch_observed], ['Время публикации неизвестно', x.unknown], ['Модельный вход', x.model_filled],
     ['VST принял', x.vst_accepted], ['VST исполнил', x.vst_filled],
   ];
+  const elapsed = (start, end, bound = false) => Number.isFinite(start) && Number.isFinite(end)
+    ? `${bound ? '≤ ' : ''}${fmt((end - start) / 1000, 2)} с` : '—';
   const rate = value => value == null ? '—' : percent(value * 100, 1);
   let statsRequest = 0;
   async function loadStats() {
@@ -1927,7 +1992,23 @@
         else if (value !== 'all') params.set('since_ms', Date.now() - Number(value) * 3600000);
       } else if (value.trim()) params.set(key, key === 'symbol' ? normalizeSymbolInput(value) : value);
     }
-    const data = await api(`stats?${params}`);
+    let data;
+    try {
+      data = await api(`stats?${params}`);
+      if (!data?.cohort_summary || !Array.isArray(data.recent_trades) || !Array.isArray(data.equity_curve)) {
+        throw new Error('Некорректный ответ статистики');
+      }
+    } catch (error) {
+      if (request !== statsRequest) return;
+      for (const id of ['stats-lifecycle', 'stats-lifecycle-cohorts', 'cohort-stats', 'cohort-tracks',
+        'recent-trades', 'calendar-cohorts', 'session-cohorts', 'diagnostics-rejects', 'failure-matrix', 'vst-stats']) {
+        $(id)?.replaceChildren();
+      }
+      $('equity-empty').hidden = true;
+      $('equity-chart').hidden = true;
+      $('stats-content').textContent = `Статистика недоступна: ${error.message}`;
+      return;
+    }
     if (request !== statsRequest) return;
     $('stats-lifecycle').innerHTML = metricsGrid(lifecycleMetrics(data.lifecycle_counts));
     $('stats-lifecycle-cohorts').innerHTML = table([
@@ -1994,17 +2075,20 @@
         const vstBadges = v18BadgesHtml(null, null, vst);
         const rulesHtml = v18BadgesHtml(x.v18_flags, x.risk_usdt, null, { hideVst: true }) || '<span class="muted">—</span>';
         return {
-          ts: x.formed_at_ms ? new Date(x.formed_at_ms).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—',
+          ts: x.formed_at_ms ? `${dateTime(x.formed_at_ms, {timeZone: 'UTC', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'})} UTC` : '—',
           ver: `<span class="v18-badge ver">v${esc(x.logic_version)}</span>`,
           symbol: planLink({ symbol: x.symbol, signal_id: x.signal_id, direction: x.direction, tf: x.tf }),
           side: `<span class="dir-badge ${x.direction === 'LONG' ? 'long' : 'short'}">${esc(x.direction)}</span> ${esc(x.tf || '')}`,
           rules: rulesHtml,
-          model: `${esc(tradeState(x.state))}${x.rr_net != null ? ` · ${fmt(x.rr_net, 2)}R` : ''}`,
+          plan_rr: x.rr_net == null ? '—' : `${fmt(x.rr_net, 2)}R`,
+          model: `${tradeState(x.state)}${x.model_pnl_r == null ? '' : ` · ${fmt(x.model_pnl_r, 2)}R`}`,
+          ack_touch: elapsed(x.tg_ack_ms, x.first_touch_ms, x.first_touch_source === 'candle_close_bound'),
+          fill_ack: elapsed(x.entered_at_ms, x.tg_ack_ms),
           vst: (vstParts.length || vstBadges) ? `${vstParts.join(' · ')}${vstBadges}` : '<span class="muted">—</span>',
         };
       });
       $('recent-trades').innerHTML = table(
-        [['Время','ts'],['Версия','ver'],['Монета','symbol'],['Сторона / ТФ','side'],['Правила / Риск','rules'],['Модель','model'],['BingX VST · защита / выход','vst']],
+        [['Время','ts'],['Версия','ver'],['Монета','symbol'],['Сторона / ТФ','side'],['Правила / Риск','rules'],['План (RR до цели)','plan_rr'],['Модель (от fill)','model'],['ACK → touch','ack_touch'],['fill → ACK','fill_ack'],['BingX VST (демо)','vst']],
         recent,
         new Set(['ver', 'symbol', 'side', 'rules', 'vst']),
       );
@@ -2013,7 +2097,7 @@
       strategy: strategyLabel(strategy), n: x.n, n_eff: x.n_eff, bounds: `${fmt(x.expectancy_pess, 2)} … ${fmt(x.expectancy_opt, 2)}`,
       ambiguous: rate(x.ambiguous_rate), a: fmt(x.track_a_mean_r, 2), b: fmt(x.track_b_mean_r, 2),
       mae: fmt(x.mae_p85_winners_r, 2), mfe: fmt(x.mfe_median_all_r, 2),
-      loser_mfe: fmt(x.mfe_median_losers_r, 2), touch: percent(x.touch_only_fill_rate_pct),
+      loser_mfe: fmt(x.mfe_median_losers_r, 2), touch: `${percent(x.touch_only_fill_rate_pct)} (N=${fmt(x.touch_only_fill_sample_count, 0)})`,
       sample: x.sample_label ? `<span class="badge amber">${esc(x.sample_label)}</span>` : '',
     }));
     const cohorts = data.publication_cohorts || {};
@@ -2125,19 +2209,29 @@
     $('venues-content').innerHTML = table([['Биржа','venue'],['Рынки','markets'],['Данные с запуска','data'],['Срезы OI','oi'],['События ликвидации','liquidations'],['HTTP 429','limited']], venues);
   }
   async function loadMacro() {
-    const data=await api('macro');const m=data.metrics||{};
-    const metrics = ['US10Y', 'DXY', 'USDJPY', 'Gold', 'Oil', 'Nasdaq', 'VIX'];
-    const event = data.calendar;
-    const label = event?.event_name
-      ? [event.event_name, event.ts_ms && `${timeWithMinutes.format(event.ts_ms)} UTC`, event.impact].filter(Boolean).join(' · ')
-      : 'календарь —';
-    $('macro-line').innerHTML = metrics.map(key => `<span>${key} ${fmt(m[key], 2)}</span>`).join('')
-      + `<span>${esc(label)}</span>`;
-    $('macro-line').classList.toggle('amber-text', Boolean(data.macro_window && ['High', 'Medium'].includes(event?.impact)));
+    try {
+      const data = await api('macro');
+      if (!data?.metrics || typeof data.metrics !== 'object' || Array.isArray(data.metrics)) {
+        throw new Error('Некорректный ответ макро');
+      }
+      const m = data.metrics;
+      const metrics = ['US10Y', 'DXY', 'USDJPY', 'Gold', 'Oil', 'Nasdaq', 'VIX'];
+      const event = data.calendar;
+      const label = event?.event_name
+        ? [event.event_name, event.ts_ms && `${timeWithMinutes.format(event.ts_ms)} UTC`, event.impact].filter(Boolean).join(' · ')
+        : 'календарь —';
+      $('macro-line').innerHTML = metrics.map(key => `<span>${key} ${fmt(m[key], 2)}</span>`).join('')
+        + `<span>${esc(label)}</span>`;
+      $('macro-line').classList.toggle('amber-text', Boolean(data.macro_window && ['High', 'Medium'].includes(event?.impact)));
+    } catch (error) {
+      $('macro-line').textContent = `Макро недоступно: ${error.message}`;
+      $('macro-line').classList.remove('amber-text');
+    }
   }
 
   async function activateTab(tab, { push = true } = {}) {
     state.tab=tab;
+    if (tab !== 'scanner') funnelController?.abort();
     syncUrl({ push });
     connectWs();
     document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));
@@ -2157,7 +2251,6 @@
     if (marketWs && marketSubscription === subscription && marketWs.readyState < WebSocket.CLOSING) return;
     const previous = marketWs;
     const ws = new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws/live?${subscription}`);
-    let freshnessTimer;
     marketWs = ws;
     marketSubscription = subscription;
     setWsStatus(false);
@@ -2173,22 +2266,20 @@
     ws.onmessage = event => {
       if (marketWs !== ws || state.tab !== 'terminal') return;
       const data=JSON.parse(event.data);
-      clearTimeout(freshnessTimer);
-      setWsStatus(true, data.market_data_ok === true && data.market_data_fresh !== false && data.symbol_data_fresh !== false);
-      freshnessTimer = setTimeout(() => {
-        if (marketWs === ws && ws.readyState === WebSocket.OPEN) setWsStatus(true);
-      }, 5000);
+      setWsStatus(true);
       if(data.type==='market_update' && state.charts && state.coin?.symbol === state.symbol && state.coin.source_venue === 'binanceusdm' && state.coin.timeframe === state.tf && data.candles) {
         const quote = (data.prices || []).find(x=>x.symbol===state.symbol);
         if (quote?.price != null && quote.price_ts_ms != null
-            && data.as_of_ms - quote.price_ts_ms >= 0 && data.as_of_ms - quote.price_ts_ms <= 120000) {
+            && data.as_of_ms - quote.price_ts_ms >= 0 && data.as_of_ms - quote.price_ts_ms <= 12_000
+            && quote.price_ts_ms >= (state.coin.price_ts_ms || 0)) {
           const coin = state.coin;
           const oldPrice = coin.price;
           coin.price = quote.price;
           coin.price_ts_ms = quote.price_ts_ms;
+          coin.price_source = 'binance_ticker';
           setChartQuote(state.charts, quote.price);
           scheduleChartLabels(state.charts);
-          renderQuote(quote.price, quote.price_ts_ms);
+          renderQuote(coin);
           const priceEl = $('coin-telemetry-price');
           if (priceEl) priceEl.textContent = fmtTickPrice(quote.price, coin.tick_size);
           if (oldPrice !== coin.price && (coin.zones || []).some(zone =>
@@ -2203,7 +2294,10 @@
         if (!candle) return;
         const time = Math.floor(candle.ts_ms / 1000);
         const main = state.charts.main;
-        if (time >= state.charts.lastBarTime) {
+        const provisional = candle.bar_status !== 'final';
+        const current = candle.ts_ms <= data.as_of_ms && data.as_of_ms < candle.ts_ms + widths[state.tf] * 1000;
+        if (time >= state.charts.lastBarTime && (!provisional || (current && time > state.charts.lastFinalTime))) {
+          if (!provisional) state.charts.lastFinalTime = time;
           main.update({time,open:candle.open,high:candle.high,low:candle.low,close:candle.close});
           if (time > state.charts.lastBarTime) state.charts.barTimes.push(time);
           state.charts.lastBarTime = time;
@@ -2211,7 +2305,6 @@
       }
     };
     ws.onclose = () => {
-      clearTimeout(freshnessTimer);
       if (marketWs !== ws) return;
       marketWs = null;
       setWsStatus(false);
@@ -2420,7 +2513,8 @@
       ...(state.tab === 'scanner' ? [] : [loadScalp()])]);
   }
   start();
-  setInterval(()=>loadMacro().catch(()=>{}),60000);
+  setInterval(loadMacro, 60000);
+  setInterval(() => { setPriceStatus(); refreshCountdown(); }, 1000);
   setInterval(()=>{
     if (state.tab === 'terminal' && !document.hidden && !coinPending) {
       loadCoin({ silent: true, preserveViewport: true });

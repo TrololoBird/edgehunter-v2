@@ -343,6 +343,7 @@ class EdgeHunterApp:
             self.web_app = web
             config = uvicorn.Config(
                 web, host=self.host, port=self.port,
+                ws="websockets",
                 log_level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info"),
                 ws_max_queue=32, ws_max_size=1_048_576,
                 ws_ping_interval=20.0, ws_ping_timeout=20.0,
@@ -912,6 +913,7 @@ class EdgeHunterApp:
                         "text": render_minute_card(asdict(event), tier1=True),
                         "_transport_ttl_ms": 20_000,
                         "_urgent": True,
+                        "_delivery_policy": "muted" if event.kind == "BREAKOUT" else "send",
                     }
             if observed or channel == "telegram":
                 rows.append((event, observed, reason, channel, episode))

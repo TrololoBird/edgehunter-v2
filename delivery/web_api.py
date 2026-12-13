@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import math
 import os
+import secrets
 import sqlite3
 import time
 from contextlib import asynccontextmanager, suppress
@@ -17,7 +19,7 @@ from urllib.parse import urlencode
 
 import aiohttp
 import orjson
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -157,7 +159,7 @@ class ReadOnlySQLitePool:
             self._available.put_nowait(connection)
 
     def _open_sync(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(f"file:{self.path.resolve()}?mode=ro", uri=True,
+        connection = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True,
                                      timeout=5, check_same_thread=False)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA query_only=ON")
@@ -319,7 +321,57 @@ def create_app(
             if session is not None and not session.closed:
                 await session.close()
 
-    app = FastAPI(title="EdgeHunter v2", version="2.0", lifespan=lifespan)
+    enable_docs = os.getenv("EDGEHUNTER_ENABLE_API_DOCS", "").casefold() == "true"
+    minimal_health = os.getenv("EDGEHUNTER_HEALTH_MINIMAL", "").casefold() == "true"
+    basic_user = os.getenv("EDGEHUNTER_WEB_BASIC_USER")
+    basic_pass = os.getenv("EDGEHUNTER_WEB_BASIC_PASS")
+    expected_basic = f"{basic_user}:{basic_pass}".encode() if basic_user and basic_pass else None
+    app = FastAPI(title="EdgeHunter v2", version="2.0", lifespan=lifespan,
+                  docs_url="/docs" if enable_docs else None, redoc_url="/redoc" if enable_docs else None,
+                  openapi_url="/openapi.json" if enable_docs else None)
+
+    def web_authorized(header: str) -> bool:
+        if expected_basic is None:
+            return True
+        scheme, _, encoded = header.partition(" ")
+        if scheme.casefold() != "basic":
+            return False
+        try:
+            return secrets.compare_digest(base64.b64decode(encoded, validate=True), expected_basic)
+        except ValueError:
+            return False
+
+    @app.middleware("http")
+    async def protect_web(request: Request, call_next):
+        if web_authorized(request.headers.get("authorization", "")):
+            response = await call_next(request)
+        else:
+            response = Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="EdgeHunter"'})
+        docs_assets = " 'unsafe-inline' https://cdn.jsdelivr.net" if enable_docs and request.url.path in {
+            "/docs", "/redoc", "/docs/oauth2-redirect",
+        } else ""
+        response.headers.update({
+            "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
+            "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
+            "Content-Security-Policy": (
+                "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; "
+                f"script-src 'self'{docs_assets}; style-src 'self' 'unsafe-inline'"
+                f"{' https://cdn.jsdelivr.net' if docs_assets else ''}; img-src 'self' data:; connect-src 'self'"
+            ),
+        })
+        return response
+
+    def health_fields(payload):
+        if not minimal_health:
+            return payload
+        public = (
+            "status", "ok", "data_quality_ok", "lifecycle_state", "as_of_ms", "uptime_sec", "warmup_elapsed_s",
+            "signal_logic_version", "vst_mode", "course_core_count", "ready_core_count", "fresh_tickers",
+            "ws_lag_ms", "loop_lag_p95_ms", "loop_lag_max_ms", "tg_poll_errors", "delivery_degraded",
+            "engine_rss_bytes", "engine_pss_bytes", "engine_threads", "engine_cpu_pct", "engine_main_thread_cpu_pct",
+            "delivery_rss_bytes", "delivery_pss_bytes", "liquidation_history",
+        )
+        return {name: payload[name] for name in public if name in payload}
     app.state.started_at_ms = _now_ms()
     app.state.repository = repository
     app.state.read_pool = pool
@@ -387,7 +439,7 @@ def create_app(
             engine_rss = payload.get("engine_rss_bytes")
             integration_status = dict(payload.get("integrations") or {})
             integration_status["telegram"] = {**(integration_status.get("telegram") or {}), "poll_errors": poll_errors}
-            return {
+            return health_fields({
                 **payload, "status": "ok" if healthy else "degraded", "ok": healthy,
                 "liquidation_history": True,
                 "lifecycle_state": payload.get("lifecycle_state") or ("READY" if healthy else "BOOTING"),
@@ -411,7 +463,7 @@ def create_app(
                 "ws_decode_errors": ws_decode_errors,
                 "sqlite_wal": {"mode": app.state.health_journal, "wal_bytes": app.state.health_resources["wal_bytes"]},
                 "parquet": {**app.state.health_parquet, "writer": payload.get("parquet_writer")},
-            }
+            })
         stats = _feed_stats(app.state.feed)
         journal = app.state.health_journal
         wal_status = str(journal).lower() == "wal"
@@ -442,7 +494,7 @@ def create_app(
         reference = store.build_snapshot("BTCUSDT", as_of_ms=now_ms) if store is not None else None
         coin = coin_states.get("BTCUSDT", now_ms, max_age_ms=180_000)
         universe = getattr(app.state.feed, "universe_status", lambda: {})()
-        return _safe({
+        return _safe(health_fields({
             "queue_drops_total": getattr(app.state.feed, "queue_drops_total", None),
             "queue_drops": dict(getattr(app.state.feed, "queue_drops", {}) or {}),
             "queue_drops_by_queue": getattr(app.state.feed, "queue_drops_by_queue", None),
@@ -482,7 +534,7 @@ def create_app(
             "sqlite_wal": {"mode": journal, "ok": wal_status,
                            "wal_bytes": resources["wal_bytes"]},
             "parquet": {**app.state.health_parquet, "writer": writer},
-        })
+        }))
 
     @app.get("/api/market-venues")
     async def market_venues() -> dict[str, Any]:
@@ -733,12 +785,15 @@ def create_app(
             bars_now = [bar for bar in bars_now if bar["bar_status"] == "final"
                         or bar["ts_ms"] <= now_cur < bar["ts_ms"] + width]
             payload.update(candles=bars_now, **candle_metadata(bars_now, timeframe, now_cur))
+            payload["price_source"] = "binance_ticker" if payload.get("price_ts_ms") is not None else None
             if bars_now:
                 candles_as_of = min(now_cur, bars_now[-1]["ts_ms"] + TIMEFRAME_MS[timeframe])
                 payload["candles_as_of_ms"] = candles_as_of
-                if payload.get("price") is None or freshness_status == "STALE":
+                if payload.get("price") is None or payload.get("price_ts_ms") is None or freshness_status == "STALE":
                     payload["price"] = bars_now[-1]["close"]
-                    payload["price_ts_ms"] = candles_as_of
+                    live_bar = bars_now[-1]["bar_status"] == "provisional"
+                    payload["price_ts_ms"] = payload["as_of_ms"] if live_bar else candles_as_of
+                    payload["price_source"] = "provisional_candle" if live_bar else "final_candle"
             payload["universe"] = {**(payload.get("universe") or {}), "symbol_contour": current_contour}
             payload["in_core"] = in_core_now
             pd_rows = await pool.fetch_all("SELECT state_json FROM pump_dump_state WHERE symbol=?", (symbol,))
@@ -1374,7 +1429,7 @@ def create_app(
                                    AND (o.id IS NULL OR o.state IN ('PENDING','SENDING'))), 0) AS pending,
                       COALESCE(SUM(c.delivery_channel='telegram'
                                    AND (c.reject_reason='expired' OR o.state IN ('EXPIRED','TRANSPORT_EXPIRED','DISPATCH_SLA_BREACH'))), 0) AS expired,
-                      COALESCE(SUM(o.state='AMBIGUOUS'),0) AS ambiguous,
+                      COALESCE(SUM(o.state IN ('AMBIGUOUS','AMBIGUOUS_VERIFY')),0) AS ambiguous,
                       COALESCE(SUM(o.state='SENT' AND c.delivered_ms-c.received_ms>=180000),0) AS delivered_late,
                       COALESCE(SUM(c.delivery_channel='internal_trigger' AND c.reject_reason IS NULL),0) AS internal,
                       MAX(CASE WHEN o.state='SENT' THEN c.delivered_ms-c.received_ms END) AS max_since_received_ms
@@ -1715,6 +1770,7 @@ def create_app(
                    s.entered_at_ms,s.closed_at_ms,s.entry_price,s.entry_fill_px,s.sl_price,s.tp1_price,s.tp2_price,
                    s.rr_net,s.setup_json,s.terminal_reason,s.decision_policy_id,s.fill_evidence,s.markouts_json,
                    b.outcome_policy_id,b.funding_carry_pct,b.funding_carry_r,b.pnl_r_net_with_carry,
+                   b.pnl_r_net AS model_pnl_r,s.tg_ack_ms,s.first_touch_ms,s.first_touch_source,
                    w.state AS vst_state,w.position_status AS vst_position_status,w.entry_order_status AS vst_entry_order_status,
                    w.reason AS vst_reason,w.realized_pnl_usdt AS vst_pnl_usdt,w.vst_fill_px AS vst_fill_px,
                    w.filled_qty AS vst_filled_qty,w.execution_json AS vst_execution_json
@@ -1737,7 +1793,8 @@ def create_app(
                 "state": "CENSORED_AFTER_ENTRY" if row["terminal_reason"] == "CENSORED_AFTER_ENTRY" else row["state"],
                 "logic_version": row["logic_version"],
                 **{key: row[key] for key in ("decision_policy_id", "outcome_policy_id", "fill_evidence",
-                                             "funding_carry_pct", "funding_carry_r", "pnl_r_net_with_carry")},
+                                             "funding_carry_pct", "funding_carry_r", "pnl_r_net_with_carry",
+                                             "model_pnl_r", "tg_ack_ms", "first_touch_ms", "first_touch_source")},
                 **(json.loads(row["markouts_json"]) if row["markouts_json"] else {}),
                 "tf": setup.get("structure_tf"),
                 "setup_kind": setup.get("setup_kind"),
@@ -1773,6 +1830,9 @@ def create_app(
 
     @app.websocket("/ws/live")
     async def ws_live(websocket: WebSocket) -> None:
+        if not web_authorized(websocket.headers.get("authorization", "")):
+            await websocket.close(code=1008)
+            return
         symbol = websocket.query_params.get("symbol", "BTCUSDT").strip().upper()
         timeframe = websocket.query_params.get("tf", "5m")
         if timeframe not in TIMEFRAME_NAMES or not symbol.isalnum() or len(symbol) > 32:
@@ -1841,9 +1901,11 @@ def create_app(
                             "symbol": symbol, "price": coin["price"], "price_ts_ms": coin["price_ts_ms"],
                         }], candles=[])
                         if coin["candle"]:
-                            payload["candles"].append({
-                                "symbol": symbol, "timeframe": timeframe, **json.loads(coin["candle"]),
-                            })
+                            live_row = json.loads(coin["candle"])
+                            if live_row["ts_ms"] <= now_ms < live_row["ts_ms"] + TIMEFRAME_MS[timeframe]:
+                                payload["candles"].append({
+                                    "symbol": symbol, "timeframe": timeframe, **live_row, "bar_status": "provisional",
+                                })
                 elif feed_obj is not None and count != previous_messages:
                     payload["type"] = "market_update"
                     payload["candles"] = []
@@ -1853,7 +1915,10 @@ def create_app(
                         candle = live or feed_obj.store.latest_candle(symbol, timeframe, as_of_ms=now_ms)
                         if candle is not None and candle != previous_candle:
                             previous_candle = candle
-                            payload["candles"].append({"symbol": symbol, "timeframe": timeframe, **asdict(candle)})
+                            payload["candles"].append({
+                                "symbol": symbol, "timeframe": timeframe, **asdict(candle),
+                                "bar_status": "provisional" if live is not None else "final",
+                            })
                         if now_ms - previous_context_ms >= 5000:
                             snapshot = feed_obj.store.build_snapshot(symbol, as_of_ms=now_ms)
                             state = coin_states.get(symbol, now_ms, max_age_ms=180_000)
@@ -1920,15 +1985,19 @@ async def _fetch_binance_klines(
     for item in raw:
         if not isinstance(item, list) or len(item) < 8:
             continue
-        candles.append({
-            "ts_ms": int(item[0]),
-            "open": float(item[1]),
-            "high": float(item[2]),
-            "low": float(item[3]),
-            "close": float(item[4]),
-            "volume": float(item[5]),
-            "quote_volume": float(item[7]),
-        })
+        try:
+            stamp = int(item[0])
+            opened, high, low, close, volume = (float(value) for value in item[1:6])
+            quote_volume = float(item[7])
+            if (stamp < 0 or not all(math.isfinite(value) for value in (opened, high, low, close, volume, quote_volume))
+                    or not 0 < low <= min(opened, close) <= max(opened, close) <= high
+                    or min(volume, quote_volume) < 0):
+                continue
+            candles.append({"ts_ms": stamp, "open": opened, "high": high, "low": low, "close": close,
+                            "volume": volume, "quote_volume": quote_volume})
+        except (OverflowError, TypeError, ValueError):
+            continue
+    candles.sort(key=lambda bar: bar["ts_ms"])
     return candles
 
 
@@ -1981,6 +2050,8 @@ async def _on_demand_coin_fallback(
         "symbol": symbol,
         "timeframe": timeframe,
         "price": price,
+        "price_ts_ms": (min(as_of_ms, int(candles[-1]["ts_ms"]) + width) if candles
+                        else (pd_state or {}).get("last_bar_ts_ms")),
         "as_of_ms": as_of_ms,
         "source_venue": "binanceusdm",
         "candles": candles,
