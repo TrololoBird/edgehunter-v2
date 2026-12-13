@@ -3,10 +3,12 @@
 import argparse
 import asyncio
 import sqlite3
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
+from random import Random
 from statistics import mean
 
 import orjson
@@ -16,7 +18,13 @@ from engine.course_structure import course_levels
 from execution.signal_book import SignalBook, signal_replay_window
 from snapshot.history_provider import CandleHistoryProvider
 from storage.course_decision_archive import decision_data, encode, iter_packets, restore_inputs
-from strategies.course import course_decisions
+from strategies.course import (MAX_STOP_ATR_BY_TF, TARGET_NET_R, TP2_MAX_ATR,
+                               TRADE_TFS, course_decisions)
+
+DAY_MS = 86_400_000
+CONTROL_FROM = int(datetime(2027, 1, 11, tzinfo=UTC).timestamp() * 1000)
+CONTROL_TO = int(datetime(2027, 2, 8, tzinfo=UTC).timestamp() * 1000)
+VARIANTS = ("baseline", "range_half", "no_score")
 
 
 class ReplayJournal:
@@ -77,7 +85,7 @@ async def simulate(history, current, plan, anchor, cutoff, tick_size):
     await SignalBook(journal).replay_active(row, bars, as_of_ms=cutoff, tick_size=tick_size)
     return {
         "state": row["state"], "entry_ms": row["entered_at_ms"], "fill_evidence": row.get("fill_evidence"),
-        "outcomes": journal.outcomes, "minutes_available": len(bars), "minutes_requested": (end-start)//60_000,
+        "outcomes": journal.outcomes, "reason": row.get("reject_reason"), "minutes_available": len(bars), "minutes_requested": (end-start)//60_000,
     }
 
 
@@ -104,12 +112,61 @@ def summarize(rows, anchor):
     }
 
 
+def resolved_return(result):
+    if result is None:
+        return 0.0
+    if result["state"] in {"EXPIRED", "MISSED"} and result.get("reason") != "UNVERIFIABLE_DATA_GAP":
+        return 0.0
+    track = result.get("outcomes", {}).get("a")
+    if track is None or track["exit_reason"].startswith("AMBIGUOUS"):
+        return None
+    return track["pnl_r_net"]
+
+
+def compare(base, alternative, args, coverage):
+    # Bootstrap UTC days rather than treating overlapping minute paths as independent.
+    deltas = defaultdict(list)
+    eligible = len(base.keys() | alternative.keys())
+    for key in base.keys() | alternative.keys():
+        first, second = base.get(key), alternative.get(key)
+        before = resolved_return(first["admitted"] if first else None)
+        after = resolved_return(second["admitted"] if second else None)
+        if before is not None and after is not None:
+            day = (first or second)["evaluation_ms"] // DAY_MS
+            deltas[day].append(after - before)
+    pairs = sum(map(len, deltas.values()))
+    result = {
+        "pairs": pairs, "eligible": eligible, "days": len(deltas), "ci95_delta_net_r": None,
+        "extra_plans": len(alternative.keys() - base.keys()), "removed_plans": len(base.keys() - alternative.keys()),
+        "conclusion": "insufficient_coverage",
+    }
+    if (pairs < 100 or len(deltas) < 20 or 5 * pairs < 4 * eligible
+            or not coverage["packets"] or 5 * coverage["reproduced"] < 4 * coverage["packets"]):
+        return result
+    days = [(sum(deltas[day]), len(deltas[day])) for day in sorted(deltas)]
+    rng = Random(2504)
+    estimates = []
+    for _ in range(2000):
+        sample = rng.choices(days, k=len(days))
+        estimates.append(sum(v for v, _ in sample) / sum(n for _, n in sample))
+    estimates.sort()
+    result["ci95_delta_net_r"] = [estimates[50], estimates[1949]]
+    if (args.from_ms, args.to_ms) == (CONTROL_FROM, CONTROL_TO):
+        result["conclusion"] = "improved" if estimates[50] > 0 else "improvement_not_established"
+    else:
+        result["conclusion"] = "exploratory_window"
+    return result
+
+
 async def run(args):
     anchors = read_signal_anchors(args.db)
     history = CandleHistoryProvider(args.parquet)
     coverage = Counter()
     discrepancies = []
     plans = {}
+    research_base = {}
+    research_variant = {}
+    score_counts = Counter()
     revisions = set()
     for packet in iter_packets(args.archive):
         stamp = packet["snapshot"]["as_of_ms"]
@@ -134,21 +191,65 @@ async def run(args):
         for decision in results:
             plan = decision.plan
             if plan is not None and plan.signal_id in admitted:
-                plans.setdefault(plan.signal_id, (plan, snapshot, packet["logic_version"]))
-    trades = []
-    for signal_id, (plan, snapshot, version) in plans.items():
-        admitted, published = anchors.get(signal_id, (None, None))
-        trades.append({
-            "signal_id": signal_id, "strategy": plan.strategy_id, "tf": plan.structure_tf,
-            "admitted": await simulate(history, version, plan, admitted, args.cutoff_ms, snapshot.tick_size),
-            "published": await simulate(history, version, plan, published, args.cutoff_ms, snapshot.tick_size),
-        })
+                plans.setdefault(plan.signal_id, (plan, snapshot, packet["logic_version"], None))
+        if args.variant == "baseline" or not packet["context"]:
+            continue
+        metrics = {}
+        _, _, _, candidates = evaluate_packet(args.archive, packet, research_variant=args.variant, diagnostics=metrics)
+        for destination, evaluations in ((research_base, results), (research_variant, candidates)):
+            for decision in evaluations:
+                if decision.plan is None or decision.final_reason is not None:
+                    continue
+                zone_id = decision.zone.zone_id
+                if zone_id not in destination or stamp < destination[zone_id][1].as_of_ms:
+                    score = metrics.get(zone_id, {}).get("course_score") if destination is research_variant else None
+                    destination[zone_id] = decision.plan, snapshot, packet["logic_version"], score
+        if args.variant == "no_score":
+            for metric in metrics.values():
+                if (score := metric.get("course_score")) is not None:
+                    score_counts[score] += 1
+
+    async def outcomes(selected, *, research=False):
+        trades = {}
+        for key, (plan, snapshot, version, score) in selected.items():
+            admitted, published = anchors.get(plan.signal_id, (None, None))
+            if research:
+                # A hypothetical candidate cannot acquire a real Telegram timestamp.
+                admitted, published = snapshot.as_of_ms, None
+            trades[key] = {
+                "signal_id": plan.signal_id, "strategy": plan.strategy_id, "tf": plan.structure_tf,
+                "evaluation_ms": snapshot.as_of_ms, "score": score,
+                "admitted": await simulate(history, version, plan, admitted, args.cutoff_ms, snapshot.tick_size),
+                "published": await simulate(history, version, plan, published, args.cutoff_ms, snapshot.tick_size),
+            }
+        return trades
+
+    trades = list((await outcomes(plans)).values())
     report = {
         "variant": args.variant, "code_versions": sorted(revisions), "coverage": coverage,
         "from_ms": args.from_ms, "to_ms": args.to_ms, "cutoff_ms": args.cutoff_ms,
         "baseline_discrepancies": discrepancies,
         "admitted": summarize(trades, "admitted"), "published": summarize(trades, "published"), "trades": trades,
+        "geometry_bounds": [{
+            "tf": tf, "max_stop_atr": MAX_STOP_ATR_BY_TF[tf], "max_tp2_atr": TP2_MAX_ATR[tf],
+            "required_net_r": TARGET_NET_R,
+            "maximum_stop_satisfies_floor_with_positive_cost": TP2_MAX_ATR[tf] > TARGET_NET_R * MAX_STOP_ATR_BY_TF[tf],
+        } for tf in TRADE_TFS],
     }
+    if args.variant != "baseline" and not discrepancies:
+        base = await outcomes(research_base, research=True)
+        alternative = await outcomes(research_variant, research=True)
+        curve = defaultdict(list)
+        for row in alternative.values():
+            curve[row["score"]].append(row)
+        report["research"] = {
+            "anchor": "evaluation_timestamp", "baseline": summarize(list(base.values()), "admitted"),
+            "alternative": summarize(list(alternative.values()), "admitted"),
+            "score_evaluations": sorted(score_counts.items()),
+            "score_curve": [{"score": score, **summarize(samples, "admitted")} for score, samples in curve.items()],
+            "comparison": compare(base, alternative, args, coverage),
+            "baseline_plans": base, "alternative_plans": alternative,
+        }
     with args.output.open("xb") as dest:
         dest.write(orjson.dumps(report, option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS) + b"\n")
     return not discrepancies and bool(coverage["reproduced"])
@@ -162,7 +263,7 @@ def main():
     parser.add_argument("--from-ms", type=int, required=True)
     parser.add_argument("--to-ms", type=int, required=True)
     parser.add_argument("--cutoff-ms", type=int)
-    parser.add_argument("--variant", choices=("baseline",), default="baseline")
+    parser.add_argument("--variant", choices=VARIANTS, default="baseline")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.cutoff_ms = args.to_ms if args.cutoff_ms is None else args.cutoff_ms

@@ -39,3 +39,13 @@ The actual admission timestamp is a lower bound for both market and limit model 
 For 1h and 4h Course models, the journal stores historical Binance settlement carry by track, weighted by the fraction still open at each settlement. Funding-inclusive net R sits beside trading net R. A missing settlement history produces a null carry. Ambiguous model returns use bounds from the actual fill, stop, target, costs and Track B risk scale. `episode_count` reports the number of overlapping-exposure episodes.
 
 While collecting the Wave 4 cohort, freeze setup families, thresholds, execution assumptions and outcome definitions. Archive outside the cohort any later policy change with a new identifier. Evaluate evidence coverage, fills, ACK and touch ordering, MFE/MAE and net expectancy after costs per cohort. VST stays paused pending the independent release criteria in the [system specification](SPEC_V2.md#условия-рассмотрения-разморозки-vst).
+
+### Контрольный протокол офлайн-экспериментов
+
+Окно подбора — с 14 декабря 2026 00:00 UTC до 11 января 2027 00:00 UTC. Контрольное окно — с 11 января до 8 февраля 2027 00:00 UTC. Правая граница исключается. Исходы можно дочитать после конца окна по закреплённому сроку модели.
+
+Эксперименты `range_half` и `no_score` сравниваются по отдельности с `baseline`. Цены восстанавливаются из входов Engine. Контрфактический тест использует время оценки и текущую оценку торговых издержек Course. Траектория A учитывает реальные доли модельных выходов с TP, SL и BE. Издержки модели включают принятую комиссию и спред. Архив минутных свечей оставляет без оценки очередь ордера, фактическое проскальзывание и funding carry. Ветку после реальной публикации считать только по сохранённому Telegram ACK.
+
+Для вывода об улучшении требуется совпадение baseline по полным входам, покрытие не ниже 80%, не менее 100 сопоставимых пар на 20 UTC-днях и нижняя граница 95%-го интервала разницы net R строго выше нуля. Интервал строится повторной выборкой UTC-дней. Неисполненный план с проверенным сроком оценивается в 0R, пропуски данных и неоднозначные исходы исключаются из сравнимой выборки. Итоги каждого варианта публикуются вместе со знаменателями, fill rate, долей неоднозначных и MFE/MAE.
+
+Контрольная зона имеет ту же ширину и направление и отличается по расстоянию до рынка не более чем на 0,25 ATR. Точное равенство расстояний на той же стороне дублировало бы исходную зону. Касание ищется в пределах шести часов, реакция — в пределах 60 минут с порогом 0,5 ATR за границей зоны. Реакции на одной свече с неизвестным порядком выделяются отдельно.

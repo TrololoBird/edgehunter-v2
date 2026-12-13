@@ -519,7 +519,7 @@ async def analyze_market(
 
     if state.data_gaps:
         await publish([])
-        if archive_decisions is not None and in_core:
+        if archive_decisions is not None:
             archive_decisions(snapshot, selection, phase_copy, None, (), (), univ_status, state.data_gaps)
         strategies = tuple(dict.fromkeys(COURSE_STRATEGIES.values()))
         return {
@@ -649,9 +649,9 @@ async def analyze_market(
         strategy_results[code] += 1
         strategy_results_by_strategy.setdefault(strategy, Counter())[code] += 1
 
-    if archive_decisions is not None and in_core:
-        archive_decisions(snapshot, selection, course_phase, admission_context, evaluation,
-                          snapshot_decisions, univ_status, ())
+    if archive_decisions is not None:
+        archive_decisions(snapshot, selection, course_phase if in_core else phase_copy,
+                          admission_context if in_core else None, evaluation, snapshot_decisions, univ_status, ())
     await publish(snapshot_decisions)
     return {
         "zone_count": len(selection.zones),

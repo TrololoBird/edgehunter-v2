@@ -45,3 +45,30 @@ def test_course_replay_preserves_observed_inputs_after_corrected_bar(tmp_path):
         assert orjson.loads(encode([decision_data(d) for d in replay])) == packet["decisions"]
 
     asyncio.run(exercise())
+
+
+def test_research_does_not_claim_improvement_with_insufficient_control_coverage():
+    from types import SimpleNamespace
+
+    from tools.replay_course_decisions import CONTROL_FROM, CONTROL_TO, compare
+
+    args = SimpleNamespace(from_ms=CONTROL_FROM, to_ms=CONTROL_TO)
+    result = compare({}, {
+        "extra": {"evaluation_ms": CONTROL_FROM, "admitted": {
+            "state": "OUTCOME", "outcomes": {"a": {"exit_reason": "TP2", "pnl_r_net": 2}},
+        }},
+    }, args, {"packets": 1, "reproduced": 1})
+    assert result["extra_plans"] == 1
+    assert result["conclusion"] == "insufficient_coverage"
+    assert result["ci95_delta_net_r"] is None
+
+
+def test_touch_order_and_control_range_are_explicit():
+    from tools.audit_course_levels import control_range, reaction
+
+    control = control_range(99, 99.1, 1, 100, 1, [(99, 99.1)])
+    assert control is not None
+    assert control[1] - control[0] == 99.1 - 99
+    bars = (Candle(60_000, 100, 101, 99, 99.1, 1),)
+    assert reaction(bars, 60_000, 99, 99.1, 1, 1) == "ambiguous"
+    assert reaction(bars, 0, 99, 99.1, 1, 1) == "data_gap"

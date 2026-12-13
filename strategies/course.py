@@ -583,7 +583,11 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                      oi_quantities: tuple[tuple[int, float], ...] = (), spot_quote_vol_15m: float = 0,
                      bar_decisions: CourseBarDecisions | None = None,
                      bar_flow: tuple[float | None, float | None, float] | None = None,
+                     research_variant: str = "baseline",
                      ) -> list[CourseDecision]:
+    if research_variant not in {"baseline", "range_half", "no_score"}:
+        raise ValueError(f"Unknown Course research variant {research_variant}")
+    range_fraction = .50 if research_variant == "range_half" else .25
     if diagnostics is None:
         diagnostics = {}
     grouped = {tf: closed_series(snapshot, tf) for tf in TRADE_TFS}
@@ -639,7 +643,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
     def limit_entry_rejection(meta, entry, atr, sign, bars, freshness, evaluation_price):
         distance = abs(evaluation_price - entry)
         entry_limit = ENTRY_DIST_ATR_LIMIT[meta.timeframe] * atr
-        if meta.kind == "RANGE" and distance > min(entry_limit, (meta.base_high - meta.base_low) / 4):
+        if meta.kind == "RANGE" and distance > min(entry_limit, (meta.base_high - meta.base_low) * range_fraction):
             return "COURSE_RANGE_TOO_FAR"
         elif meta.kind != "RANGE" and distance > entry_limit:
             return "COURSE_ENTRY_TOO_FAR"
@@ -1018,7 +1022,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             "flow_perp_ratio", "quote_vol_15m", "base_oi_build_pct", "trapped_oi_ratio", "oi_context",
         )}, course_score=score, score_breakdown=breakdown, rsi_divergence=rsi_div,
                                    adverse_flush_warn=mode == "limit" and adverse_flush_context)
-        route = course_score_route(tf, score)
+        route = None if research_variant == "no_score" else course_score_route(tf, score)
         return plan, route
 
     def evaluate(zone, evaluation_price, *, closed_anchor):
@@ -1149,7 +1153,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         metrics["entry_dist_atr"] = distance / atr
         if mode == "limit":
             entry_limit = ENTRY_DIST_ATR_LIMIT[tf] * atr
-            if meta.kind == "RANGE" and distance > min(entry_limit, (meta.base_high - meta.base_low) / 4):
+            if meta.kind == "RANGE" and distance > min(entry_limit, (meta.base_high - meta.base_low) * range_fraction):
                 return "COURSE_RANGE_TOO_FAR"
             if distance > entry_limit:
                 return "COURSE_ENTRY_TOO_FAR"
