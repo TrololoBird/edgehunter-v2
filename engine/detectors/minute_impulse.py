@@ -151,6 +151,10 @@ class MinuteBaseline:
                              bar.close, q, q / self.turnover, delta, compact and breakout, level=boundary)
 
 
+def cusum_seed_sigma(returns: Sequence[float]) -> float:
+    return max(0.0010, median(abs(value) for value in returns[:15]) * 1.4826)
+
+
 def detect_creeping_impulse(
     symbol: str,
     history: Sequence[Candle],
@@ -201,10 +205,10 @@ def detect_creeping_impulse(
 
     # Winsorized slow EWMA volatility prevents self-blinding during a trend.
     alpha = 2.0 / 61.0
-    sigma = max(0.0010, median(abs(r) for r in returns[:15]) * 1.2533)
+    sigma = cusum_seed_sigma(returns)
     s_pos_fast = s_neg_fast = 0.0
     s_pos_slow = s_neg_slow = 0.0
-    for r in returns:
+    for r in returns[15:]:
         z = max(-3.5, min(3.5, r / sigma))
         s_pos_fast = max(0.0, s_pos_fast + z - 0.35)
         s_neg_fast = max(0.0, s_neg_fast - z - 0.35)

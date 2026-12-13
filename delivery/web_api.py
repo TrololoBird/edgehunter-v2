@@ -1422,11 +1422,12 @@ def create_app(
         )
         by_sig: dict[str, dict[str, Any]] = {}
         for row in outcomes:
+            measured = not row["failure_tag"].startswith("CENSORED_")
             by_sig.setdefault(row["signal_id"], {})[row["horizon"]] = {
                 "evaluated_at_ms": row["evaluated_at_ms"],
-                "mfe_pct": row["mfe_pct"] if row["failure_tag"] != "CENSORED_DATA_GAP" else None,
-                "mae_pct": row["mae_pct"] if row["failure_tag"] != "CENSORED_DATA_GAP" else None,
-                "ret_close_pct": row["ret_close_pct"] if row["failure_tag"] != "CENSORED_DATA_GAP" else None,
+                "mfe_pct": row["mfe_pct"] if measured else None,
+                "mae_pct": row["mae_pct"] if measured else None,
+                "ret_close_pct": row["ret_close_pct"] if measured else None,
                 "failure_tag": row["failure_tag"],
             }
         for ev in events:
@@ -1435,6 +1436,7 @@ def create_app(
             for json_field, dest, default in (
                 ("tags_json", "tags", []),
                 ("pair_status_json", "pair_status", None),
+                ("long_liquidations_json", "long_liquidations_usd_by_venue", None),
             ):
                 raw = ev.get(json_field)
                 try:
@@ -1442,10 +1444,12 @@ def create_app(
                 except ValueError:
                     ev[dest] = default
         event_stats = await app.state.read_pool.fetch_all("""
-            SELECT e.subtype, o.horizon, COUNT(CASE WHEN o.failure_tag<>'CENSORED_DATA_GAP' THEN 1 END) AS samples,
+            SELECT e.subtype, o.horizon, COUNT(CASE WHEN o.failure_tag NOT GLOB 'CENSORED_*' THEN 1 END) AS samples,
                    COUNT(CASE WHEN o.failure_tag='CENSORED_DATA_GAP' THEN 1 END) AS censored_data_gap,
-                   AVG(CASE WHEN o.failure_tag<>'CENSORED_DATA_GAP' THEN o.mfe_pct END) AS mfe_pct, AVG(CASE WHEN o.failure_tag<>'CENSORED_DATA_GAP' THEN o.mae_pct END) AS mae_pct,
-                   AVG(CASE WHEN o.failure_tag<>'CENSORED_DATA_GAP' THEN o.ret_close_pct END) AS ret_close_pct,
+                   COUNT(CASE WHEN o.failure_tag='CENSORED_ENTRY_UNAVAILABLE' THEN 1 END) AS censored_entry_unavailable,
+                   AVG(CASE WHEN o.failure_tag NOT GLOB 'CENSORED_*' THEN o.mfe_pct END) AS mfe_pct,
+                   AVG(CASE WHEN o.failure_tag NOT GLOB 'CENSORED_*' THEN o.mae_pct END) AS mae_pct,
+                   AVG(CASE WHEN o.failure_tag NOT GLOB 'CENSORED_*' THEN o.ret_close_pct END) AS ret_close_pct,
                    AVG(CASE WHEN o.failure_tag='CENSORED_DATA_GAP' THEN NULL WHEN o.ret_close_pct > 0 THEN 100.0 WHEN o.ret_close_pct IS NOT NULL THEN 0.0 END) AS win_rate_pct
             FROM macro_rebound_events e LEFT JOIN macro_rebound_outcomes o USING(signal_id)
             GROUP BY e.subtype, o.horizon ORDER BY e.subtype, o.horizon

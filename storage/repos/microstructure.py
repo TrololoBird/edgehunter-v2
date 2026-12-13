@@ -317,12 +317,14 @@ class MicrostructureRepository:
                 result[row["symbol"]] = tuple(str(item) for item in parsed)
         return result
 
-    async def prune_stale_pump_dump_states(self, config_hash: str, cutoff_ms: int) -> int:
+    async def prune_stale_pump_dump_states(
+        self, config_hash: str, cutoff_ms: int, *, legacy_config_hash: str | None = None,
+    ) -> int:
         def write() -> int:
             with self._connection() as connection:
                 cur = connection.execute(
                     """DELETE FROM pump_dump_state
-                       WHERE config_hash != ?
+                       WHERE config_hash NOT IN (?, ?)
                           OR (
                               COALESCE(json_extract(state_json, '$.phase'), 'NEUTRAL') != 'NEUTRAL'
                               AND MAX(
@@ -330,18 +332,21 @@ class MicrostructureRepository:
                                   COALESCE(json_extract(state_json, '$.last_5m_bar_ts_ms'), 0)
                               ) < ?
                           )""",
-                    (config_hash, int(cutoff_ms)),
+                    (config_hash, legacy_config_hash or config_hash, int(cutoff_ms)),
                 )
                 return cur.rowcount
         return await self._run_write(write)
 
-    async def load_pump_dump_state(self, config_hash: str, since_ms: int) -> tuple[list, list]:
-        return await asyncio.to_thread(self._load_pump_dump_state_sync, config_hash, since_ms)
+    async def load_pump_dump_state(
+        self, config_hash: str, since_ms: int, *, legacy_config_hash: str | None = None,
+    ) -> tuple[list, list]:
+        return await asyncio.to_thread(self._load_pump_dump_state_sync, config_hash, since_ms, legacy_config_hash)
 
-    def _load_pump_dump_state_sync(self, config_hash: str, since_ms: int) -> tuple[list, list]:
+    def _load_pump_dump_state_sync(self, config_hash: str, since_ms: int, legacy_config_hash: str | None) -> tuple[list, list]:
         with self._read_connection() as connection:
             states = connection.execute(
-                "SELECT state_json FROM pump_dump_state WHERE config_hash = ?", (config_hash,),
+                "SELECT state_json FROM pump_dump_state WHERE config_hash IN (?, ?)",
+                (config_hash, legacy_config_hash or config_hash),
             ).fetchall()
             cooldowns = connection.execute(
                 """SELECT symbol, signal_type, MAX(ts_ms) AS ts_ms FROM pump_dump_signals
@@ -468,13 +473,29 @@ class MicrostructureRepository:
         """)
         return json.loads(rows[0]["payload_json"]) if rows else None
 
-    async def save_macro_rebound_checkpoint(self, now_ms: int, checkpoint: dict, events=()) -> None:
+    async def save_macro_rebound_checkpoint(self, now_ms: int, checkpoint: dict, events=(), *, deliveries=None) -> None:
         def write():
             with self._connection() as connection:
                 runtime.save(connection, "detector", "macro_rebound", now_ms, json.dumps(checkpoint, allow_nan=False))
                 for event in events:
                     self._insert_macro_rebound_event(connection, event)
+                    payload = deliveries.get(event.signal_id) if deliveries else None
+                    if payload is not None:
+                        self._enqueue_macro_rebound_delivery(connection, event.signal_id, payload)
         await self._run_write(write)
+
+    @staticmethod
+    def _enqueue_macro_rebound_delivery(connection, signal_id: str, payload: dict) -> None:
+        row = connection.execute("SELECT outbox_id FROM macro_rebound_events WHERE signal_id=?", (signal_id,)).fetchone()
+        if row is not None and row["outbox_id"] is None:
+            outbox_id = connection.execute(
+                "INSERT INTO delivery_outbox(created_at_ms,payload_json) VALUES(?,?)",
+                (time.time_ns() // 1_000_000, json.dumps(payload, allow_nan=False)),
+            ).lastrowid
+            connection.execute(
+                "UPDATE macro_rebound_events SET outbox_id=?,tg_delivery_status='PENDING' WHERE signal_id=?",
+                (outbox_id, signal_id),
+            )
 
     @staticmethod
     def _insert_macro_rebound_event(connection, event: Any) -> None:
@@ -490,8 +511,9 @@ class MicrostructureRepository:
                 flush_high,flush_low,flush_low_ts_ms,reclaim_ratio,bounce_pct,
                 dp_15m,dp_30m,price_z_30m,delta_cvd_spot,delta_cvd_perp,
                 oi_flush_chg_pct,oi_bounce_chg_pct,obi_binance,obi_bingx,spread_bps,
-                tags_json,pair_status_json,tg_delivery_status
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                tags_json,pair_status_json,tg_delivery_status,first_ts_ms,available_at_ms,
+                available_price,long_liquidations_json
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 event.signal_id, int(event.ts_ms), event.symbol, event.pair_symbol,
                 event.subtype, int(bool(event.send_to_telegram)), event.observation_kind,
@@ -503,6 +525,8 @@ class MicrostructureRepository:
                 event.oi_flush_chg_pct, event.oi_bounce_chg_pct,
                 event.obi_binance, event.obi_bingx, event.spread_bps,
                 tags_json, pair_status_json, tg_status,
+                event.first_ts_ms, event.available_at_ms, event.available_price,
+                _json_value(event.long_liquidations_usd_by_venue, None),
             ),
         )
 
@@ -516,11 +540,13 @@ class MicrostructureRepository:
     ) -> list[dict[str, Any]]:
         with self._read_connection() as connection:
             rows = connection.execute(
-                """SELECT e.signal_id,e.ts_ms,e.symbol,e.direction,e.entry_price,
+                """SELECT e.signal_id,COALESCE(e.available_at_ms,e.ts_ms) AS ts_ms,
+                          e.symbol,e.direction,e.entry_price,e.available_at_ms,e.available_price,
                           GROUP_CONCAT(o.horizon) AS done_horizons
                    FROM macro_rebound_events e
                    LEFT JOIN macro_rebound_outcomes o ON o.signal_id = e.signal_id
-                   WHERE e.ts_ms >= ? AND (? IS NULL OR e.ts_ms < ?)
+                   WHERE COALESCE(e.available_at_ms,e.ts_ms) >= ?
+                     AND (? IS NULL OR COALESCE(e.available_at_ms,e.ts_ms) < ?)
                    GROUP BY e.signal_id HAVING COUNT(o.horizon) < 3
                    ORDER BY e.ts_ms,e.signal_id LIMIT ?""",
                 (since_ms, before_ms, before_ms, limit),

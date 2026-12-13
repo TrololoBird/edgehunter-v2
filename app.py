@@ -188,6 +188,7 @@ class EdgeHunterApp:
         self._last_pump_archive_check = None
         self._phase_waiting_oi: dict[str, tuple[int, dict[str, Any], tuple[bool, bool]]] = {}
         self._phase_oi_queued: dict[str, int] = {}
+        self._phase_deferred_close: dict[str, int] = {}
         self._breakout_pending = asyncio.Event()
         self._zone_watches: dict[str, dict[str, ZoneWatch]] = {}
         self._terminal_zones: dict[str, set[str]] = {}
@@ -275,11 +276,13 @@ class EdgeHunterApp:
         self._followup_watermark_ms = await self.repo.get_or_init_followup_watermark(_exchange_now_ms())
         pruned_db_states = await self.repo.prune_stale_pump_dump_states(
             self.pump_dump_engine.config.config_hash, _exchange_now_ms() - 12 * 3_600_000,
+            legacy_config_hash=self.pump_dump_engine.config.legacy_config_hash,
         )
         if pruned_db_states:
             logger.info("Pruned %d stale/mismatched pump_dump_state rows from SQLite on startup", pruned_db_states)
         states, cooldowns = await self.repo.load_pump_dump_state(
             self.pump_dump_engine.config.config_hash, _exchange_now_ms() - 4 * 3_600_000,
+            legacy_config_hash=self.pump_dump_engine.config.legacy_config_hash,
         )
         for state in states:
             self.pump_dump_engine.states[state["symbol"]] = SymbolPumpDumpState.from_dict(state)
@@ -1122,22 +1125,20 @@ class EdgeHunterApp:
                 self._recent_macro_rebound_ms[event.symbol] = event.ts_ms
                 if event.subtype == "SYNC_V_REBOUND" and event.pair_symbol:
                     self._recent_macro_rebound_ms[event.pair_symbol] = event.ts_ms
-            if (not event.send_to_telegram or self.bot is None
+            if (not event.send_to_telegram or self.bot is None or isinstance(self.bot, TelegramOutbox)
                     or _exchange_now_ms() - event.ts_ms >= self.minute_alert_config.delivery_ttl_ms):
                 continue
             if event.subtype in {"SYNC_V_REBOUND", "SINGLE_V_REBOUND"}:
                 symbols = (event.symbol, event.pair_symbol) if event.pair_symbol else (event.symbol,)
                 if any(event.ts_ms - self._last_rebound_delivery.get(symbol, 0) < 3_600_000 for symbol in symbols):
                     continue
-                self._last_rebound_delivery.update(dict.fromkeys(symbols, event.ts_ms))
             card = render_macro_rebound_card(event)
             topic = self.bot.zone_alert_topic()
-            if isinstance(self.bot, TelegramOutbox):
-                await self.bot.send(card, topic=topic, rebound_signal_id=event.signal_id)
-            else:
-                await self.bot.send(card, topic=topic)
+            result = await self.bot.send(card, topic=topic)
+            if result and event.subtype in {"SYNC_V_REBOUND", "SINGLE_V_REBOUND"}:
+                self._last_rebound_delivery.update(dict.fromkeys(symbols, event.ts_ms))
 
-    def _macro_rebound_input(self, symbol, bars, now_ms) -> MacroReboundInput:
+    def _macro_rebound_input(self, symbol, bars, now_ms, engine) -> MacroReboundInput:
         assert self.feed is not None
         latest = bars[-1]
         bar_close_ms = latest.ts_ms + MINUTE
@@ -1155,7 +1156,7 @@ class EdgeHunterApp:
         if spread is None:
             spread = diag.get("spread_bps_bingx")
         low_bound = min((b.low for b in bars[-15:]), default=latest.low)
-        state_now = self.macro_rebound_engine.get_state(symbol)
+        state_now = engine.get_state(symbol)
         if state_now.flush_low is not None:
             low_bound = min(low_bound, state_now.flush_low)
         anchor = self._has_macro_rebound_anchor(symbol, low_bound, latest.close, bar_close_ms)
@@ -1180,10 +1181,14 @@ class EdgeHunterApp:
         await self._history_ready.wait()
         if checkpoint := await self.repo.load_macro_rebound_checkpoint():
             self.macro_rebound_engine.restore(checkpoint)
+            for symbol, stamp in checkpoint.get("delivery_cooldowns", {}).items():
+                self._last_rebound_delivery[symbol] = max(stamp, self._last_rebound_delivery.get(symbol, 0))
         logger.info("v2-macro-rebound detector registered for %s", ",".join(MACRO_REBOUND_SYMBOLS))
         while not self._stop.is_set():
             now_ms = _exchange_now_ms()
             checkpoint = self.macro_rebound_engine.checkpoint()
+            working = MacroReboundEngine(self.macro_rebound_engine.config)
+            working.restore(checkpoint)
             events = []
             candidates = []
             blocked_open = now_ms
@@ -1192,7 +1197,7 @@ class EdgeHunterApp:
                     history = self.feed.store.candles(
                         symbol, "1m", as_of_ms=now_ms, max_items=180, require_taker_buy_quote=False,
                     )
-                    cursor = self.macro_rebound_engine.get_state(symbol).last_bar_ts_ms
+                    cursor = working.get_state(symbol).last_bar_ts_ms
                     if not history or history[-1].ts_ms <= cursor:
                         continue
                     latest = history[-1].ts_ms
@@ -1203,7 +1208,7 @@ class EdgeHunterApp:
                         blocked_open = min(blocked_open, missing_open)
                         self.feed._queue_minute_gap(symbol, missing_open, latest + MINUTE)
                     if cursor and start > cursor + MINUTE and ready:
-                        self.macro_rebound_engine.skip_missing_prefix(symbol, start)
+                        working.skip_missing_prefix(symbol, start)
                         self.feed.minute_counts["macro_rebound:catchup_truncated"] += 1
                     by_open = {bar.ts_ms: i for i, bar in enumerate(history)}
                     for bar in ready:
@@ -1212,14 +1217,47 @@ class EdgeHunterApp:
                 for opened, symbol, bars in sorted(candidates):
                     if opened >= blocked_open:
                         break
-                    inputs = self._macro_rebound_input(symbol, bars, now_ms)
-                    events.extend(self.macro_rebound_engine.step_symbol(inputs))
-                events.extend(self.macro_rebound_engine.flush_pending(blocked_open))
-                state = self.macro_rebound_engine.checkpoint()
+                    inputs = self._macro_rebound_input(symbol, bars, now_ms, working)
+                    events.extend(working.step_symbol(inputs))
+                events.extend(working.flush_pending(blocked_open))
+                state = working.checkpoint()
                 if events or state != checkpoint:
-                    await self.repo.save_macro_rebound_checkpoint(now_ms, state, events)
+                    deliveries = {}
+                    queued_symbols = {}
+                    for i, event in enumerate(events):
+                        available = event.available_at_ms or event.ts_ms
+                        observed = _exchange_now_ms()
+                        tick = self.feed.store.latest_market(event.symbol)
+                        last = self.feed.store.latest_candle(
+                            event.symbol, "1m", as_of_ms=observed, require_taker_buy_quote=False,
+                        )
+                        price = None
+                        if tick is not None and tick[1] is not None and 0 <= observed - tick[0] <= 15_000:
+                            price = tick[1]
+                        elif last is not None and 0 <= observed - last.ts_ms - MINUTE < MINUTE:
+                            price = last.close
+                        event = replace(event, available_at_ms=observed,
+                                        available_price=price if price is not None and price > 0 else None)
+                        events[i] = event
+                        ttl = self.minute_alert_config.delivery_ttl_ms - max(0, observed - available)
+                        if not event.send_to_telegram or ttl <= 0 or not isinstance(self.bot, TelegramOutbox):
+                            continue
+                        symbols = (event.symbol, event.pair_symbol) if event.pair_symbol else (event.symbol,)
+                        if any(observed - max(queued_symbols.get(s, 0), self._last_rebound_delivery.get(s, 0))
+                               < 3_600_000 for s in symbols):
+                            continue
+                        deliveries[event.signal_id] = {
+                            "text": render_macro_rebound_card(event),
+                            "topic": self.bot.zone_alert_topic(),
+                            "parse_mode": "HTML",
+                            "_transport_ttl_ms": ttl,
+                        }
+                        queued_symbols.update(dict.fromkeys(symbols, observed))
+                    state["delivery_cooldowns"] = {**self._last_rebound_delivery, **queued_symbols}
+                    await self.repo.save_macro_rebound_checkpoint(now_ms, state, events, deliveries=deliveries)
+                    self.macro_rebound_engine = working
+                    self._last_rebound_delivery.update(queued_symbols)
             except Exception as exc:
-                self.macro_rebound_engine.restore(checkpoint)
                 events.clear()
                 self._record_error("macro_rebound", exc, as_of_ms=now_ms)
             try:
@@ -1257,6 +1295,13 @@ class EdgeHunterApp:
                 start, end = outcome_window(ts_ms, h_ms, legacy=False)
                 if label in done or now_ms < end:
                     continue
+                entry = row["available_price"] if row["available_at_ms"] is not None else row["entry_price"]
+                if entry is None:
+                    await self.repo.record_macro_rebound_outcome(
+                        row["signal_id"], label, now_ms, row["entry_price"], None, None, None,
+                        "CENSORED_ENTRY_UNAVAILABLE",
+                    )
+                    continue
                 try:
                     symbol = row["symbol"]
                     if ts_ms >= recent_ms:
@@ -1276,7 +1321,7 @@ class EdgeHunterApp:
                     self._record_error("macro_rebound_outcome_candles", exc, symbol=row["symbol"])
                     continue
                 outcome = evaluate_outcome_horizon(
-                    direction=row["direction"], entry_price=row["entry_price"],
+                    direction=row["direction"], entry_price=entry,
                     candles_1m=candles, ts_ms=ts_ms, horizon_ms=h_ms,
                     sl_price=None, tp1_price=None, legacy_window=False,
                 )
@@ -1284,7 +1329,7 @@ class EdgeHunterApp:
                     outcome = HorizonOutcome(None, None, None, "CENSORED_DATA_GAP")
                 if outcome is not None:
                     await self.repo.record_macro_rebound_outcome(
-                        row["signal_id"], label, now_ms, row["entry_price"], *outcome[:4],
+                        row["signal_id"], label, now_ms, entry, *outcome[:4],
                     )
 
     def promote_to_core_hot(self, symbol, *, reason: str = "radar", score: float = 0.0) -> bool:
@@ -1595,13 +1640,20 @@ class EdgeHunterApp:
     async def _evaluate_phase_5m(self, symbol: str, closed_at: int | None, trigger_kind: str) -> None:
         assert self.feed is not None
         now_ms = _exchange_now_ms()
+        event_ms = closed_at if closed_at is not None else now_ms
+        trigger_tf = "1m" if trigger_kind == "breakout_short" else "5m"
+        trigger_bar = self.feed.store.latest_candle(
+            symbol, trigger_tf, as_of_ms=event_ms, require_taker_buy_quote=False,
+        )
+        if trigger_bar is None or (closed_at is not None and trigger_bar.ts_ms + TIMEFRAME_MS[trigger_tf] != closed_at):
+            return
         state = self.pump_dump_engine.get_state(symbol)
         if state.phase == "DUMP" and state.backside_short_plan is None:
             return
         if state.phase in {"NEUTRAL", "COMPRESSION"}:
             if trigger_kind != "5m":
                 return
-            recent_5m = self.feed.store.candles(symbol, "5m", as_of_ms=now_ms, max_items=6, require_taker_buy_quote=False)
+            recent_5m = self.feed.store.candles(symbol, "5m", as_of_ms=event_ms, max_items=6, require_taker_buy_quote=False)
             if len(recent_5m) < 4:
                 return
             cur_5m = recent_5m[-1]
@@ -1616,34 +1668,31 @@ class EdgeHunterApp:
             return
         if self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True):
             return
-        snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
-        if snapshot.price is None or snapshot.price <= 0:
+        if trigger_bar.close <= 0:
             return
+        snapshot = replace(self.feed.store.build_snapshot(symbol, as_of_ms=event_ms),
+                           price=trigger_bar.close, price_ts_ms=event_ms)
         previous_phase = state.phase
         previous_state = asdict(state)
         working_state = SymbolPumpDumpState.from_dict(asdict(state))
         breakout_px = snapshot.price if trigger_kind == "breakout_short" else None
         samples = tuple(self.feed.pump_dump_oi(symbol))
         liqs = tuple(self.feed.store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms))
-        derivs = _shallow_derivatives(self.feed.phase_derivatives(symbol, now_ms))
+        derivs = _shallow_derivatives(self.feed.phase_derivatives(symbol, event_ms))
         spot_flow = tuple(self.feed.pump_dump_spot_flow(symbol))
         pd_sig = await asyncio.to_thread(
             self.pump_dump_engine.evaluate_5m_state,
             working_state, snapshot, spot_flow, liqs,
-            derivatives=derivs, oi_samples=samples, oi_as_of_ms=now_ms,
+            derivatives=derivs, oi_samples=samples, oi_as_of_ms=event_ms,
             breakout_price=breakout_px,
         )
-        self.pump_dump_engine.states[symbol] = working_state
         state = working_state
-        if (pd_sig is not None or state.phase != previous_phase
-                or state.last_bse_reject_ts_ms != previous_state.get("last_bse_reject_ts_ms")
-                or state.local_hl_5m != previous_state.get("local_hl_5m")
-                or state.last_5m_bar_ts_ms != previous_state.get("last_5m_bar_ts_ms")
-                or state.pump_trade_plan != previous_state.get("pump_trade_plan")
-                or state.backside_short_plan != previous_state.get("backside_short_plan")):
+        updated = asdict(state)
+        if pd_sig is not None or updated != previous_state:
             await self.repo.save_pump_dump_state(
-                pd_sig, asdict(state), self.pump_dump_engine.config.config_hash, delivery_status="NOT_QUEUED",
+                pd_sig, updated, self.pump_dump_engine.config.config_hash, delivery_status="NOT_QUEUED",
             )
+            self.pump_dump_engine.states[symbol] = state
         self._update_hot_phase(symbol, previous_phase, state.phase)
         if (pd_sig is not None and pd_sig.send_to_telegram and self.bot is not None
                 and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
@@ -1668,10 +1717,12 @@ class EdgeHunterApp:
             )
             if needs_seed:
                 bars_15m = self.feed.store.candles(sym, "15m", as_of_ms=now_seed, require_taker_buy_quote=False)
-                if self.pump_dump_engine.seed_local_invalidation(st, bars_15m, self.pump_dump_engine.config):
+                working = SymbolPumpDumpState.from_dict(asdict(st))
+                if self.pump_dump_engine.seed_local_invalidation(working, bars_15m, self.pump_dump_engine.config):
                     await self.repo.save_pump_dump_state(
-                        None, asdict(st), self.pump_dump_engine.config.config_hash, delivery_status="NOT_QUEUED",
+                        None, asdict(working), self.pump_dump_engine.config.config_hash, delivery_status="NOT_QUEUED",
                     )
+                    self.pump_dump_engine.states[sym] = working
         for symbol in self.feed.symbols:
             self.feed.enqueue_phase_close(symbol)
         while not self._stop.is_set():
@@ -1692,10 +1743,17 @@ class EdgeHunterApp:
                 now_ms = _exchange_now_ms()
                 gaps = self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True)
                 if gaps:
+                    if not is_oi_retry and closed_at is not None:
+                        self._phase_deferred_close.setdefault(symbol, closed_at)
                     logger.info("PHASE_SKIP symbol=%s close_ms=%s reasons=%s", symbol, closed_at, ",".join(gaps))
                     for gap in gaps:
                         self.feed.minute_counts[f"phase_skip:{gap}"] += 1
                     continue
+                if not is_oi_retry and closed_at is not None:
+                    deferred = self._phase_deferred_close.pop(symbol, None)
+                    if deferred is not None and closed_at > deferred:
+                        self.feed.enqueue_phase_close((symbol, closed_at))
+                        closed_at = deferred
                 state = self.pump_dump_engine.get_state(symbol)
                 width = TIMEFRAME_MS["15m"]
                 if not is_oi_retry and closed_at is not None and state.last_bar_ts_ms >= closed_at - width:
@@ -1715,7 +1773,6 @@ class EdgeHunterApp:
                     None, None, None, None
                 )
                 coverage = oi_15 is not None, oi_4h is not None
-                original = state
                 previous = asdict(state)
                 oi_pending = self._phase_waiting_oi.get(symbol)
                 if is_oi_retry:
@@ -1734,66 +1791,62 @@ class EdgeHunterApp:
                     state = SymbolPumpDumpState.from_dict(previous)
                 elif anchor is not None and state.last_bar_ts_ms >= anchor - width:
                     if state.phase == "EXPANSION" and state.local_invalidation is None:
-                        if self.pump_dump_engine.seed_local_invalidation(state, bars, self.pump_dump_engine.config):
+                        working = SymbolPumpDumpState.from_dict(asdict(state))
+                        if self.pump_dump_engine.seed_local_invalidation(working, bars, self.pump_dump_engine.config):
                             await self.repo.save_pump_dump_state(
-                                None, asdict(state), self.pump_dump_engine.config.config_hash,
+                                None, asdict(working), self.pump_dump_engine.config.config_hash,
                                 delivery_status="NOT_QUEUED",
                             )
+                            self.pump_dump_engine.states[symbol] = working
                     continue
-                rollback = previous if not is_oi_retry else None
                 liqs = tuple(self.feed.store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms))
                 derivs = _shallow_derivatives(self.feed.phase_derivatives(symbol, now_ms))
                 spot_flow = tuple(self.feed.pump_dump_spot_flow(symbol))
                 samples_t = tuple(samples)
                 working_state = SymbolPumpDumpState.from_dict(asdict(state))
-                try:
-                    pd_sig = await asyncio.to_thread(
-                        self.pump_dump_engine.evaluate_state,
-                        working_state, snapshot, spot_flow, liqs, derivatives=derivs, oi_samples=samples_t,
-                        oi_as_of_ms=oi_as_of,
+                pd_sig = await asyncio.to_thread(
+                    self.pump_dump_engine.evaluate_state,
+                    working_state, snapshot, spot_flow, liqs, derivatives=derivs, oi_samples=samples_t,
+                    oi_as_of_ms=oi_as_of,
+                )
+                state = working_state
+                if is_oi_retry and pd_sig is not None:
+                    signal_id = f"{symbol}:{pd_sig.signal_type}:{now_ms}"
+                    if state.last_dump_signal_id == pd_sig.signal_id:
+                        state.last_dump_signal_id = signal_id
+                    state.cooldowns[pd_sig.signal_type] = now_ms
+                    lag = (snapshot.price / bars[-1].close - 1) * 100 if snapshot.price and bars[-1].close > 0 else None
+                    pd_sig = replace(pd_sig, signal_id=signal_id, ts_ms=now_ms, bar_close_ms=anchor,
+                                     lag_move_pct=lag,
+                                     rules_matched=(*pd_sig.rules_matched, "LATE_BINANCE_OI"))
+                if pd_sig is not None:
+                    self._signal_archive_until[symbol] = max(
+                        self._signal_archive_until.get(symbol, 0),
+                        pd_sig.ts_ms + 25 * 3_600_000,
                     )
-                    self.pump_dump_engine.states[symbol] = working_state
-                    state = working_state
-                    if is_oi_retry and pd_sig is not None:
-                        signal_id = f"{symbol}:{pd_sig.signal_type}:{now_ms}"
-                        if state.last_dump_signal_id == pd_sig.signal_id:
-                            state.last_dump_signal_id = signal_id
-                        state.cooldowns[pd_sig.signal_type] = now_ms
-                        lag = (snapshot.price / bars[-1].close - 1) * 100 if snapshot.price and bars[-1].close > 0 else None
-                        pd_sig = replace(pd_sig, signal_id=signal_id, ts_ms=now_ms, bar_close_ms=anchor,
-                                         lag_move_pct=lag,
-                                         rules_matched=(*pd_sig.rules_matched, "LATE_BINANCE_OI"))
-                    if pd_sig is not None:
-                        self._signal_archive_until[symbol] = max(
-                            self._signal_archive_until.get(symbol, 0),
-                            pd_sig.ts_ms + 25 * 3_600_000,
+                    if symbol not in self.feed.symbols:
+                        tail_1m = self.feed.store.candles(
+                            symbol, "1m", as_of_ms=now_ms, max_items=180, require_taker_buy_quote=False,
                         )
-                        if symbol not in self.feed.symbols:
-                            tail_1m = self.feed.store.candles(
-                                symbol, "1m", as_of_ms=now_ms, max_items=180, require_taker_buy_quote=False,
+                        if tail_1m:
+                            await self.recorder.record_candles(symbol, "1m", tail_1m)
+                            self._queued_candle[(symbol, "1m")] = max(
+                                self._queued_candle.get((symbol, "1m"), -1), tail_1m[-1].ts_ms,
                             )
-                            if tail_1m:
-                                await self.recorder.record_candles(symbol, "1m", tail_1m)
-                                self._queued_candle[(symbol, "1m")] = max(
-                                    self._queued_candle.get((symbol, "1m"), -1), tail_1m[-1].ts_ms,
-                                )
-                    batch_pending = (
-                        pd_sig is not None and pd_sig.signal_type == "MARKET_DUMP_BREAKDOWN"
-                        and pd_sig.send_to_telegram and isinstance(self.bot, TelegramOutbox)
-                        and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
+                batch_pending = (
+                    pd_sig is not None and pd_sig.signal_type == "MARKET_DUMP_BREAKDOWN"
+                    and pd_sig.send_to_telegram and isinstance(self.bot, TelegramOutbox)
+                    and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
+                )
+                updated = asdict(state)
+                if pd_sig is not None or updated != previous or is_oi_retry:
+                    await self.repo.save_pump_dump_state(
+                        pd_sig, updated, self.pump_dump_engine.config.config_hash,
+                        delivery_status="BATCH_PENDING" if batch_pending else "NOT_QUEUED",
                     )
-                    if pd_sig is not None or (state.phase, state.last_bar_ts_ms) != (
-                        previous["phase"], previous["last_bar_ts_ms"],
-                    ) or is_oi_retry:
-                        await self.repo.save_pump_dump_state(
-                            pd_sig, asdict(state), self.pump_dump_engine.config.config_hash,
-                            delivery_status="BATCH_PENDING" if batch_pending else "NOT_QUEUED",
-                        )
-                        if batch_pending:
-                            self._market_dump_pending.set()
-                except Exception:
-                    self.pump_dump_engine.states[symbol] = SymbolPumpDumpState(**rollback) if rollback else original
-                    raise
+                    self.pump_dump_engine.states[symbol] = state
+                    if batch_pending:
+                        self._market_dump_pending.set()
                 self._update_hot_phase(symbol, previous["phase"], state.phase)
                 if pd_sig is not None and symbol not in self.feed.symbols and (
                     symbol in self.feed.pinned_symbols or symbol in self.feed.hot_symbols
@@ -2119,7 +2172,6 @@ class EdgeHunterApp:
                         result = await analyze_market(snapshot, self.feed, self.external_snapshot,
                             self.repo,
                             phase_context={**fresh_phase,
-                                           "reversal_short_oi_gate": self.settings.reversal_short_oi_gate,
                                            "stop_buffer_fraction": self.settings.course_stop_buffer_fraction,
                                            "adverse_flush_oi_pct": self.settings.course_adverse_flush_oi_pct,
                                            **self.feed.pump_regime(symbol)},
@@ -2486,7 +2538,8 @@ class EdgeHunterApp:
             done = set((row.get("done_horizons") or "").split(","))
             ts_ms = row["ts_ms"]
             require_entry = row["outcome_method"] == "entry_touch_v2"
-            legacy = row["outcome_method"] is None and row["config_hash"] != self.pump_dump_engine.config.config_hash
+            cfg = self.pump_dump_engine.config
+            legacy = row["outcome_method"] is None and row["config_hash"] not in {cfg.config_hash, cfg.legacy_config_hash}
             for label, h_ms in OUTCOME_HORIZONS.items():
                 start, end = outcome_window(ts_ms, h_ms, legacy=legacy)
                 if label in done or now_ms < end:

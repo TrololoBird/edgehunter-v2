@@ -931,7 +931,8 @@ class SnapshotStore:
                     funding_interval_h = int(round(raw_h))
         if funding_rate is None:
             market = self._last_market.get(symbol)
-            if market is not None and 0 <= ref_ms - market[0] <= 300_000 and market[2] is not None:
+            aux_ts = self._market_aux_ts.get(symbol)
+            if market is not None and aux_ts is not None and 0 <= ref_ms - aux_ts <= 300_000 and market[2] is not None:
                 if math.isfinite(market[2]):
                     funding_rate = float(market[2])
         if funding_rate is None and derivatives and derivatives.get("funding_8h") is not None:

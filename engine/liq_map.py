@@ -104,6 +104,7 @@ class LiqBin:
     source_count: int
     hyperliquid_usd: float = 0.0
     cex_est_usd: float = 0.0
+    binance_wick_crossed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,14 +229,13 @@ class LiquidationMapEngine:
         if positions is None:
             return None
         target_coin, target_multiplier = _hyperliquid_coin(symbol)
-        # Only closed bars entirely after a position observation can prove a sweep.
+        # Cross-venue wick telemetry starts at the position observation.
         closed_minutes = tuple(
             bar for bar in (candles_1m or ())
             if as_of_ms - HL_MAX_POSITION_AGE_MS <= bar.ts_ms <= as_of_ms - 60_000
         )
         bins = []
         excluded = 0
-        burned = 0
         ages = []
         for position in positions:
             coin, multiplier = _hyperliquid_coin(position.coin)
@@ -270,12 +270,10 @@ class LiquidationMapEngine:
                 and (bar.low <= liq_price if position.side == "long" else bar.high >= liq_price)
                 for bar in closed_minutes
             )
-            if crossed_now or crossed_closed:
-                burned += 1
-                continue
             bins.append(LiqBin(liq_price, position.side, position.notional_usd,
-                               ("hyperliquid_fact",), 1, hyperliquid_usd=position.notional_usd))
-        return LiquidationLayer("Hyperliquid Fact", tuple(bins), True, excluded, burned,
+                               ("hyperliquid_fact",), 1, hyperliquid_usd=position.notional_usd,
+                               binance_wick_crossed=crossed_now or crossed_closed))
+        return LiquidationLayer("Hyperliquid Fact", tuple(bins), True, excluded,
                                 oldest_age_ms=max(ages, default=None), newest_age_ms=min(ages, default=None))
 
     def _cex_layer(self, source: Optional[CexEstimateInput], as_of_ms: int, reference_price: Optional[float] = None) -> Optional[LiquidationLayer]:
@@ -499,7 +497,8 @@ class LiquidationMapEngine:
                     elif row.layers == ("cex_est",):
                         cex += row.notional_usd
             result.append(LiqBin(price, side, notional, layers,
-                                 sum(row.source_count for row in rows), fact, cex))
+                                 sum(row.source_count for row in rows), fact, cex,
+                                 any(row.binance_wick_crossed for row in rows)))
         return tuple(sorted(result, key=lambda row: (row.price, row.side)))
 
     @staticmethod
@@ -559,7 +558,8 @@ def stop_liquidation_magnet(direction, stop, atr, bins, *, min_cex_usd=10_000, m
     if not candidates:
         return None
     _, _, price, source = min(candidates)
-    return {"tag": "SL_BEFORE_LIQ_MAGNET", "price": price, "source": source}
+    return {"tag": "SL_BEFORE_LIQ_MAGNET", "price": price, "source": source,
+            "distance_atr": abs(stop - price) / atr}
 
 
 def _hyperliquid_coin(symbol: Optional[str]) -> tuple[Optional[str], int]:

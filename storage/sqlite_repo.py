@@ -1021,6 +1021,8 @@ CREATE TABLE IF NOT EXISTS macro_rebound_outcomes (
         for table, definitions in (
             ("trades_outcomes", (("outcome_revision", "INTEGER"), ("data_watermark_ms", "INTEGER"))),
             ("pump_dump_outcomes", (("net_ret_close_pct", "REAL"), ("intrabar_exit_ambiguous", "INTEGER"))),
+            ("macro_rebound_events", (("first_ts_ms", "INTEGER"), ("available_at_ms", "INTEGER"),
+                                      ("available_price", "REAL"), ("long_liquidations_json", "TEXT"))),
         ):
             existing = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
             for name, dtype in definitions:

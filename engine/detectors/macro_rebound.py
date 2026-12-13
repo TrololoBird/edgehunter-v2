@@ -81,6 +81,8 @@ class SymbolMacroReboundState:
     flush_low_ts_ms: Optional[int] = None
     oi_before_flush: Optional[float] = None
     oi_at_low: Optional[float] = None
+    oi_before_flush_ts_ms: Optional[int] = None
+    oi_at_low_ts_ms: Optional[int] = None
     cvd_spot_at_low: Optional[float] = None
     cvd_perp_at_low: Optional[float] = None
     breakdown_5m_open: Optional[float] = None
@@ -122,6 +124,10 @@ class MacroReboundEvent:
     observation_kind: str = "V_REBOUND"
     is_trade_entry: bool = False
     direction: str = "LONG"
+    first_ts_ms: int | None = None
+    available_at_ms: int | None = None
+    available_price: float | None = None
+    long_liquidations_usd_by_venue: dict[str, float] | None = None
 
 
 def _other_symbol(symbol: str) -> str:
@@ -154,13 +160,15 @@ def _price_z_30m(bars: Sequence[Candle]) -> Optional[float]:
     return modified_zscore(dp_30m, history, min_n=20)
 
 
-def _latest_oi_at(oi_samples: Sequence[tuple[int, float]], target_ms: int) -> Optional[float]:
+def _latest_oi_at(
+    oi_samples: Sequence[tuple[int, float]], target_ms: int,
+) -> tuple[Optional[float], Optional[int]]:
     latest_ts = None
     latest_val = None
     for ts, val in oi_samples:
-        if ts <= target_ms and math.isfinite(val) and val > 0 and (latest_ts is None or ts > latest_ts):
+        if 0 <= target_ms - ts <= 300_000 and math.isfinite(val) and val > 0 and (latest_ts is None or ts > latest_ts):
             latest_ts, latest_val = ts, float(val)
-    return latest_val
+    return latest_val, latest_ts
 
 
 def _latest_cvd_at(flows: Sequence[FlowPoint], target_ms: int) -> tuple[Optional[float], Optional[float]]:
@@ -257,6 +265,7 @@ class MacroReboundEngine:
         st.flush_high = st.flush_high_ts_ms = None
         st.flush_low = st.flush_low_ts_ms = None
         st.oi_before_flush = st.oi_at_low = None
+        st.oi_before_flush_ts_ms = st.oi_at_low_ts_ms = None
         st.cvd_spot_at_low = st.cvd_perp_at_low = None
         st.breakdown_5m_open = None
         st.episode_pv = st.episode_v = 0.0
@@ -291,8 +300,8 @@ class MacroReboundEngine:
         st.flush_high_ts_ms = peak_bar.ts_ms
         st.flush_low = low_bar.low
         st.flush_low_ts_ms = low_close_ms
-        st.oi_before_flush = _latest_oi_at(oi_samples, peak_bar.ts_ms)
-        st.oi_at_low = _latest_oi_at(oi_samples, low_close_ms)
+        st.oi_before_flush, st.oi_before_flush_ts_ms = _latest_oi_at(oi_samples, peak_bar.ts_ms)
+        st.oi_at_low, st.oi_at_low_ts_ms = _latest_oi_at(oi_samples, low_close_ms)
         st.cvd_spot_at_low = spot_low
         st.cvd_perp_at_low = perp_low
         st.breakdown_5m_open = _breakdown_5m_open(bars, peak_bar.ts_ms, low_close_ms)
@@ -334,6 +343,8 @@ class MacroReboundEngine:
         lead: dict,
         pair_symbol: Optional[str] = None,
         pair_status: Optional[dict] = None,
+        first_ts_ms: int | None = None,
+        available_at_ms: int | None = None,
     ) -> MacroReboundEvent:
         sym = lead["symbol"]
         ts_ms = lead["ts_ms"]
@@ -362,6 +373,9 @@ class MacroReboundEngine:
             spread_bps=lead["spread_bps"],
             tags=tuple(lead["tags"]),
             pair_status=pair_status,
+            first_ts_ms=ts_ms if first_ts_ms is None else first_ts_ms,
+            available_at_ms=ts_ms if available_at_ms is None else available_at_ms,
+            long_liquidations_usd_by_venue=lead.get("long_liquidations_usd_by_venue"),
         )
 
     def _finalize_confirmed(self, conf: dict) -> list[MacroReboundEvent]:
@@ -377,6 +391,7 @@ class MacroReboundEngine:
             self._last_confirmed.pop(symbol, None)
             return [self._build_event(
                 subtype="SYNC_V_REBOUND", send_to_telegram=True, lead=first, pair_symbol=symbol,
+                available_at_ms=ts_ms,
                 pair_status={
                     "pair_symbol": symbol,
                     "reclaim_ratio": conf["reclaim_ratio"],
@@ -392,6 +407,7 @@ class MacroReboundEngine:
             self._last_confirmed.pop(other, None)
             return [self._build_event(
                 subtype="SYNC_V_REBOUND", send_to_telegram=True, lead=conf, pair_symbol=other,
+                first_ts_ms=prev_other["ts_ms"],
                 pair_status={
                     "pair_symbol": other,
                     "reclaim_ratio": prev_other["reclaim_ratio"],
@@ -464,6 +480,7 @@ class MacroReboundEngine:
                 and other_spot is not None and other_spot > 0):
             return [self._build_event(
                 subtype="SYNC_V_REBOUND", send_to_telegram=True, lead=conf, pair_symbol=other,
+                available_at_ms=pending["expires_at_ms"],
                 pair_status={
                     "pair_symbol": other,
                     "reclaim_ratio": other_reclaim,
@@ -475,6 +492,7 @@ class MacroReboundEngine:
         self._last_confirmed[conf["symbol"]] = conf
         return [self._build_event(
             subtype="SINGLE_V_REBOUND", send_to_telegram=True, lead=conf, pair_symbol=other,
+            available_at_ms=pending["expires_at_ms"],
             pair_status={
                 "pair_symbol": other,
                 "phase": other_state.phase,
@@ -533,7 +551,7 @@ class MacroReboundEngine:
             if st.flush_low is None or bar.low < st.flush_low:
                 st.flush_low = bar.low
                 st.flush_low_ts_ms = inp.bar_close_ms
-                st.oi_at_low = _latest_oi_at(inp.oi_samples, inp.bar_close_ms)
+                st.oi_at_low, st.oi_at_low_ts_ms = _latest_oi_at(inp.oi_samples, inp.bar_close_ms)
                 spot_low, perp_low = _latest_cvd_at(inp.flows, inp.bar_close_ms)
                 st.cvd_spot_at_low = spot_low
                 st.cvd_perp_at_low = perp_low
@@ -598,15 +616,18 @@ class MacroReboundEngine:
             perp_now - st.cvd_perp_at_low
             if perp_now is not None and st.cvd_perp_at_low is not None else None
         )
-        oi_now = _latest_oi_at(inp.oi_samples, inp.bar_close_ms)
+        oi_now, oi_now_ts = _latest_oi_at(inp.oi_samples, inp.bar_close_ms)
         oi_flush_chg_pct = (
             (st.oi_at_low / st.oi_before_flush - 1.0) * 100.0
-            if st.oi_at_low is not None and st.oi_before_flush is not None and st.oi_before_flush > 0
+            if (st.oi_at_low is not None and st.oi_before_flush is not None and st.oi_before_flush > 0
+                and st.oi_at_low_ts_ms is not None and st.oi_before_flush_ts_ms is not None
+                and st.oi_at_low_ts_ms > st.oi_before_flush_ts_ms)
             else None
         )
         oi_bounce_chg_pct = (
             (oi_now / st.oi_at_low - 1.0) * 100.0
-            if oi_now is not None and st.oi_at_low is not None and st.oi_at_low > 0
+            if (oi_now is not None and st.oi_at_low is not None and st.oi_at_low > 0
+                and oi_now_ts is not None and st.oi_at_low_ts_ms is not None and oi_now_ts > st.oi_at_low_ts_ms)
             else None
         )
 
@@ -625,6 +646,12 @@ class MacroReboundEngine:
             tags.append("SPOT_LED_DEMAND")
         if oi_flush_chg_pct is not None and oi_flush_chg_pct <= cfg.oi_flush_pct[symbol]:
             tags.append("DELEVERAGED_BOUNCE")
+
+        flush_start = st.flush_high_ts_ms or (st.flush_low_ts_ms - 30 * MINUTE_MS)
+        long_liquidations: dict[str, float] = {}
+        for pt in inp.liquidations:
+            if pt.venue and pt.side == "long" and flush_start <= pt.ts_ms <= st.flush_low_ts_ms:
+                long_liquidations[pt.venue] = long_liquidations.get(pt.venue, 0.0) + pt.notional_usd
 
         lead_payload = {
             "symbol": symbol,
@@ -646,6 +673,7 @@ class MacroReboundEngine:
             "obi_bingx": inp.obi_bingx,
             "spread_bps": inp.spread_bps,
             "tags": tags,
+            "long_liquidations_usd_by_venue": long_liquidations,
         }
 
         # Hard filter for SHORT_COVER_ONLY
@@ -666,11 +694,7 @@ class MacroReboundEngine:
         if delta_cvd_spot is None or delta_cvd_spot <= 0.0:
             return self.flush_pending(inp.bar_close_ms)
 
-        flush_start = st.flush_high_ts_ms or (st.flush_low_ts_ms - 30 * MINUTE_MS)
-        liq_usd = sum(
-            pt.notional_usd for pt in inp.liquidations
-            if flush_start <= pt.ts_ms <= inp.bar_close_ms
-        )
+        liq_usd = max(long_liquidations.values(), default=0.0)
         liq_spike = liq_usd > 0 and (
             (bar.quote_volume is not None and bar.quote_volume > 0 and liq_usd >= 0.01 * bar.quote_volume)
             or liq_usd >= 250_000.0

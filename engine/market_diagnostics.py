@@ -16,7 +16,7 @@ def percentile(values, fraction):
     return ordered[left] + (ordered[min(left + 1, len(ordered) - 1)] - ordered[left]) * (position - left)
 
 
-WIDE_SPREAD_BPS = 8
+WIDE_SPREAD_BPS = 10
 KYLE_MIN_NET_FLOW_USD = 100.0
 
 
@@ -116,7 +116,7 @@ def thin_book_metrics(bars, trade_minutes, books, *, as_of_ms=None):
              for venue in ("binance", "bingx") if (frame := books.get(venue)) is not None}
     binance = views.get("binance", (None, None, "missing_book"))
     bingx = views.get("bingx", (None, None, "missing_book"))
-    risk = (illiq is not None and illiq >= 3) or breach or "wide_spread" in (binance[2], bingx[2])
+    risk = any(status in {"wide_spread", "insufficient_depth"} for status in (binance[2], bingx[2]))
     return {
         "thin_book_risk": risk,
         "illiq_ratio": illiq,

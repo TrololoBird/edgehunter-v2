@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from copy import deepcopy
 from decimal import Decimal
 
 from core.math_utils import round_to_tick
@@ -559,12 +558,12 @@ def pre_base_swing_extreme(bars, started_at_ms, entry, boundary, atr, sign):
 
 
 class CourseBarDecisions:
-    """Bar geometry and score for active higher-timeframe limit zones."""
+    """Closed-bar profile nodes shared by repeat evaluations of a symbol."""
 
     def __init__(self):
-        self.by_symbol: dict[str, tuple[int, dict[tuple[str, str], tuple]]] = {}
+        self.by_symbol: dict[str, tuple[int, dict[str, tuple]]] = {}
 
-    def for_bar(self, symbol: str, closed_15m: int) -> dict[tuple[str, str], tuple]:
+    def for_bar(self, symbol: str, closed_15m: int) -> dict:
         stamp, decisions = self.by_symbol.get(symbol, (0, {}))
         if stamp != closed_15m:
             decisions = {}
@@ -626,7 +625,13 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
 
     def profile(tf):
         if tf not in profiles:
-            profiles[tf] = hybrid_profile_nodes(grouped[tf] if tf in grouped else closed_series(snapshot, tf))
+            bars = grouped[tf] if tf in grouped else closed_series(snapshot, tf)
+            record = cache.get(tf) if cache is not None else None
+            if record is None or record[0] != bars:
+                record = bars, hybrid_profile_nodes(bars)
+                if cache is not None:
+                    cache[tf] = record
+            profiles[tf] = record[1]
         return profiles[tf]
 
     def limit_entry_rejection(meta, entry, atr, sign, bars, freshness, evaluation_price):
@@ -892,28 +897,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if liquidation_bins:
             magnet = stop_liquidation_magnet(meta.direction, stop, atr, liquidation_bins)
             if magnet is not None:
-                mag_stop = round_to_tick(magnet["price"] - sign * max(tick, 0.25 * atr), tick, rounding)
-                if sign * (stop - mag_stop) > 0:
-                    mag_risk = sign * (entry - mag_stop)
-                    if (min(entry, mag_stop) <= 0 or mag_risk <= 0
-                            or mag_risk < max(MIN_STOP_ATR * atr, MIN_STOP_PCT[tf] * entry)
-                            or mag_risk > min(max_stop_atr * atr, MAX_STOP_PCT[tf] * entry)):
-                        return None, "COURSE_SL_BEFORE_LIQ_MAGNET"
-                    mag_tp1, mag_tf1, mag_kind1 = choose_tp1(
-                        meta, intermediate, entry, mag_stop, tp2, mag_risk, reward, sign, cost, tick, rounding,
-                        counter_trend=counter_trend,
-                    )
-                    if not _ordered_targets(entry, mag_tp1, tp2, sign, counter_trend):
-                        return None, "COURSE_SL_BEFORE_LIQ_MAGNET"
-                    mag_rr = net_reward_risk(entry, mag_stop, mag_tp1 if counter_trend else tp2, sign, cost)
-                    if mag_rr < required_rr:
-                        return None, "COURSE_SL_BEFORE_LIQ_MAGNET"
-                    stop, risk, rr = mag_stop, mag_risk, mag_rr
-                    tp1, tf1, kind1 = mag_tp1, mag_tf1, mag_kind1
-                    protection_source = "liq_magnet_shift"
-                    buffer = abs(boundary - stop)
-                    metrics.update(risk_pct=100 * risk / entry, risk_atr=risk / atr,
-                                   rr_gross=sign * (tp2 - entry) / risk, rr_net=rr)
+                metrics["sl_before_liq_magnet"] = magnet
         barrier = _nearest_htf_target_barrier(levels, tf, meta.direction, entry, tp2, sign)
         if barrier:
             edge, barrier_tf, barrier_zone_id = barrier
@@ -1141,7 +1125,8 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             return "COURSE_ADVERSE_FLUSH"
         funding_24h = regime.get("funding_24h")
         move_24h, funding_8h = regime.get("move_24h_pct"), regime.get("binance_funding_8h", regime.get("funding_8h"))
-        if (regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP"}
+        if (regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX", "DUMP_START", "DUMP",
+                                    "PUMP_QUALIFIED", "DUMP_QUALIFIED"}
                 or (move_24h is not None and abs(move_24h) >= 30)
                 or regime.get("funding_interval_h", regime.get("funding_hours")) == 1
                 or (funding_8h is not None and abs(funding_8h) >= 0.0008)
@@ -1186,24 +1171,16 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 and zone.structure.kind in STRATEGIES):
             tf = zone.structure.timeframe
             atr = atrs[tf]
-            key = (tf, zone.zone_id)
             limit_gated = (bar_decisions is not None and tf in {"1h", "4h"} and atr is not None
                            and entry_mode(zone, grouped[tf], atr)[0] == "limit")
             if limit_gated and cache is None:
                 continue
-            if limit_gated and cache is not None and key in cache:
-                plan, bar_reason, saved = cache[key]
-                diagnostics[zone.zone_id] = {**deepcopy(saved), "cached_bar_decision": True}
-            else:
-                evaluation_price = bars_15m[-1].close if limit_gated else price
-                if evaluation_price is None or not math.isfinite(evaluation_price) or evaluation_price <= 0:
-                    evaluation_price = grouped[tf][-1].close if grouped[tf] else zone.structure.poc
-                plan, bar_reason = evaluate(zone, evaluation_price, closed_anchor=limit_gated)
-                if limit_gated and cache is not None and bar_reason != "COURSE_COST_UNAVAILABLE":
-                    saved = diagnostics[zone.zone_id]
-                    if bar_stamp is not None:
-                        saved["limit_bar_close_ms"] = bar_stamp + TIMEFRAME_MS["15m"]
-                    cache[key] = (plan, bar_reason, deepcopy(saved))
+            evaluation_price = bars_15m[-1].close if limit_gated else price
+            if evaluation_price is None or not math.isfinite(evaluation_price) or evaluation_price <= 0:
+                evaluation_price = grouped[tf][-1].close if grouped[tf] else zone.structure.poc
+            plan, bar_reason = evaluate(zone, evaluation_price, closed_anchor=limit_gated)
+            if limit_gated:
+                diagnostics[zone.zone_id]["limit_bar_close_ms"] = bar_close
             reason = live_veto(zone, plan, bar_reason, diagnostics[zone.zone_id])
             decisions.append((zone, plan if reason == bar_reason else None, reason))
     return sorted(decisions, key=lambda item: (

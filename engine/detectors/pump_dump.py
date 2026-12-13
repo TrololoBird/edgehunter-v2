@@ -74,7 +74,21 @@ class PumpDumpConfig:
 
     @property
     def config_hash(self) -> str:
+        return self.active_config_hash
+
+    @property
+    def legacy_config_hash(self) -> str:
         payload = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+    @property
+    def active_config_hash(self) -> str:
+        fields = (
+            "vol_len", "swing_left", "swing_right", "pre_funding_sec", "post_funding_sec",
+            "bse_min_pump_pct", "bse_min_pump_atr_1h", "bse_vol_1h_sma24_mult",
+            "bse_perp_share_min", "bse_oi_to_spot24h_min", "bse_funding_veto",
+        )
+        payload = json.dumps({name: getattr(self, name) for name in fields}, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -216,6 +230,7 @@ class SymbolPumpDumpState:
     impulse_low_ts_ms: int | None = None
     dump_peak_volume: float = 0.0
     oi_flushed: bool = False
+    oi_anchor_status: str = "UNKNOWN"
     oi_expanding: bool = False
     impulse_high: Optional[float] = None
     impulse_high_ts_ms: Optional[int] = None
@@ -891,15 +906,18 @@ class PumpDumpEngine:
 
     @staticmethod
     def _update_dump_oi(st: SymbolPumpDumpState, feat: PumpDumpFeatures) -> None:
+        st.oi_flushed = st.oi_expanding = False
+        st.oi_anchor_status = "UNKNOWN"
         if st.pump_start_ms is None or st.impulse_low_ts_ms is None:
             return
         start, end = st.pump_start_ms, st.impulse_low_ts_ms + TIMEFRAME_MS["15m"]
         samples = [(ts, qty) for ts, qty in feat.oi_samples if ts <= end and math.isfinite(qty) and qty > 0]
-        reference = next((qty for ts, qty in reversed(samples) if start - 900_000 <= ts <= start), None)
-        terminal = next((qty for ts, qty in reversed(samples) if ts >= end - 900_000), None)
-        if reference and terminal:
-            change = terminal / reference - 1
+        reference = max((point for point in samples if start - 900_000 <= point[0] <= start), default=None)
+        terminal = max((point for point in samples if point[0] >= end - 900_000), default=None)
+        if reference and terminal and terminal[0] > reference[0]:
+            change = terminal[1] / reference[1] - 1
             st.oi_flushed, st.oi_expanding = change <= -0.05, change >= 0.05
+            st.oi_anchor_status = "CONFIRMED"
 
     def _evaluate_shadow(self, st: SymbolPumpDumpState, feat: PumpDumpFeatures, bar: Candle,
                          prev_state: str) -> PumpDumpSignal | None:
@@ -1173,7 +1191,7 @@ class PumpDumpEngine:
             "pump_trade_plan", "cum_pv", "cum_v", "imp_vwap", "imp_poc",
             "dump_bars", "last_dump_signal_id", "peak_oi_coin", "tags",
             "impulse_origin_price", "impulse_low", "impulse_low_ts_ms", "dump_peak_volume",
-            "oi_flushed", "oi_expanding",
+            "oi_flushed", "oi_expanding", "oi_anchor_status",
             "drawdown_from_high_pct", "last_bse_reject_reason", "last_bse_reject_ts_ms",
         ):
             setattr(st, name, getattr(fresh, name))

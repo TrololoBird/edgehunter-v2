@@ -826,6 +826,14 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None) -> tuple[lis
             geometry_cache[tf, stage] = record
         return record[1]
 
+    minute_revisions = {}
+
+    def minute_revision(tf, bars):
+        if tf not in minute_revisions:
+            first, end = bars[0].ts_ms, bars[-1].ts_ms + TIMEFRAME_MS[tf]
+            minute_revisions[tf] = tuple(bar for stamp, bar in minutes.items() if first <= stamp < end)
+        return minute_revisions[tf]
+
     for tf in STRUCTURE_TFS:
         bars = rows[tf]
         if not bars:
@@ -845,7 +853,7 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None) -> tuple[lis
             yield from range_levels(snapshot, tf, bars, pivots[tf], dominant, minutes)
             yield from reversal_levels(snapshot.symbol, tf, bars, pivots[tf], dominant)
 
-        levels.extend(cached(tf, "structure", (bars[-1].ts_ms, bars, senior), structures))
+        levels.extend(cached(tf, "structure", (bars[-1].ts_ms, bars, senior, minute_revision(tf, bars)), structures))
     atrs = {tf: atr14(bars) or 0 for tf, bars in rows.items()}
     levels = [zone for zone in levels if compact_zone(
         zone.structure.timeframe, zone.structure.base_low, zone.structure.base_high, atrs[zone.structure.timeframe],
@@ -864,7 +872,7 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None) -> tuple[lis
              z.structure.invalidated_at_ms if (z.structure.invalidated_at_ms or end + 1) <= end else None)
             for z in eligible
         )
-        levels.extend(cached(tf, "stop_volume", (end, bars, parent_geometry),
+        levels.extend(cached(tf, "stop_volume", (end, bars, parent_geometry, minute_revision(tf, bars)),
                              lambda: stop_volume_levels(snapshot.symbol, tf, bars, eligible, minutes)))
     levels = [zone for zone in levels if compact_zone(
         zone.structure.timeframe, zone.structure.base_low, zone.structure.base_high, atrs[zone.structure.timeframe],

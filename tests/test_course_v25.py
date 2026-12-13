@@ -16,7 +16,7 @@ def test_base_oi_distinguishes_build_unwind_and_missing_history():
     assert trapped_open_interest(((900_000, 105),), 0, 900_000, 1_800_000) == (0, None, None)
 
 
-def test_limit_decision_is_reused_until_the_next_closed_bar():
+def test_limit_decision_refreshes_flow_without_requiring_a_new_closed_bar():
     from dataclasses import replace
 
     from core.types import Candle
@@ -32,8 +32,9 @@ def test_limit_decision_is_reused_until_the_next_closed_bar():
     course_decisions(snapshot, [zone], {}, diagnostics=first, bar_decisions=cache, futures_cvd_15m=15_000)
     course_decisions(replace(snapshot, as_of_ms=end + 60_000), [zone], {}, diagnostics=second,
                      bar_decisions=cache, futures_cvd_15m=20_000)
-    assert second["z"]["cached_bar_decision"]
-    assert second["z"]["flow_perp_ratio"] == first["z"]["flow_perp_ratio"]
+    assert second["z"]["limit_bar_close_ms"] == first["z"]["limit_bar_close_ms"]
+    assert first["z"]["flow_perp_ratio"] == .15
+    assert second["z"]["flow_perp_ratio"] == .2
     new_bar = replace(first_bar, ts_ms=end)
     course_decisions(replace(snapshot, as_of_ms=end + 900_000, candles_15m=(first_bar, new_bar)),
                      [zone], {}, diagnostics=third, bar_decisions=cache, futures_cvd_15m=20_000)
@@ -150,9 +151,15 @@ def test_closed_bar_plan_stays_stable_and_active_signal_veto_is_rechecked(tmp_pa
             next_quote = replace(next_quote, price_ts_ms=next_quote.as_of_ms)
             assert evaluate(next_quote, macro_window=True)[1] == "COURSE_MACRO_WINDOW"
             assert evaluate(next_quote, phase_context={"funding_interval_h": 1})[1] == "COURSE_PUMP_DUMP_REGIME"
+            for phase in ("PUMP_QUALIFIED", "DUMP_QUALIFIED"):
+                assert evaluate(next_quote, phase_context={"phase": phase})[1] == "COURSE_PUMP_DUMP_REGIME"
+            magnet = {"price": first.sl - 0.01, "side": "long", "hyperliquid_usd": 50_000, "cex_est_usd": 0}
+            with_magnet, magnet_route, magnet_metrics = evaluate(next_quote, liquidation_bins=[magnet])
+            assert magnet_route is None and with_magnet is not None and with_magnet.sl == first.sl
+            assert magnet_metrics["sl_before_liq_magnet"]["price"] == magnet["price"]
             await repo.update_signal_state(previous.signal_id, "INVALIDATED", closed_at_ms=stamp + 1)
             again, route, fresh_metrics = evaluate(next_quote, futures_cvd_15m=-50_000)
-            assert fresh_metrics["cached_bar_decision"]
+            assert fresh_metrics["limit_bar_close_ms"] == stamp
             assert again == first
             assert fresh_metrics["geometry"] == metrics["geometry"]
             assert await admit_course_candidate(repo, zone, again, route, stamp + 61_000, build_context) is None
