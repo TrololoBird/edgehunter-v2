@@ -1368,7 +1368,7 @@
       const price = value => fmtTickPrice(value, tickSize);
       const title = event.signal_type === 'BSE_SHORT' ? 'BSE-SHORT · SHADOW · наблюдение'
         : `${event.signal_type} · ${event.plan?.status ?? event.observation_kind ?? 'Наблюдение'}`;
-      const levels = event.sl_price == null ? '' : `<span>Entry <b>${price(event.entry_price)}</b> · SL <b>${price(event.sl_price)}</b> · TP1 <b>${price(event.tp1_price)}</b> · TP2 <b>${price(event.tp2_price)}</b> · ${fmt(event.rr_net, 2)}R net</span>`;
+      const levels = event.sl_price == null ? '' : `<span>Entry <b>${price(event.entry_price)}</b> · SL <b>${price(event.sl_price)}</b> · TP1 <b>${price(event.tp1_price)}</b> · TP2 <b>${price(event.tp2_price)}</b> · ${fmt(event.rr_net, 2)}R net${event.plan?.shadow ? ' до TP2' : ''}</span>`;
       updateHtml(strip, `<span class="dir-badge ${direction === 'LONG' ? 'long' : 'short'}">${esc(direction)}</span>
         <strong>${esc(title)}</strong>
         <span>${esc(dateTime(event.ts_ms))} UTC</span>${levels}`);
@@ -1420,7 +1420,7 @@
       const facts = [['Entry', pump.entry_price], ['SL', pump.sl_price], ['TP1', pump.tp1_price], ['TP2', pump.tp2_price]];
       updateHtml($('scenario-body'), `<div class="scenario-grid">${facts.map(([key, value]) =>
         `<div class="scenario-item"><small>${key}</small><b>${fmtTickPrice(value, tickSize)}</b></div>`).join('')}</div>
-        <div>Риск ${percent(pump.plan.risk_pct)} · RR net ${fmt(pump.rr_net, 2)} · без авто-входа VST</div>`);
+        <div>Риск ${percent(pump.plan.risk_pct)} · RR net до TP2 ${fmt(pump.rr_net, 2)} · без авто-входа VST</div>`);
       return;
     }
     const selectedZone = scenario?.zone;
