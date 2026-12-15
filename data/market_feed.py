@@ -1085,13 +1085,15 @@ class MarketFeed(UniverseManager, GapRecovery):
                         )
                         req_limit = limit
                         if existing and tf != "1m":
-                            missing = (stamp - existing[-1].ts_ms) // width
+                            missing = (stamp - (existing[-1].ts_ms + width)) // width
                             if missing <= 0 and len(existing) >= min(limit, 50) and not has_internal_gap:
                                 return
                             if len(existing) >= min(limit, 120) and not has_internal_gap:
                                 req_limit = min(limit, max(2, int(missing) + 2))
-                        elif existing and tf == "1m" and len(existing) >= 240 and not has_internal_gap:
-                            missing = (stamp - existing[-1].ts_ms) // width
+                        elif (tf == "1m" and len(existing) >= 240 and not has_internal_gap
+                              and all(b.quote_volume is not None and b.taker_buy_quote is not None
+                                      for b in existing[-240:])):
+                            missing = (stamp - (existing[-1].ts_ms + width)) // width
                             if missing <= 0:
                                 return
                         await self._load_one(symbol, tf, req_limit)
