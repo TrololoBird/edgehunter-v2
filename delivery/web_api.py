@@ -670,11 +670,21 @@ def create_app(
                 fresh_c = "FRESH" if cached_payload["as_of_ms"] >= recent_snapshot_cutoff(now_c) else "STALE"
                 cached_payload.update(age_ms=age_c, freshness_status=fresh_c, stale=(fresh_c == "STALE"))
                 return cached_payload
+            linked_rows = []
+            if signal_id is not None:
+                linked_rows = await pool.fetch_all(
+                    SCALP_SIGNAL_SELECT + " WHERE s.signal_id=? AND s.symbol=? AND s.logic_version=?",
+                    (signal_id, symbol, SIGNAL_LOGIC_VERSION),
+                )
+                if not linked_rows:
+                    raise HTTPException(404, detail="Связанный сетап не найден для этой пары")
             payload = await coin_view(pool, history, symbol, timeframe, now_ms=now_cur)
             if payload is None:
+                linked = _scalp_setup(linked_rows[0]) if linked_rows else None
+                selected = {"scenario": linked, "scenario_direction": linked["direction"] if linked else direction}
                 cached = on_demand_cache.get((symbol, timeframe))
                 if cached is not None and started < cached[0] and cached[1].get("bar_completeness") == "complete":
-                    return {**cached[1], "scenario_direction": direction}
+                    return {**cached[1], **selected}
                 fallback = await _singleflight_fallback(symbol, timeframe, direction)
                 if fallback is None:
                     raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
@@ -682,7 +692,7 @@ def create_app(
                     on_demand_cache.clear()
                 if fallback.get("bar_completeness") == "complete":
                     on_demand_cache[(symbol, timeframe)] = (min(started + 45.0, close_deadline), fallback)
-                return fallback
+                return {**fallback, **selected}
             history_zones = await pool.fetch_all("""
                 SELECT zone_id,low_price AS low,high_price AS high,side,score,sources_json,
                        confirmed_at,structure_json FROM zones
@@ -697,13 +707,8 @@ def create_app(
                     zone["sources"] = json.loads(zone.pop("sources_json"))
                     zone["legacy"] = True
                     payload["zones"].append(zone)
-            if signal_id:
-                rows = await pool.fetch_all(
-                    SCALP_SIGNAL_SELECT + " WHERE s.signal_id=? AND s.symbol=? AND s.logic_version=?",
-                    (signal_id, symbol, SIGNAL_LOGIC_VERSION),
-                )
-                if not rows:
-                    raise HTTPException(404, detail="Связанный сетап не найден для этой пары")
+            if linked_rows:
+                rows = linked_rows
             else:
                 rows = await pool.fetch_all(SCALP_SIGNAL_SELECT + """
                     WHERE s.symbol=? AND s.direction=? AND s.logic_version=?
