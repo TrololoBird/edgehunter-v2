@@ -20,14 +20,29 @@ logger = logging.getLogger(__name__)
 class GapRecovery:
     async def signal_candles(self, symbol: str, *, start_ms: int, end_ms: int, history) -> SignalCandleWindow:
         async def fetch(symbol, timeframe, start, end):
+            cutoff_ms = min(end, now_ms())
             rows = await self.transport.binance_klines(
                 symbol, timeframe, limit=(end - start) // MINUTE_MS, start_ms=start, end_ms=end,
             )
-            return self._ingest_klines(symbol, timeframe, rows, as_of_ms=end)
+            # REST pages can span known slots. Only the history resolver may select holes.
+            return self._ingest_klines(symbol, timeframe, rows, as_of_ms=cutoff_ms, install=False)
 
         candles, recovered = await history.recover_window(
             symbol, "1m", start_ms=start_ms, end_ms=end_ms, fetch=fetch,
         )
+        if recovered:
+            # A final WS bar may have filled a hole while the REST request was in flight.
+            stamps = {bar.ts_ms for bar in recovered}
+            live = {
+                bar.ts_ms: bar for bar in self.store.candles(
+                    symbol, "1m", as_of_ms=end_ms, require_taker_buy_quote=False,
+                ) if bar.ts_ms in stamps
+            }
+            if live:
+                candles = tuple(live.get(bar.ts_ms, bar) for bar in candles)
+                recovered = tuple(bar for bar in recovered if bar.ts_ms not in live)
+            if recovered:
+                self.store.merge_candles(symbol, "1m", recovered)
         return SignalCandleWindow(candles, recovered)
 
     def request_minute_repair(self, symbol: str, start_ms: int, end_ms: int) -> None:
