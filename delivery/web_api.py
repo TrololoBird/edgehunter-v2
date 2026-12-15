@@ -1550,7 +1550,8 @@ def create_app(
                    AVG(CASE WHEN e.spread_bps>=0 AND o.failure_tag NOT GLOB 'CENSORED_*' THEN o.ret_close_pct END) AS paired_gross_pct,
                    AVG(CASE WHEN e.spread_bps>=0 AND o.failure_tag NOT GLOB 'CENSORED_*'
                        THEN o.ret_close_pct - ? - e.spread_bps/100.0 END) AS estimated_net_pct,
-                   AVG(CASE WHEN o.failure_tag='CENSORED_DATA_GAP' THEN NULL WHEN o.ret_close_pct > 0 THEN 100.0 WHEN o.ret_close_pct IS NOT NULL THEN 0.0 END) AS win_rate_pct
+                   AVG(CASE WHEN o.failure_tag NOT GLOB 'CENSORED_*' AND o.ret_close_pct IS NOT NULL
+                            THEN CASE WHEN o.ret_close_pct > 0 THEN 100.0 ELSE 0.0 END END) AS win_rate_pct
             FROM macro_rebound_events e LEFT JOIN macro_rebound_outcomes o USING(signal_id)
             WHERE COALESCE(e.available_at_ms,e.ts_ms)>=? GROUP BY e.subtype, o.horizon ORDER BY e.subtype, o.horizon
         """, (100 * pump_round_trip_cost_pct(0), epoch))

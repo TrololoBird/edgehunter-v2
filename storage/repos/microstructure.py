@@ -566,7 +566,7 @@ class MicrostructureRepository:
         self, signal_id: str, horizon: str, evaluated_at_ms: int,
         entry_price: float, mfe_pct: float | None, mae_pct: float | None, ret_close_pct: float | None, failure_tag: str,
     ) -> None:
-        if failure_tag == "CENSORED_DATA_GAP":
+        if failure_tag in {"CENSORED_DATA_GAP", "CENSORED_ENTRY_UNAVAILABLE"}:
             # Existing macro columns are NOT NULL. The API hides these placeholders by status.
             mfe_pct = mae_pct = ret_close_pct = 0.0
         assert mfe_pct is not None and mae_pct is not None and ret_close_pct is not None
