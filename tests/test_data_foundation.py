@@ -294,3 +294,21 @@ def test_late_sparse_flow_across_hour_boundary_survives_recompaction(tmp_path):
     rows = read_flow(tmp_path, "X", 0, 8_000_000)
     assert [r.ts_ms for r in rows] == [3_599_999, 3_600_000, 7_200_000]
     assert all((r.oi_agg_usd, r.oi_venues_mask, r.spot_cvd) == (20., None, 7.) for r in rows)
+
+
+def test_chart_flow_resolves_timestamp_then_field_ingestion_and_paired_mask(tmp_path):
+    from storage.parquet_recorder import read_flow_bucketed
+
+    folder = tmp_path / "flow" / "1970-01-01"
+    folder.mkdir(parents=True)
+    pl.DataFrame([
+        dict(symbol="X", ts_ms=61_000, ingested_ns=999, oi_agg_usd=30., oi_venues_mask=3, spot_cvd=12.),
+        dict(symbol="X", ts_ms=62_000, ingested_ns=7, oi_agg_usd=10., oi_venues_mask=None, spot_cvd=None),
+        dict(symbol="X", ts_ms=62_000, ingested_ns=6, oi_agg_usd=20., oi_venues_mask=1, spot_cvd=None),
+        dict(symbol="X", ts_ms=63_000, ingested_ns=10, oi_agg_usd=float("nan"), oi_venues_mask=5, spot_cvd=None),
+    ]).write_parquet(folder / "stage-1-0001.parquet")
+    expected = FlowPoint(63_000, 12., None, None, oi_agg_usd=10., oi_venues_mask=None,
+                         oi_agg_ts_ms=62_000, spot_cvd_ts_ms=61_000)
+    assert read_flow_bucketed(tmp_path, "X", 60_000, 60_000, 120_000) == (expected,)
+    assert not compact(tmp_path, before_ms=86_400_000).errors
+    assert read_flow_bucketed(tmp_path, "X", 60_000, 60_000, 120_000) == (expected,)

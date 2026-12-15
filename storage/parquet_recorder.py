@@ -17,7 +17,7 @@ import polars as pl
 from core.types import Candle
 from snapshot.store import FlowPoint, TIMEFRAME_MS
 from storage.parquet_compact import SEGMENT, CompactionResult, compact, legacy_ingested_ns, partition_lock, publish_parquet
-from storage.parquet_schema import CANDLE_FIELDS, CANDLES, FLOW, FLOW_FIELDS, merge_rows, normalized, valid_flow
+from storage.parquet_schema import CANDLE_FIELDS, CANDLES, FLOW, FLOW_FIELDS, FLOW_INGESTION_FIELDS, merge_rows, normalized, valid_flow
 
 logger = logging.getLogger(__name__)
 _scan_fallbacks = 0
@@ -28,7 +28,8 @@ def _physical_schema(path: Path, identity: tuple[int, int, int]):
     return pl.read_parquet_schema(path)
 
 
-def _market_rows(root: Path, symbol: str | Sequence[str], timeframe: str, start_ms: int, end_ms: int):
+def _market_rows(root: Path, symbol: str | Sequence[str], timeframe: str, start_ms: int, end_ms: int, *,
+                 raw_flow: bool = False):
     if end_ms < start_ms:
         return None
     symbols = (symbol,) if isinstance(symbol, str) else tuple(dict.fromkeys(symbol))
@@ -109,7 +110,11 @@ def _market_rows(root: Path, symbol: str | Sequence[str], timeframe: str, start_
             frames.extend(read_files(closed_days))
         except FileNotFoundError:
             frames.extend(read_files([p for p in closed_days if p.exists()]))
-    return merge_rows(frames, candles=candles) if frames else None
+    if not frames:
+        return None
+    if raw_flow and not candles:
+        return pl.concat(frames)
+    return merge_rows(frames, candles=candles)
 
 
 def read_closed_candles(root: Path, symbol: str, timeframe: str, start_ms: int, end_ms: int) -> tuple[Candle, ...]:
@@ -154,7 +159,7 @@ def read_flow_bucketed(
     start_ms: int,
     end_ms: int,
 ) -> tuple[FlowPoint, ...]:
-    rows = _market_rows(root, symbol, "flow", start_ms, end_ms)
+    rows = _market_rows(root, symbol, "flow", start_ms, end_ms, raw_flow=bucket_ms > 0)
     if rows is None or rows.is_empty():
         return ()
     if bucket_ms <= 0:
@@ -162,19 +167,24 @@ def read_flow_bucketed(
     origin = 4 * 86_400_000 if bucket_ms == 7 * 86_400_000 else 0
     clock_fields = {"oi_ts_ms": "oi_usd", "oi_agg_ts_ms": "oi_agg_usd",
                     "spot_cvd_ts_ms": "spot_cvd", "futures_cvd_ts_ms": "perp_cvd"}
-    agg = (
+    # Last valid timestamp, then the same field-specific tie breakers as merge_rows.
+    # Reducing directly per chart interval avoids sorting every individual tick group.
+    winners = (
         rows.with_columns((((pl.col("ts_ms") - origin) // bucket_ms) * bucket_ms + origin).alias("_bucket"))
-        .group_by("_bucket", maintain_order=True)
+        .group_by("_bucket")
         .agg(
-            pl.col("ts_ms").last().alias("ts_ms"),
-            *(
-                pl.col(name).filter(valid_flow("oi_agg_usd" if name == "oi_venues_mask" else name)).last()
-                for name in FLOW_FIELDS
-            ),
-            *(pl.col("ts_ms").filter(valid_flow(field)).last().alias(clock)
-              for clock, field in clock_fields.items()),
+            pl.col("ts_ms").max(),
+            *(pl.struct("ts_ms", stamp, field, *(("oi_venues_mask",) if field == "oi_agg_usd" else ()))
+              .filter(valid_flow(field)).sort().last().alias(field)
+              for field, stamp in FLOW_INGESTION_FIELDS.items()),
         )
         .sort("ts_ms")
+    )
+    agg = winners.select(
+        "ts_ms",
+        *(pl.col(field).struct.field(field) for field in FLOW_INGESTION_FIELDS),
+        pl.col("oi_agg_usd").struct.field("oi_venues_mask"),
+        *(pl.col(field).struct.field("ts_ms").alias(clock) for clock, field in clock_fields.items()),
     )
     return tuple(FlowPoint(*row) for row in agg.select("ts_ms", *FLOW_FIELDS, *clock_fields).iter_rows())
 
