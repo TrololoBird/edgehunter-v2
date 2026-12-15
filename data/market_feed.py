@@ -668,11 +668,18 @@ class MarketFeed(UniverseManager, GapRecovery):
 
 
     async def _load_one(self, symbol: str, timeframe: str, limit: int, *, interactive=False) -> None:
+        request_as_of_ms = now_ms()
         rows = await self.transport.binance_klines(symbol, timeframe, limit, interactive=interactive)
-        self._ingest_klines(symbol, timeframe, rows, as_of_ms=now_ms())
+        response_as_of_ms = now_ms()
+        self._ingest_klines(
+            symbol, timeframe, rows, as_of_ms=request_as_of_ms,
+            provisional_as_of_ms=response_as_of_ms,
+        )
 
 
-    def _ingest_klines(self, symbol, timeframe, rows, *, as_of_ms, install=True):
+    def _ingest_klines(
+        self, symbol, timeframe, rows, *, as_of_ms, install=True, provisional_as_of_ms=None,
+    ):
         candles = []
         for row in rows:
             try:
@@ -682,9 +689,12 @@ class MarketFeed(UniverseManager, GapRecovery):
                         or candle.high < max(candle.open, candle.close, candle.low)
                         or candle.low > min(candle.open, candle.close)):
                     raise ValueError("Некорректный диапазон свечи")
-                if int(row[6]) < as_of_ms:
+                close_ms = int(row[6])
+                if close_ms < as_of_ms:
                     candles.append(candle)
                 elif install and timeframe in TIMEFRAME_MS:
+                    if provisional_as_of_ms is not None and close_ms < provisional_as_of_ms:
+                        continue
                     previous = self._live_candles.get((symbol, timeframe))
                     if previous is None or previous.ts_ms < candle.ts_ms:
                         self._live_candles[(symbol, timeframe)] = candle
