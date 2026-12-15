@@ -14,6 +14,8 @@ _WRAPPED_ASSETS = {"PEPE", "SHIB", "BONK", "FLOKI", "LUNC", "XEC", "RATS", "CAT"
 
 
 def split_contract_base(base: str) -> tuple[str, int]:
+    if base == "1000000MOG":
+        return "MOG", 1_000_000
     match = _MULTIPLIER.fullmatch(base)
     return (match[2], int(match[1])) if match and match[2] in _WRAPPED_ASSETS else (base, 1)
 
@@ -97,6 +99,8 @@ def binance_usdm_symbol(symbol: str) -> str:
     if not base.isalnum():
         raise ValueError(f"unsupported or malformed symbol {symbol!r}")
     asset, multiplier = split_contract_base(base)
+    if base == "MOG":
+        return "1000000MOGUSDT"
     if multiplier == 1 and asset in _WRAPPED_ASSETS:
         return f"1000{asset}USDT"
     return f"{base}USDT"
