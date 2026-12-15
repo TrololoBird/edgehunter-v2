@@ -544,19 +544,23 @@ class EdgeHunterApp:
         symbols = tuple(self.feed.symbols)
 
         async def archive_rows(read_many, read_one, label, *window):
-            try:
-                rows = await asyncio.to_thread(read_many, root, symbols, *window)
-            except Exception as exc:
-                logger.warning("Parquet hydrate bulk read failed for %s: %s", label, exc)
-                for symbol in symbols:
-                    try:
-                        yield symbol, await asyncio.to_thread(read_one, root, symbol, *window)
-                    except Exception as error:
-                        logger.warning("Parquet hydrate skipped %s/%s: %s", symbol, label, error)
-                return
-            for symbol, items in rows.items():
-                yield symbol, items
-                await asyncio.sleep(0)
+            # Bound Polars' sort/dedup working set during startup while WS keeps ingesting.
+            for offset in range(0, len(symbols), 8):
+                batch = symbols[offset:offset + 8]
+                try:
+                    rows = await asyncio.to_thread(read_many, root, batch, *window)
+                except Exception as exc:
+                    logger.warning("Parquet hydrate batch read failed for %s: %s", label, exc)
+                    for symbol in batch:
+                        try:
+                            yield symbol, await asyncio.to_thread(read_one, root, symbol, *window)
+                        except Exception as error:
+                            logger.warning("Parquet hydrate skipped %s/%s: %s", symbol, label, error)
+                    continue
+                for symbol, items in rows.items():
+                    yield symbol, items
+                    await asyncio.sleep(0)
+                del rows
 
         async for symbol, flows in archive_rows(
             read_flow_many, read_flow, "flow", cutoff_ms - 65 * MINUTE, cutoff_ms,
