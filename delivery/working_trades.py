@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from statistics import mean
 
 from core.types import BE_EXIT_REASONS, FLAT_R_EPS
+from strategies.course import DECISION_POLICY_ID, SIGNAL_LOGIC_VERSION
 from strategies.fsm import REJECT_REASONS_RU
 
 ADMITTED = """COALESCE(s.admitted_at_ms, MAX(s.formed_at_ms, COALESCE(s.triggered_at_ms,0),
@@ -28,6 +29,7 @@ SIGNALS = f"""
            s.decision_policy_id,s.fill_evidence,s.markouts_json,
            json_extract(s.setup_json,'$.structure_tf') AS structure_tf,
            json_extract(s.setup_json,'$.setup_kind') AS setup_kind,
+           json_extract(s.setup_json,'$.entry_mode') AS entry_mode,
            s.formed_at_ms,{ADMITTED} AS admitted_at_ms,s.entered_at_ms,s.closed_at_ms,s.reject_reason,
            s.entry_price,s.sl_price,s.tp1_price,s.tp2_price,s.entry_fill_px,s.cost_pct,s.rr_net,
            (SELECT json_extract(e.details_json,'$.touch_only_fill')
@@ -40,11 +42,12 @@ SIGNALS = f"""
 """
 
 
-def cohort_filter(*, since_ms=None, logic_version=None, strategy_id=None, tf=None, symbol=None,
+def cohort_filter(*, since_ms=None, strategy_id=None, tf=None, symbol=None,
                   direction=None, profile_method=None, entry_mode=None):
     fields = {
         ADMITTED: (">=", since_ms),
-        "s.logic_version": ("=", logic_version),
+        "s.logic_version": ("=", SIGNAL_LOGIC_VERSION),
+        "s.decision_policy_id": ("=", DECISION_POLICY_ID),
         "s.strategy_id": ("=", strategy_id),
         "json_extract(s.setup_json,'$.structure_tf')": ("=", tf),
         "s.symbol": ("=", symbol),
@@ -57,15 +60,12 @@ def cohort_filter(*, since_ms=None, logic_version=None, strategy_id=None, tf=Non
 
 
 def outcome_cohort(where, params, policy):
-    outcome_filter = ""
-    if policy not in (None, "all"):
-        outcome_filter = "WHERE o.outcome_policy_id IS ?"
-        params = (*params, None if policy == "legacy" else policy)
+    params = (*params, policy)
     return f"""
         WITH selected_signals AS (SELECT s.* FROM signals s WHERE {where}),
         selected_outcomes AS (
             SELECT o.* FROM trades_outcomes o JOIN selected_signals USING(signal_id)
-            {outcome_filter}
+            WHERE o.outcome_policy_id=?
         )
     """, params
 
@@ -81,15 +81,15 @@ async def lifecycle_summary(pool, where, params):
                json_extract(s.setup_json,'$.profile_method') AS profile_method,
                json_extract(s.setup_json,'$.entry_mode') AS entry_mode,
                COUNT(DISTINCT s.signal_id) AS admitted,
-               COUNT(DISTINCT CASE WHEN s.tg_ack_ms < s.first_touch_ms AND (
-                   s.first_touch_source IS NOT 'candle_close_bound' OR s.tg_ack_ms < s.first_touch_ms-60000
+               COUNT(DISTINCT CASE WHEN s.tg_ack_ms < s.timing_ms AND (
+                   s.timing_source IS NOT 'candle_close_bound' OR s.tg_ack_ms < s.timing_ms-60000
                ) THEN s.signal_id END) AS proven_before_touch,
-               COUNT(DISTINCT CASE WHEN s.tg_ack_ms >= s.first_touch_ms THEN s.signal_id END) AS proven_late,
-               COUNT(DISTINCT CASE WHEN s.tg_ack_ms IS NOT NULL AND s.first_touch_ms IS NULL
+               COUNT(DISTINCT CASE WHEN s.tg_ack_ms >= s.timing_ms THEN s.signal_id END) AS proven_late,
+               COUNT(DISTINCT CASE WHEN s.tg_ack_ms IS NOT NULL AND s.timing_ms IS NULL
                     THEN s.signal_id END) AS no_touch_observed,
                COUNT(DISTINCT CASE WHEN s.tg_ack_ms IS NULL OR (
-                   s.first_touch_source='candle_close_bound'
-                   AND s.tg_ack_ms >= s.first_touch_ms-60000 AND s.tg_ack_ms < s.first_touch_ms
+                   s.timing_source='candle_close_bound'
+                   AND s.tg_ack_ms >= s.timing_ms-60000 AND s.tg_ack_ms < s.timing_ms
                ) THEN s.signal_id END) AS unknown,
                COUNT(DISTINCT CASE WHEN s.entered_at_ms IS NOT NULL THEN s.signal_id END) AS model_filled,
                {evidence_columns},
@@ -98,7 +98,13 @@ async def lifecycle_summary(pool, where, params):
                     OR EXISTS (SELECT 1 FROM vst_fills f WHERE f.signal_id=s.signal_id AND f.quantity>0
                                AND f.order_id=COALESCE(o.order_id,w.entry_order_id))
                     THEN s.signal_id END) AS vst_filled
-        FROM signals s LEFT JOIN vst_demo_orders o USING(signal_id)
+        FROM (
+            SELECT *, CASE WHEN json_extract(setup_json,'$.entry_mode')='next_open'
+                           THEN entered_at_ms ELSE first_touch_ms END AS timing_ms,
+                      CASE WHEN json_extract(setup_json,'$.entry_mode')='next_open'
+                           THEN 'model_open' ELSE first_touch_source END AS timing_source
+            FROM signals
+        ) s LEFT JOIN vst_demo_orders o USING(signal_id)
         LEFT JOIN working_trades w ON w.signal_id=s.signal_id AND w.source='bingx_vst'
         WHERE {where}
         GROUP BY s.logic_version,s.strategy_id,tf,profile_method,entry_mode
@@ -130,10 +136,11 @@ def geometry(row, *, fill=None):
                if risk > 0 and row[key + "_price"] is not None else None for key in ("tp1", "tp2")}}
 
 
-async def read_working_trades(pool, *, signal_id=None, source=None, limit=100, offset=0):
+async def read_working_trades(pool, *, signal_id=None, source=None, limit=100, offset=0, since_ms=0):
     source_sql = " AND EXISTS(SELECT 1 FROM working_trades w WHERE w.signal_id=s.signal_id AND w.source=?)" if source else ""
-    where = "s.signal_id=?" if signal_id else "1=1"
-    params = ((signal_id,) if signal_id else ()) + ((source,) if source else ())
+    where = "s.logic_version=? AND " + ("s.signal_id=?" if signal_id else
+             f"({ADMITTED}>=? OR s.state IN ('FORMING','PENDING','IN_TRADE'))")
+    params = (SIGNAL_LOGIC_VERSION, signal_id if signal_id else since_ms) + ((source,) if source else ())
     plans = await pool.fetch_all(SIGNALS + f" WHERE {where}{source_sql} ORDER BY admitted_at_ms DESC,s.signal_id LIMIT ? OFFSET ?",
                                  (*params, limit, offset))
     if not plans:
@@ -222,7 +229,7 @@ def model_summary(plans, outcomes, hits):
         n = len(track_rows)
         reasons = Counter(row[reason_field] for row in track_rows)
         event_field = "tp1_partial" if letter == "a" else "tp1_touch"
-        tp1_tracked = [row for row in track_rows if (row["logic_version"] or 0) >= 24]
+        tp1_tracked = track_rows
         tp1 = sum(
             row[reason_field] in {"TP1", "AMBIGUOUS_TP1"}
             or (hits.get(row["signal_id"], {}).get(event_field) is not None

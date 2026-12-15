@@ -182,14 +182,6 @@
     el.textContent = live ? `Цена LIVE · ${age} с` : age == null ? 'Возраст цены —' : `Цена · ${age} с`;
     el.className = `status-pill ${live ? 'ok' : 'warn'}`;
   }
-  function syncVersionSwitch(containerId, attr, value) {
-    const box = $(containerId);
-    if (!box) return;
-    const norm = value === '' ? '24' : String(value);
-    for (const btn of box.querySelectorAll(`[${attr}]`)) {
-      btn.classList.toggle('selected', btn.getAttribute(attr) === norm);
-    }
-  }
   const feedScope = 'Точка показывает общее здоровье фида: зелёная при покрытии от 90% рынка и живом потоке.';
   const zoneVisible = (zone, price) => {
     if (!zone.is_active) return false;
@@ -229,7 +221,7 @@
       const form = $('stats-filters');
       if (form) {
         const filters = new FormData(form);
-        const mapping = { period: 'period', logic_version: 'logic_version', strategy_id: 'strategy_id', tf: 'stats_tf', symbol: 'stats_symbol', direction: 'stats_direction', profile_method: 'profile_method', entry_mode: 'entry_mode', decision_policy_id: 'decision_policy_id' };
+        const mapping = { period: 'period', strategy_id: 'strategy_id', tf: 'stats_tf', symbol: 'stats_symbol', direction: 'stats_direction', profile_method: 'profile_method', entry_mode: 'entry_mode' };
         for (const [field, param] of Object.entries(mapping)) {
           const val = String(filters.get(field) || '').trim();
           if (val && !(field === 'period' && val === 'all')) {
@@ -275,28 +267,6 @@
     if (state.tab === 'terminal') return loadCoin();
   }
 
-  let currentLogicVersion = '';
-  function renderLogicVersions({ current_logic_version, available_logic_versions }) {
-    currentLogicVersion = String(current_logic_version);
-    const versions = [...available_logic_versions.map(String), 'all'];
-    const label = version => version === 'all' ? 'Все версии'
-      : `v${version}${version === currentLogicVersion ? ' (текущая)' : ''}`;
-    const select = $('stats-filters').elements.logic_version;
-    select.replaceChildren(...versions.map(version => new Option(label(version), version)));
-    select.value = currentLogicVersion;
-    for (const panel of ['stats', 'funnel']) {
-      const attr = `data-${panel}-version`;
-      $(`${panel}-version-switch`).replaceChildren(...versions.map(version => {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.setAttribute(attr, version);
-        button.textContent = label(version);
-        return button;
-      }));
-      syncVersionSwitch(`${panel}-version-switch`, attr, currentLogicVersion);
-    }
-  }
-
   function restoreStatsFilters(params) {
     const form = $('stats-filters');
     if (!form) return;
@@ -310,11 +280,8 @@
       }
     };
     setField('period', params.get('period') ?? params.get('scope') ?? 'all');
-    setField('logic_version', params.get('logic_version') ?? params.get('version') ?? currentLogicVersion);
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', form.elements.logic_version?.value || currentLogicVersion);
     setField('strategy_id', params.get('strategy_id') ?? '');
     setField('tf', params.get('stats_tf') ?? '');
-    setField('decision_policy_id', params.get('decision_policy_id') ?? '');
     setField('symbol', params.get('stats_symbol') ?? '');
     setField('direction', params.get('stats_direction') ?? '');
     setField('profile_method', params.get('profile_method') ?? '');
@@ -1608,7 +1575,7 @@
       });
       body.innerHTML = `<div class="timeline-meta"><span>План (RR до цели) · ${metrics(trade.plan_geometry)}</span>
         <span>Модель (от fill) · ${metrics(trade.model_geometry)}</span><span>Telegram · ${esc([published, timing].filter(Boolean).join(' · '))}</span>
-        <span>ACK → touch · ${esc(elapsed(trade.tg_ack_ms, trade.first_touch_ms, trade.first_touch_source === 'candle_close_bound'))}</span>
+        <span>ACK → ${trade.entry_mode === 'next_open' ? 'вход' : 'касание'} · ${esc(elapsed(trade.tg_ack_ms, trade.entry_mode === 'next_open' ? trade.entered_at_ms : trade.first_touch_ms, trade.entry_mode !== 'next_open' && trade.first_touch_source === 'candle_close_bound'))}</span>
         <span>fill → ACK · ${esc(elapsed(trade.entered_at_ms, trade.tg_ack_ms))}</span></div>
         ${trade.missed_reason_ru ? `<p class="amber-text">${esc(trade.missed_reason_ru)}</p>` : ''}${columns.join('')}`;
       detail.dataset.loadedAt = String(Date.now());
@@ -1701,9 +1668,7 @@
     funnelController = controller;
     const current = () => request === funnelRequest && state.tab === 'scanner';
     try {
-      const fVer = state.funnelVersion ?? currentLogicVersion;
-      const fQuery = fVer && fVer !== 'all' ? `?logic_version=${encodeURIComponent(fVer)}` : '';
-      const data = await api(`funnel${fQuery}`, {signal: controller.signal});
+      const data = await api('funnel', {signal: controller.signal});
       if (!current()) return;
       const d = data.diagnostics || {};
       const topRej = (d.top_rejections || []).slice(0, 6).map(r => `<span class="reject-chip"><b>${esc(r.code)}</b>: ${fmt(r.count, 0)} — ${esc(r.reason_ru || '')}</span>`).join('');
@@ -1715,7 +1680,7 @@
       const openDetails = new Map([...stages.querySelectorAll('details[open]')].map(item => [item.dataset.tradeId, item]));
       const nextStages = Object.entries(data.stages || {}).map(([stage, rows]) => {
         const section = document.createElement('article'); section.className = 'stage';
-        section.innerHTML = `<h2>${esc(stage)} <span class="badge">${fmt(totals[stage] || 0, 0)}</span></h2>${rows.length ? rows.slice(0, 20).map(x => `<div class="signal-card"><strong>${planLink({ symbol: x.symbol, signal_id: x.signal_id, direction: x.direction, tf: x.setup?.structure_tf })} · ${esc([setupLabel(x.setup?.setup_kind, x.strategy_id), x.setup?.structure_tf].filter(Boolean).join(' · '))} <span class="${x.direction === 'LONG' ? 'green' : 'red'}">${esc(x.direction || '')}</span></strong>${v18BadgesHtml(x.v18_flags, x.risk_usdt, x.vst, { version: fVer === 'all' ? x.logic_version : null })}<span class="price-range">${fmtPrice(x.entry_fill_px ?? x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP1 ${fmtPrice(x.tp1_price)} / TP2 ${fmtPrice(x.tp2_price)} (${fmt(priceRR(x.entry_price, x.sl_price, x.tp2_price), 2)}R)</span><span class="muted">${esc(x.reject_reason_ru || new Date(x.formed_at_ms).toLocaleTimeString('ru-RU'))}</span>${timelineLink(x.signal_id)}</div>`).join('') : '<div class="empty">Нет сигналов в выборке</div>'}${(totals[stage] || 0) > Math.min(20,rows.length) ? `<small class="muted">Показано ${Math.min(20,rows.length)} из ${totals[stage]}</small>` : ''}`;
+        section.innerHTML = `<h2>${esc(stage)} <span class="badge">${fmt(totals[stage] || 0, 0)}</span></h2>${rows.length ? rows.slice(0, 20).map(x => `<div class="signal-card"><strong>${planLink({ symbol: x.symbol, signal_id: x.signal_id, direction: x.direction, tf: x.setup?.structure_tf })} · ${esc([setupLabel(x.setup?.setup_kind, x.strategy_id), x.setup?.structure_tf].filter(Boolean).join(' · '))} <span class="${x.direction === 'LONG' ? 'green' : 'red'}">${esc(x.direction || '')}</span></strong>${v18BadgesHtml(x.v18_flags, x.risk_usdt, x.vst)}<span class="price-range">${fmtPrice(x.entry_fill_px ?? x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP1 ${fmtPrice(x.tp1_price)} / TP2 ${fmtPrice(x.tp2_price)} (${fmt(x.fill_rr_net ?? x.rr_net, 2)}R)</span><span class="muted">${esc(x.reject_reason_ru || new Date(x.formed_at_ms).toLocaleTimeString('ru-RU'))}</span>${timelineLink(x.signal_id)}</div>`).join('') : '<div class="empty">Нет сигналов в выборке</div>'}${(totals[stage] || 0) > Math.min(20,rows.length) ? `<small class="muted">Показано ${Math.min(20,rows.length)} из ${totals[stage]}</small>` : ''}`;
         return section;
       });
       const html = nextStages.map(section => section.outerHTML).join('');
@@ -1815,7 +1780,7 @@
           const item = x.outcomes?.[label];
           if (item) {
             const values = [item.mfe_pct, item.mae_pct, item.ret_close_pct].map(value => percent(value, 1));
-            return `${label}: ${values[0]} MFE / ${values[1]} MAE / ${values[2]} к концу окна · ${tags[item.failure_tag] || item.failure_tag}`;
+            return `${label}: ${values[0]} MFE / ${values[1]} MAE / ${values[2]} при выходе · к концу окна ${percent(item.window_close_pct, 1)}${item.intrabar_exit_ambiguous ? ' · путь внутри свечи неизвестен' : ''} · ${tags[item.failure_tag] || item.failure_tag}`;
           }
           const now = data.as_of_ms || Date.now();
           const status = now < endMs ? 'окно наблюдения открыто' : 'результат ещё не рассчитан';
@@ -1858,10 +1823,13 @@
         };
       });
       const cohorts = (data.event_stats || []).map(x => ({
-        ...x, mfe: percent(x.mfe_pct, 2), mae: percent(x.mae_pct, 2), ret: percent(x.ret_close_pct, 2),
+        ...x, gross: percent(x.paired_gross_pct, 2), net: percent(x.net_ret_close_pct, 2),
+        window: percent(x.window_close_pct, 2), mfe: percent(x.mfe_pct, 2), mae: percent(x.mae_pct, 2), ret: percent(x.ret_close_pct, 2),
       }));
       const byType = table([['Тип события','signal_type'],['Горизонт','horizon'],['Методика','outcome_method'],['Рассчитано','evaluated'],['В средних','samples'],['Без входа','without_entry'],['Неоднозначно','ambiguous'],
-        ['MFE','mfe'],['MAE','mae'],['К закрытию','ret']], cohorts);
+        ['MFE','mfe'],['MAE','mae'],['Выход до расходов','ret'],['Неясный путь','uncertain_path'],
+        ['Парных','paired_samples'],['До расходов в паре','gross'],['После расходов в паре','net'],
+        ['Полных окон','window_samples'],['Конец окна','window']], cohorts);
       $('pump-dump-content').innerHTML = '<h2>Движение по типам событий</h2>' + byType + table([['Время','ts'],['Символ','symbol'],['Сигнал','type'],['Цена','price'],['План','plan'],['Движение от базы','pump'],['RVOL','rvol'],['ΔOI 15m¹','oi15'],['OI/ADV','oi_adv'],['Funding 8h','f8h'],['Правила','score'],['Telegram','telegram'],['MFE / MAE / закрытие','outcome']], rows, new Set(['symbol','outcome'])) + '<p class="muted">¹ Binance для сигналов новой методики.</p>';
       const vrRes = await api('macro-rebound').catch(() => null);
       if ($('bots-v-rebound')) {
@@ -1873,13 +1841,15 @@
           ts: `${dateTime(v.available_at_ms ?? v.ts_ms, {timeZone: 'UTC'})} UTC`,
           symbol: symBtn(v.symbol),
           subtype: v.subtype || '—',
+          net: (vrRes.horizons || []).map(h => `${h} ${percent(v.outcomes?.[h]?.estimated_net_pct, 2)}`).join(' · '),
           bounce: v.bounce_pct != null ? percent(v.bounce_pct, 2) : '—',
           reclaim: v.reclaim_ratio != null ? `${fmt(v.reclaim_ratio * 100, 1)}%` : '—',
           spot: v.delta_cvd_spot != null ? fmt(v.delta_cvd_spot, 0) : '—',
           perp: v.delta_cvd_perp != null ? fmt(v.delta_cvd_perp, 0) : '—',
         }));
         $('bots-v-rebound').innerHTML = vrRows.length
-          ? table([['Время','ts'],['Символ','symbol'],['Тип','subtype'],['Отскок','bounce'],['Reclaim','reclaim'],['ΔCVD Spot','spot'],['ΔCVD Perp','perp']], vrRows, new Set(['symbol']))
+          ? table([['Время','ts'],['Символ','symbol'],['Тип','subtype'],['Отскок','bounce'],['Reclaim','reclaim'],['ΔCVD Spot','spot'],['ΔCVD Perp','perp'],['Оценка после расходов','net']], vrRows, new Set(['symbol']))
+            + '<p class="muted">Наблюдения V-rebound. Оценка вычитает 0,10% за оборот и измеренный спред. Без спреда оценка отсутствует.</p>'
           : '<div class="empty">Событий V-rebound пока нет</div>';
       }
     } catch (error) {
@@ -1980,9 +1950,9 @@
   }
   const metricsGrid = entries => entries.map(([label, value]) => `<div class="metric-card"><small>${esc(label)}</small><strong>${esc(value)}</strong></div>`).join('');
   const lifecycleMetrics = (x = {}) => [
-    ['Допущено', x.admitted], ['Telegram до первого касания',
-      x.proven_before_touch == null ? '—' : `${x.proven_before_touch} / ${x.proven_before_touch + (x.proven_late ?? 0)}`], ['Telegram при касании или позже', x.proven_late],
-    ['Касание не наблюдалось', x.no_touch_observed], ['Порядок публикации и касания неизвестен', x.unknown],
+    ['Допущено', x.admitted], ['Telegram до касания лимита / входа next open',
+      x.proven_before_touch == null ? '—' : `${x.proven_before_touch} / ${x.proven_before_touch + (x.proven_late ?? 0)}`], ['Telegram в момент входа или касания и позже', x.proven_late],
+    ['Нет касания / входа', x.no_touch_observed], ['Порядок событий неизвестен', x.unknown],
     ...Object.entries({agg_trade_confirmed: 'Цена подтверждена сделкой Binance',
       trade_through_2ticks: 'Проход на два тика', touch_only_ohlc: 'Касание по OHLC',
       next_open_model: 'Модель по открытию', unknown: 'Подтверждение модельного входа неизвестно'})
@@ -2026,7 +1996,7 @@
     $('stats-lifecycle').innerHTML = metricsGrid(lifecycleMetrics(data.lifecycle_counts));
     $('stats-lifecycle-cohorts').innerHTML = table([
       ['Версия','logic_version'], ['Стратегия','strategy'], ['ТФ','tf'], ['Профиль','profile_method'],
-      ['Вход','entry_mode'], ['Допущено','admitted'], ['Telegram до касания','proven_before_touch'],
+      ['Вход','entry_mode'], ['Допущено','admitted'], ['Telegram заранее','proven_before_touch'],
       ['Модельный вход','model_filled'], ['VST принял','vst_accepted'], ['VST исполнил','vst_filled'],
     ], (data.lifecycle_cohorts || []).map(x => ({...x, strategy: strategyLabel(x.strategy_id)})));
     const m = data.cohort_summary || {};
@@ -2093,15 +2063,16 @@
           symbol: planLink({ symbol: x.symbol, signal_id: x.signal_id, direction: x.direction, tf: x.tf }),
           side: `<span class="dir-badge ${x.direction === 'LONG' ? 'long' : 'short'}">${esc(x.direction)}</span> ${esc(x.tf || '')}`,
           rules: rulesHtml,
+          fill_rr: x.fill_rr_net == null ? '—' : `${fmt(x.fill_rr_net, 2)}R`,
           plan_rr: x.rr_net == null ? '—' : `${fmt(x.rr_net, 2)}R`,
           model: `${tradeState(x.state)}${x.model_pnl_r == null ? '' : ` · ${fmt(x.model_pnl_r, 2)}R`}`,
-          ack_touch: elapsed(x.tg_ack_ms, x.first_touch_ms, x.first_touch_source === 'candle_close_bound'),
+          ack_touch: elapsed(x.tg_ack_ms, x.entry_mode === 'next_open' ? x.entered_at_ms : x.first_touch_ms, x.entry_mode !== 'next_open' && x.first_touch_source === 'candle_close_bound'),
           fill_ack: elapsed(x.entered_at_ms, x.tg_ack_ms),
           vst: (vstParts.length || vstBadges) ? `${vstParts.join(' · ')}${vstBadges}` : '<span class="muted">—</span>',
         };
       });
       $('recent-trades').innerHTML = table(
-        [['Время','ts'],['Версия','ver'],['Монета','symbol'],['Сторона / ТФ','side'],['Правила / Риск','rules'],['План (RR до цели)','plan_rr'],['Модель (от fill)','model'],['ACK → touch','ack_touch'],['fill → ACK','fill_ack'],['BingX VST (демо)','vst']],
+        [['Время','ts'],['Версия','ver'],['Монета','symbol'],['Сторона / ТФ','side'],['Правила / Риск','rules'],['RR плана','plan_rr'],['RR от входа','fill_rr'],['Модель (от fill)','model'],['ACK → касание / вход','ack_touch'],['fill → ACK','fill_ack'],['BingX VST (демо)','vst']],
         recent,
         new Set(['ver', 'symbol', 'side', 'rules', 'vst']),
       );
@@ -2115,7 +2086,7 @@
     }));
     const cohorts = data.publication_cohorts || {};
     const hasCompleted = rows.some(r => (r.n || 0) > 0);
-    $('stats-content').innerHTML = `<div class="stats-grid">${metricsGrid([['PUBLISHED', cohorts.PUBLISHED ?? 0],
+    $('stats-content').innerHTML = `${data.statistics_since_ms ? `<p>Статистика с ${new Date(data.statistics_since_ms).toLocaleString('ru-RU')}</p>` : ''}<div class="stats-grid">${metricsGrid([['PUBLISHED', cohorts.PUBLISHED ?? 0],
       ['UNPUBLISHED_15M', cohorts.UNPUBLISHED_15M ?? 0], ['N_eff', m.n_eff ?? 0]])}</div>` + (hasCompleted
       ? table([['Стратегия','strategy'],['N','n'],['N_eff','n_eff'],['Ожидание, R','bounds'],
           ['AMBIGUOUS, %','ambiguous'],['A, R','a'],['B, R','b']], rows) +
@@ -2196,6 +2167,11 @@
     const watchdog = data.watchdog || {};
     entries.push(['Пропуски 1m BTC / ETH / SOL', ['BTCUSDT','ETHUSDT','SOLUSDT']
       .map(symbol => fmt(watchdog.anchor_missing_1m?.[symbol], 0)).join(' / ')],
+      ['Telegram · исход неизвестен (вся история)', watchdog.outbox_ambiguous],
+      ['Telegram · нет маршрута (вся история)', watchdog.outbox_route_unavailable],
+      ['Course · проверки с пропуском 1m', data.course_global_data_gaps?.['1m'] ?? 0],
+      ['Course · уникальные пары монета / минута', data.course_1m_gap_observations?.symbol_minutes ?? 0],
+      ['Course · запросы восстановления', data.course_1m_gap_observations?.repair_requests ?? 0],
       ['Зависшие PENDING', watchdog.stuck_pending], ['Модель / VST >15 bps', watchdog.vst_divergences],
       ['Δ WAL / снимки VST', `${fmt(watchdog.delta?.wal_bytes, 0)} / ${fmt(watchdog.delta?.vst_snapshots, 0)}`]);
     if (state.tab !== 'system') return;
@@ -2458,28 +2434,10 @@
   $('anomaly-filter').addEventListener('change',loadAnomalies);
   $('stats-filters').addEventListener('submit', event => {
     event.preventDefault();
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || currentLogicVersion);
     loadStats().catch(error => { $('stats-content').textContent = error.message; });
   });
   $('stats-filters').addEventListener('change', () => {
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', $('stats-filters').elements.logic_version?.value || currentLogicVersion);
     loadStats().catch(error => { $('stats-content').textContent = error.message; });
-  });
-  $('stats-version-switch')?.addEventListener('click', event => {
-    const btn = event.target.closest('[data-stats-version]');
-    if (!btn) return;
-    const ver = btn.getAttribute('data-stats-version') || currentLogicVersion;
-    const sel = $('stats-filters')?.elements.logic_version;
-    if (sel) sel.value = ver;
-    syncVersionSwitch('stats-version-switch', 'data-stats-version', ver);
-    loadStats().catch(error => { $('stats-content').textContent = error.message; });
-  });
-  $('funnel-version-switch')?.addEventListener('click', event => {
-    const btn = event.target.closest('[data-funnel-version]');
-    if (!btn) return;
-    state.funnelVersion = btn.getAttribute('data-funnel-version') || currentLogicVersion;
-    syncVersionSwitch('funnel-version-switch', 'data-funnel-version', state.funnelVersion);
-    loadFunnel();
   });
   $('scalp-setup').addEventListener('change', drawScalp);
   $('scalp-distance').addEventListener('change', drawScalp);
@@ -2515,11 +2473,6 @@
     });
   });
   async function start() {
-    try {
-      renderLogicVersions(await api('logic-versions'));
-    } catch (error) {
-      $('stats-content').textContent = `Версии логики недоступны. ${error.message}`;
-    }
     window.addEventListener('popstate', restoreUrl);
     const view = restoreUrl();
     await Promise.allSettled([view, loadMacro(), ...(state.tab === 'system' ? [] : [loadHealth()]),

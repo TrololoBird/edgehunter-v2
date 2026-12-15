@@ -32,6 +32,8 @@ async def audit_runtime(fetch_all, feed, recorder, db_path, now_ms):
             (SELECT count(*) FROM signals WHERE state='PENDING' AND formed_at_ms < ?) AS stuck_pending,
             (SELECT count(*) FROM vst_reconcile_snapshots) AS vst_snapshots,
             (SELECT count(*) FROM delivery_outbox WHERE state IN ('SENDING','AMBIGUOUS')) AS outbox_unconfirmed,
+            (SELECT count(*) FROM delivery_outbox WHERE state='AMBIGUOUS') AS outbox_ambiguous,
+            (SELECT count(*) FROM delivery_outbox WHERE state='ROUTE_UNAVAILABLE') AS outbox_route_unavailable,
             (SELECT count(*) FROM working_trades model JOIN working_trades vst USING(signal_id)
              WHERE model.source='candle_simulation' AND vst.source='bingx_vst'
                AND model.entry_fill_px>0 AND vst.vst_fill_px>0

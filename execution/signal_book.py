@@ -17,7 +17,7 @@ MINUTE_MS = TIMEFRAME_MS["1m"]
 PLAN_TIMEFRAME_MS = TIMEFRAME_MS["15m"]
 TRADE_TTL_MS = 12 * PLAN_TIMEFRAME_MS
 
-TRADE_TTL_BY_TF_V18 = {
+TRADE_TTL_BY_TF = {
     "15m": 48 * TIMEFRAME_MS["15m"],  # 12 hours
     "1h": 48 * TIMEFRAME_MS["1h"],    # 48 hours
     "4h": 42 * TIMEFRAME_MS["4h"],    # 7 days
@@ -43,26 +43,6 @@ _PLAN_SETUP_FIELDS = {
 }
 
 
-def _logic_version(row: dict[str, Any]) -> int:
-    version = row.get("logic_version")
-    if version is not None:
-        return int(version)
-    sid = str(row.get("signal_id") or "")
-    if sid.startswith("v") and ":" in sid:
-        prefix = sid[1:sid.index(":")]
-        if prefix.isdecimal():
-            return int(prefix)
-    return 0
-
-
-def _is_v18_or_newer(row: dict[str, Any]) -> bool:
-    return _logic_version(row) >= 18
-
-
-def _is_v21_or_newer(row: dict[str, Any]) -> bool:
-    return _logic_version(row) >= 21
-
-
 def _target_kind(row: dict[str, Any]) -> str | None:
     setup = _setup(row)
     tp2_source = ((setup.get("context_snapshot") or {}).get("geometry") or {}).get("tp2_source")
@@ -77,17 +57,14 @@ def _plan_setup(row: dict[str, Any]) -> dict[str, Any]:
         atr = (context.get("geometry") or {}).get("structure_atr")
         if isinstance(atr, (int, float)) and math.isfinite(atr) and atr > 0:
             fields["structure_atr"] = atr
-    if _is_v18_or_newer(row):
-        policy = (setup.get("geometry") or {}).get("exit_policy")
-        if isinstance(policy, dict) and policy.get("mode") in {"tp1_full", "split_50_50"}:
-            fields["exit_policy"] = course_exit_policy(policy["mode"] == "tp1_full")
-        if "counter_trend" not in fields:
-            context = setup.get("context_snapshot") or {}
-            fields["counter_trend"] = bool((context.get("geometry") or {}).get("counter_trend", False))
-        else:
-            fields["counter_trend"] = bool(fields["counter_trend"])
+    policy = (setup.get("geometry") or {}).get("exit_policy")
+    if isinstance(policy, dict) and policy.get("mode") in {"tp1_full", "split_50_50"}:
+        fields["exit_policy"] = course_exit_policy(policy["mode"] == "tp1_full")
+    if "counter_trend" not in fields:
+        context = setup.get("context_snapshot") or {}
+        fields["counter_trend"] = bool((context.get("geometry") or {}).get("counter_trend", False))
     else:
-        fields["counter_trend"] = False
+        fields["counter_trend"] = bool(fields["counter_trend"])
     return fields
 
 
@@ -102,7 +79,7 @@ def _replay_limits(row: dict[str, Any]) -> tuple[int, int]:
         expiry = active_from + MINUTE_MS
     else:
         expiry = active_from + min(4 * tf, 12 * TIMEFRAME_MS["1h"])
-    ttl = TRADE_TTL_BY_TF_V18.get(tf_name, 48 * tf) if _is_v18_or_newer(row) else min(12 * tf, TIMEFRAME_MS["1d"])
+    ttl = TRADE_TTL_BY_TF.get(tf_name, 48 * tf)
     return expiry, ttl
 
 
@@ -111,7 +88,7 @@ def _entered_at_open(row):
     recorded = row.get("model_entry_at_open")
     if recorded is not None:
         return bool(recorded)
-    return (row.get("logic_version") or 0) >= 12 and _setup(row).get("entry_mode") == "next_open"
+    return _setup(row).get("entry_mode") == "next_open"
 
 def _entry_candle_start(entered: int, *, at_open: bool) -> int:
     # Legacy limit rows are stamped at the minute close. Actual intraminute
@@ -226,7 +203,6 @@ class _Trade:
     origin_open: float | None = None
     adverse_bodies: int = 0
     invalidated_at_ms: int | None = None
-    v18_plus: bool = False
     risk_scale: float = 1.0
     trap_adverse_closes: int = 0
     trap_breakeven: bool = False
@@ -376,8 +352,6 @@ class SignalBook:
                         entry_at_open = at_open or entry_at_open or entered == cursor
                         self._open_replayed_trade(
                             plan, entered, fill, ttl,
-                            v18_plus=_is_v18_or_newer(row),
-                            v21_plus=_is_v21_or_newer(row),
                             policy_id=policy_id,
                             funding_history=funding_history,
                         )
@@ -409,8 +383,6 @@ class SignalBook:
                 elif plan.signal_id not in self._trades:
                     self._open_replayed_trade(
                         plan, entered, fill, ttl,
-                        v18_plus=_is_v18_or_newer(row),
-                        v21_plus=_is_v21_or_newer(row),
                         policy_id=policy_id,
                         funding_history=funding_history,
                     )
@@ -457,13 +429,12 @@ class SignalBook:
             self._trades.pop(plan.signal_id, None)
 
     def _open_replayed_trade(
-        self, plan: SignalPlan, entered: int, fill: float, ttl: int, *, v18_plus: bool = False, v21_plus: bool = False,
+        self, plan: SignalPlan, entered: int, fill: float, ttl: int, *,
         policy_id=None, funding_history=None,
     ) -> None:
         self.open_trade(
             replace(plan, state="IN_TRADE"), entry_ms=entered,
             entry_price=fill, deadline_ms=entered + ttl, timeframe_ms=MINUTE_MS,
-            v18_plus=v18_plus, v21_plus=v21_plus,
         )
         trade = self._trades[plan.signal_id]
         trade.policy_id = policy_id
@@ -477,8 +448,6 @@ class SignalBook:
         entry_price: Optional[float] = None,
         deadline_ms: int,
         timeframe_ms: int = 900_000,
-        v18_plus: bool | None = None,
-        v21_plus: bool | None = None,
     ) -> None:
         if plan.state != "IN_TRADE" or plan.entry is None or plan.sl is None or plan.tp1 is None or plan.tp2 is None:
             raise ValueError("SignalBook требует IN_TRADE с entry, sl, tp1 и tp2")
@@ -497,9 +466,7 @@ class SignalBook:
         be_price = entry + sign * cost * entry
         if plan.signal_id in self._trades:
             raise ValueError(f"Сделка уже есть в SignalBook: {plan.signal_id}")
-        is_v18 = _is_v18_or_newer({"signal_id": plan.signal_id}) if v18_plus is None else v18_plus
-        is_v21 = _is_v21_or_newer({"signal_id": plan.signal_id}) if v21_plus is None else v21_plus
-        risk_scale = 0.5 if (is_v21 and (plan.counter_trend or plan.structure_tf == "15m")) else 1.0
+        risk_scale = 0.5 if plan.counter_trend or plan.structure_tf == "15m" else 1.0
         self._trades[plan.signal_id] = _Trade(
             plan, entry_ms, entry, sign, cost, risk, be_price,
             deadline_ms, timeframe_ms,
@@ -508,7 +475,6 @@ class SignalBook:
                 "TRACK_B_HOLD": _Track("TRACK_B_HOLD"),
                 "TRACK_C_BE_1R": _Track("TRACK_C_BE_1R"),
             },
-            v18_plus=is_v18,
             risk_scale=risk_scale,
         )
 
@@ -714,7 +680,7 @@ class SignalBook:
                 trade.adverse_bodies = trade.adverse_bodies + 1 if outside else 0
                 if trade.adverse_bodies >= 2:
                     trade.invalidated_at_ms = close_ts
-            if trade.v18_plus and not trade.trap_breakeven:
+            if not trade.trap_breakeven:
                 if plan.setup_kind == "RANGE":
                     protected = (plan.invalidation_low if sign > 0 else plan.invalidation_high)
                     if protected is None:

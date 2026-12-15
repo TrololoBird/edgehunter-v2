@@ -126,7 +126,7 @@ class SignalsRepository:
                     """, (as_of_ms, superseded))
                     trade_journal.sync_model(connection, superseded)
             self._upsert_zone_row(connection, zone)
-            version = SIGNAL_LOGIC_VERSION if plan.setup_kind else 3
+            version = SIGNAL_LOGIC_VERSION
             snapshot = None
             if plan.setup_kind:
                 snapshot = context() if context is not None else {}
@@ -369,9 +369,9 @@ class SignalsRepository:
         def read():
             with self._read_connection() as connection:
                 row = connection.execute(
-                    """SELECT * FROM signals WHERE symbol=? AND state='PENDING' AND logic_version>=24
+                    """SELECT * FROM signals WHERE symbol=? AND state='PENDING' AND logic_version=?
                        AND json_extract(setup_json,'$.setup_kind') IN (SELECT value FROM json_each(?))
-                       LIMIT 1""", (symbol, json.dumps(kinds)),
+                       LIMIT 1""", (symbol, SIGNAL_LOGIC_VERSION, json.dumps(kinds)),
                 ).fetchone()
                 return dict(row) if row else None
         return await asyncio.to_thread(read)
@@ -382,11 +382,11 @@ class SignalsRepository:
                 changed = db.execute("""
                     UPDATE signals SET state='INVALIDATED',closed_at_ms=?,reject_reason='DATA_DEGRADED',
                         terminal_reason=COALESCE(terminal_reason,'DATA_DEGRADED')
-                    WHERE symbol=? AND logic_version>=24 AND state='PENDING' AND entered_at_ms IS NULL
+                    WHERE symbol=? AND logic_version=? AND state='PENDING' AND entered_at_ms IS NULL
                       AND tg_root_msg_id IS NULL
                       AND json_extract(setup_json,'$.context_snapshot.data_complete')=0
                     RETURNING signal_id
-                """, (stamp, symbol)).fetchall()
+                """, (stamp, symbol, SIGNAL_LOGIC_VERSION)).fetchall()
                 for row in changed:
                     trade_journal.sync_model(db, row["signal_id"])
                 return len(changed)
@@ -398,8 +398,8 @@ class SignalsRepository:
                 changed = connection.execute(
                     """UPDATE signals SET state='INVALIDATED', closed_at_ms=?, reject_reason=?,
                        terminal_reason=COALESCE(terminal_reason,?)
-                       WHERE signal_id=? AND state='PENDING' AND logic_version>=24""",
-                    (cutoff, reason, reason, signal_id),
+                       WHERE signal_id=? AND state='PENDING' AND logic_version=?""",
+                    (cutoff, reason, reason, signal_id, SIGNAL_LOGIC_VERSION),
                 )
                 if changed.rowcount:
                     trade_journal.sync_model(connection, signal_id)

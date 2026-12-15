@@ -19,7 +19,7 @@ from yarl import URL
 
 from config import VST_BASE_URL
 from engine.course_structure import TF_RANK
-from execution.signal_book import _activation_ms, _is_v18_or_newer, _replay_limits
+from execution.signal_book import _activation_ms, _replay_limits
 from core.instruments import canonical_asset_key, symbol_multiplier
 from snapshot.store import TIMEFRAME_MS
 from strategies.course import SIGNAL_LOGIC_VERSION, TARGET_NET_R, beyond_tp1_progress_limit, min_target_net_r
@@ -1582,7 +1582,7 @@ class BingXVSTAdapter:
         if market_exit is not None:
             return "VST_EXIT_UNCONFIRMED"
 
-        if (self.closed_candles is not None and _is_v18_or_newer(row)
+        if (self.closed_candles is not None
                 and not execution.get("trap_be_armed") and not execution.get("be_moved")
                 and not time_expired and not stop_passed and market_exit is None
                 and contract is not None and average and average > 0):

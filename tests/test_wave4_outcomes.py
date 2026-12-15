@@ -56,6 +56,7 @@ def test_pump_outcome_uses_contiguous_prefix_before_exit():
     be = evaluate_outcome_horizon(direction="LONG", entry_price=100, candles_1m=(reversal,), ts_ms=start,
                                   horizon_ms=60 * 60_000, sl_price=99, tp1_price=110, be_after_1r=True)
     assert be is not None and be.intrabar_exit_ambiguous and be.failure_tag == "BE_AFTER_1R"
+    assert be.mfe_pct is not None and be.mfe_pct >= 1.0
 
 
 def test_flat_result_is_not_classified_as_loss():
@@ -118,11 +119,11 @@ def test_stats_exposes_markouts_and_filters_policy_cohorts(tmp_path, repo):
         data = client.get("/api/stats?outcome_policy_id=signal_book_w4").json()
         assert data["track_c_be_1r"]["n"] == 0
         legacy = client.get("/api/stats?outcome_policy_id=legacy").json()
-        assert legacy["track_c_be_1r"]["n"] == 1
-        assert all(row["model_pnl_r"] is None for row in legacy["recent_trades"])
-        assert not legacy["equity_curve"]
+        assert legacy["track_c_be_1r"]["n"] == 0
+        assert legacy["recent_trades"] == data["recent_trades"]
+        assert legacy["equity_curve"] == data["equity_curve"]
         all_policies = client.get("/api/stats?outcome_policy_id=all").json()
-        assert all_policies["track_c_be_1r"]["n"] == 1
+        assert all_policies["track_c_be_1r"]["n"] == 0
         assert {x["lifecycle_counts"]["admitted"] for x in (data, legacy, all_policies)} == {2}
         assert {x["lifecycle_counts"]["vst_filled"] for x in (data, legacy, all_policies)} == {0}
         assert any(row["signal_id"] == "open" and row["model_pnl_r"] is None for row in data["recent_trades"])
@@ -132,7 +133,7 @@ def test_stats_exposes_markouts_and_filters_policy_cohorts(tmp_path, repo):
         assert row["fill_evidence"] == "trade_through_2ticks"
         assert [row[f"markout_{n}m_bps"] for n in (1, 5, 15)] == pytest.approx([30, 50, 10])
         assert row["pnl_r_net_with_carry"] == .45
-        assert client.get("/api/stats?decision_policy_id=legacy").json()["recent_trades"] == []
+        assert client.get("/api/stats?decision_policy_id=legacy").json()["recent_trades"] == data["recent_trades"]
 
 
 def test_alert_replay_counts_target_before_available_entry(tmp_path):
@@ -159,3 +160,19 @@ def test_alert_replay_counts_target_before_available_entry(tmp_path):
     assert baseline["failure_tag"] == "TP1_FIRST"
     assert published["failure_tag"] == "MISSED_TP1_BEFORE_ENTRY"
     assert evaluate(history, row, 120_000, published=True) == published
+
+
+@pytest.mark.parametrize("side,stop,target,end", [("LONG", 99, 103, 98), ("SHORT", 101, 97, 102)])
+def test_exit_and_full_window_returns_are_independent(side, stop, target, end):
+    stamp = 600_000
+    bars = [Candle(stamp, 100, max(100, target), min(100, target), target, 1),
+            Candle(stamp + 60_000, target, max(target, end), min(target, end), end, 1)]
+    args = dict(direction=side, entry_price=100, sl_price=stop, tp1_price=target,
+                ts_ms=stamp, horizon_ms=120_000, cost_pct=.0015)
+    result = evaluate_outcome_horizon(candles_1m=bars, **args)
+    assert result is not None and result.failure_tag == "TP1_FIRST"
+    assert result.ret_close_pct == pytest.approx(3)
+    assert result.net_ret_close_pct == pytest.approx(2.85)
+    assert result.window_close_pct == pytest.approx(-2)
+    early = evaluate_outcome_horizon(candles_1m=bars[:1], **args)
+    assert early is not None and early.window_close_pct is None and early.ret_close_pct == result.ret_close_pct

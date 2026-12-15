@@ -46,6 +46,7 @@ from engine.liq_map import (
 )
 from engine.market_diagnostics import primary_book_checklist, trajectory_metrics
 from engine.detectors.macro_rebound import MACRO_REBOUND_HORIZONS
+from engine.detectors.pump_dump import pump_round_trip_cost_pct
 from engine.microstructure import (
     OUTCOME_HORIZONS,
     detect_market_anomalies,
@@ -57,7 +58,7 @@ from execution.signal_book import _replay_limits
 from snapshot.store import TIMEFRAME_MS
 from storage.repos import liquidation_history
 from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
-from strategies.course import DECISION_POLICY_ID, SIGNAL_LOGIC_VERSION, course_decisions
+from strategies.course import DECISION_POLICY_ID, SIGNAL_LOGIC_VERSION, course_decisions, net_reward_risk
 from strategies.course_context import session_tag_utc
 from strategies.course_context import cme_weekend
 from strategies.course import STRATEGIES as COURSE_STRATEGIES
@@ -405,13 +406,21 @@ def create_app(
     async def favicon() -> Response:
         return Response(status_code=204)
 
-    @app.get("/api/logic-versions")
-    async def logic_versions() -> dict[str, Any]:
-        rows = await pool.fetch_all("SELECT DISTINCT logic_version FROM signals WHERE logic_version IS NOT NULL")
-        return {
-            "current_logic_version": SIGNAL_LOGIC_VERSION,
-            "available_logic_versions": sorted({SIGNAL_LOGIC_VERSION, *(row["logic_version"] for row in rows)}, reverse=True),
-        }
+    async def statistics_since() -> int:
+        rows = await pool.fetch_all("""
+            SELECT json_extract(value,'$.since_ms') AS since_ms FROM service_state WHERE key='active_rules'
+        """)
+        return int(rows[0]["since_ms"]) if rows else 0
+
+    def fill_rr(row, setup):
+        price = row["entry_fill_px"]
+        target = row["tp1_price"] if (setup or {}).get("counter_trend") else row["tp2_price"]
+        if not price or price <= 0 or not target or not row["sl_price"] or row["cost_pct"] is None:
+            return None
+        sign = 1 if row["direction"] == "LONG" else -1
+        if sign * (price - row["sl_price"]) <= 0:
+            return None
+        return net_reward_risk(price, row["sl_price"], target, sign, row["cost_pct"])
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
@@ -690,13 +699,14 @@ def create_app(
                     payload["zones"].append(zone)
             if signal_id:
                 rows = await pool.fetch_all(
-                    SCALP_SIGNAL_SELECT + " WHERE s.signal_id=? AND s.symbol=?", (signal_id, symbol),
+                    SCALP_SIGNAL_SELECT + " WHERE s.signal_id=? AND s.symbol=? AND s.logic_version=?",
+                    (signal_id, symbol, SIGNAL_LOGIC_VERSION),
                 )
                 if not rows:
                     raise HTTPException(404, detail="Связанный сетап не найден для этой пары")
             else:
                 rows = await pool.fetch_all(SCALP_SIGNAL_SELECT + """
-                    WHERE s.symbol=? AND s.direction=? AND s.logic_version IN (21,22,23,24,?)
+                    WHERE s.symbol=? AND s.direction=? AND s.logic_version=?
                       AND s.state IN ('PENDING','IN_TRADE')
                     ORDER BY s.logic_version DESC,s.formed_at_ms DESC LIMIT 1
                 """, (symbol, direction, SIGNAL_LOGIC_VERSION))
@@ -908,7 +918,8 @@ def create_app(
         factor_tf, factor_anchor = timeframe, "market"
         if signal_id is not None:
             rows = await pool.fetch_all(
-                SCALP_SIGNAL_SELECT + " WHERE s.signal_id=? AND s.symbol=?", (signal_id, symbol),
+                SCALP_SIGNAL_SELECT + " WHERE s.signal_id=? AND s.symbol=? AND s.logic_version=?",
+                    (signal_id, symbol, SIGNAL_LOGIC_VERSION),
             )
             if not rows:
                 raise HTTPException(404, detail="Связанный сетап не найден для этой пары")
@@ -950,7 +961,7 @@ def create_app(
                                   "missing_fields": []})
             active = await pool.fetch_all(
                 SCALP_SIGNAL_SELECT + """
-                    WHERE s.symbol=? AND s.direction=? AND s.logic_version IN (21,22,23,24,?)
+                    WHERE s.symbol=? AND s.direction=? AND s.logic_version=?
                       AND s.state IN ('PENDING','IN_TRADE')
                     ORDER BY s.logic_version DESC,s.formed_at_ms DESC LIMIT 1
                 """, (symbol, direction, SIGNAL_LOGIC_VERSION),
@@ -1159,11 +1170,11 @@ def create_app(
 
     @app.get("/api/funnel")
     async def funnel(
-        logic_version: int | None = Query(None, ge=0, le=2**63-1), strategy_id: str | None = None,
+        strategy_id: str | None = None,
         tf: str | None = None, profile_method: str | None = None,
         entry_mode: str | None = Query(None, pattern="^(limit|next_open)$"),
     ) -> dict[str, Any]:
-        where, params = cohort_filter(logic_version=logic_version, strategy_id=strategy_id, tf=tf,
+        where, params = cohort_filter(since_ms=await statistics_since(), strategy_id=strategy_id, tf=tf,
                                       profile_method=profile_method, entry_mode=entry_mode)
         rows = await app.state.read_pool.fetch_all(f"""
             SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.formed_at_ms,s.triggered_at_ms,
@@ -1178,6 +1189,7 @@ def create_app(
         """, params)
         for row in rows:
             row["setup"] = json.loads(row.pop("setup_json") or "null")
+            row["fill_rr_net"] = fill_rr(row, row["setup"])
             if row["logic_version"] == SIGNAL_LOGIC_VERSION:
                 geometry = ((row["setup"] or {}).get("context_snapshot") or {}).get("geometry") or {}
                 row["price_rr"] = geometry.get("rr_gross")
@@ -1189,19 +1201,10 @@ def create_app(
         grouped = {state: [row for row in rows if row["state"] == state] for state in STAGES}
         counts = await pool.fetch_all(f"SELECT state, COUNT(DISTINCT signal_id) AS n FROM signals s WHERE {where} GROUP BY state", params)
         stage_counts = {row["state"]: row["n"] for row in counts}
-        if logic_version is not None and logic_version != SIGNAL_LOGIC_VERSION:
-            diagnostics = {
-                "window_ms": 3_600_000, "last_run_ms": None, "evaluations": 0, "matched": 0, "rejected": 0,
-                "by_strategy": {}, "unique_zones": {"evaluated": 0, "matched": 0, "top_rejections": []},
-                "degraded_fields": {"total": 0, "by_field": {}, "by_strategy": {}}, "top_rejections": [],
-                "diagnostics_logic_version": SIGNAL_LOGIC_VERSION,
-                "filtered_out_by_version": True,
-            }
-        else:
-            diagnostics = (app.state.reject_diagnostics.snapshot(as_of_ms=_now_ms())
-                           if app.state.reject_diagnostics is not None else await read_snapshot(pool, "system", "rejects"))
+        diagnostics = (app.state.reject_diagnostics.snapshot(as_of_ms=_now_ms())
+                       if app.state.reject_diagnostics is not None else await read_snapshot(pool, "system", "rejects"))
         return _safe({"items": rows, "stages": grouped, "stage_counts": stage_counts,
-                      "diagnostics": diagnostics, "reject_summary": diagnostics, **await logic_versions(),
+                      "diagnostics": diagnostics, "reject_summary": diagnostics, "current_logic_version": SIGNAL_LOGIC_VERSION,
                       **await lifecycle_summary(pool, where, params)})
 
     @app.get("/api/anomalies")
@@ -1212,8 +1215,8 @@ def create_app(
         rows = await app.state.read_pool.fetch_all(
             """SELECT event_id,symbol,ts_ms,kind,z_score,value_usd,near_zone_id,near_zone_label,
                       in_zone,zone_distance_atr,context_json FROM anomalies
-               WHERE (? IS NULL OR in_zone = ?) ORDER BY ts_ms DESC, event_id DESC LIMIT ?""",
-            (zone, zone, limit),
+               WHERE ts_ms>=? AND (? IS NULL OR in_zone = ?) ORDER BY ts_ms DESC, event_id DESC LIMIT ?""",
+            (await statistics_since(), zone, zone, limit),
         )
         for row in rows:
             row["legacy"] = row["kind"] == "oi_z"
@@ -1306,13 +1309,14 @@ def create_app(
                     })
             if rows and len({row["config_hash"] for row in rows}) == 1:
                 config_hash = rows[0]["config_hash"]
+        epoch = await statistics_since()
         signals = await app.state.read_pool.fetch_all(
-            "SELECT s.*, m.context_json AS saved_context FROM pump_dump_signals s                JOIN microstructure_events m ON m.family='phase' AND m.signal_id=s.signal_id                ORDER BY s.ts_ms DESC, s.signal_id DESC LIMIT 100"
+            "SELECT s.*, m.context_json AS saved_context FROM pump_dump_signals s                JOIN microstructure_events m ON m.family='phase' AND m.signal_id=s.signal_id WHERE s.ts_ms>=? ORDER BY s.ts_ms DESC, s.signal_id DESC LIMIT 100", (epoch,)
         )
-        totals = await app.state.read_pool.fetch_all("SELECT COUNT(*) AS total FROM pump_dump_signals")
+        totals = await app.state.read_pool.fetch_all("SELECT COUNT(*) AS total FROM pump_dump_signals WHERE ts_ms>=?", (epoch,))
         signal_ids = [sig["signal_id"] for sig in signals]
         outcomes = await app.state.read_pool.fetch_all(
-            """SELECT signal_id, horizon, mfe_pct, mae_pct, ret_close_pct, failure_tag, net_ret_close_pct, intrabar_exit_ambiguous
+            """SELECT signal_id, horizon, mfe_pct, mae_pct, ret_close_pct, failure_tag, net_ret_close_pct, intrabar_exit_ambiguous, window_close_pct
                FROM pump_dump_outcomes WHERE signal_id IN (SELECT value FROM json_each(?))""",
             (json.dumps(signal_ids),),
         )
@@ -1321,7 +1325,7 @@ def create_app(
             by_sig.setdefault(row["signal_id"], {})[row["horizon"]] = {
                 "mfe_pct": row["mfe_pct"], "mae_pct": row["mae_pct"],
                 "ret_close_pct": row["ret_close_pct"], "failure_tag": row["failure_tag"],
-                "net_ret_close_pct": row["net_ret_close_pct"],
+                "net_ret_close_pct": row["net_ret_close_pct"], "window_close_pct": row["window_close_pct"],
                 "intrabar_exit_ambiguous": (bool(row["intrabar_exit_ambiguous"])
                                             if row["intrabar_exit_ambiguous"] is not None else None),
             }
@@ -1349,13 +1353,18 @@ def create_app(
             }
         event_stats = await pool.fetch_all("""
             WITH horizons(horizon, h_ms) AS (
-                VALUES ('15m', 900000), ('1h', 3600000), ('4h', 14400000), ('24h', 86400000)
+                SELECT key, value FROM json_each(?)
             )
             SELECT s.signal_type, h.horizon,
                    COALESCE(json_extract(m.context_json, '$.outcome_method'), 'publication_v1') AS outcome_method,
                    COUNT(o.ret_close_pct) AS samples,
                    COUNT(CASE WHEN o.failure_tag='CENSORED_DATA_GAP' THEN 1 END) AS censored_data_gap,
+                   COUNT(o.net_ret_close_pct) AS paired_samples,
+                   AVG(CASE WHEN o.net_ret_close_pct IS NOT NULL THEN o.ret_close_pct END) AS paired_gross_pct,
                    AVG(o.net_ret_close_pct) AS net_ret_close_pct,
+                   AVG(o.window_close_pct) AS window_close_pct,
+                   COUNT(o.window_close_pct) AS window_samples,
+                   COUNT(CASE WHEN o.intrabar_exit_ambiguous=1 THEN 1 END) AS uncertain_path,
                    COUNT(CASE WHEN o.failure_tag IN ('NO_ENTRY_IN_WINDOW', 'MISSED_TP1_BEFORE_ENTRY',
                        'MISSED_SL_BEFORE_ENTRY') THEN 1 END) AS without_entry,
                    COUNT(CASE WHEN o.failure_tag IN ('AMBIGUOUS_ENTRY_EXIT', 'AMBIGUOUS_SL_TP1')
@@ -1374,22 +1383,41 @@ def create_app(
             JOIN microstructure_events m ON m.family='phase' AND m.signal_id=s.signal_id
             CROSS JOIN horizons h
             LEFT JOIN pump_dump_outcomes o ON o.signal_id = s.signal_id AND o.horizon = h.horizon
+            WHERE s.ts_ms>=?
             GROUP BY s.signal_type, h.horizon, outcome_method
             ORDER BY s.signal_type, h.h_ms
-        """, (now_ms,))
+        """, (json.dumps(OUTCOME_HORIZONS), now_ms, epoch))
+        variants = await pool.fetch_all("""
+            SELECT s.signal_type, o.horizon,
+                   json_extract(m.context_json, '$.outcome_method') AS outcome_method,
+                   COUNT(*) AS evaluated, COUNT(o.ret_close_pct) AS samples,
+                   COUNT(o.net_ret_close_pct) AS paired_samples,
+                   AVG(CASE WHEN o.net_ret_close_pct IS NOT NULL THEN o.ret_close_pct END) AS paired_gross_pct,
+                   AVG(o.net_ret_close_pct) AS net_ret_close_pct,
+                   AVG(o.ret_close_pct) AS ret_close_pct, AVG(o.window_close_pct) AS window_close_pct,
+                   COUNT(o.window_close_pct) AS window_samples, AVG(o.mfe_pct) AS mfe_pct, AVG(o.mae_pct) AS mae_pct,
+                   SUM(o.failure_tag IN ('NO_ENTRY_IN_WINDOW','MISSED_TP1_BEFORE_ENTRY','MISSED_SL_BEFORE_ENTRY')) AS without_entry,
+                   SUM(o.failure_tag IN ('AMBIGUOUS_ENTRY_EXIT','AMBIGUOUS_SL_TP1')) AS ambiguous,
+                   COUNT(CASE WHEN o.intrabar_exit_ambiguous=1 THEN 1 END) AS uncertain_path
+            FROM pump_dump_outcomes o JOIN pump_dump_signals s USING(signal_id)
+            JOIN microstructure_events m ON m.family='phase' AND m.signal_id=s.signal_id
+            WHERE s.ts_ms>=? AND instr(o.horizon, ':')>0
+            GROUP BY s.signal_type, o.horizon, outcome_method ORDER BY s.signal_type, o.horizon
+        """, (epoch,))
+        event_stats.extend(variants)
         cov_rows = await pool.fetch_all("""
             SELECT COUNT(*) AS total_signals,
                    SUM(CASE WHEN oi_adv_available = 1 THEN 1 ELSE 0 END) AS oi_adv_true,
                    SUM(CASE WHEN oi_adv_available = 0 THEN 1 ELSE 0 END) AS oi_adv_false,
                    SUM(CASE WHEN oi_adv_available IS NULL THEN 1 ELSE 0 END) AS oi_adv_null
-            FROM pump_dump_signals
-        """)
+            FROM pump_dump_signals WHERE ts_ms>=?
+        """, (epoch,))
         out_cov = await pool.fetch_all("""
             SELECT COALESCE(SUM(evaluated), 0) AS evaluated,
                    COALESCE(SUM(missing_history), 0) AS missing_history
             FROM (
                 WITH horizons(horizon, h_ms) AS (
-                    VALUES ('15m', 900000), ('1h', 3600000), ('4h', 14400000), ('24h', 86400000)
+                    SELECT key, value FROM json_each(?)
                 )
                 SELECT CASE WHEN o.signal_id IS NOT NULL THEN 1 ELSE 0 END AS evaluated,
                        CASE WHEN o.signal_id IS NULL AND s.direction IN ('LONG','SHORT')
@@ -1397,20 +1425,21 @@ def create_app(
                 FROM pump_dump_signals s
                 CROSS JOIN horizons h
                 LEFT JOIN pump_dump_outcomes o ON o.signal_id = s.signal_id AND o.horizon = h.horizon
+                WHERE s.ts_ms>=?
             )
-        """, (now_ms,))
+        """, (json.dumps(OUTCOME_HORIZONS), now_ms, epoch))
         coverage = {**(cov_rows[0] if cov_rows else {}), **(out_cov[0] if out_cov else {})}
         minute_events = await app.state.read_pool.fetch_all(
             """SELECT e.symbol,e.direction,e.ts_ms,e.kind,e.episode_ms,e.price,e.turnover,e.rvol,
                       e.imbalance,e.oi15,e.received_ms,e.evaluated_ms,e.delivered_ms,
                       e.outbox_id,e.tg_delivery_status,e.tg_ack_ms,o.created_at_ms AS queued_ms
                FROM microstructure_events e LEFT JOIN delivery_outbox o ON o.id=e.outbox_id
-               WHERE e.family='minute' ORDER BY e.ts_ms DESC LIMIT 100""")
+               WHERE e.family='minute' AND e.ts_ms>=? ORDER BY e.ts_ms DESC LIMIT 100""", (epoch,))
         breakout_updates = await app.state.read_pool.fetch_all(
             """SELECT symbol,zone_id,status,event_ms AS ts_ms,delivered_ms,delivery_reason,
                       json_extract(event_json, '$.kind') AS kind,event_json AS evidence_json
-               FROM breakout_zone_watch WHERE event_ms IS NOT NULL
-               ORDER BY event_ms DESC,symbol,zone_id LIMIT 100"""
+               FROM breakout_zone_watch WHERE event_ms>=?
+               ORDER BY event_ms DESC,symbol,zone_id LIMIT 100""", (epoch,)
         )
         for row in breakout_updates:
             row["evidence"] = json.loads(row.pop("evidence_json"))
@@ -1437,8 +1466,8 @@ def create_app(
                       COALESCE(SUM(c.delivery_channel='internal_trigger' AND c.reject_reason IS NULL),0) AS internal,
                       MAX(CASE WHEN o.state='SENT' THEN c.delivered_ms-c.received_ms END) AS max_since_received_ms
                FROM minute_alert_candidates c LEFT JOIN delivery_outbox o ON o.id=c.outbox_id
-               WHERE c.received_ms >= ? - 3600000""",
-            (now_ms,),
+               WHERE c.received_ms >= ?""",
+            (max(epoch, now_ms - 3600000),),
         )
         if phases:
             symbols_json = json.dumps([phase["symbol"] for phase in phases])
@@ -1469,10 +1498,11 @@ def create_app(
     @app.get("/api/macro-rebound")
     async def macro_rebound() -> dict[str, Any]:
         now_ms = _now_ms()
+        epoch = await statistics_since()
         events = await app.state.read_pool.fetch_all(
-            "SELECT * FROM macro_rebound_events ORDER BY ts_ms DESC, signal_id DESC LIMIT 100",
+            "SELECT * FROM macro_rebound_events WHERE COALESCE(available_at_ms,ts_ms)>=? ORDER BY ts_ms DESC, signal_id DESC LIMIT 100", (epoch,),
         )
-        totals = await app.state.read_pool.fetch_all("SELECT COUNT(*) AS total FROM macro_rebound_events")
+        totals = await app.state.read_pool.fetch_all("SELECT COUNT(*) AS total FROM macro_rebound_events WHERE COALESCE(available_at_ms,ts_ms)>=?", (epoch,))
         signal_ids = [ev["signal_id"] for ev in events]
         outcomes = await app.state.read_pool.fetch_all(
             """SELECT signal_id, horizon, evaluated_at_ms, mfe_pct, mae_pct, ret_close_pct, failure_tag
@@ -1491,6 +1521,13 @@ def create_app(
             }
         for ev in events:
             ev["outcomes"] = by_sig.get(ev["signal_id"], {})
+            spread = ev.get("spread_bps")
+            for observation in ev["outcomes"].values():
+                gross = observation["ret_close_pct"]
+                observation["estimated_net_pct"] = (
+                    gross - 100 * pump_round_trip_cost_pct(spread)
+                    if gross is not None and spread is not None and spread >= 0 else None
+                )
             ev["observation_only"] = not ev.get("is_trade_entry")
             for json_field, dest, default in (
                 ("tags_json", "tags", []),
@@ -1509,10 +1546,14 @@ def create_app(
                    AVG(CASE WHEN o.failure_tag NOT GLOB 'CENSORED_*' THEN o.mfe_pct END) AS mfe_pct,
                    AVG(CASE WHEN o.failure_tag NOT GLOB 'CENSORED_*' THEN o.mae_pct END) AS mae_pct,
                    AVG(CASE WHEN o.failure_tag NOT GLOB 'CENSORED_*' THEN o.ret_close_pct END) AS ret_close_pct,
+                   COUNT(CASE WHEN e.spread_bps>=0 AND o.failure_tag NOT GLOB 'CENSORED_*' THEN o.ret_close_pct END) AS paired_samples,
+                   AVG(CASE WHEN e.spread_bps>=0 AND o.failure_tag NOT GLOB 'CENSORED_*' THEN o.ret_close_pct END) AS paired_gross_pct,
+                   AVG(CASE WHEN e.spread_bps>=0 AND o.failure_tag NOT GLOB 'CENSORED_*'
+                       THEN o.ret_close_pct - ? - e.spread_bps/100.0 END) AS estimated_net_pct,
                    AVG(CASE WHEN o.failure_tag='CENSORED_DATA_GAP' THEN NULL WHEN o.ret_close_pct > 0 THEN 100.0 WHEN o.ret_close_pct IS NOT NULL THEN 0.0 END) AS win_rate_pct
             FROM macro_rebound_events e LEFT JOIN macro_rebound_outcomes o USING(signal_id)
-            GROUP BY e.subtype, o.horizon ORDER BY e.subtype, o.horizon
-        """)
+            WHERE COALESCE(e.available_at_ms,e.ts_ms)>=? GROUP BY e.subtype, o.horizon ORDER BY e.subtype, o.horizon
+        """, (100 * pump_round_trip_cost_pct(0), epoch))
         return _safe({
             "events": events,
             "event_stats": event_stats,
@@ -1575,7 +1616,8 @@ def create_app(
         source: str | None = Query(None, pattern="^(candle_simulation|bingx_vst)$"),
         limit: int = Query(100, ge=1, le=250), offset: int = Query(0, ge=0),
     ) -> dict[str, Any]:
-        items = await read_working_trades(pool, source=source, limit=limit, offset=offset)
+        items = await read_working_trades(pool, source=source, limit=limit, offset=offset,
+                                          since_ms=await statistics_since())
         return _safe({"items": items, "limit": limit, "offset": offset})
 
     @app.get("/api/working-trades/{signal_id}")
@@ -1587,30 +1629,19 @@ def create_app(
 
     @app.get("/api/stats")
     async def stats(
-        logic_version: str | None = None, since_start: bool = False, since_ms: int | None = Query(None, ge=0),
+        since_start: bool = False, since_ms: int | None = Query(None, ge=0),
         source: str | None = Query(None, pattern="^(candle_simulation|bingx_vst)$"),
         strategy_id: str | None = None, tf: str | None = None, symbol: str | None = None,
         profile_method: str | None = None, entry_mode: str | None = Query(None, pattern="^(limit|next_open)$"),
         direction: str | None = Query(None, pattern="^(LONG|SHORT)$"),
-        decision_policy_id: str | None = None, outcome_policy_id: str | None = None,
     ) -> dict[str, Any]:
         if tf and tf not in TIMEFRAME_MS:
             raise HTTPException(422, detail="Неизвестный таймфрейм")
-        cutoff = max(since_ms or 0, app.state.started_at_ms if since_start else 0) or None
-        if logic_version in (None, ""):
-            version = SIGNAL_LOGIC_VERSION
-        elif logic_version == "all":
-            version = None
-        else:
-            try:
-                version = int(logic_version, 10)
-            except ValueError as exc:
-                raise HTTPException(422, detail="Версия логики должна быть целым числом или all") from exc
-            if str(version) != logic_version.strip() and not logic_version.strip().lstrip("+-").isdecimal():
-                raise HTTPException(422, detail="Версия логики должна быть целым числом или all")
-            if not -(2**63) <= version < 2**63:
-                raise HTTPException(422, detail="Версия логики вне допустимого диапазона")
-        where, params = cohort_filter(since_ms=cutoff, logic_version=version, strategy_id=strategy_id,
+        epoch = await statistics_since()
+        cutoff = max(epoch, since_ms or 0, app.state.started_at_ms if since_start else 0) or None
+        version = SIGNAL_LOGIC_VERSION
+        decision_policy_id, outcome_policy_id = DECISION_POLICY_ID, OUTCOME_POLICY_ID
+        where, params = cohort_filter(since_ms=cutoff, strategy_id=strategy_id,
                                       tf=tf, symbol=_normalize_symbol(symbol) if symbol else None, direction=direction,
                                       profile_method=profile_method, entry_mode=entry_mode)
         policy_cohorts = await pool.fetch_all(f"""
@@ -1622,13 +1653,6 @@ def create_app(
             GROUP BY s.logic_version,s.decision_policy_id,t.outcome_policy_id
             ORDER BY s.logic_version DESC,s.decision_policy_id,t.outcome_policy_id
         """, params)
-        if decision_policy_id is None and version == SIGNAL_LOGIC_VERSION:
-            decision_policy_id = DECISION_POLICY_ID
-        if outcome_policy_id is None and decision_policy_id == DECISION_POLICY_ID:
-            outcome_policy_id = OUTCOME_POLICY_ID
-        if decision_policy_id not in (None, "all"):
-            where += " AND s.decision_policy_id IS ?"
-            params = (*params, None if decision_policy_id == "legacy" else decision_policy_id)
         selected, selected_params = outcome_cohort(where, params, outcome_policy_id)
         lifecycle = await lifecycle_summary(pool, where, params)
         vst_rows = await pool.fetch_all(f"""
@@ -1639,13 +1663,13 @@ def create_app(
         vst = vst_summary(vst_rows)
         if source == "bingx_vst":
             return _safe({"source": source, "logic_version": version, "since_ms": cutoff,
-                          "cohort_summary": vst, "bingx_vst": vst, **await logic_versions(), **lifecycle})
+                          "cohort_summary": vst, "bingx_vst": vst, "current_logic_version": SIGNAL_LOGIC_VERSION, **lifecycle})
         plans, all_outcomes, track_c_rows, hit_rows, missed_gaps, failures = await asyncio.gather(
             pool.fetch_all(SIGNALS + f" WHERE {where}", params),
             pool.fetch_all(f"""{selected}
                 SELECT o.*,s.strategy_id,s.direction,s.logic_version,s.entered_at_ms,s.closed_at_ms,s.rr_net,s.formed_at_ms,
                        s.entry_price,s.entry_fill_px,s.sl_price,s.tp1_price,s.tp2_price,s.cost_pct,s.decision_policy_id,
-                       b.outcome_policy_id,COALESCE(b.risk_scale,CASE WHEN s.logic_version>=21 AND (
+                       b.outcome_policy_id,COALESCE(b.risk_scale,CASE WHEN (
                            json_extract(s.setup_json,'$.structure_tf')='15m' OR
                            json_extract(s.setup_json,'$.counter_trend')=1) THEN 0.5 ELSE 1.0 END) AS risk_scale,
                        (json_extract(s.setup_json,'$.geometry.exit_policy.mode')='tp1_full' OR
@@ -1763,7 +1787,7 @@ def create_app(
         recent_rows = await pool.fetch_all(f"""{selected}
             SELECT s.signal_id,s.symbol,s.strategy_id,s.direction,s.state,s.logic_version,s.formed_at_ms,
                    s.entered_at_ms,s.closed_at_ms,s.entry_price,s.entry_fill_px,s.sl_price,s.tp1_price,s.tp2_price,
-                   s.rr_net,s.setup_json,s.terminal_reason,s.decision_policy_id,s.fill_evidence,s.markouts_json,
+                   s.rr_net,s.cost_pct,s.setup_json,s.terminal_reason,s.decision_policy_id,s.fill_evidence,s.markouts_json,
                    b.outcome_policy_id,b.funding_carry_pct,b.funding_carry_r,b.pnl_r_net_with_carry,
                    b.pnl_r_net AS model_pnl_r,{LIFECYCLE_FIELDS},
                    w.state AS vst_state,w.position_status AS vst_position_status,w.entry_order_status AS vst_entry_order_status,
@@ -1792,7 +1816,7 @@ def create_app(
                                              "structural_candle_close_ms", "evaluation_started_at_ms", "admitted_at_ms",
                                              "root_outbox_created_at_ms")},
                 **(json.loads(row["markouts_json"]) if row["markouts_json"] else {}),
-                "tf": setup.get("structure_tf"),
+                "tf": setup.get("structure_tf"), "entry_mode": setup.get("entry_mode"),
                 "setup_kind": setup.get("setup_kind"),
                 "formed_at_ms": row["formed_at_ms"],
                 "entered_at_ms": row["entered_at_ms"],
@@ -1801,7 +1825,7 @@ def create_app(
                 "sl_price": row["sl_price"],
                 "tp1_price": row["tp1_price"],
                 "tp2_price": row["tp2_price"],
-                "rr_net": row["rr_net"],
+                "rr_net": row["rr_net"], "fill_rr_net": fill_rr(row, setup),
                 "terminal_reason": row["terminal_reason"],
                 "v18_flags": v18_flags,
                 "risk_usdt": risk_usdt,
@@ -1810,7 +1834,7 @@ def create_app(
         return _safe({"strategies": strategy_stats, "strategy_cohorts": cohorts, "equity_curve": equity,
                       "logic_version": version, "signal_logic_version": SIGNAL_LOGIC_VERSION,
                       "decision_policy_id": decision_policy_id, "outcome_policy_id": outcome_policy_id,
-                      "policy_cohorts": policy_cohorts,
+                      "policy_cohorts": policy_cohorts, "statistics_since_ms": epoch,
                       "excluded_ambiguous": 0, "publication_cohorts": publication,
                       "calendar_cohorts": calendar_cohorts, "session_cohorts": session_cohorts,
                       "cohort_summary": summary, "since_ms": cutoff, "source": "candle_simulation",
@@ -1820,7 +1844,7 @@ def create_app(
                       "track_c_be_1r": track_c_rows[0] if track_c_rows else {"n": 0, "mean_r": None, "be_exits": 0, "tp2_exits": 0, "sl_exits": 0},
                       "bingx_vst": vst, "recent_trades": recent_trades, "failure_matrix": list(failure_matrix.values()),
                       "reject_summary": diagnostics, "rejects_scope": "global_unfiltered",
-                      **await logic_versions(), **lifecycle})
+                      "current_logic_version": SIGNAL_LOGIC_VERSION, **lifecycle})
 
     MAX_WS_CLIENTS = 64
 

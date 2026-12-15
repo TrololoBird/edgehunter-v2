@@ -460,8 +460,8 @@ class MicrostructureRepository:
             connection.executemany(
                 """INSERT OR IGNORE INTO pump_dump_outcomes (
                     signal_id,horizon,evaluated_at_ms,entry_price,mfe_pct,mae_pct,ret_close_pct,failure_tag,
-                    net_ret_close_pct,intrabar_exit_ambiguous
-                ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    net_ret_close_pct,intrabar_exit_ambiguous,window_close_pct
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 [(signal_id, label, int(evaluated_at_ms), float(entry_price), *result)
                  for label, result in {horizon: outcome,
                                         **(variants or {})}.items()],

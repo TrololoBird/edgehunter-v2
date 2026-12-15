@@ -9,6 +9,20 @@ from storage import trade_journal
 
 
 class JournalRepository:
+    async def activate_rules(self, fingerprint: str, now_ms: int) -> int:
+        def write():
+            with self._connection() as db:
+                db.execute("""
+                    INSERT INTO service_state(key,value) VALUES('active_rules',?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                    WHERE json_extract(service_state.value,'$.fingerprint') !=
+                          json_extract(excluded.value,'$.fingerprint')
+                """, (json.dumps({"fingerprint": fingerprint, "since_ms": now_ms}),))
+                return db.execute("""
+                    SELECT json_extract(value,'$.since_ms') FROM service_state WHERE key='active_rules'
+                """).fetchone()[0]
+        return await self._run_write(write)
+
     async def telegram_update_offset(self) -> int:
         rows = await asyncio.to_thread(
             self._read_rows, "SELECT value FROM service_state WHERE key='telegram_update_offset'",
@@ -322,7 +336,8 @@ class JournalRepository:
     async def pending_course_markouts(self, now_ms: int) -> list[dict]:
         rows = await asyncio.to_thread(self._read_rows, """
             SELECT signal_id,symbol,direction,entered_at_ms,entry_fill_px
-            FROM signals WHERE fill_evidence IS NOT NULL AND markouts_json IS NULL AND entry_fill_px>0
+            FROM signals WHERE (fill_evidence IS NOT NULL OR json_extract(setup_json,'$.entry_mode')='next_open')
+              AND markouts_json IS NULL AND entry_fill_px>0
               AND entered_at_ms BETWEEN ? AND ?
             ORDER BY entered_at_ms LIMIT 100
         """, (now_ms - 86_400_000, now_ms - 960_000))

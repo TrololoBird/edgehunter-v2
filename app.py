@@ -164,6 +164,9 @@ class EdgeHunterApp:
             self.parquet_path.parent / "course_audit",
             enabled=os.getenv("EDGEHUNTER_COURSE_AUDIT", "") == "1",
         )
+        self._gap_slots: dict[str, int] = {}
+        self._repair_slots: dict[str, int] = {}
+        self._unique_gap_slots: Counter[str] = Counter()
         self._course_global_gaps: Counter[str] = Counter()
         self.feed: Optional[MarketFeed] = None
         self.bot: Optional[TelegramBot] = None
@@ -279,6 +282,17 @@ class EdgeHunterApp:
 
     async def run(self) -> None:
         await self.repo.initialize()
+        from engine.rule_epoch import rule_fingerprint
+        fingerprint = await asyncio.to_thread(rule_fingerprint, {
+            "course_stop_buffer_fraction": self.settings.course_stop_buffer_fraction,
+            "course_adverse_flush_oi_pct": self.settings.course_adverse_flush_oi_pct,
+            "reversal_short_oi_gate": self.settings.reversal_short_oi_gate,
+            "pump": self.pump_dump_engine.config.config_hash,
+            "risk_usdt": self.settings.bingx_vst_risk_usdt,
+            "minute": asdict(self.minute_alert_config),
+        })
+        since = await self.repo.activate_rules(fingerprint, _exchange_now_ms())
+        logger.info("Active rules %s, statistics since %d", fingerprint[:12], since)
         retired_zones = await self.repo.retire_oversized_structural_zones()
         if retired_zones:
             logger.info("Retired %d oversized legacy structures", retired_zones)
@@ -686,7 +700,7 @@ class EdgeHunterApp:
         return rows
 
     async def _replay_signal(self, row, now_ms, *, invalidate_reason=None):
-        needs_live_gate = (row["logic_version"] or 0) >= 24 and row["state"] == "PENDING"
+        needs_live_gate = row["state"] == "PENDING"
         if needs_live_gate and self._core_data_gaps(row["symbol"]):
             if now_ms >= signal_pending_deadline(row):
                 async with self._symbol_lock(row["symbol"]):
@@ -2237,6 +2251,24 @@ class EdgeHunterApp:
                             archive_decisions=self.course_archive.submit if self.course_archive.enabled else None)
                         gaps = result.get("course_data_gaps", ())
                         self._course_global_gaps.update(gaps)
+                        if "1m" in gaps:
+                            slot = snapshot.as_of_ms // 60_000
+                            if self._gap_slots.get(symbol) != slot:
+                                self._gap_slots[symbol] = slot
+                                self._unique_gap_slots["symbol_minutes"] += 1
+                                if snapshot.as_of_ms % 60_000 < 10_000:
+                                    self._unique_gap_slots["first_seen_in_first_10s"] += 1
+                            if self._repair_slots.get(symbol) != slot and "history_warmup" not in gaps:
+                                missing = self.feed.store.find_candle_gaps(
+                                    symbol, "1m", as_of_ms=snapshot.as_of_ms, lookback_bars=14,
+                                )
+                                # Allow the just-closed bar to arrive before scheduling REST repair.
+                                due = [(start, end) for start, end in missing if end <= snapshot.as_of_ms - 10_000
+                                       or start < (slot - 1) * 60_000]
+                                if due:
+                                    self._repair_slots[symbol] = slot
+                                    self._unique_gap_slots["repair_requests"] += 1
+                                    self.feed.request_minute_repair(symbol, due[0][0], due[-1][1])
                         for tf in result.get("course_affected_tfs", ()):
                             self._course_readiness_skips[tf].update(gaps)
                         strategy_counts = result.get("strategy_results_by_strategy", {})
@@ -2445,6 +2477,7 @@ class EdgeHunterApp:
                     "signal_logic_version": SIGNAL_LOGIC_VERSION,
                     "vst_mode": self.settings.vst_mode,
                     "course_audit": self.course_archive.status(),
+                    "course_1m_gap_observations": dict(self._unique_gap_slots),
                     "course_global_data_gaps": dict(self._course_global_gaps),
                     "course_readiness_skips": {tf: dict(counts) for tf, counts in self._course_readiness_skips.items()},
                     "rest_circuit_breaker_openings": {

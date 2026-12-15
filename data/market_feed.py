@@ -2401,6 +2401,7 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     async def _poll_derivatives(self, venue, instruments, names):
         limit = asyncio.Semaphore(8)
+        oi_retry_at: dict[str, float] = {}
         while not self._stop.is_set():
             cycle_start = time.monotonic()
             try:
@@ -2482,10 +2483,16 @@ class MarketFeed(UniverseManager, GapRecovery):
                         row = {"openInterestAmount": qty, "timestamp": stamp}
                     elif bulk_oi is not None:
                         row = bulk_oi.get(instrument.symbol) or {}
-                    elif skip_single_oi:
+                    elif skip_single_oi or oi_retry_at.get(instrument.symbol, 0) > time.monotonic():
                         return
                     else:
-                        row = await self.transport.rest(venue, "fetch_open_interest", instrument.symbol)
+                        try:
+                            row = await self.transport.rest(venue, "fetch_open_interest", instrument.symbol)
+                        except Exception as exc:
+                            if venue == "bingx" and any(code in str(exc) for code in ("109418", "109415")):
+                                oi_retry_at[instrument.symbol] = time.monotonic() + 3600
+                            raise
+                        oi_retry_at.pop(instrument.symbol, None)
 
                     oi = number(row.get("openInterestValue"))
                     amount = number(row.get("openInterestAmount"))

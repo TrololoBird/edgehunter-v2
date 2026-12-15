@@ -1313,6 +1313,7 @@ class HorizonOutcome(NamedTuple):
     failure_tag: str
     net_ret_close_pct: float | None = None
     intrabar_exit_ambiguous: bool = False
+    window_close_pct: float | None = None
 
 
 def evaluate_outcome_horizon(
@@ -1373,6 +1374,7 @@ def evaluate_outcome_horizon(
     tag = "NO_LEVELS" if sl_price is None or tp1_price is None else "NO_EXIT_IN_WINDOW"
     exit_idx = len(window) - 1
     exit_px = window[-1].close
+    initial_stop = sl_price if sl_price is not None else entry_price
     be_ambiguous = False
     if sl_price is not None and tp1_price is not None:
         be_trigger = entry_price - (sl_price - entry_price)
@@ -1431,6 +1433,10 @@ def evaluate_outcome_horizon(
     highs.extend(c.high for c in metric_bars)
     lows.extend(c.low for c in metric_bars)
     ambiguous = be_ambiguous
+    if be_ambiguous:
+        # Moving the stop proves the trigger was reached even if the return path is unknown.
+        trigger = entry_price - (initial_stop - entry_price)
+        (highs if long else lows).append(trigger)
     if level_exit:
         bar = window[exit_idx]
         observed = (bar.open, exit_px) if not partial_entry or exit_idx else (exit_px,)
@@ -1442,4 +1448,5 @@ def evaluate_outcome_horizon(
     mae = ((lo - entry_price) if long else (entry_price - hi)) / entry_price * 100
     ret = (exit_px - entry_price) / entry_price * (100 if long else -100)
     net = ret - cost_pct * 100 if cost_pct is not None else None
-    return HorizonOutcome(mfe, mae, ret, tag, net, ambiguous)
+    window_ret = (window[-1].close / entry_price - 1) * (100 if long else -100) if complete else None
+    return HorizonOutcome(mfe, mae, ret, tag, net, ambiguous, window_ret)

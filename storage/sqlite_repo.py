@@ -690,14 +690,17 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 15:
+            if version > 16:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
             _execute_schema(connection, liquidation_history.SCHEMA)
             liquidation_columns = {row["name"] for row in connection.execute("PRAGMA table_info(liquidation_executions)")}
             for field in ("price_kind", "qty_source"):
                 if field not in liquidation_columns:
                     connection.execute(f"ALTER TABLE liquidation_executions ADD COLUMN {field} TEXT")
+            if version == 16:
+                return
             if version == 15:
+                self._migrate_window_return_v16(connection)
                 return
             if version == 14:
                 self._migrate_outcome_provenance(connection)
@@ -851,7 +854,12 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
               AND json_extract(s.setup_json,'$.setup_kind') IS NOT NULL
               AND NOT EXISTS (SELECT 1 FROM trades_outcomes o WHERE o.signal_id=s.signal_id)
         """, (OUTCOME_POLICY_ID,))
-        connection.execute("PRAGMA user_version=15")
+        SQLiteRepo._migrate_window_return_v16(connection)
+
+    @staticmethod
+    def _migrate_window_return_v16(connection: sqlite3.Connection) -> None:
+        connection.execute("ALTER TABLE pump_dump_outcomes ADD COLUMN window_close_pct REAL")
+        connection.execute("PRAGMA user_version=16")
 
     @staticmethod
     def _migrate_nullable_pump_outcomes_v14(connection: sqlite3.Connection) -> None:

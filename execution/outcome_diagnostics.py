@@ -1,6 +1,6 @@
 """Causal labels on already recorded statistical signal outcomes."""
 
-from execution.signal_book import TRADE_TTL_BY_TF_V18
+from execution.signal_book import TRADE_TTL_BY_TF
 from snapshot.store import TIMEFRAME_MS
 
 
@@ -33,5 +33,5 @@ def diagnosis_deadline(row):
     item = row if isinstance(row, dict) else dict(row)
     tf = item.get("structure_tf") or "15m"
     interval = TIMEFRAME_MS.get(tf, TIMEFRAME_MS["15m"])
-    ttl = TRADE_TTL_BY_TF_V18.get(tf, 48 * interval)
+    ttl = TRADE_TTL_BY_TF.get(tf, 48 * interval)
     return (item.get("entered_at_ms") or item["exit_ts_ms"]) + ttl

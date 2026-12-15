@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from delivery.web_api import create_app
 
 
-def test_stats_versions_expectancy_and_reject_scope(repo, tmp_path):
+def test_retired_versions_cannot_be_selected(repo, tmp_path):
     with sqlite3.connect(repo.db_path) as db:
         db.execute("""
             INSERT INTO signals(signal_id,symbol,strategy_id,direction,state,formed_at_ms,entered_at_ms,
@@ -25,13 +25,14 @@ def test_stats_versions_expectancy_and_reject_scope(repo, tmp_path):
                                initialize_db=False, projections_only=True)) as client:
         current = client.get("/api/stats").json()
         assert current["logic_version"] == current["current_logic_version"] == 25
-        assert current["available_logic_versions"] == [25, 24]
-        historical = client.get("/api/stats?logic_version=24&strategy_id=SFP_REVERSAL").json()
-        assert historical["logic_version"] == 24
-        assert historical["rejects_scope"] == "global_unfiltered"
-        assert historical["reject_summary"]["evaluations"] == 17
-        assert historical["cohort_summary"]["tracks"]["a"]["expectancy_r"] == -.5
-        assert historical["cohort_summary"]["tracks"]["b"]["expectancy_r"] == -1.
+        assert "available_logic_versions" not in current
+        assert client.get("/api/logic-versions").status_code == 404
+        for endpoint in ("stats", "funnel"):
+            result = client.get(f"/api/{endpoint}?logic_version=24").json()
+            assert result["current_logic_version"] == 25
+            assert result["lifecycle_counts"]["admitted"] == 0
+        assert current["rejects_scope"] == "global_unfiltered"
+        assert current["reject_summary"]["evaluations"] == 17
 
 
 @pytest.mark.parametrize("age,expected", [(0, True), (190_000, False)])
@@ -57,3 +58,27 @@ def test_projection_health_and_ws_distinguish_unknown_polling_and_stale_market(r
             assert frame["market_data_fresh"] is expected
             assert frame["market_as_of_ms"] == stamp
             assert frame["ws_messages"] == 123
+
+
+def test_statistics_reset_is_durable_and_includes_only_new_admissions(repo, tmp_path):
+    async def reset():
+        assert await repo.activate_rules("a", 100) == 100
+        assert await repo.activate_rules("a", 200) == 100
+        assert await repo.activate_rules("b", 300) == 300
+        assert await repo.activate_rules("a", 400) == 400
+    asyncio.run(reset())
+    with sqlite3.connect(repo.db_path) as db:
+        db.executemany("""
+            INSERT INTO signals(signal_id,symbol,strategy_id,direction,state,formed_at_ms,entered_at_ms,
+              entry_price,sl_price,tp1_price,tp2_price,logic_version,decision_policy_id,setup_json,
+              admitted_at_ms,tg_ack_ms,first_touch_ms,entry_fill_px,cost_pct)
+            VALUES (?, 'BTCUSDT','SFP_REVERSAL','LONG','IN_TRADE',?,600,100,99,101,103,25,
+              'course_v25_w4','{"entry_mode":"next_open"}',?,500,450,101,0.001)
+        """, [('old', 399, 399), ('new', 400, 400)])
+    with TestClient(create_app(db_path=repo.db_path, parquet_dir=tmp_path,
+                               initialize_db=False, projections_only=True)) as client:
+        stats = client.get('/api/stats?logic_version=all&decision_policy_id=all').json()
+        assert [r['signal_id'] for r in stats['recent_trades']] == ['new']
+        assert stats['recent_trades'][0]['fill_rr_net'] == pytest.approx(1.899 / 2.101)
+        assert stats['lifecycle_counts']['tg_timely'] == 1
+        assert client.get('/api/funnel').json()['lifecycle_counts']['admitted'] == 1

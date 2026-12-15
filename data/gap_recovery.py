@@ -30,6 +30,10 @@ class GapRecovery:
         )
         return SignalCandleWindow(candles, recovered)
 
+    def request_minute_repair(self, symbol: str, start_ms: int, end_ms: int) -> None:
+        if symbol in self.symbols and start_ms < end_ms:
+            self._queue_minute_gap(symbol, start_ms, end_ms)
+
     def _queue_minute_gap(self, symbol: str, start_ms: int, end_ms: int) -> None:
         previous = self._minute_gaps.get(symbol)
         if previous:

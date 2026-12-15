@@ -95,6 +95,51 @@ class CompactionResult:
     errors: tuple[PartitionFailure, ...] = ()
 
 
+def merge_flow_day(sources: list[Path], base: Path) -> tuple[int, int]:
+    """Keep all conflicts for a timestamp together, bounded by one hour of flow."""
+    before = after = 0
+    with tempfile.TemporaryDirectory(dir=base.parent, prefix=".merge-") as folder:
+        stage = Path(folder)
+        hours: dict[int, list[Path]] = {}
+        for path in sources:
+            for batch in pl.scan_parquet(path).collect_batches(chunk_size=32_768):
+                before += batch.height
+                data = normalized(batch, FLOW, ingested_ns=(
+                    legacy_ingested_ns(path) if "ingested_ns" not in batch.columns else 0
+                ))
+                groups = data.with_columns((pl.col("ts_ms") // 3_600_000).alias("_hour"))
+                for (hour,), frame in groups.partition_by("_hour", as_dict=True, include_key=False).items():
+                    parts = hours.setdefault(hour, [])
+                    part = stage / f"{hour}-{len(parts)}.tmp"
+                    frame.write_parquet(part)
+                    parts.append(part)
+        if not hours:
+            raise ValueError("No flow records to compact")
+        chunks = []
+        for hour, parts in sorted(hours.items()):
+            merged = merge_rows([pl.read_parquet(part) for part in parts], candles=False)
+            chunk = stage / f"merged-{hour}.tmp"
+            publish_parquet(merged, chunk, verify=True)
+            chunks.append(chunk)
+            after += merged.height
+            del merged
+        output = stage / "day.tmp"
+        pl.scan_parquet(chunks).sink_parquet(output, row_group_size=16_384, maintain_order=True, sync_on_close="all")
+        scan = pl.scan_parquet(output)
+        if scan.select(pl.len()).collect().item() != after:
+            raise RuntimeError("Compacted flow row count mismatch")
+        offset = 0
+        for chunk in chunks:
+            expected = pl.read_parquet(chunk)
+            if not scan.slice(offset, expected.height).collect().equals(expected):
+                raise RuntimeError(f"Compacted flow verification failed at row {offset}")
+            offset += expected.height
+        output.chmod(0o644)
+        output.replace(base)
+        _sync_directory(base.parent)
+    return before, after
+
+
 def compact(root: Path, *, before_ms: int, stopping=None) -> CompactionResult:
     if not root.is_dir():
         raise FileNotFoundError(root)
@@ -109,22 +154,25 @@ def compact(root: Path, *, before_ms: int, stopping=None) -> CompactionResult:
             return
         exists = base.exists()
         sources = ([base] if exists else []) + parts
-        schema = CANDLES if candles else FLOW
-        frames = []
-        for path in sources:
-            frame = pl.read_parquet(path)
-            frames.append(normalized(frame, schema, ingested_ns=(
-                legacy_ingested_ns(path) if "ingested_ns" not in frame.columns else 0
-            )))
-        unique = merge_rows(frames, candles=candles)
-        publish_parquet(unique, base, verify=True)
+        if candles:
+            frames = []
+            for path in sources:
+                frame = pl.read_parquet(path)
+                frames.append(normalized(frame, CANDLES, ingested_ns=(
+                    legacy_ingested_ns(path) if "ingested_ns" not in frame.columns else 0
+                )))
+            unique = merge_rows(frames, candles=True)
+            publish_parquet(unique, base, verify=True)
+            before, after = sum(frame.height for frame in frames), unique.height
+        else:
+            before, after = merge_flow_day(sources, base)
         for path in parts:
             path.unlink()
         _sync_directory(base.parent)
         partitions += 1
         removed += len(parts) - int(not exists)
-        rows_before += sum(frame.height for frame in frames)
-        rows_after += unique.height
+        rows_before += before
+        rows_after += after
 
     for base in sorted(bases):
         if stopping is not None and stopping.is_set():

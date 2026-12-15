@@ -277,3 +277,20 @@ def test_parquet_flush_retries_unpublished_partition(tmp_path, candle):
             await recorder.close()
 
     asyncio.run(scenario())
+
+
+def test_late_sparse_flow_across_hour_boundary_survives_recompaction(tmp_path):
+    folder = tmp_path / "flow" / "1970-01-01"
+    folder.mkdir(parents=True)
+    for sequence, value in enumerate((10., 20.), 1):
+        rows = [
+            {"symbol": "X", "ts_ms": ts, "ingested_ns": sequence, "oi_agg_usd": value,
+             "oi_venues_mask": 3 if sequence == 1 else None, "spot_cvd": 7. if sequence == 1 else None}
+            for ts in (3_600_000, 3_599_999, 7_200_000)
+        ]
+        pl.DataFrame(rows).write_parquet(folder / f"stage-{sequence}-0001.parquet")
+        result = compact(tmp_path, before_ms=86_400_000)
+        assert not result.errors and result.rows_after == 3
+    rows = read_flow(tmp_path, "X", 0, 8_000_000)
+    assert [r.ts_ms for r in rows] == [3_599_999, 3_600_000, 7_200_000]
+    assert all((r.oi_agg_usd, r.oi_venues_mask, r.spot_cvd) == (20., None, 7.) for r in rows)
