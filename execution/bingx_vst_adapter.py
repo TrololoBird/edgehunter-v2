@@ -652,34 +652,13 @@ class BingXVSTAdapter:
                 )
                 if has_protection:
                     continue
-                pside = str(pos.get("positionSide") or "").upper()
-                one_way = bool(pos.get("onlyOnePosition"))
-                pid = identifier(pos, "positionId")
-                logger.warning(
-                    "VST_ORPHAN_UNPROTECTED_POSITION: symbol=%s position_id=%s side=%s qty=%s — closing by market",
-                    pos_sym, pid, pside, decimal_str(qty),
-                )
-                issues.append({"symbol": pos_sym, "code": "VST_ORPHAN_UNPROTECTED_POSITION"})
-                close_side = "SELL" if (pside == "LONG" or decimal(pos.get("positionAmt")) > 0) else "BUY"
-                orphan_key = f"{pos_sym}:{pside}:{pid or decimal_str(qty)}:{view.observed_ms // 60_000}"
-                req = {
-                    "symbol": pos_sym,
-                    "positionSide": "BOTH" if one_way else pside,
-                    "side": close_side,
-                    "type": "MARKET",
-                    "quantity": decimal_str(qty),
-                    "clientOrderId": "eh-orph-" + hashlib.sha256(orphan_key.encode()).hexdigest()[:24],
-                }
-                if one_way:
-                    req["reduceOnly"] = "true"
-                elif pid:
-                    req["positionId"] = pid
-                try:
-                    _, err = await self.client.place_entry(req)
-                    if err:
-                        logger.warning("VST_ORPHAN_UNPROTECTED_POSITION close failed: symbol=%s err=%s", pos_sym, err)
-                except (VSTRejected, VSTUnavailable) as exc:
-                    logger.warning("VST_ORPHAN_UNPROTECTED_POSITION close error: symbol=%s exc=%s", pos_sym, exc)
+                code = "VST_ORPHAN_UNPROTECTED_POSITION"
+                if not any(
+                    issue.get("symbol") == pos_sym and issue.get("code") == code
+                    for issue in self.status.get("trade_issues", ())
+                ):
+                    logger.warning("%s: symbol=%s; position not managed by EdgeHunter", code, pos_sym)
+                issues.append({"symbol": pos_sym, "code": code})
         self.status["trade_issues"] = issues
         self.status["submission_enabled"] = contracts is not None and not self.settings.bingx_vst_readonly_only
 
