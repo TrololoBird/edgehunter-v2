@@ -170,7 +170,8 @@ class VenueBudget:
             ban_delay = int(ban[1]) / 1000 - time.time()
             if math.isfinite(ban_delay):
                 delay = max(delay, ban_delay)
-        delay = min(300.0, max(1.0, delay)) if math.isfinite(delay) else 60.0
+        # An explicit exchange deadline can exceed the local fallback backoff.
+        delay = max(1.0, delay) if math.isfinite(delay) else 60.0
         self.resume_at = max(self.resume_at, time.monotonic() + delay)
         self.backoff = min(60.0, self.backoff * 2)
 
