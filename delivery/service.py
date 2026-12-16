@@ -227,43 +227,44 @@ class TelegramDelivery:
             await asyncio.sleep(1)
 
 
+async def _supervise_worker(name, worker, stop_event, worker_health):
+    state = worker_health.setdefault(name, {})
+    delay = 1.0
+    loop = asyncio.get_running_loop()
+    while not stop_event.is_set():
+        started = loop.time()
+        state.update(state="running", retry_in_s=None)
+        try:
+            await worker()
+            if stop_event.is_set():
+                return
+            error_type = "UnexpectedReturn"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            error_type = type(exc).__name__
+        if loop.time() - started >= 60:
+            delay = 1.0
+        state.update(
+            state="degraded", restarts=state.get("restarts", 0) + 1,
+            last_error_type=error_type, last_failure_ms=time.time_ns() // 1_000_000,
+            retry_in_s=delay,
+        )
+        logger.warning("Delivery worker %s failed (%s); retrying in %.1fs", name, error_type, delay)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+        except TimeoutError:
+            delay = min(60.0, delay * 2)
+    state.update(state="stopped", retry_in_s=None)
+
+
 async def serve_with_workers(
     serve: Callable[[], Awaitable[None]],
     workers: dict[str, Callable[[], Awaitable[None]]],
     stop_event: asyncio.Event,
     worker_health: dict[str, dict[str, Any]],
 ) -> None:
-    async def supervise(name, worker):
-        state = worker_health.setdefault(name, {})
-        delay = 1.0
-        loop = asyncio.get_running_loop()
-        while not stop_event.is_set():
-            started = loop.time()
-            state.update(state="running", retry_in_s=None)
-            try:
-                await worker()
-                if stop_event.is_set():
-                    return
-                error_type = "UnexpectedReturn"
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                error_type = type(exc).__name__
-            if loop.time() - started >= 60:
-                delay = 1.0
-            state.update(
-                state="degraded", restarts=state.get("restarts", 0) + 1,
-                last_error_type=error_type, last_failure_ms=time.time_ns() // 1_000_000,
-                retry_in_s=delay,
-            )
-            logger.warning("Delivery worker %s failed (%s); retrying in %.1fs", name, error_type, delay)
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=delay)
-            except TimeoutError:
-                delay = min(60.0, delay * 2)
-        state.update(state="stopped", retry_in_s=None)
-
-    tasks = [asyncio.create_task(supervise(name, worker), name=f"delivery:{name}")
+    tasks = [asyncio.create_task(_supervise_worker(name, worker, stop_event, worker_health), name=f"delivery:{name}")
              for name, worker in workers.items()]
     try:
         await serve()

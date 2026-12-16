@@ -161,6 +161,13 @@ async def read_working_trades(pool, *, signal_id=None, source=None, limit=100, o
           AND (? IS NULL OR ?='candle_simulation')
         ORDER BY track_type
     """, (ids, source, source))
+    timeline, executions = _trade_timeline(rows, events, outcomes)
+    for plan in plans:
+        _enrich_trade_plan(plan, timeline, executions)
+    return plans
+
+
+def _trade_timeline(rows, events, outcomes):
     track_outcomes = defaultdict(list)
     for outcome in outcomes:
         track_outcomes[outcome["signal_id"]].append(outcome)
@@ -179,27 +186,30 @@ async def read_working_trades(pool, *, signal_id=None, source=None, limit=100, o
             if row.get("reason") == "CENSORED_AFTER_ENTRY":
                 row["state"] = "CENSORED_AFTER_ENTRY"
         executions[row["signal_id"]][row["source"]] = row
-    for plan in plans:
-        plan["markouts"] = json.loads(plan.pop("markouts_json") or "null")
-        published, entered = plan["tg_published_at_ms"], plan["entered_at_ms"]
-        if published is None or entered is None:
-            plan["publish_vs_entry"] = "unknown"
-        elif published < entered:
-            plan["publish_vs_entry"] = "before_entry"
-        else:
-            plan["publish_vs_entry"] = "after_entry" if published > entered else "same_timestamp"
-        plan["publish_vs_entry_ms"] = published - entered if published is not None and entered is not None else None
-        plan["missed_reason"] = plan["reject_reason"] if plan["state"] == "MISSED" else None
-        plan["missed_reason_ru"] = REJECT_REASONS_RU.get(plan["missed_reason"], plan["missed_reason"])
-        missed_details = next((event["details"] or {}
-                               for event in timeline[plan["signal_id"], "candle_simulation"]
-                               if event["kind"] == "MISSED"), {})
-        plan["min_gap_to_entry_pct"] = missed_details.get("min_gap_to_entry_pct")
-        plan["min_gap_to_entry_atr"] = missed_details.get("min_gap_to_entry_atr")
-        plan["plan_geometry"] = geometry(plan)
-        plan["model_geometry"] = geometry(plan, fill=plan["entry_fill_px"] or plan["entry_price"]) if entered else None
-        plan["sources"] = executions[plan["signal_id"]]
-    return plans
+    return timeline, executions
+
+
+def _enrich_trade_plan(plan, timeline, executions):
+    plan["markouts"] = json.loads(plan.pop("markouts_json") or "null")
+    published, entered = plan["tg_published_at_ms"], plan["entered_at_ms"]
+    if published is None or entered is None:
+        plan["publish_vs_entry"] = "unknown"
+    elif published < entered:
+        plan["publish_vs_entry"] = "before_entry"
+    else:
+        plan["publish_vs_entry"] = "after_entry" if published > entered else "same_timestamp"
+    plan["publish_vs_entry_ms"] = published - entered if published is not None and entered is not None else None
+    plan["missed_reason"] = plan["reject_reason"] if plan["state"] == "MISSED" else None
+    plan["missed_reason_ru"] = REJECT_REASONS_RU.get(plan["missed_reason"], plan["missed_reason"])
+    missed_details = next((event["details"] or {}
+                           for event in timeline[plan["signal_id"], "candle_simulation"]
+                           if event["kind"] == "MISSED"), {})
+    plan["min_gap_to_entry_pct"] = missed_details.get("min_gap_to_entry_pct")
+    plan["min_gap_to_entry_atr"] = missed_details.get("min_gap_to_entry_atr")
+    plan["plan_geometry"] = geometry(plan)
+    plan["model_geometry"] = geometry(plan, fill=plan["entry_fill_px"] or plan["entry_price"]) if entered else None
+    plan["sources"] = executions[plan["signal_id"]]
+
 
 
 def _average(values):

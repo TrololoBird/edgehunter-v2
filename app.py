@@ -682,25 +682,28 @@ class EdgeHunterApp:
                     ((row["symbol"], row["signal_id"]) for row in active), scan=touch_scan,
                 )
                 for row in active:
-                    try:
-                        self._watch_course_entry(row)
-                        first = self.feed.trade_touches.entry_touch(row["signal_id"], row["symbol"])
-                        known = row.get("first_touch_ms")
-                        if first is not None and (known is None or first < known or
-                                                  (first == known and row.get("first_touch_source") == "candle_close_bound")):
-                            await self.repo.record_first_touch(
-                                row["signal_id"], first, exchange="binanceusdm", source="agg_trade",
-                            )
-                        await self._replay_signal(row, now_ms)
-                    except Exception as exc:
-                        self._record_error("signal_lifecycle", exc, symbol=row["symbol"],
-                                           as_of_ms=now_ms, signal_id=row["signal_id"])
+                    await self._update_active_signal(row, now_ms)
             except Exception as exc:
                 self._record_error("signal_lifecycle_scan", exc)
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=15.0)
             except TimeoutError:
                 pass
+
+    async def _update_active_signal(self, row, now_ms: int) -> None:
+        try:
+            self._watch_course_entry(row)
+            first = self.feed.trade_touches.entry_touch(row["signal_id"], row["symbol"])
+            known = row.get("first_touch_ms")
+            if first is not None and (known is None or first < known or
+                                      (first == known and row.get("first_touch_source") == "candle_close_bound")):
+                await self.repo.record_first_touch(
+                    row["signal_id"], first, exchange="binanceusdm", source="agg_trade",
+                )
+            await self._replay_signal(row, now_ms)
+        except Exception as exc:
+            self._record_error("signal_lifecycle", exc, symbol=row["symbol"],
+                               as_of_ms=now_ms, signal_id=row["signal_id"])
 
     async def _refresh_course_markouts(self, stamp: int) -> None:
         for row in await self.repo.pending_course_markouts(stamp):
@@ -1078,27 +1081,30 @@ class EdgeHunterApp:
             await self.repo.skip_expired_ambiguous_followups(_exchange_now_ms())
             rows = await self.repo.pending_trade_events_for_telegram(self._followup_watermark_ms)
             for row in rows:
-                siblings = await self.repo.claim_simultaneous_track_close(row)
-                claimed_ids = (row["id"], *(s["id"] for s in siblings)) if siblings else row["id"]
-                if not siblings and not await self.repo.claim_trade_followup(row["id"]):
-                    continue
-                if hide_course_followup(row):
-                    await self.repo.finish_trade_followup(claimed_ids, "SKIPPED_INFO")
-                    continue
-                text = render_trade_event_reply(row, sibling=siblings)
-                result = await self.bot.send_trade_followup(
-                    chat_id=row["tg_chat_id"], topic_id=row["tg_topic_id"],
-                    reply_to=row["tg_root_msg_id"], text=text,
-                )
-                retry_at = (_exchange_now_ms() + result.retry_after_s * 1000
-                            if result.retry_after_s is not None else None)
-                await self.repo.finish_trade_followup(
-                    claimed_ids, result.status, message_id=result.message_id, retry_at_ms=retry_at,
-                )
-                if result.status in {"AMBIGUOUS_VERIFY", "ROOT_UNAVAILABLE", "FAILED"}:
-                    logger.warning("Telegram follow-up event %s: %s", row["id"], result.status)
+                await self._deliver_one_trade_event(row)
             if not rows:
                 await asyncio.sleep(1)
+
+    async def _deliver_one_trade_event(self, row) -> None:
+        siblings = await self.repo.claim_simultaneous_track_close(row)
+        claimed_ids = (row["id"], *(s["id"] for s in siblings)) if siblings else row["id"]
+        if not siblings and not await self.repo.claim_trade_followup(row["id"]):
+            return
+        if hide_course_followup(row):
+            await self.repo.finish_trade_followup(claimed_ids, "SKIPPED_INFO")
+            return
+        text = render_trade_event_reply(row, sibling=siblings)
+        result = await self.bot.send_trade_followup(
+            chat_id=row["tg_chat_id"], topic_id=row["tg_topic_id"],
+            reply_to=row["tg_root_msg_id"], text=text,
+        )
+        retry_at = (_exchange_now_ms() + result.retry_after_s * 1000
+                    if result.retry_after_s is not None else None)
+        await self.repo.finish_trade_followup(
+            claimed_ids, result.status, message_id=result.message_id, retry_at_ms=retry_at,
+        )
+        if result.status in {"AMBIGUOUS_VERIFY", "ROOT_UNAVAILABLE", "FAILED"}:
+            logger.warning("Telegram follow-up event %s: %s", row["id"], result.status)
 
     def _fresh_phase_context(
         self, symbol: str, price: float | None, *, breakout_item: dict | None = None,
@@ -1223,6 +1229,17 @@ class EdgeHunterApp:
                 pass
 
     def _has_macro_rebound_anchor(self, symbol: str, low_px: float, high_px: float, as_of_ms: int) -> bool:
+        if self._active_support_anchor(symbol, low_px, high_px, as_of_ms):
+            return True
+        for watch in self._zone_watches.get(symbol, {}).values():
+            if watch.side == "support" and watch.tf in {"1h", "4h"} and watch.status in {"RECLAIMED", "SWEEP_PENDING"}:
+                low_bound = min(watch.boundary, watch.outer_boundary) if watch.outer_boundary is not None else watch.boundary
+                high_bound = max(watch.boundary, watch.outer_boundary) if watch.outer_boundary is not None else watch.boundary
+                if low_bound <= high_px and high_bound >= low_px:
+                    return True
+        return False
+
+    def _active_support_anchor(self, symbol: str, low_px: float, high_px: float, as_of_ms: int) -> bool:
         market = self.coin_states.get(symbol, as_of_ms, max_age_ms=180_000)
         if market is not None:
             for zone in getattr(market, "active_zones", ()):
@@ -1234,32 +1251,31 @@ class EdgeHunterApp:
                     continue
                 if zone.low <= high_px and zone.high >= low_px:
                     return True
-        for watch in self._zone_watches.get(symbol, {}).values():
-            if watch.side == "support" and watch.tf in {"1h", "4h"} and watch.status in {"RECLAIMED", "SWEEP_PENDING"}:
-                low_bound = min(watch.boundary, watch.outer_boundary) if watch.outer_boundary is not None else watch.boundary
-                high_bound = max(watch.boundary, watch.outer_boundary) if watch.outer_boundary is not None else watch.boundary
-                if low_bound <= high_px and high_bound >= low_px:
-                    return True
         return False
 
     async def _dispatch_macro_rebound_events(self, events) -> None:
         for event in events:
-            if event.subtype in {"SYNC_V_REBOUND", "SINGLE_V_REBOUND"}:
-                self._recent_macro_rebound_ms[event.symbol] = event.ts_ms
-                if event.subtype == "SYNC_V_REBOUND" and event.pair_symbol:
-                    self._recent_macro_rebound_ms[event.pair_symbol] = event.ts_ms
-            if (not event.send_to_telegram or self.bot is None or isinstance(self.bot, TelegramOutbox)
-                    or _exchange_now_ms() - event.ts_ms >= self.minute_alert_config.delivery_ttl_ms):
-                continue
-            if event.subtype in {"SYNC_V_REBOUND", "SINGLE_V_REBOUND"}:
-                symbols = (event.symbol, event.pair_symbol) if event.pair_symbol else (event.symbol,)
-                if any(event.ts_ms - self._last_rebound_delivery.get(symbol, 0) < 3_600_000 for symbol in symbols):
-                    continue
-            card = render_macro_rebound_card(event)
-            topic = self.bot.zone_alert_topic()
-            result = await self.bot.send(card, topic=topic)
-            if result and event.subtype in {"SYNC_V_REBOUND", "SINGLE_V_REBOUND"}:
-                self._last_rebound_delivery.update(dict.fromkeys(symbols, event.ts_ms))
+            await self._dispatch_one_macro_rebound(event)
+
+    async def _dispatch_one_macro_rebound(self, event) -> None:
+        is_rebound = event.subtype in {"SYNC_V_REBOUND", "SINGLE_V_REBOUND"}
+        if is_rebound:
+            self._recent_macro_rebound_ms[event.symbol] = event.ts_ms
+            if event.subtype == "SYNC_V_REBOUND" and event.pair_symbol:
+                self._recent_macro_rebound_ms[event.pair_symbol] = event.ts_ms
+        if (not event.send_to_telegram or self.bot is None or isinstance(self.bot, TelegramOutbox)
+                or _exchange_now_ms() - event.ts_ms >= self.minute_alert_config.delivery_ttl_ms):
+            return
+        if is_rebound:
+            symbols = (event.symbol, event.pair_symbol) if event.pair_symbol else (event.symbol,)
+            if any(event.ts_ms - self._last_rebound_delivery.get(symbol, 0) < 3_600_000 for symbol in symbols):
+                return
+        card = render_macro_rebound_card(event)
+        topic = self.bot.zone_alert_topic()
+        result = await self.bot.send(card, topic=topic)
+        if result and is_rebound:
+            self._last_rebound_delivery.update(dict.fromkeys(symbols, event.ts_ms))
+
 
     def _macro_rebound_input(self, symbol, bars, now_ms, engine) -> MacroReboundInput:
         if self.feed is None:
@@ -2064,17 +2080,20 @@ class EdgeHunterApp:
             return True
         for row in pending:
             if now_ms - row["detected_ms"] >= 20_000:
-                pd_sig = SimpleNamespace(**row, rules_matched=json.loads(row["rules_json"] or "[]"))
-                meta = self.feed.store.asset_metadata(pd_sig.symbol) if self.feed else None
-                state = self.pump_dump_engine.states.get(pd_sig.symbol)
-                body = render_pump_dump_card(pd_sig, state, tick_size=meta.tick_size if meta else None)
-                if not await self._deliver_market_event(
-                    pd_sig.symbol, body, topic=topic, allow_hot=True,
-                    phase_signal_id=pd_sig.signal_id, show_oi=False,
-                ):
-                    # Keep the confirmed observation if fresh market context is unavailable.
-                    await self.bot.send(body, topic=topic, phase_signal_id=pd_sig.signal_id)
+                await self._deliver_unbatched_market_dump(row, topic)
         return bool(pending)
+
+    async def _deliver_unbatched_market_dump(self, row, topic) -> None:
+        pd_sig = SimpleNamespace(**row, rules_matched=json.loads(row["rules_json"] or "[]"))
+        meta = self.feed.store.asset_metadata(pd_sig.symbol) if self.feed else None
+        state = self.pump_dump_engine.states.get(pd_sig.symbol)
+        body = render_pump_dump_card(pd_sig, state, tick_size=meta.tick_size if meta else None)
+        if not await self._deliver_market_event(
+            pd_sig.symbol, body, topic=topic, allow_hot=True,
+            phase_signal_id=pd_sig.signal_id, show_oi=False,
+        ):
+            # Keep the confirmed observation if fresh market context is unavailable.
+            await self.bot.send(body, topic=topic, phase_signal_id=pd_sig.signal_id)
 
     def _schedule_strategy(self, symbol: str) -> None:
         self._priority_symbols[symbol] = None
@@ -2405,23 +2424,26 @@ class EdgeHunterApp:
                 )
                 await self.repo.save_outcome_tags(row["id"], classify_outcome(row, bars, btc))
             for raw_row in await self.repo.pending_missed_diagnostics(now):
-                row = raw_row if isinstance(raw_row, dict) else dict(raw_row)
-                closed_at = row.get("closed_at_ms")
-                if not closed_at:
-                    continue
-                interval = TIMEFRAME_MS.get(row.get("structure_tf") or "15m", TIMEFRAME_MS["15m"])
-                start = (closed_at + MINUTE - 1) // MINUTE * MINUTE
-                end = min(now, start + min(12 * interval, TIMEFRAME_MS["1d"]))
-                bars = await asyncio.to_thread(
-                    read_closed_candles, Path(self.parquet_path), row["symbol"], "1m", start, end,
-                )
-                sign = 1 if row["direction"] == "LONG" else -1
-                touched = any(sign * ((bar.high if sign > 0 else bar.low) - row["tp1_price"]) >= 0 for bar in bars)
-                await self.repo.save_missed_tags(row["id"], ["MISSED_BY_TICKS"] if touched else [])
+                await self._diagnose_missed_trade(raw_row, now)
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=180)
             except TimeoutError:
                 pass
+
+    async def _diagnose_missed_trade(self, raw_row, now: int) -> None:
+        row = raw_row if isinstance(raw_row, dict) else dict(raw_row)
+        closed_at = row.get("closed_at_ms")
+        if not closed_at:
+            return
+        interval = TIMEFRAME_MS.get(row.get("structure_tf") or "15m", TIMEFRAME_MS["15m"])
+        start = (closed_at + MINUTE - 1) // MINUTE * MINUTE
+        end = min(now, start + min(12 * interval, TIMEFRAME_MS["1d"]))
+        bars = await asyncio.to_thread(
+            read_closed_candles, Path(self.parquet_path), row["symbol"], "1m", start, end,
+        )
+        sign = 1 if row["direction"] == "LONG" else -1
+        touched = any(sign * ((bar.high if sign > 0 else bar.low) - row["tp1_price"]) >= 0 for bar in bars)
+        await self.repo.save_missed_tags(row["id"], ["MISSED_BY_TICKS"] if touched else [])
 
     async def _publish_runtime_system(self) -> None:
         from delivery.web_api import ReadOnlySQLitePool, scalp_projection
@@ -2779,21 +2801,24 @@ class EdgeHunterApp:
                     symbol, tf, as_of_ms=as_of_ms, max_items=60, require_taker_buy_quote=False,
                 ),
             )
-            while not self._stop.is_set():
-                self._vst_pending.clear()
-                try:
-                    await adapter.step(watermark)
-                except (VSTRejected, VSTUnavailable) as exc:
-                    if self._vst_status.get("last_error") != str(exc):
-                        logger.warning("BingX VST reconcile: %s", exc)
-                    self._vst_status.update(authenticated=False, submission_enabled=False, last_error=str(exc))
-                    await asyncio.sleep(20)
-                else:
-                    if not self._vst_pending.is_set():
-                        try:
-                            await asyncio.wait_for(self._vst_pending.wait(), timeout=3)
-                        except TimeoutError:
-                            pass
+            await self._reconcile_demo_until_stopped(adapter, watermark)
+
+    async def _reconcile_demo_until_stopped(self, adapter: BingXVSTAdapter, watermark: int) -> None:
+        while not self._stop.is_set():
+            self._vst_pending.clear()
+            try:
+                await adapter.step(watermark)
+            except (VSTRejected, VSTUnavailable) as exc:
+                if self._vst_status.get("last_error") != str(exc):
+                    logger.warning("BingX VST reconcile: %s", exc)
+                self._vst_status.update(authenticated=False, submission_enabled=False, last_error=str(exc))
+                await asyncio.sleep(20)
+            else:
+                if not self._vst_pending.is_set():
+                    try:
+                        await asyncio.wait_for(self._vst_pending.wait(), timeout=3)
+                    except TimeoutError:
+                        pass
 
     def _health_integrations(self) -> dict[str, Any]:
         self._refresh_integration_status()

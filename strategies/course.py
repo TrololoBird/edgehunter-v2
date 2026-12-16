@@ -161,56 +161,62 @@ def _range_trap_wick(meta, bars, sign):
     return extreme if base_wick is None else max(base_wick, extreme)
 
 
+def _swing_wick_target(bars, index, meta, sign):
+    bar = bars[index]
+    neighbors = (index - 2, index - 1, index + 1, index + 2)
+    if sign < 0:
+        lows = [bars[j].low for j in neighbors]
+        if bar.low > min(lows) or bar.low >= max(lows):
+            return None
+        beyond_base = meta.base_low is None or bar.low <= meta.base_low
+        body = min(bar.open, bar.close)
+        return (bar.low, body, body - bar.low, beyond_base)
+    highs = [bars[j].high for j in neighbors]
+    if bar.high < max(highs) or bar.high <= min(highs):
+        return None
+    beyond_base = meta.base_high is None or bar.high >= meta.base_high
+    body = max(bar.open, bar.close)
+    return (bar.high, body, bar.high - body, beyond_base)
+
+
+def _fallback_swing_levels(bars, meta, sign, atr):
+    for i in range(2, len(bars) - 2):
+        candidate = _swing_wick_target(bars, i, meta, sign)
+        if candidate is None:
+            continue
+        raw_level, body_level, wick, beyond_base = candidate
+        if bars[i].ts_ms < meta.breakout_at_ms and not beyond_base:
+            continue
+        is_spike = atr is not None and atr > 0 and wick > 1.5 * atr
+        level = body_level if is_spike else raw_level
+        if meta.base_low < level < meta.base_high:
+            continue
+        yield level, is_spike
+
+
 def _fallback_target(zone, bars, entry, sign, atr, *, viable):
     meta = zone.structure
     bound = meta.base_low if sign < 0 else meta.base_high
     clean, clamped = [], []
     min_dist = atr if (atr is not None and atr > 0) else 0.0
 
-    def _viable(lvl: float) -> bool:
-        if sign * (lvl - entry) <= 0:
+    def _viable(level: float) -> bool:
+        if sign * (level - entry) <= 0:
             return False
-        if min_dist > 0 and abs(lvl - entry) < min_dist:
+        if min_dist > 0 and abs(level - entry) < min_dist:
             return False
-        return viable(lvl)
+        return viable(level)
 
     if bound is not None and math.isfinite(bound) and _viable(bound):
         clean.append((bound, meta.timeframe, "base"))
-    if len(bars) >= 5:
-        for i in range(2, len(bars) - 2):
-            b = bars[i]
-            if sign < 0:
-                neighbors = [bars[j].low for j in (i - 2, i - 1, i + 1, i + 2)]
-                if b.low > min(neighbors) or b.low >= max(neighbors):
-                    continue
-                beyond_base = meta.base_low is None or b.low <= meta.base_low
-                wick = min(b.open, b.close) - b.low
-                body_lvl = min(b.open, b.close)
-                raw_lvl = b.low
-            else:
-                neighbors = [bars[j].high for j in (i - 2, i - 1, i + 1, i + 2)]
-                if b.high < max(neighbors) or b.high <= min(neighbors):
-                    continue
-                beyond_base = meta.base_high is None or b.high >= meta.base_high
-                wick = b.high - max(b.open, b.close)
-                body_lvl = max(b.open, b.close)
-                raw_lvl = b.high
-            if b.ts_ms < meta.breakout_at_ms and not beyond_base:
-                continue
-            is_spike = atr is not None and atr > 0 and wick > 1.5 * atr
-            lvl = body_lvl if is_spike else raw_lvl
-            if meta.base_low < lvl < meta.base_high:
-                continue
-            if not _viable(lvl):
-                continue
+    for level, is_spike in _fallback_swing_levels(bars, meta, sign, atr):
+        if _viable(level):
             target_list = clamped if is_spike else clean
-            target_list.append((lvl, meta.timeframe, "swing"))
-    pool = clean or clamped
-    return min(pool, key=lambda candidate: abs(candidate[0] - entry), default=None)
+            target_list.append((level, meta.timeframe, "swing"))
+    return min(clean or clamped, key=lambda candidate: abs(candidate[0] - entry), default=None)
 
 
-def _targets(zone, levels, entry, sign, bars, atr, *, stop, cost, tick, counter_trend: bool = False, profile=None):
-    meta = zone.structure
+def _structural_target_pools(meta, levels, entry, sign):
     intermediate, same_tf_main, htf_main = [], [], []
     for other in levels:
         t = other.structure
@@ -229,10 +235,31 @@ def _targets(zone, levels, entry, sign, bars, atr, *, stop, cost, tick, counter_
             htf_main.append((price, t.timeframe, "zone", is_fresh))
         elif gap == -1:
             intermediate.append((price, t.timeframe, "zone"))
-    if meta.kind == "RANGE":
-        bound = meta.base_high if sign > 0 else meta.base_low
-        if sign * (bound - entry) > 0:
-            same_tf_main.append((bound, meta.timeframe, "range", True))
+    _append_range_target(meta, entry, sign, same_tf_main)
+    return intermediate, same_tf_main, htf_main
+
+
+def _append_range_target(meta, entry, sign, targets):
+    if meta.kind != "RANGE":
+        return
+    bound = meta.base_high if sign > 0 else meta.base_low
+    if sign * (bound - entry) > 0:
+        targets.append((bound, meta.timeframe, "range", True))
+
+
+def _profile_target(profile, timeframe, sign, entry, viable):
+    senior = CONTEXT_TFS[timeframe][0]
+    for tf in (senior, timeframe):
+        target = next(((p, tf, "hvn_profile") for p in profile(tf)
+                       if sign * (p - entry) > 0 and viable(p, "hvn_profile")), None)
+        if target is not None:
+            return target
+    return None
+
+
+def _targets(zone, levels, entry, sign, bars, atr, *, stop, cost, tick, counter_trend: bool = False, profile=None):
+    meta = zone.structure
+    intermediate, same_tf_main, htf_main = _structural_target_pools(meta, levels, entry, sign)
 
     max_atr_dist = (TP2_MAX_ATR.get(meta.timeframe, 10.0) * atr) if (atr is not None and atr > 0) else None
 
@@ -257,12 +284,7 @@ def _targets(zone, levels, entry, sign, bars, atr, *, stop, cost, tick, counter_
         target = _fallback_target(zone, bars, entry, sign, atr, viable=lambda p: viable(p, "fallback"))
     if profile is not None:
         if target is None:
-            senior = CONTEXT_TFS[meta.timeframe][0]
-            for tf in (senior, meta.timeframe):
-                target = next(((p, tf, "hvn_profile") for p in profile(tf)
-                               if sign * (p - entry) > 0 and viable(p, "hvn_profile")), None)
-                if target is not None:
-                    break
+            target = _profile_target(profile, meta.timeframe, sign, entry, viable)
         if target is not None:
             intermediate.extend((p, meta.timeframe, "hvn_profile") for p in profile(meta.timeframe))
     if target is None:
@@ -532,6 +554,26 @@ def _post_breakout_extreme(minutes, structural_bars, *, breakout_ms: int, as_of_
     return (max if sign > 0 else min)(values, default=None)
 
 
+def _limit_price_rejection(plan, price, sign, extreme_price):
+    if beyond_tp1_progress_limit(price, plan.entry, plan.tp1, sign):
+        return "COURSE_TOO_CLOSE_TO_TP1"
+    if extreme_price is not None and math.isfinite(extreme_price) and (
+        sign * (extreme_price - plan.tp1) >= 0 or beyond_tp1_progress_limit(extreme_price, plan.entry, plan.tp1, sign)
+    ):
+        return "COURSE_TOO_CLOSE_TO_TP1"
+    return None
+
+
+def _next_open_rejection(plan, price, sign, min_rr):
+    if plan.cost_pct is None or not math.isfinite(plan.cost_pct) or plan.cost_pct < 0:
+        return "COURSE_COST_UNAVAILABLE"
+    required_rr = min_target_net_r(counter_trend=plan.tp1_full) if min_rr is None else min_rr
+    target = plan.tp1 if plan.tp1_full else plan.tp2
+    if net_reward_risk(price, plan.sl, target, sign, plan.cost_pct) < required_rr:
+        return "CHASE_REJECTED"
+    return None
+
+
 def price_admission(snapshot: MarketSnapshot, plan: SignalPlan, *, min_rr: float | None = None,
                     extreme_price: float | None = None) -> str | None:
     price = snapshot.price
@@ -548,19 +590,9 @@ def price_admission(snapshot: MarketSnapshot, plan: SignalPlan, *, min_rr: float
     if sign * (price - plan.tp1) >= 0:
         return "TP1_ALREADY_REACHED"
     if plan.entry_mode == "limit":
-        if beyond_tp1_progress_limit(price, plan.entry, plan.tp1, sign):
-            return "COURSE_TOO_CLOSE_TO_TP1"
-        if extreme_price is not None and math.isfinite(extreme_price) and (
-            sign * (extreme_price - plan.tp1) >= 0 or beyond_tp1_progress_limit(extreme_price, plan.entry, plan.tp1, sign)
-        ):
-            return "COURSE_TOO_CLOSE_TO_TP1"
+        return _limit_price_rejection(plan, price, sign, extreme_price)
     if plan.entry_mode == "next_open":
-        if plan.cost_pct is None or not math.isfinite(plan.cost_pct) or plan.cost_pct < 0:
-            return "COURSE_COST_UNAVAILABLE"
-        required_rr = min_target_net_r(counter_trend=plan.tp1_full) if min_rr is None else min_rr
-        target = plan.tp1 if plan.tp1_full else plan.tp2
-        if net_reward_risk(price, plan.sl, target, sign, plan.cost_pct) < required_rr:
-            return "CHASE_REJECTED"
+        return _next_open_rejection(plan, price, sign, min_rr)
     return None
 
 

@@ -198,6 +198,98 @@ class JournalRepository:
         """Persist paired track outcomes and the final events in one transaction."""
         await self._run_write(self._record_ab_outcomes_sync, signal_id, track_a, track_b, track_c, close_signal, events, data_watermark_ms)
 
+    @staticmethod
+    def _close_model_tracks(connection, signal_id, track_a, track_b, track_c):
+        if track_a is None or track_b is None:
+            raise RuntimeError('Closing a model trade requires both A and B outcomes')
+        exits = [track_a["exit_ts_ms"], track_b["exit_ts_ms"]]
+        if track_c is not None:
+            exits.append(track_c["exit_ts_ms"])
+        changed = connection.execute(
+            "UPDATE signals SET state='OUTCOME', closed_at_ms=? "
+            "WHERE signal_id=? AND state IN ('IN_TRADE','OUTCOME') AND terminal_reason IS NOT 'CENSORED_AFTER_ENTRY'",
+            (max(exits), signal_id),
+        )
+        if changed.rowcount != 1:
+            raise ValueError(f"Сигнал не находится в IN_TRADE/OUTCOME: {signal_id}")
+        trade_journal.sync_model(connection, signal_id)
+
+    @staticmethod
+    def _closed_vst_execution(connection, signal_id):
+        vst_exec = None
+        vst_row = connection.execute("""
+            SELECT w.entry_order_id, w.vst_fill_px, w.realized_pnl_usdt, s.entry_price, s.direction
+            FROM working_trades w JOIN signals s USING(signal_id)
+            WHERE w.signal_id=? AND w.source='bingx_vst' AND w.state='CLOSED'
+        """, (signal_id,)).fetchone()
+        if vst_row is not None and vst_row["vst_fill_px"] is not None:
+            ref_px = vst_row["entry_price"]
+            sign = 1 if vst_row["direction"] == "LONG" else -1
+            slip = (
+                sign * (vst_row["vst_fill_px"] / ref_px - 1) * 10_000
+                if ref_px and ref_px > 0 else None
+            )
+            vst_exec = (
+                vst_row["entry_order_id"], vst_row["vst_fill_px"],
+                slip, vst_row["realized_pnl_usdt"],
+            )
+        return vst_exec
+
+    @staticmethod
+    def _save_model_track(connection, signal_id, track_type, outcome, vst_exec, data_watermark_ms):
+        vst_fields = vst_exec if track_type == "TRACK_B_HOLD" and vst_exec is not None else (None, None, None, None)
+        changed = connection.execute(
+            """INSERT INTO trades_outcomes (
+                signal_id, track_type, exit_ts_ms, exit_price, exit_reason,
+                pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id,
+                vst_order_id, vst_fill_px, vst_slippage_bps, vst_pnl_usdt, outcome_revision, data_watermark_ms,
+                outcome_policy_id,risk_scale,funding_carry_pct,funding_carry_r,pnl_r_net_with_carry
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(signal_id, track_type) DO UPDATE SET
+                outcome_revision=COALESCE(trades_outcomes.outcome_revision, 0) + CASE WHEN
+                    trades_outcomes.outcome_revision IS NULL
+                    OR trades_outcomes.exit_ts_ms IS NOT excluded.exit_ts_ms
+                    OR trades_outcomes.exit_price IS NOT excluded.exit_price
+                    OR trades_outcomes.exit_reason IS NOT excluded.exit_reason
+                    OR trades_outcomes.pnl_pct_net IS NOT excluded.pnl_pct_net
+                    OR trades_outcomes.pnl_r_net IS NOT excluded.pnl_r_net
+                    OR trades_outcomes.mfe_r IS NOT excluded.mfe_r
+                    OR trades_outcomes.mae_r IS NOT excluded.mae_r THEN 1 ELSE 0 END,
+                data_watermark_ms=excluded.data_watermark_ms,
+                exit_ts_ms=excluded.exit_ts_ms, exit_price=excluded.exit_price,
+                exit_reason=excluded.exit_reason, pnl_pct_net=excluded.pnl_pct_net,
+                pnl_r_net=excluded.pnl_r_net, mfe_r=excluded.mfe_r,
+                mae_r=excluded.mae_r, bingx_order_id=excluded.bingx_order_id,
+                vst_order_id=COALESCE(excluded.vst_order_id, trades_outcomes.vst_order_id),
+                vst_fill_px=COALESCE(excluded.vst_fill_px, trades_outcomes.vst_fill_px),
+                vst_slippage_bps=COALESCE(excluded.vst_slippage_bps, trades_outcomes.vst_slippage_bps),
+                vst_pnl_usdt=COALESCE(excluded.vst_pnl_usdt, trades_outcomes.vst_pnl_usdt),
+                risk_scale=COALESCE(excluded.risk_scale,trades_outcomes.risk_scale),
+                funding_carry_pct=COALESCE(excluded.funding_carry_pct,trades_outcomes.funding_carry_pct),
+                funding_carry_r=COALESCE(excluded.funding_carry_r,trades_outcomes.funding_carry_r),
+                pnl_r_net_with_carry=excluded.pnl_r_net +
+                    COALESCE(excluded.funding_carry_r,trades_outcomes.funding_carry_r)
+            WHERE trades_outcomes.outcome_policy_id IS excluded.outcome_policy_id""",
+            (
+                signal_id, track_type, outcome["exit_ts_ms"], outcome["exit_price"],
+                outcome["exit_reason"], outcome.get("pnl_pct_net"),
+                outcome.get("pnl_r_net"), outcome.get("mfe_r"),
+                outcome.get("mae_r"), outcome.get("bingx_order_id"),
+                *vst_fields, data_watermark_ms if data_watermark_ms is not None else outcome["exit_ts_ms"],
+                *(outcome.get(name) for name in ("outcome_policy_id", "risk_scale", "funding_carry_pct",
+                                                 "funding_carry_r", "pnl_r_net_with_carry")),
+            ),
+        )
+
+        if not changed.rowcount:
+            return
+        trade_journal.write_events(connection, signal_id, trade_journal.MODEL, ({
+            "kind": "TRACK_CLOSED", "track": track_type, "event_ts_ms": outcome["exit_ts_ms"],
+            "price": outcome["exit_price"], "reason": outcome["exit_reason"],
+            "details": {"pnl_r": outcome.get("pnl_r_net"), "mfe_r": outcome.get("mfe_r"),
+                        "mae_r": outcome.get("mae_r")},
+        },), correct_track_close=True)
+
     def _record_ab_outcomes_sync(
         self, signal_id: str, track_a: dict[str, Any] | None, track_b: dict[str, Any] | None,
         track_c: dict[str, Any] | None, close_signal: bool, events, data_watermark_ms: int | None,
@@ -220,94 +312,15 @@ class JournalRepository:
             trade_journal.write_events(connection, signal_id, trade_journal.MODEL,
                                        (e for e in events if e["kind"] != "TRACK_CLOSED"))
             if close_signal:
-                if track_a is None or track_b is None:
-                    raise RuntimeError('Closing a model trade requires both A and B outcomes')
-                exits = [track_a["exit_ts_ms"], track_b["exit_ts_ms"]]
-                if track_c is not None:
-                    exits.append(track_c["exit_ts_ms"])
-                changed = connection.execute(
-                    "UPDATE signals SET state='OUTCOME', closed_at_ms=? "
-                    "WHERE signal_id=? AND state IN ('IN_TRADE','OUTCOME') AND terminal_reason IS NOT 'CENSORED_AFTER_ENTRY'",
-                    (max(exits), signal_id),
-                )
-                if changed.rowcount != 1:
-                    raise ValueError(f"Сигнал не находится в IN_TRADE/OUTCOME: {signal_id}")
-                trade_journal.sync_model(connection, signal_id)
+                self._close_model_tracks(connection, signal_id, track_a, track_b, track_c)
             tracks_to_save = [("TRACK_A_BE", track_a), ("TRACK_B_HOLD", track_b)]
             if track_c is not None:
                 tracks_to_save.append(("TRACK_C_BE_1R", track_c))
-            vst_exec = None
-            vst_row = connection.execute("""
-                SELECT w.entry_order_id, w.vst_fill_px, w.realized_pnl_usdt, s.entry_price, s.direction
-                FROM working_trades w JOIN signals s USING(signal_id)
-                WHERE w.signal_id=? AND w.source='bingx_vst' AND w.state='CLOSED'
-            """, (signal_id,)).fetchone()
-            if vst_row is not None and vst_row["vst_fill_px"] is not None:
-                ref_px = vst_row["entry_price"]
-                sign = 1 if vst_row["direction"] == "LONG" else -1
-                slip = (
-                    sign * (vst_row["vst_fill_px"] / ref_px - 1) * 10_000
-                    if ref_px and ref_px > 0 else None
-                )
-                vst_exec = (
-                    vst_row["entry_order_id"], vst_row["vst_fill_px"],
-                    slip, vst_row["realized_pnl_usdt"],
-                )
+            vst_exec = self._closed_vst_execution(connection, signal_id)
             for track_type, outcome in tracks_to_save:
                 if outcome is None:
                     continue
-                vst_fields = vst_exec if track_type == "TRACK_B_HOLD" and vst_exec is not None else (None, None, None, None)
-                changed = connection.execute(
-                    """INSERT INTO trades_outcomes (
-                        signal_id, track_type, exit_ts_ms, exit_price, exit_reason,
-                        pnl_pct_net, pnl_r_net, mfe_r, mae_r, bingx_order_id,
-                        vst_order_id, vst_fill_px, vst_slippage_bps, vst_pnl_usdt, outcome_revision, data_watermark_ms,
-                        outcome_policy_id,risk_scale,funding_carry_pct,funding_carry_r,pnl_r_net_with_carry
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(signal_id, track_type) DO UPDATE SET
-                        outcome_revision=COALESCE(trades_outcomes.outcome_revision, 0) + CASE WHEN
-                            trades_outcomes.outcome_revision IS NULL
-                            OR trades_outcomes.exit_ts_ms IS NOT excluded.exit_ts_ms
-                            OR trades_outcomes.exit_price IS NOT excluded.exit_price
-                            OR trades_outcomes.exit_reason IS NOT excluded.exit_reason
-                            OR trades_outcomes.pnl_pct_net IS NOT excluded.pnl_pct_net
-                            OR trades_outcomes.pnl_r_net IS NOT excluded.pnl_r_net
-                            OR trades_outcomes.mfe_r IS NOT excluded.mfe_r
-                            OR trades_outcomes.mae_r IS NOT excluded.mae_r THEN 1 ELSE 0 END,
-                        data_watermark_ms=excluded.data_watermark_ms,
-                        exit_ts_ms=excluded.exit_ts_ms, exit_price=excluded.exit_price,
-                        exit_reason=excluded.exit_reason, pnl_pct_net=excluded.pnl_pct_net,
-                        pnl_r_net=excluded.pnl_r_net, mfe_r=excluded.mfe_r,
-                        mae_r=excluded.mae_r, bingx_order_id=excluded.bingx_order_id,
-                        vst_order_id=COALESCE(excluded.vst_order_id, trades_outcomes.vst_order_id),
-                        vst_fill_px=COALESCE(excluded.vst_fill_px, trades_outcomes.vst_fill_px),
-                        vst_slippage_bps=COALESCE(excluded.vst_slippage_bps, trades_outcomes.vst_slippage_bps),
-                        vst_pnl_usdt=COALESCE(excluded.vst_pnl_usdt, trades_outcomes.vst_pnl_usdt),
-                        risk_scale=COALESCE(excluded.risk_scale,trades_outcomes.risk_scale),
-                        funding_carry_pct=COALESCE(excluded.funding_carry_pct,trades_outcomes.funding_carry_pct),
-                        funding_carry_r=COALESCE(excluded.funding_carry_r,trades_outcomes.funding_carry_r),
-                        pnl_r_net_with_carry=excluded.pnl_r_net +
-                            COALESCE(excluded.funding_carry_r,trades_outcomes.funding_carry_r)
-                    WHERE trades_outcomes.outcome_policy_id IS excluded.outcome_policy_id""",
-                    (
-                        signal_id, track_type, outcome["exit_ts_ms"], outcome["exit_price"],
-                        outcome["exit_reason"], outcome.get("pnl_pct_net"),
-                        outcome.get("pnl_r_net"), outcome.get("mfe_r"),
-                        outcome.get("mae_r"), outcome.get("bingx_order_id"),
-                        *vst_fields, data_watermark_ms if data_watermark_ms is not None else outcome["exit_ts_ms"],
-                        *(outcome.get(name) for name in ("outcome_policy_id", "risk_scale", "funding_carry_pct",
-                                                         "funding_carry_r", "pnl_r_net_with_carry")),
-                    ),
-                )
-
-                if not changed.rowcount:
-                    continue
-                trade_journal.write_events(connection, signal_id, trade_journal.MODEL, ({
-                    "kind": "TRACK_CLOSED", "track": track_type, "event_ts_ms": outcome["exit_ts_ms"],
-                    "price": outcome["exit_price"], "reason": outcome["exit_reason"],
-                    "details": {"pnl_r": outcome.get("pnl_r_net"), "mfe_r": outcome.get("mfe_r"),
-                                "mae_r": outcome.get("mae_r")},
-                },), correct_track_close=True)
+                self._save_model_track(connection, signal_id, track_type, outcome, vst_exec, data_watermark_ms)
 
             if historical_timeout:
                 connection.execute("""

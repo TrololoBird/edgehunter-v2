@@ -228,6 +228,89 @@ def _wilder_atr(high: np.ndarray, low: np.ndarray, close: np.ndarray, period: in
     return atr
 
 
+def _bounded_delta(values, i, low, high):
+    if math.isnan(values[i]) or math.isnan(values[i - 1]):
+        return np.nan
+    value = values[i] - values[i - 1]
+    return value if low <= value <= high else np.nan
+
+
+def _flow_deltas(ts, qvol, max_dt, spot_end, perp_end, spot_vol_end):
+    d_spot, d_perp, d_spot_vol = (np.full(len(ts), np.nan, dtype=np.float64) for _ in range(3))
+    for i in range(1, len(ts)):
+        if ts[i] - ts[i - 1] != MS_5M or math.isnan(max_dt[i]) or max_dt[i] > 120_000:
+            continue
+        # Mask gap/reseed transitions, keeping signed CVD but nonnegative spot volume.
+        thresh = max(5.0 * max(qvol[i], qvol[i - 1], 0.0), 250_000.0)
+        d_spot[i] = _bounded_delta(spot_end, i, -thresh, thresh)
+        d_perp[i] = _bounded_delta(perp_end, i, -thresh, thresh)
+        d_spot_vol[i] = _bounded_delta(spot_vol_end, i, 0.0, thresh)
+    return d_spot, d_perp, d_spot_vol
+
+
+def _session_vwap(ts, hi, lo, cl, qvol):
+    n = len(ts)
+    # Session VWAP resetting at 00:00 UTC each day
+    session_vwap = np.full(n, np.nan, dtype=np.float64)
+    cum_pv = 0.0
+    cum_v = 0.0
+    cur_day = -1
+    for i in range(n):
+        day = int(ts[i] // MS_DAY)
+        if day != cur_day:
+            cur_day = day
+            cum_pv = 0.0
+            cum_v = 0.0
+        tp = (hi[i] + lo[i] + cl[i]) / 3.0
+        v = qvol[i] if qvol[i] > 0 else 0.0
+        cum_pv += tp * v
+        cum_v += v
+        session_vwap[i] = cum_pv / cum_v if cum_v > 0 else cl[i]
+    return session_vwap
+
+
+def _mapped_atr(candles, ts, width):
+    # Only higher timeframe bars closed by the current 5m close are visible.
+    mapped = np.full(len(ts), np.nan, dtype=np.float64)
+    if candles is None or candles.height < 16:
+        return mapped
+    stamps = candles["ts_ms"].to_numpy().astype(np.int64) + width
+    values = _wilder_atr(
+        candles["high"].to_numpy().astype(np.float64),
+        candles["low"].to_numpy().astype(np.float64),
+        candles["close"].to_numpy().astype(np.float64),
+        14,
+    )
+    indices = np.searchsorted(stamps, ts + MS_5M, side="right") - 1
+    valid = indices >= 0
+    mapped[valid] = values[indices[valid]]
+    return mapped
+
+
+def _btc_returns(ts, btc_close_map):
+    # Causal BTC 15m return at ts[i] close
+    btc_ret = np.full(len(ts), np.nan, dtype=np.float64)
+    for i in range(len(ts)):
+        c_now = btc_close_map.get(int(ts[i]))
+        c_prev = btc_close_map.get(int(ts[i] - 3 * MS_5M))
+        if c_now and c_prev and c_prev > 0:
+            btc_ret[i] = (c_now - c_prev) / c_prev
+    return btc_ret
+
+
+def _minute_bars(df1):
+    if df1 is not None and df1.height > 0:
+        m1_ts = df1["ts_ms"].to_numpy().astype(np.int64)
+        m1_op = df1["open"].to_numpy().astype(np.float64)
+        m1_hi = df1["high"].to_numpy().astype(np.float64)
+        m1_lo = df1["low"].to_numpy().astype(np.float64)
+        m1_cl = df1["close"].to_numpy().astype(np.float64)
+    else:
+        m1_ts = np.empty(0, dtype=np.int64)
+        m1_op = m1_hi = m1_lo = m1_cl = np.empty(0, dtype=np.float64)
+    return m1_ts, m1_op, m1_hi, m1_lo, m1_cl
+
+
 def build_symbol_series(
     c1m: pl.DataFrame, c5m: pl.DataFrame, c15m: pl.DataFrame, c1h: pl.DataFrame, flow5m: pl.DataFrame
 ) -> dict[str, SymbolSeries]:
@@ -275,94 +358,18 @@ def build_symbol_series(
         perp_end = df5["perp_cvd_end"].fill_null(np.nan).to_numpy().astype(np.float64)
         max_dt = df5["max_dt_ms"].fill_null(999_999_999).to_numpy().astype(np.float64)
 
-        n = len(ts)
-        d_spot = np.full(n, np.nan, dtype=np.float64)
-        d_perp = np.full(n, np.nan, dtype=np.float64)
-        d_spot_vol = np.full(n, np.nan, dtype=np.float64)
-        for i in range(1, n):
-            if ts[i] - ts[i - 1] != MS_5M:
-                continue
-            # Mask deltas across collection gaps (>120s) or obvious reseed jumps (>5x bar turnover + $100k floor)
-            thresh = max(5.0 * max(qvol[i], qvol[i - 1], 0.0), 250_000.0)
-            if not math.isnan(spot_end[i]) and not math.isnan(spot_end[i - 1]) and max_dt[i] <= 120_000:
-                ds = spot_end[i] - spot_end[i - 1]
-                if abs(ds) <= thresh:
-                    d_spot[i] = ds
-            if not math.isnan(perp_end[i]) and not math.isnan(perp_end[i - 1]) and max_dt[i] <= 120_000:
-                dp = perp_end[i] - perp_end[i - 1]
-                if abs(dp) <= thresh:
-                    d_perp[i] = dp
-            if not math.isnan(spot_vol_end[i]) and not math.isnan(spot_vol_end[i - 1]) and max_dt[i] <= 120_000:
-                dv = spot_vol_end[i] - spot_vol_end[i - 1]
-                if 0.0 <= dv <= thresh:
-                    d_spot_vol[i] = dv
+        d_spot, d_perp, d_spot_vol = _flow_deltas(ts, qvol, max_dt, spot_end, perp_end, spot_vol_end)
 
-        # Session VWAP resetting at 00:00 UTC each day
-        session_vwap = np.full(n, np.nan, dtype=np.float64)
-        cum_pv = 0.0
-        cum_v = 0.0
-        cur_day = -1
-        for i in range(n):
-            day = int(ts[i] // MS_DAY)
-            if day != cur_day:
-                cur_day = day
-                cum_pv = 0.0
-                cum_v = 0.0
-            tp = (hi[i] + lo[i] + cl[i]) / 3.0
-            v = qvol[i] if qvol[i] > 0 else 0.0
-            cum_pv += tp * v
-            cum_v += v
-            session_vwap[i] = cum_pv / cum_v if cum_v > 0 else cl[i]
+        session_vwap = _session_vwap(ts, hi, lo, cl, qvol)
 
         atr_5m = _wilder_atr(hi, lo, cl, 14)
 
-        # Causal mapping of 15m ATR and 1h ATR at each 5m close_ts = ts[i] + MS_5M
-        atr_15m = np.full(n, np.nan, dtype=np.float64)
-        df15 = m15_parts.get((sym,))
-        if df15 is not None and df15.height >= 16:
-            t15 = df15["ts_ms"].to_numpy().astype(np.int64) + MS_15M
-            a15 = _wilder_atr(
-                df15["high"].to_numpy().astype(np.float64),
-                df15["low"].to_numpy().astype(np.float64),
-                df15["close"].to_numpy().astype(np.float64),
-                14,
-            )
-            idx15 = np.searchsorted(t15, ts + MS_5M, side="right") - 1
-            valid = idx15 >= 0
-            atr_15m[valid] = a15[idx15[valid]]
+        atr_15m = _mapped_atr(m15_parts.get((sym,)), ts, MS_15M)
+        atr_1h = _mapped_atr(h1_parts.get((sym,)), ts, MS_1H)
 
-        atr_1h = np.full(n, np.nan, dtype=np.float64)
-        df1h = h1_parts.get((sym,))
-        if df1h is not None and df1h.height >= 16:
-            t1h = df1h["ts_ms"].to_numpy().astype(np.int64) + MS_1H
-            a1h = _wilder_atr(
-                df1h["high"].to_numpy().astype(np.float64),
-                df1h["low"].to_numpy().astype(np.float64),
-                df1h["close"].to_numpy().astype(np.float64),
-                14,
-            )
-            idx1h = np.searchsorted(t1h, ts + MS_5M, side="right") - 1
-            valid = idx1h >= 0
-            atr_1h[valid] = a1h[idx1h[valid]]
+        btc_ret = _btc_returns(ts, btc_close_map)
 
-        # Causal BTC 15m return at ts[i] close
-        btc_ret = np.full(n, np.nan, dtype=np.float64)
-        for i in range(n):
-            c_now = btc_close_map.get(int(ts[i]))
-            c_prev = btc_close_map.get(int(ts[i] - 3 * MS_5M))
-            if c_now and c_prev and c_prev > 0:
-                btc_ret[i] = (c_now - c_prev) / c_prev
-
-        df1 = m1_parts.get((sym,))
-        if df1 is not None and df1.height > 0:
-            m1_ts = df1["ts_ms"].to_numpy().astype(np.int64)
-            m1_op = df1["open"].to_numpy().astype(np.float64)
-            m1_hi = df1["high"].to_numpy().astype(np.float64)
-            m1_lo = df1["low"].to_numpy().astype(np.float64)
-            m1_cl = df1["close"].to_numpy().astype(np.float64)
-        else:
-            m1_ts = np.empty(0, dtype=np.int64)
-            m1_op = m1_hi = m1_lo = m1_cl = np.empty(0, dtype=np.float64)
+        m1_ts, m1_op, m1_hi, m1_lo, m1_cl = _minute_bars(m1_parts.get((sym,)))
 
         series_map[sym] = SymbolSeries(
             symbol=sym,
@@ -611,6 +618,121 @@ def simulate_trade(
     )
 
 
+def _valid_ignition_context(s, i, require_flow, oi_thresh):
+    if math.isnan(s.atr_5m[i]) or math.isnan(s.atr_15m[i]) or s.atr_15m[i] <= 0:
+        return False
+    if not math.isnan(s.btc_ret_15m[i]) and s.btc_ret_15m[i] < -0.015:
+        return False
+    oi_1b = _coin_oi_pct_change(s, i, 1)
+    if oi_1b is not None and oi_1b < -0.15:
+        return False
+    return not require_flow or _ignition_flow_ok(s, i, oi_thresh)
+
+
+def _ignition_flow_ok(s, i, oi_thresh):
+    oi_4h = _coin_oi_pct_change(s, i, 48)
+    if not (_coin_oi_p90_ok(s, i) or (oi_4h is not None and oi_4h >= oi_thresh)):
+        return False
+    spot_1h = _sum_valid(s.d_spot_cvd, i - 11, i + 1, min_valid=8)
+    if spot_1h is None or spot_1h <= 0.0:
+        return False
+    d_spot_5m = s.d_spot_cvd[i]
+    return not (math.isnan(d_spot_5m) or d_spot_5m <= 0.0)
+
+
+def _ignition_breakout_stop(s, i, vol_mult):
+    atr_prev_win = s.atr_5m[i - 24 : i]
+    atr_prev_win = atr_prev_win[~np.isnan(atr_prev_win)]
+    vol_win = s.vol[i - 20 : i]
+    vol_sma = float(np.mean(vol_win)) if len(vol_win) == 20 else 0.0
+    hi_2h = float(np.max(s.high[i - 24 : i]))
+    if not (
+        len(atr_prev_win) >= 12
+        and not math.isnan(s.atr_5m[i - 1])
+        and s.atr_5m[i - 1] < float(np.median(atr_prev_win))
+        and s.close[i] > hi_2h
+        and vol_sma > 0
+        and s.vol[i] > vol_mult * vol_sma
+        and s.close[i] > s.session_vwap[i]
+    ):
+        return None
+    return _ignition_stop(s, i, i - 11)
+
+
+def _ignition_reset_stop(s, i, reset_min, reset_max):
+    start = max(0, i - 72)
+    anchor_idx = start + int(np.argmin(s.low[start : i - 3]))
+    if i - anchor_idx < 5:
+        return None
+    peak_idx = anchor_idx + int(np.argmax(s.high[anchor_idx : i - 1]))
+    if not _valid_reset(s, i, anchor_idx, peak_idx, reset_min, reset_max):
+        return None
+    avwap = _anchored_vwap(s, anchor_idx, i)
+    touched = bool(np.any(s.low[peak_idx + 1 : i + 1] <= avwap[peak_idx - anchor_idx + 1 :] * 1.002))
+    if not (touched and s.close[i] > avwap[-1] and s.close[i - 1] <= avwap[-2] * 1.003):
+        return None
+    return _ignition_stop(s, i, peak_idx)
+
+
+def _valid_reset(s, i, anchor_idx, peak_idx, reset_min, reset_max):
+    l_base = float(s.low[anchor_idx])
+    h_imp = float(s.high[peak_idx])
+    imp_pct = (h_imp - l_base) / l_base if l_base > 0 else 0.0
+    oi_peak, oi_prev = s.coin_oi[peak_idx], s.coin_oi[i - 1]
+    oi_15m = _coin_oi_pct_change(s, i, 3)
+    if not (
+        0.05 <= imp_pct <= 0.15
+        and peak_idx < i - 1
+        and not math.isnan(oi_peak)
+        and oi_peak > 0
+        and not math.isnan(oi_prev)
+        and oi_15m is not None
+        and oi_15m > 0.0
+    ):
+        return False
+    return reset_min <= (oi_peak - oi_prev) / oi_peak <= reset_max
+
+
+def _ignition_stop(s, i, start):
+    low_base = float(np.min(s.low[start : i + 1]))
+    sl_px = min(low_base - 0.5 * s.atr_15m[i], s.close[i] - 1.8 * s.atr_15m[i])
+    risk_dist = s.close[i] - sl_px
+    if 0 < risk_dist <= 3.5 * s.atr_15m[i] and (risk_dist / s.close[i]) <= 0.06:
+        return sl_px
+    return None
+
+
+def _ignition_trades(s, i, cooldown_until, vol_mult, require_flow, reset_min, reset_max):
+    ts_close = int(s.ts[i] + MS_5M)
+    trades = []
+    if ts_close >= cooldown_until.get("A_condTS", 0):
+        sl_px = _ignition_breakout_stop(s, i, vol_mult)
+        trades.extend(_ignition_pair(s, i, sl_px, "A", cooldown_until))
+    if require_flow and ts_close >= cooldown_until.get("B_condTS", 0):
+        sl_px = _ignition_reset_stop(s, i, reset_min, reset_max)
+        trades.extend(_ignition_pair(s, i, sl_px, "B", cooldown_until))
+    return trades
+
+
+def _ignition_pair(s, i, sl_px, variant, cooldown_until):
+    if sl_px is None:
+        return []
+    tr_cond = simulate_trade(
+        s, i, "LONG", sl_px,
+        model="SS-IGN-LONG", variant=f"{variant}_condTS(60m/240m+TP2.5R)",
+        tp_r=2.5, hard_ts_min=240, cond_ts_min=60, cond_min_r=0.5,
+    )
+    tr_pure = simulate_trade(
+        s, i, "LONG", sl_px,
+        model="SS-IGN-LONG", variant=f"{variant}_noCondTS(240m+TP2.5R)",
+        tp_r=2.5, hard_ts_min=240, cond_ts_min=None,
+    )
+    if tr_cond is None or tr_pure is None:
+        return []
+    cooldown_until[f"{variant}_condTS"] = tr_cond.exit_ts
+    return [tr_cond, tr_pure]
+
+
 def run_ss_ign_long(
     series_map: dict[str, SymbolSeries],
     *,
@@ -623,124 +745,165 @@ def run_ss_ign_long(
     """Model 1: SS-IGN-LONG (Variants A Ignition Breakout & B Constructive OI Reset)."""
     trades: list[TradeResult] = []
 
-    for s in series_map.values():
-        n = len(s.ts)
+    for series in series_map.values():
         cooldown_until: dict[str, int] = {}
-
-        for i in range(60, n - 2):
-            ts_close = int(s.ts[i] + MS_5M)
-            if math.isnan(s.atr_5m[i]) or math.isnan(s.atr_15m[i]) or s.atr_15m[i] <= 0:
+        for idx in range(60, len(series.ts) - 2):
+            if not _valid_ignition_context(series, idx, require_flow, oi_chg_4h_thresh):
                 continue
-
-            # Veto: BTC 15m dump < -1.5%
-            if not math.isnan(s.btc_ret_15m[i]) and s.btc_ret_15m[i] < -0.015:
-                continue
-
-            # Veto: coin_oi drop > 15% on entry candle
-            oi_1b = _coin_oi_pct_change(s, i, 1)
-            if oi_1b is not None and oi_1b < -0.15:
-                continue
-
-            if require_flow:
-                # Pre-condition: coin_oi >= p90 OR 4h OI rise >= +8%, and Spot_CVD_1h > 0
-                oi_4h = _coin_oi_pct_change(s, i, 48)
-                oi_pre = _coin_oi_p90_ok(s, i) or (oi_4h is not None and oi_4h >= oi_chg_4h_thresh)
-                if not oi_pre:
-                    continue
-                spot_1h = _sum_valid(s.d_spot_cvd, i - 11, i + 1, min_valid=8)
-                if spot_1h is None or spot_1h <= 0.0:
-                    continue
-                d_spot_5m = s.d_spot_cvd[i]
-                if math.isnan(d_spot_5m) or d_spot_5m <= 0.0:
-                    continue
-
-            # --- Variant A: Ignition Breakout ---
-            if ts_close >= cooldown_until.get("A_condTS", 0):
-                atr_prev_win = s.atr_5m[i - 24 : i]
-                atr_prev_win = atr_prev_win[~np.isnan(atr_prev_win)]
-                vol_win = s.vol[i - 20 : i]
-                vol_sma = float(np.mean(vol_win)) if len(vol_win) == 20 else 0.0
-                hi_2h = float(np.max(s.high[i - 24 : i]))
-                if (
-                    len(atr_prev_win) >= 12
-                    and not math.isnan(s.atr_5m[i - 1])
-                    and s.atr_5m[i - 1] < float(np.median(atr_prev_win))  # ATR compression prior to breakout
-                    and s.close[i] > hi_2h
-                    and vol_sma > 0
-                    and s.vol[i] > vol_mult * vol_sma
-                    and s.close[i] > s.session_vwap[i]
-                ):
-                    low_base = float(np.min(s.low[i - 11 : i + 1]))
-                    sl_px = min(low_base - 0.5 * s.atr_15m[i], s.close[i] - 1.8 * s.atr_15m[i])
-                    risk_dist = s.close[i] - sl_px
-                    if 0 < risk_dist <= 3.5 * s.atr_15m[i] and (risk_dist / s.close[i]) <= 0.06:
-                        tr_cond = simulate_trade(
-                            s, i, "LONG", sl_px,
-                            model="SS-IGN-LONG", variant="A_condTS(60m/240m+TP2.5R)",
-                            tp_r=2.5, hard_ts_min=240, cond_ts_min=60, cond_min_r=0.5,
-                        )
-                        tr_pure = simulate_trade(
-                            s, i, "LONG", sl_px,
-                            model="SS-IGN-LONG", variant="A_noCondTS(240m+TP2.5R)",
-                            tp_r=2.5, hard_ts_min=240, cond_ts_min=None,
-                        )
-                        if tr_cond is not None and tr_pure is not None:
-                            trades.append(tr_cond)
-                            trades.append(tr_pure)
-                            cooldown_until["A_condTS"] = tr_cond.exit_ts
-
-            # --- Variant B: Constructive OI Reset ---
-            if require_flow and ts_close >= cooldown_until.get("B_condTS", 0):
-                # Impulse +5..15% in trailing 6h (72 bars), pullback with coin_oi down 5..20%, reclaim Anchored VWAP
-                w_start = max(0, i - 72)
-                base_rel = int(np.argmin(s.low[w_start : i - 3]))
-                anchor_idx = w_start + base_rel
-                if i - anchor_idx >= 5:
-                    peak_rel = int(np.argmax(s.high[anchor_idx : i - 1]))
-                    peak_idx = anchor_idx + peak_rel
-                    l_base = float(s.low[anchor_idx])
-                    h_imp = float(s.high[peak_idx])
-                    imp_pct = (h_imp - l_base) / l_base if l_base > 0 else 0.0
-                    oi_peak = s.coin_oi[peak_idx]
-                    oi_prev = s.coin_oi[i - 1]
-                    oi_15m = _coin_oi_pct_change(s, i, 3)
-                    if (
-                        0.05 <= imp_pct <= 0.15
-                        and peak_idx < i - 1
-                        and not math.isnan(oi_peak)
-                        and oi_peak > 0
-                        and not math.isnan(oi_prev)
-                        and oi_15m is not None
-                        and oi_15m > 0.0
-                    ):
-                        oi_reset = (oi_peak - oi_prev) / oi_peak
-                        if reset_min <= oi_reset <= reset_max:
-                            avwap = _anchored_vwap(s, anchor_idx, i)
-                            # Reclaim/hold Anchored VWAP: touched or closed <= avwap recently and now close > avwap
-                            touched_or_below = bool(
-                                np.any(s.low[peak_idx + 1 : i + 1] <= avwap[peak_idx - anchor_idx + 1 :] * 1.002)
-                            )
-                            if touched_or_below and s.close[i] > avwap[-1] and s.close[i - 1] <= avwap[-2] * 1.003:
-                                low_base = float(np.min(s.low[peak_idx : i + 1]))
-                                sl_px = min(low_base - 0.5 * s.atr_15m[i], s.close[i] - 1.8 * s.atr_15m[i])
-                                risk_dist = s.close[i] - sl_px
-                                if 0 < risk_dist <= 3.5 * s.atr_15m[i] and (risk_dist / s.close[i]) <= 0.06:
-                                    tr_cond = simulate_trade(
-                                        s, i, "LONG", sl_px,
-                                        model="SS-IGN-LONG", variant="B_condTS(60m/240m+TP2.5R)",
-                                        tp_r=2.5, hard_ts_min=240, cond_ts_min=60, cond_min_r=0.5,
-                                    )
-                                    tr_pure = simulate_trade(
-                                        s, i, "LONG", sl_px,
-                                        model="SS-IGN-LONG", variant="B_noCondTS(240m+TP2.5R)",
-                                        tp_r=2.5, hard_ts_min=240, cond_ts_min=None,
-                                    )
-                                    if tr_cond is not None and tr_pure is not None:
-                                        trades.append(tr_cond)
-                                        trades.append(tr_pure)
-                                        cooldown_until["B_condTS"] = tr_cond.exit_ts
+            trades.extend(_ignition_trades(
+                series, idx, cooldown_until, vol_mult, require_flow, reset_min, reset_max,
+            ))
 
     return trades
+
+
+def _higher_atr_valid(s, i):
+    return not (math.isnan(s.atr_15m[i]) or math.isnan(s.atr_1h[i]) or s.atr_15m[i] <= 0 or s.atr_1h[i] <= 0)
+
+
+def _largest_pump(s, i, horizons_5m, roll_1h_vol, pump_min_pct, vol_1h_mult):
+    best_anchor = None
+    for h_bars in horizons_5m:
+        anchor = _pump_anchor(s, i, h_bars, roll_1h_vol, pump_min_pct, vol_1h_mult)
+        if anchor is not None and (best_anchor is None or anchor[3] > best_anchor[3]):
+            best_anchor = anchor
+    return best_anchor
+
+
+def _pump_anchor(s, i, h_bars, roll_1h_vol, pump_min_pct, vol_1h_mult):
+    w0 = max(12, i - h_bars)
+    if i - 3 <= w0:
+        return None
+    pk_idx = w0 + int(np.argmax(s.high[w0 : i - 2]))
+    if pk_idx <= w0 + 1:
+        return None
+    low_idx = w0 + int(np.argmin(s.low[w0:pk_idx]))
+    l_base = float(s.low[low_idx])
+    h_pump = float(s.high[pk_idx])
+    if l_base <= 0:
+        return None
+    move = (h_pump - l_base) / l_base
+    min_move = max(pump_min_pct, 4.0 * s.atr_1h[pk_idx] / l_base if not math.isnan(s.atr_1h[pk_idx]) else pump_min_pct)
+    if move < min_move:
+        return None
+    # Require enough 1h rolling volume around the pump peak.
+    sma24_base = float(np.mean(roll_1h_vol[max(12, pk_idx - 288) : pk_idx - 11])) if pk_idx >= 24 else 0.0
+    max_1h_pump = float(np.max(roll_1h_vol[max(12, low_idx) : pk_idx + 1]))
+    if sma24_base <= 0 or max_1h_pump <= vol_1h_mult * sma24_base:
+        return None
+    return low_idx, pk_idx, l_base, h_pump
+
+
+def _bse_spot_context(s, i, pk_idx):
+    # Pump derivative qualification: PerpShare >= 5.0 OR Perp_OI >= 2*Spot_Vol_24h OR Spot_CVD <= 0
+    spot_since_peak = _sum_valid(s.d_spot_cvd, pk_idx, i + 1, min_valid=max(2, (i + 1 - pk_idx) // 2))
+    spot_1h = _sum_valid(s.d_spot_cvd, i - 11, i + 1, min_valid=6)
+    spot_div_ok = (spot_since_peak is not None and spot_since_peak <= 0.0) or (spot_1h is not None and spot_1h <= 0.0)
+    spot_vol_4h = _sum_valid(s.d_spot_vol, max(0, i - 47), i + 1, min_valid=12)
+    perp_vol_4h = float(np.sum(s.vol[max(0, i - 47) : i + 1]))
+    perp_share_ok = spot_vol_4h is not None and spot_vol_4h > 0 and (perp_vol_4h / spot_vol_4h) >= 5.0
+    spot_vol_24h = _sum_valid(s.d_spot_vol, max(0, i - 287), i + 1, min_valid=48)
+    oi_dom_ok = (
+        not math.isnan(s.oi_usd[i]) and spot_vol_24h is not None and spot_vol_24h > 0
+        and s.oi_usd[i] >= 2.0 * spot_vol_24h
+    )
+    return bool(spot_div_ok or perp_share_ok or oi_dom_ok)
+
+
+def _bse_funding_ok(s, i):
+    # Anti-squeeze funding veto (Section 5.2)
+    f_now = s.funding_rate[i]
+    f_int = s.funding_interval_h[i]
+    if not math.isnan(f_now):
+        if f_now < -0.0005:
+            return False
+        if int(round(f_int)) == 1 and f_now < 0.0:
+            return False
+    return True
+
+
+def _bse_deathline_high(s, i, pk_idx, low_idx, h_pump):
+    # Structure after H_pump: pullback to L_1, then LH < H_pump, then Deathline breakdown close[i] < L_1
+    # Search split point between L_1 and LH inside (pk_idx, i)
+    seg_after_pk = s.low[pk_idx + 1 : i]
+    if len(seg_after_pk) < 2:
+        return None
+    l1_rel = int(np.argmin(seg_after_pk))
+    l1_idx = pk_idx + 1 + l1_rel
+    if i - l1_idx < 2:
+        return None  # Need at least 1 bar for LH after L_1
+    l1_px = float(s.low[l1_idx])
+    lh_px = float(np.max(s.high[l1_idx + 1 : i]))
+    if not (l1_px < lh_px < h_pump):
+        return None
+
+    # Deathline break on bar i AND previous bars did not already break L_1
+    if s.close[i] >= l1_px or float(np.min(s.close[l1_idx + 1 : i])) < l1_px:
+        return None
+
+    # Anti-squeeze & Anchored VWAP condition: close[i] below Anchored_VWAP (anchored at pump low_idx)
+    avwap = _anchored_vwap(s, low_idx, i)
+    if s.close[i] >= avwap[-1]:
+        return None
+    # Also require at least one prior 5m close below Anchored_VWAP or current break below both
+    if not np.any(s.close[pk_idx : i + 1] < avwap[pk_idx - low_idx :]):
+        return None
+    return lh_px
+
+
+def _bse_derivatives_ok(s, i, low_idx):
+    # OI / Delta_Perp confirmation + Basis compression + OBI_top5 < -0.25 (when available)
+    oi_30m = _coin_oi_pct_change(s, i, 6)
+    oi_15m = _coin_oi_pct_change(s, i, 3)
+    perp_15m = float(np.sum(s.perp_delta_bar[i - 2 : i + 1]))
+    ok_oi = (oi_30m is not None and oi_30m <= 0.0) or (oi_15m is not None and oi_15m > 0.0 and perp_15m < 0.0)
+    if not ok_oi:
+        return False
+    b_now = s.basis_pct[i]
+    if not math.isnan(b_now):
+        b_seg = s.basis_pct[low_idx : i + 1]
+        b_valid = b_seg[np.isfinite(b_seg)]
+        b_peak = float(np.max(b_valid)) if len(b_valid) else np.nan
+        b_prev = s.basis_pct[i - 1]
+        basis_ok = (
+            (not math.isnan(b_peak) and b_peak > 0 and b_now < 0.5 * b_peak)
+            or (not math.isnan(b_prev) and b_now < b_prev)
+        )
+        if not basis_ok:
+            return False
+    obi_now = s.obi_top5[i]
+    if not math.isnan(obi_now) and obi_now >= -0.25:
+        return False
+    return True
+
+
+def _bse_stop(s, i, horizons_5m, roll_1h_vol, pump_min_pct, vol_1h_mult, require_spot_cvd_div, require_oi_confirm):
+    best_anchor = _largest_pump(s, i, horizons_5m, roll_1h_vol, pump_min_pct, vol_1h_mult)
+
+    if best_anchor is None:
+        return None
+    low_idx, pk_idx, _, h_pump = best_anchor
+    if i - pk_idx < 3:
+        return None
+
+    if require_spot_cvd_div and not _bse_spot_context(s, i, pk_idx):
+        return None
+
+    if not _bse_funding_ok(s, i):
+        return None
+
+    lh_px = _bse_deathline_high(s, i, pk_idx, low_idx, h_pump)
+    if lh_px is None:
+        return None
+
+    if require_oi_confirm and not _bse_derivatives_ok(s, i, low_idx):
+        return None
+
+    sl_px = max(lh_px + 0.75 * s.atr_15m[i], s.close[i] + 1.5 * s.atr_15m[i])
+    risk_dist = sl_px - s.close[i]
+    if risk_dist <= 0 or risk_dist > 2.8 * s.atr_15m[i]:
+        return None
+    return sl_px
 
 
 def run_bse_short(
@@ -763,123 +926,14 @@ def run_bse_short(
 
         for i in range(288, n - 2):
             ts_close = int(s.ts[i] + MS_5M)
-            if ts_close < cooldown_until:
-                continue
-            if math.isnan(s.atr_15m[i]) or math.isnan(s.atr_1h[i]) or s.atr_15m[i] <= 0 or s.atr_1h[i] <= 0:
+            if ts_close < cooldown_until or not _higher_atr_valid(s, i):
                 continue
 
-            # Identify largest valid pump ending at H_pump inside [i-36 .. i-3] (last 3h)
-            best_anchor: tuple[int, int, float, float] | None = None
-            for h_bars in horizons_5m:
-                w0 = max(12, i - h_bars)
-                if i - 3 <= w0:
-                    continue
-                pk_rel = int(np.argmax(s.high[w0 : i - 2]))
-                pk_idx = w0 + pk_rel
-                if pk_idx <= w0 + 1:
-                    continue
-                low_rel = int(np.argmin(s.low[w0:pk_idx]))
-                low_idx = w0 + low_rel
-                l_base = float(s.low[low_idx])
-                h_pump = float(s.high[pk_idx])
-                if l_base <= 0:
-                    continue
-                move = (h_pump - l_base) / l_base
-                min_move = max(pump_min_pct, 4.0 * s.atr_1h[pk_idx] / l_base if not math.isnan(s.atr_1h[pk_idx]) else pump_min_pct)
-                if move < min_move:
-                    continue
-                # Check Vol_1h > 4 * SMA24(Vol_1h) around pump peak
-                sma24_base = float(np.mean(roll_1h_vol[max(12, pk_idx - 288) : pk_idx - 11])) if pk_idx >= 24 else 0.0
-                max_1h_pump = float(np.max(roll_1h_vol[max(12, low_idx) : pk_idx + 1]))
-                if sma24_base <= 0 or max_1h_pump <= vol_1h_mult * sma24_base:
-                    continue
-                if best_anchor is None or h_pump > best_anchor[3]:
-                    best_anchor = (low_idx, pk_idx, l_base, h_pump)
-
-            if best_anchor is None:
-                continue
-            low_idx, pk_idx, _, h_pump = best_anchor
-            if i - pk_idx < 3:
-                continue
-
-            # Pump derivative qualification: PerpShare >= 5.0 OR Perp_OI >= 2*Spot_Vol_24h OR Spot_CVD <= 0
-            if require_spot_cvd_div:
-                spot_since_peak = _sum_valid(s.d_spot_cvd, pk_idx, i + 1, min_valid=max(2, (i + 1 - pk_idx) // 2))
-                spot_1h = _sum_valid(s.d_spot_cvd, i - 11, i + 1, min_valid=6)
-                spot_div_ok = (spot_since_peak is not None and spot_since_peak <= 0.0) or (spot_1h is not None and spot_1h <= 0.0)
-                spot_vol_4h = _sum_valid(s.d_spot_vol, max(0, i - 47), i + 1, min_valid=12)
-                perp_vol_4h = float(np.sum(s.vol[max(0, i - 47) : i + 1]))
-                perp_share_ok = spot_vol_4h is not None and spot_vol_4h > 0 and (perp_vol_4h / spot_vol_4h) >= 5.0
-                spot_vol_24h = _sum_valid(s.d_spot_vol, max(0, i - 287), i + 1, min_valid=48)
-                oi_dom_ok = (
-                    not math.isnan(s.oi_usd[i]) and spot_vol_24h is not None and spot_vol_24h > 0
-                    and s.oi_usd[i] >= 2.0 * spot_vol_24h
-                )
-                if not (spot_div_ok or perp_share_ok or oi_dom_ok):
-                    continue
-
-            # Anti-squeeze funding veto (Section 5.2)
-            f_now = s.funding_rate[i]
-            f_int = s.funding_interval_h[i]
-            if not math.isnan(f_now):
-                if f_now < -0.0005:
-                    continue
-                if int(round(f_int)) == 1 and f_now < 0.0:
-                    continue
-
-            # Structure after H_pump: pullback to L_1, then LH < H_pump, then Deathline breakdown close[i] < L_1
-            # Search split point between L_1 and LH inside (pk_idx, i)
-            seg_after_pk = s.low[pk_idx + 1 : i]
-            if len(seg_after_pk) < 2:
-                continue
-            l1_rel = int(np.argmin(seg_after_pk))
-            l1_idx = pk_idx + 1 + l1_rel
-            if i - l1_idx < 2:
-                continue  # Need at least 1 bar for LH after L_1
-            l1_px = float(s.low[l1_idx])
-            lh_px = float(np.max(s.high[l1_idx + 1 : i]))
-            if not (l1_px < lh_px < h_pump):
-                continue
-
-            # Deathline break on bar i AND previous bars did not already break L_1
-            if s.close[i] >= l1_px or float(np.min(s.close[l1_idx + 1 : i])) < l1_px:
-                continue
-
-            # Anti-squeeze & Anchored VWAP condition: close[i] below Anchored_VWAP (anchored at pump low_idx)
-            avwap = _anchored_vwap(s, low_idx, i)
-            if s.close[i] >= avwap[-1]:
-                continue
-            # Also require at least one prior 5m close below Anchored_VWAP or current break below both
-            if not np.any(s.close[pk_idx : i + 1] < avwap[pk_idx - low_idx :]):
-                continue
-
-            # OI / Delta_Perp confirmation + Basis compression + OBI_top5 < -0.25 (when available)
-            if require_oi_confirm:
-                oi_30m = _coin_oi_pct_change(s, i, 6)
-                oi_15m = _coin_oi_pct_change(s, i, 3)
-                perp_15m = float(np.sum(s.perp_delta_bar[i - 2 : i + 1]))
-                ok_oi = (oi_30m is not None and oi_30m <= 0.0) or (oi_15m is not None and oi_15m > 0.0 and perp_15m < 0.0)
-                if not ok_oi:
-                    continue
-                b_now = s.basis_pct[i]
-                if not math.isnan(b_now):
-                    b_seg = s.basis_pct[low_idx : i + 1]
-                    b_valid = b_seg[np.isfinite(b_seg)]
-                    b_peak = float(np.max(b_valid)) if len(b_valid) else np.nan
-                    b_prev = s.basis_pct[i - 1]
-                    basis_ok = (
-                        (not math.isnan(b_peak) and b_peak > 0 and b_now < 0.5 * b_peak)
-                        or (not math.isnan(b_prev) and b_now < b_prev)
-                    )
-                    if not basis_ok:
-                        continue
-                obi_now = s.obi_top5[i]
-                if not math.isnan(obi_now) and obi_now >= -0.25:
-                    continue
-
-            sl_px = max(lh_px + 0.75 * s.atr_15m[i], s.close[i] + 1.5 * s.atr_15m[i])
-            risk_dist = sl_px - s.close[i]
-            if risk_dist <= 0 or risk_dist > 2.8 * s.atr_15m[i]:
+            sl_px = _bse_stop(
+                s, i, horizons_5m, roll_1h_vol, pump_min_pct, vol_1h_mult,
+                require_spot_cvd_div, require_oi_confirm,
+            )
+            if sl_px is None:
                 continue
 
             tr_a = simulate_trade(
@@ -900,6 +954,70 @@ def run_bse_short(
     return trades
 
 
+def _washout_stop(s, i, horizons_5m, atr_mult, require_flow, oi_flush_min):
+    trough = _washout_trough(s, i, horizons_5m, atr_mult, require_flow, oi_flush_min)
+    if trough is None:
+        return None
+    l_idx, l_wick = trough
+    if require_flow and not _spot_recovery(s, i, l_idx):
+        return None
+    # Require a close above the rolling three-bar (15m) VWAP.
+    tp15 = (s.high[i - 2 : i + 1] + s.low[i - 2 : i + 1] + s.close[i - 2 : i + 1]) / 3.0
+    v15 = np.maximum(s.vol[i - 2 : i + 1], 0.0)
+    vwap_15m = float(np.sum(tp15 * v15) / np.sum(v15)) if float(np.sum(v15)) > 0 else float(s.close[i])
+    if s.close[i] <= vwap_15m:
+        return None
+    sl_px = l_wick - 0.5 * s.atr_15m[i]
+    if (s.close[i] - sl_px) / s.close[i] > 0.06 or sl_px <= 0:
+        return None
+    return sl_px
+
+
+def _spot_recovery(s, i, l_idx):
+    spot_bar = s.d_spot_cvd[i]
+    spot_pause = _sum_valid(s.d_spot_cvd, l_idx + 1, i + 1, min_valid=2)
+    return not (math.isnan(spot_bar) or spot_bar <= 0.0 or spot_pause is None or spot_pause <= 0.0)
+
+
+def _washout_trough(s, i, horizons_5m, atr_mult, require_flow, oi_flush_min):
+    # Pause for 3–6 complete bars without a new lower low.
+    for pause_bars in range(3, 7):
+        l_idx = i - pause_bars
+        if l_idx < 48:
+            continue
+        l_wick = float(s.low[l_idx])
+        if float(np.min(s.low[l_idx + 1 : i + 1])) <= l_wick:
+            continue
+        for h_bars in horizons_5m:
+            if _washout_window(s, i, l_idx, l_wick, h_bars, atr_mult, require_flow, oi_flush_min):
+                return l_idx, l_wick
+    return None
+
+
+def _washout_window(s, i, l_idx, l_wick, h_bars, atr_mult, require_flow, oi_flush_min):
+    w0 = l_idx - h_bars
+    if w0 < 0:
+        return False
+    pk_idx = w0 + int(np.argmax(s.high[w0:l_idx]))
+    drop = float(s.high[pk_idx]) - l_wick
+    req_drop = atr_mult * s.atr_1h[i] * math.sqrt(h_bars / 12.0)
+    if drop <= req_drop:
+        return False
+    return not require_flow or _oi_washout(s, pk_idx, l_idx, oi_flush_min)
+
+
+def _oi_washout(s, pk_idx, l_idx, oi_flush_min):
+    segment = s.coin_oi[pk_idx : l_idx + 1]
+    oi_pre = float(np.nanmax(segment)) if not np.all(np.isnan(segment)) else math.nan
+    oi_low = s.coin_oi[l_idx]
+    if math.isnan(oi_pre) or math.isnan(oi_low) or oi_pre <= 0:
+        return False
+    flush = (oi_pre - oi_low) / oi_pre
+    if flush < oi_flush_min:
+        return False
+    return True
+
+
 def run_pf_wash_long(
     series_map: dict[str, SymbolSeries],
     *,
@@ -917,67 +1035,11 @@ def run_pf_wash_long(
 
         for i in range(60, n - 2):
             ts_close = int(s.ts[i] + MS_5M)
-            if ts_close < cooldown_until:
-                continue
-            if math.isnan(s.atr_15m[i]) or math.isnan(s.atr_1h[i]) or s.atr_15m[i] <= 0 or s.atr_1h[i] <= 0:
+            if ts_close < cooldown_until or not _higher_atr_valid(s, i):
                 continue
 
-            # Pause 15..30 min = 3..6 bars after cascade trough l_idx without breaking L_wick
-            found: tuple[int, int, float] | None = None
-            for pause_bars in range(3, 7):
-                l_idx = i - pause_bars
-                if l_idx < 48:
-                    continue
-                l_wick = float(s.low[l_idx])
-                if float(np.min(s.low[l_idx + 1 : i + 1])) <= l_wick:
-                    continue  # Made a new lower low during pause
-
-                for h_bars in horizons_5m:
-                    h_hours = h_bars / 12.0
-                    w0 = l_idx - h_bars
-                    if w0 < 0:
-                        continue
-                    pk_rel = int(np.argmax(s.high[w0:l_idx]))
-                    pk_idx = w0 + pk_rel
-                    h_pre = float(s.high[pk_idx])
-                    drop = h_pre - l_wick
-                    req_drop = atr_mult * s.atr_1h[i] * math.sqrt(h_hours)
-                    if drop <= req_drop:
-                        continue
-
-                    if require_flow:
-                        oi_pre = float(np.nanmax(s.coin_oi[pk_idx : l_idx + 1])) if not np.all(np.isnan(s.coin_oi[pk_idx : l_idx + 1])) else math.nan
-                        oi_low = s.coin_oi[l_idx]
-                        if math.isnan(oi_pre) or math.isnan(oi_low) or oi_pre <= 0:
-                            continue
-                        flush = (oi_pre - oi_low) / oi_pre
-                        if flush < oi_flush_min:
-                            continue
-                    found = (pk_idx, l_idx, l_wick)
-                    break
-                if found is not None:
-                    break
-
-            if found is None:
-                continue
-            pk_idx, l_idx, l_wick = found
-
-            if require_flow:
-                # Reversal of Spot_CVD upward
-                spot_bar = s.d_spot_cvd[i]
-                spot_pause = _sum_valid(s.d_spot_cvd, l_idx + 1, i + 1, min_valid=2)
-                if math.isnan(spot_bar) or spot_bar <= 0.0 or spot_pause is None or spot_pause <= 0.0:
-                    continue
-
-            # Close 5m above 15m-VWAP (rolling 15m / 3-bar VWAP + cascade-anchored VWAP check; using 3-bar 15m VWAP here)
-            tp15 = (s.high[i - 2 : i + 1] + s.low[i - 2 : i + 1] + s.close[i - 2 : i + 1]) / 3.0
-            v15 = np.maximum(s.vol[i - 2 : i + 1], 0.0)
-            vwap_15m = float(np.sum(tp15 * v15) / np.sum(v15)) if float(np.sum(v15)) > 0 else float(s.close[i])
-            if s.close[i] <= vwap_15m:
-                continue
-
-            sl_px = l_wick - 0.5 * s.atr_15m[i]
-            if (s.close[i] - sl_px) / s.close[i] > 0.06 or sl_px <= 0:
+            sl_px = _washout_stop(s, i, horizons_5m, atr_mult, require_flow, oi_flush_min)
+            if sl_px is None:
                 continue
 
             tr_240 = simulate_trade(

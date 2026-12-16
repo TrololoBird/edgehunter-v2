@@ -98,42 +98,40 @@ def rsi14_series(bars: tuple[Candle, ...]) -> list[float | None]:
     return result
 
 
+def _rsi_extreme_pair_matches(pivots, rsi, direction):
+    if len(pivots) < 2:
+        return False
+    a, b = pivots[-2:]
+    return _rsi_extreme_matches(direction, b.price, a.price, rsi[b.index], rsi[a.index])
+
+
+def _rsi_extreme_matches(direction, price, prior_price, rsi, prior_rsi):
+    if rsi is None or prior_rsi is None:
+        return False
+    if direction == "LONG":
+        return price < prior_price and rsi > prior_rsi
+    return price > prior_price and rsi < prior_rsi
+
+
 def classical_rsi_divergence(bars: tuple[Candle, ...], direction: str, *, lookback: int = 60) -> str | None:
     """Detect classical RSI(14) convergence (LONG) or divergence (SHORT) on approach."""
-    if len(bars) < 20:
+    if len(bars) < 20 or direction not in ("LONG", "SHORT"):
         return None
     rsi = rsi14_series(bars)
     last = len(bars) - 1
-    last_rsi = rsi[last]
     min_idx = max(14, len(bars) - lookback)
-    pivots = confirmed_pivots(bars)
-    if direction == "LONG":
-        lows = [p for p in pivots if p.side < 0 and min_idx <= p.index < last and rsi[p.index] is not None]
-        if len(lows) >= 2:
-            a, b = lows[-2], lows[-1]
-            ra, rb = rsi[a.index], rsi[b.index]
-            if ra is not None and rb is not None and b.price < a.price and rb > ra:
-                return "bullish"
-        if lows and last_rsi is not None:
-            ref = lows[-1]
-            r_ref = rsi[ref.index]
-            if r_ref is not None and bars[-1].low < ref.price and last_rsi > r_ref:
-                return "bullish"
+    long_side = direction == "LONG"
+    side = -1 if long_side else 1
+    label = "bullish" if long_side else "bearish"
+    pivots = [p for p in confirmed_pivots(bars) if side * p.side > 0
+              and min_idx <= p.index < last and rsi[p.index] is not None]
+    if _rsi_extreme_pair_matches(pivots, rsi, direction):
+        return label
+    if not pivots:
         return None
-    if direction == "SHORT":
-        highs = [p for p in pivots if p.side > 0 and min_idx <= p.index < last and rsi[p.index] is not None]
-        if len(highs) >= 2:
-            a, b = highs[-2], highs[-1]
-            ra, rb = rsi[a.index], rsi[b.index]
-            if ra is not None and rb is not None and b.price > a.price and rb < ra:
-                return "bearish"
-        if highs and last_rsi is not None:
-            ref = highs[-1]
-            r_ref = rsi[ref.index]
-            if r_ref is not None and bars[-1].high > ref.price and last_rsi < r_ref:
-                return "bearish"
-        return None
-    return None
+    ref = pivots[-1]
+    last_price = bars[-1].low if long_side else bars[-1].high
+    return label if _rsi_extreme_matches(direction, last_price, ref.price, rsi[last], rsi[ref.index]) else None
 
 
 def senior_timeframes(tf: str) -> tuple[str, ...]:
@@ -311,6 +309,17 @@ def on_active_side(zone: Zone, price: float | None) -> bool:
     return True
 
 
+def _double_trap_end(bars, index, sign, near, far):
+    close = sign * bars[index].close
+    if close > near:
+        return index
+    if close < far and index + 1 < len(bars):
+        next_bar = bars[index + 1]
+        if sign * next_bar.close > near and sign * next_bar.open < far:
+            return index + 1
+    return None
+
+
 def zone_freshness(meta: StructureLevel, bars: tuple[Candle, ...], sign: int) -> tuple[str, int | None]:
     """Classify closed-bar reactions using distance measured toward the favorable side."""
     near, far = sorted((sign * meta.value_low, sign * meta.value_high), reverse=True)
@@ -323,22 +332,19 @@ def zone_freshness(meta: StructureLevel, bars: tuple[Candle, ...], sign: int) ->
     i = 0
     while i < len(bars):
         bar = bars[i]
-        prev = bars[i - 1] if i else None
         favorable = sign * (bar.high if sign > 0 else bar.low)
         adverse = sign * (bar.low if sign > 0 else bar.high)
-        close = sign * bar.close
         if swing is not None and favorable > swing and (favorable - near) >= min_reaction:
             return "USED", bar.ts_ms + width
         if adverse <= core_near and favorable >= far:
-            approach = sign * (prev.close if prev else bar.open)
-            if state in {"FRESH", "DOUBLE_TRAP"} and approach > near and adverse < outer:
-                next_bar = bars[i + 1] if i + 1 < len(bars) else None
-                if close > near or (close < far and next_bar is not None
-                                   and sign * next_bar.close > near and sign * next_bar.open < far):
-                    state = "DOUBLE_TRAP"
-                    state_at = (bar if close > near else next_bar).ts_ms + width
-                    i += 1 if close > near else 2
-                    continue
+            approach = sign * (bars[i - 1].close if i else bar.open)
+            trap_end = _double_trap_end(bars, i, sign, near, far) if (
+                state in {"FRESH", "DOUBLE_TRAP"} and approach > near and adverse < outer
+            ) else None
+            if trap_end is not None:
+                state, state_at = "DOUBLE_TRAP", bars[trap_end].ts_ms + width
+                i = trap_end + 1
+                continue
             if swing is None:
                 swing = approach_extreme
             if state != "WEAKENED":
@@ -347,6 +353,17 @@ def zone_freshness(meta: StructureLevel, bars: tuple[Candle, ...], sign: int) ->
             approach_extreme = max(approach_extreme, favorable)
         i += 1
     return state, state_at
+
+
+def _zone_retested(bar, approach, edge, outer, sign):
+    protected = bar.low >= outer if sign > 0 else bar.high <= outer
+    return protected and sign * (approach - edge) >= 0 and sign * (bar.close - edge) > 0
+
+
+def _inside_zone_side(bars, outer, sign):
+    if not bars:
+        return True
+    return bars[-1].close >= outer if sign > 0 else bars[-1].close <= outer
 
 
 def _zone(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign: int) -> Zone:
@@ -365,9 +382,8 @@ def _zone(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign: int
             invalidated = True
             invalidated_at = bar.ts_ms + width
             break
-        protected = bar.low >= outer if sign > 0 else bar.high <= outer
         approach = bars[i-1].close if i else bar.open
-        if hit and protected and sign * (approach - edge) >= 0 and sign * (bar.close - edge) > 0:
+        if hit and _zone_retested(bar, approach, edge, outer, sign):
             retest = bar.ts_ms + width
         reacted |= hit and sign * (bar.close - edge) >= .1 * (meta.base_high - meta.base_low)
     freshness, freshness_at = zone_freshness(meta, bars, sign)
@@ -375,10 +391,28 @@ def _zone(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign: int
                    invalidated_at_ms=invalidated_at, freshness=freshness, freshness_at_ms=freshness_at)
     kind = meta.kind
     key = f"course6:{symbol}:{meta.timeframe}:{kind}:{meta.started_at_ms}:{meta.breakout_at_ms}:{meta.direction}"
-    inside = not bars or (bars[-1].close >= outer if sign > 0 else bars[-1].close <= outer)
+    inside = _inside_zone_side(bars, outer, sign)
     return Zone(key, symbol, meta.value_low, meta.value_high, "support" if sign > 0 else "resistance",
                 7.0, (f"course_{meta.kind.lower()}_{meta.timeframe}",), (), touches, meta.started_at_ms,
                 meta.breakout_at_ms, not invalidated and inside, meta.breakout_at_ms, meta)
+
+
+def _refine_poc_flip(symbol, mirror, post, sign, swing, original):
+    usable = swing.index + PIVOT_RIGHT + 1
+    before = _zone(symbol, mirror, post[:usable], -sign)
+    if before.structure.invalidated:
+        return original
+    local = replace(mirror, setup_origin="local_break_swing",
+                    base_high=swing.price if sign > 0 else mirror.base_high,
+                    base_low=swing.price if sign < 0 else mirror.base_low)
+    updated = _zone(symbol, local, post[usable:], -sign)
+    freshness, freshness_at = zone_freshness(local, post, -sign)
+    return replace(updated, is_active=on_active_side(updated, post[-1].close),
+                   touches=before.touches + updated.touches,
+                   structure=replace(updated.structure,
+                                     reacted=before.structure.reacted or updated.structure.reacted,
+                                     freshness=freshness, freshness_at_ms=freshness_at,
+                                     retest_at_ms=updated.structure.retest_at_ms or before.structure.retest_at_ms))
 
 
 def _poc_zones(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign: int,
@@ -409,26 +443,35 @@ def _poc_zones(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign
                      setup_origin="atr_capped_parent")
     zone = _zone(symbol, mirror, post, -sign)
     if nearby:
-        swing = nearby[0]
-        usable = swing.index + PIVOT_RIGHT + 1
-        before = _zone(symbol, mirror, post[:usable], -sign)
-        if not before.structure.invalidated:
-            local = replace(mirror, setup_origin="local_break_swing",
-                            base_high=swing.price if sign > 0 else mirror.base_high,
-                            base_low=swing.price if sign < 0 else mirror.base_low)
-            updated = _zone(symbol, local, post[usable:], -sign)
-            freshness, freshness_at = zone_freshness(local, post, -sign)
-            zone = replace(updated, is_active=on_active_side(updated, post[-1].close),
-                           touches=before.touches + updated.touches,
-                           structure=replace(updated.structure,
-                                             reacted=before.structure.reacted or updated.structure.reacted,
-                                             freshness=freshness, freshness_at_ms=freshness_at,
-                                             retest_at_ms=updated.structure.retest_at_ms or before.structure.retest_at_ms))
+        zone = _refine_poc_flip(symbol, mirror, post, sign, nearby[0], zone)
     return [parent, zone]
 
 
-def _atr_envelope_levels(symbol, tf, bars, minutes):
-    width = TIMEFRAME_MS[tf]
+def _find_envelope_candidate(bars, end, atr, sign, impulse, follow):
+    for size in range(min(36, end), 7, -1):
+        start = end - size
+        closes = sorted(bar.close for bar in bars[start:end])
+        retained = math.ceil(0.8 * size)
+        low, high = min(zip(closes, closes[retained - 1:]), key=lambda pair: pair[1] - pair[0])
+        boundary = high if sign > 0 else low
+        if (high - low > 2.8 * atr
+                or sign * (impulse.close - boundary) < 0.35 * atr
+                or sign * (follow.close - boundary) <= 0):
+            continue
+        return start, end, sign, low, high, atr
+    return None
+
+
+def _merge_envelope_candidate(boxes, candidate):
+    start, end, sign, low, high, atr = candidate
+    for i, (prior_start, prior_end, prior_sign, prior_low, prior_high, _) in enumerate(boxes):
+        if prior_sign == sign and start < prior_end and min(high, prior_high) >= max(low, prior_low):
+            boxes[i] = (min(start, prior_start), end, sign, min(low, prior_low), max(high, prior_high), atr)
+            return
+    boxes.append(candidate)
+
+
+def _atr_envelope_boxes(bars):
     boxes = []
     for end in range(15, len(bars) - 1):
         impulse, follow = bars[end:end + 2]
@@ -436,26 +479,15 @@ def _atr_envelope_levels(symbol, tf, bars, minutes):
         if atr is None or abs(impulse.close - impulse.open) < 0.75 * atr:
             continue
         sign = 1 if impulse.close > impulse.open else -1
-        for size in range(min(36, end), 7, -1):
-            start = end - size
-            base = bars[start:end]
-            closes = sorted(bar.close for bar in base)
-            retained = math.ceil(0.8 * size)
-            low, high = min(zip(closes, closes[retained - 1:]), key=lambda p: p[1] - p[0])
-            if (high - low > 2.8 * atr
-                    or sign * (impulse.close - (high if sign > 0 else low)) < 0.35 * atr
-                    or sign * (follow.close - (high if sign > 0 else low)) <= 0):
-                continue
-            for i, (prior_start, prior_end, prior_sign, prior_low, prior_high, _) in enumerate(boxes):
-                if prior_sign == sign and start < prior_end and min(high, prior_high) >= max(low, prior_low):
-                    start = min(start, prior_start)
-                    low, high = min(low, prior_low), max(high, prior_high)
-                    boxes[i] = (start, end, sign, low, high, atr)
-                    break
-            else:
-                boxes.append((start, end, sign, low, high, atr))
-            break
-    for start, end, sign, low, high, atr in boxes:
+        candidate = _find_envelope_candidate(bars, end, atr, sign, impulse, follow)
+        if candidate is not None:
+            _merge_envelope_candidate(boxes, candidate)
+    return boxes
+
+
+def _atr_envelope_levels(symbol, tf, bars, minutes):
+    width = TIMEFRAME_MS[tf]
+    for start, end, sign, low, high, atr in _atr_envelope_boxes(bars):
         base = bars[start:end]
         wick_low, wick_high = min(b.low for b in base), max(b.high for b in base)
         profile = base_profile(base, wick_low, wick_high, width, minutes)
@@ -862,6 +894,11 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None, counts=None)
                              lambda tf=tf, bars=bars, eligible=eligible: stop_volume_levels(
                                  snapshot.symbol, tf, bars, eligible, minutes)))
     levels.extend(retain_compact(stop_levels))
+    _supersede_pp_levels(levels, counts)
+    return _deduplicate_levels(levels, atrs, counts), trends
+
+
+def _supersede_pp_levels(levels, counts):
     pp_confirmations = {}
     for zone in levels:
         meta = zone.structure
@@ -881,6 +918,9 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None, counts=None)
                 count["superseded"] = count.get("superseded", 0) + 1
             levels[index] = replace(zone, is_active=False, structure=replace(
                 meta, invalidated=True, invalidated_at_ms=superseded_at))
+
+
+def _deduplicate_levels(levels, atrs, counts):
     rank = {kind: index for index, kind in enumerate(LEVEL_PRIORITY)}
     accepted: dict[tuple[str, str], list[float]] = {}
     shadowed = set()
@@ -898,7 +938,18 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None, counts=None)
                 count["clustered"] = count.get("clustered", 0) + 1
         else:
             prices.append(meta.poc)
-    return [level for level in levels if level.zone_id not in shadowed], trends
+    return [level for level in levels if level.zone_id not in shadowed]
+
+
+def _senior_reference_zone(symbol, tf, side, price, sign, tick, radius, center, kind, origin, confirmed):
+    low, high = max(center - radius, tick), center + radius
+    if low <= 0 or (low > price if sign > 0 else high < price):
+        return None
+    meta = StructureLevel(tf, kind, "LONG" if sign > 0 else "SHORT", origin, confirmed,
+                          low, high, center, low, high, 0, 0.0, kind.lower())
+    return Zone(f"display:{symbol}:{tf}:{side}:{kind}:{origin}", symbol,
+                low, high, side, 4.0, (f"{kind.lower()}_{tf}",), (), 0,
+                origin, confirmed, True, confirmed, meta)
 
 
 def senior_display_levels(snapshot: MarketSnapshot, tf: str, side: str) -> list[Zone]:
@@ -915,14 +966,10 @@ def senior_display_levels(snapshot: MarketSnapshot, tf: str, side: str) -> list[
     levels = []
 
     def add(center, kind, origin, confirmed):
-        low, high = max(center - radius, tick), center + radius
-        if low <= 0 or (low > price if sign > 0 else high < price):
-            return
-        meta = StructureLevel(tf, kind, "LONG" if sign > 0 else "SHORT", origin, confirmed,
-                              low, high, center, low, high, 0, 0.0, kind.lower())
-        levels.append(Zone(f"display:{snapshot.symbol}:{tf}:{side}:{kind}:{origin}", snapshot.symbol,
-                           low, high, side, 4.0, (f"{kind.lower()}_{tf}",), (), 0,
-                           origin, confirmed, True, confirmed, meta))
+        zone = _senior_reference_zone(snapshot.symbol, tf, side, price, sign, tick, radius,
+                                      center, kind, origin, confirmed)
+        if zone is not None:
+            levels.append(zone)
 
     swings = [p for p in confirmed_pivots(bars) if p.side == -sign and sign * (price - p.price) > 0
               and all(sign * (bar.close - p.price) >= 0 for bar in bars[p.index + 1:])]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
@@ -387,25 +388,43 @@ class ParquetRecorder:
             self._worker = None
             self._pool.shutdown(wait=False, cancel_futures=True)
 
+    async def _next_batch_item(self, has_batch, deadline, loop):
+        try:
+            if has_batch:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return None, True
+                return await asyncio.wait_for(self.queue.get(), remaining), False
+            if self.retrying:
+                return await asyncio.wait_for(self.queue.get(), self.flush_interval), False
+            return await self.queue.get(), False
+        except asyncio.TimeoutError:
+            return None, True
+
+    async def _maybe_compact(self):
+        interval = self.compact_interval_s
+        if interval <= 0 or math.isnan(interval) or self._closing.is_set():
+            return
+        utc_day = time.strftime("%Y-%m-%d", time.gmtime())
+        now_mono = time.monotonic()
+        if not (utc_day != self._last_utc_day
+                or now_mono - self._last_compact_monotonic >= interval):
+            return
+        try:
+            await self.compact_partitions(include_open_days=True)
+        except Exception as exc:
+            self.compaction_errors += 1
+            logger.warning("Scheduled Parquet compaction failed: %s", exc)
+        else:
+            self._last_utc_day = utc_day
+            self._last_compact_monotonic = now_mono
+
     async def _run(self) -> None:
         loop = asyncio.get_running_loop()
         batch: list[ParquetRecord] = []
         deadline = 0.0
         while True:
-            timed_out = False
-            try:
-                if batch:
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        raise asyncio.TimeoutError
-                    item = await asyncio.wait_for(self.queue.get(), remaining)
-                elif self.retrying:
-                    item = await asyncio.wait_for(self.queue.get(), self.flush_interval)
-                else:
-                    item = await self.queue.get()
-            except asyncio.TimeoutError:
-                item = None
-                timed_out = True
+            item, timed_out = await self._next_batch_item(bool(batch), deadline, loop)
             if isinstance(item, ParquetRecord):
                 if not batch:
                     deadline = loop.time() + self.flush_interval
@@ -418,18 +437,7 @@ class ParquetRecorder:
                 for _ in batch:
                     self.queue.task_done()
                 batch = []
-                if self.compact_interval_s > 0 and not self._closing.is_set():
-                    utc_day = time.strftime("%Y-%m-%d", time.gmtime())
-                    now_mono = time.monotonic()
-                    if utc_day != self._last_utc_day or now_mono - self._last_compact_monotonic >= self.compact_interval_s:
-                        try:
-                            await self.compact_partitions(include_open_days=True)
-                        except Exception as exc:
-                            self.compaction_errors += 1
-                            logging.getLogger(__name__).warning("Scheduled Parquet compaction failed: %s", exc)
-                        else:
-                            self._last_utc_day = utc_day
-                            self._last_compact_monotonic = now_mono
+                await self._maybe_compact()
             if timed_out or isinstance(item, ParquetRecord):
                 continue
             self.queue.task_done()
