@@ -307,3 +307,40 @@ def test_archived_cvd_cannot_promote_older_oi_over_projection(tmp_path, repo):
             assert (point["spot_cvd"], point["futures_cvd"]) == (3, 4)
 
     asyncio.run(exercise())
+
+
+def test_readonly_wal_backup_and_gzip_restore_preserve_real_schema_and_projection(repo, tmp_path):
+    import gzip
+    import shutil
+    from contextlib import closing
+
+    payload = '{"symbol":"SOLUSDT","price":54.94}'
+    asyncio.run(repo.publish_runtime_snapshot("coin", "SOLUSDT", 1797429907514, payload))
+    copy = tmp_path / "hot.sqlite"
+    archive = tmp_path / "hot.sqlite.gz"
+    restored = tmp_path / "restored.sqlite"
+
+    def read_only(path):
+        return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True))
+
+    with read_only(repo.db_path) as source, closing(sqlite3.connect(copy)) as destination:
+        source.execute("PRAGMA query_only=ON")
+        assert source.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        expected = source.execute("SELECT name, sql FROM sqlite_schema ORDER BY name").fetchall()
+        schema_version = source.execute("PRAGMA user_version").fetchone()
+        source.backup(destination)
+        assert destination.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+
+    with copy.open("rb") as data, gzip.open(archive, "wb") as output:
+        shutil.copyfileobj(data, output)
+    copy.unlink()
+    with gzip.open(archive, "rb") as data, restored.open("xb") as output:
+        shutil.copyfileobj(data, output)
+    with read_only(restored) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert db.execute("PRAGMA user_version").fetchone() == schema_version
+        assert db.execute("SELECT name, sql FROM sqlite_schema ORDER BY name").fetchall() == expected
+        assert db.execute(
+            "SELECT as_of_ms, payload_json FROM runtime_snapshots WHERE kind=? AND snapshot_key=?",
+            ("coin", "SOLUSDT"),
+        ).fetchone() == (1797429907514, payload)

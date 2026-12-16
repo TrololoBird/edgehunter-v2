@@ -38,3 +38,28 @@ def test_reversal_uses_wider_context_for_continuation():
     result = reversal_levels("TESTUSDT", "15m", tuple(bars), tuple(pivots), lambda _: -1)
     selected = next(z.structure for z in result if z.structure and z.structure.started_at_ms == support.bar.ts_ms)
     assert selected.kind == "POC"
+
+
+def test_course_levels_and_bias_do_not_read_future_closed_market_bars():
+    import json
+    from pathlib import Path
+
+    from engine.course_structure import TIMEFRAME_MS, course_levels
+
+    fixture = json.loads((Path(__file__).parent / "fixtures/chart_public_bars.json").read_text(encoding="utf-8"))
+    evidence = {}
+    for tf in ("1h", "4h"):
+        recorded = fixture["cases"][f"SOLUSDT.{tf}"]["bars"]
+        evidence[tf] = tuple(Candle(*row[:-1]) for row in recorded if row[-1] == "final")
+    zones_seen = 0
+    for reference, idx in (("1h", 125), ("1h", 160), ("4h", 125), ("4h", 160)):
+        as_of = evidence[reference][idx].ts_ms + TIMEFRAME_MS[reference]
+        prefix = {tf: tuple(bar for bar in series if bar.ts_ms + TIMEFRAME_MS[tf] <= as_of)
+                  for tf, series in evidence.items()}
+        assert len(prefix[reference]) < len(evidence[reference])
+        causal = MarketSnapshot("SOLUSDT", as_of, candles_1h=prefix["1h"], candles_4h=prefix["4h"])
+        with_future = replace(causal, candles_1h=evidence["1h"], candles_4h=evidence["4h"])
+        straight = course_levels(causal)
+        assert course_levels(with_future) == straight, f"future bars changed Course at {reference} {as_of}"
+        zones_seen += len(straight[0])
+    assert zones_seen > 0, "recording must exercise real zone calculations, not only empty output"
