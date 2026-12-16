@@ -62,5 +62,35 @@ if probe["http_status"] != 404 or endpoint_ok("negative_probe", probe):
     raise SystemExit("live smoke must reject the real HTTP 404")
 print("OK HTTP 404 rejection")
 PY
+
+# Real closed Binance candles observed in the production archive on 2026-12-16.
+# Minimal archived counterexamples; no network, synthetic candles or exchange mocks.
+"$PY" - <<'PYTP1'
+from core.types import Candle
+from strategies.course import _post_breakout_extreme, beyond_tp1_progress_limit
+
+cases = (
+    ("UNIUSDT", 1796976000000, 1797064085911, 3.798, 3.439,
+     Candle(1796977680000, 3.678, 3.683, 3.677, 3.683, 10208.0, 37563.862, 26845.677),
+     Candle(1796976000000, 3.66, 3.803, 3.645, 3.78, 2653597.0, 9933715.421, 5338528.794)),
+    ("AVAXUSDT", 1796976000000, 1797088513932, 5.631, 5.318,
+     Candle(1797002220000, 5.559, 5.559, 5.552, 5.555, 6705.0, 37245.447, 11862.154),
+     Candle(1796990400000, 5.638, 5.668, 5.518, 5.641, 1958025.0, 10959294.515, 5173668.292)),
+)
+for symbol, start, end, entry, tp1, minute, structure in cases:
+    probe = _post_breakout_extreme((minute,), (structure,), breakout_ms=start,
+                                    as_of_ms=end, width_ms=14_400_000, sign=-1)
+    if probe != structure.low or not beyond_tp1_progress_limit(probe, entry, tp1, -1):
+        raise SystemExit(f"{symbol}: missing 4h evidence must veto a late limit entry")
+    if beyond_tp1_progress_limit(minute.low, entry, tp1, -1):
+        raise SystemExit(f"{symbol}: archived counterexample stopped distinguishing the old rule")
+    # Move only the evidence boundary, not any market observation.
+    partial = _post_breakout_extreme((minute,), (structure,), breakout_ms=structure.ts_ms + 60_000,
+                                     as_of_ms=end, width_ms=14_400_000, sign=-1)
+    if partial != minute.low:
+        raise SystemExit(f"{symbol}: candle straddling the breakout must not be used")
+print("OK Course TP1 archived UNI/AVAX limits and breakout boundary")
+PYTP1
+
 "$PY" tools/live_smoke.py --health-only
 echo CHECK_ALL_OK

@@ -508,6 +508,26 @@ def beyond_tp1_progress_limit(price, entry, tp1, sign: int, *, ratio: str | Deci
     return sign * (price - entry) > Decimal(str(ratio)) * sign * (tp1 - entry)
 
 
+def _post_breakout_extreme(minutes, structural_bars, *, breakout_ms: int, as_of_ms: int,
+                           width_ms: int, sign: int) -> float | None:
+    minute_ms = TIMEFRAME_MS["1m"]
+    by_open = {
+        bar.ts_ms: value for bar in minutes
+        if breakout_ms <= bar.ts_ms <= as_of_ms - minute_ms and bar.ts_ms % minute_ms == 0
+        and math.isfinite(value := (bar.high if sign > 0 else bar.low))
+    }
+    values = list(by_open.values())
+    for bar in structural_bars:
+        if not breakout_ms <= bar.ts_ms <= as_of_ms - width_ms:
+            continue
+        # Prefer complete minute evidence; a closed structure bar can cover a missing minute.
+        if any(stamp not in by_open for stamp in range(bar.ts_ms, bar.ts_ms + width_ms, minute_ms)):
+            value = bar.high if sign > 0 else bar.low
+            if math.isfinite(value):
+                values.append(value)
+    return (max if sign > 0 else min)(values, default=None)
+
+
 def price_admission(snapshot: MarketSnapshot, plan: SignalPlan, *, min_rr: float | None = None,
                     extreme_price: float | None = None) -> str | None:
     price = snapshot.price
@@ -1159,14 +1179,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 return "COURSE_ENTRY_TOO_FAR"
         extreme_price = None
         if mode == "limit":
-            post_1m = [
-                b for b in (snapshot.candles_1m or ())
-                if b.ts_ms >= meta.breakout_at_ms and b.ts_ms + 60_000 <= snapshot.as_of_ms
-            ]
-            post_tf = [b for b in bars if b.ts_ms >= meta.breakout_at_ms]
-            post_bars = post_1m or post_tf
-            if post_bars:
-                extreme_price = max(b.high for b in post_bars) if sign > 0 else min(b.low for b in post_bars)
+            extreme_price = _post_breakout_extreme(
+                snapshot.candles_1m or (), bars, breakout_ms=meta.breakout_at_ms,
+                as_of_ms=snapshot.as_of_ms, width_ms=TIMEFRAME_MS[tf], sign=sign,
+            )
         reason = price_admission(
             snapshot, plan, min_rr=(metrics.get("geometry") or {}).get("min_target_r"),
             extreme_price=extreme_price,

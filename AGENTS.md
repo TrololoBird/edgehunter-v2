@@ -45,3 +45,7 @@
   failure; WARMING_UP is transitional, never acceptance. Do not run the installer
   or change sshd, keys, firewall, system SSH access, trading mode or send orders
   for verification. Do not relax tests or use mock exchange calls.
+
+### Course late-limit check
+
+Use confirmed minutes after the breakout; only fully closed structural candles whose entire interval is after the breakout may supply missing minute evidence. Do not ignore structural extrema just because some minute bars exist, or use a structural candle that straddles the breakout. Keep the real UNI/AVAX checks in scripts/check_all.sh.
