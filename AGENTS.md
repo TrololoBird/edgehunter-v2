@@ -22,3 +22,26 @@
 3. **Ищи способы сломать логику:** для каждого фильтра, цикла и состояния FSM проверяй граничные значения, деление на ноль, математически недостижимые условия, бесконечные зависания и гонки между потоками/таймфреймами.
 4. **Торговый скепсис:** оценивай сигналы не по «красоте паттерна», а по исполнимости (fill rate), соотношению MFE/MAE, выживаемости стопа на сквизах и чистому матожиданию после комиссий.
 5. **Запрет на комплименты:** не хвали архитектуру и не пиши общих обзоров. Выдавай только факты, номера строк, SQL-цифры и конкретные дефекты.
+
+## Live VPS operating contract (2026-12-16)
+- Canonical checkout: /opt/edgehunter-v2-live, branch main, .venv/bin/python.
+  Do not alter the historical wave4/v3 worktrees or launch another bot.
+- Configuration: systemd EnvironmentFile paths /etc/edgehunter.env and
+  /etc/edgehunter-vst-demo.env, plus any configured local TOML from config.py.
+  Read/check configuration without displaying credentials or exporting them.
+- Code map: app.py orchestrates; data/ owns ingestion; engine/ and strategies/
+  produce decisions; execution/ owns SignalBook and BingX Demo; storage/ and
+  snapshot/ own state/projections; delivery/ serves web, WebSocket and Telegram.
+- Audit: scripts/check_all.sh is the mandatory read-only gate; tools/live_smoke.py
+  --health-only validates both units and fresh READY projection by PID and universe
+  size. A missing required route, HTTP error or non-ready health cannot pass.
+- Inspect: systemctl status edgehunter-{engine,delivery}.service; journalctl -u
+  edgehunter-engine -u edgehunter-delivery --since '<restart>'; curl -fsS
+  http://127.0.0.1:8765/api/health. SQLite diagnostics must be read-only.
+- Release: one defect per commit; first record a clean rollback commit and a hot
+  SQLite .backup before any restart or DB mutation. Check backup quick_check.
+  Restart only the affected project unit; monitor PID, error log, OOM/restarts,
+  health and exchange circuit breakers for at least 60 seconds. Roll back on
+  failure; WARMING_UP is transitional, never acceptance. Do not run the installer
+  or change sshd, keys, firewall, system SSH access, trading mode or send orders
+  for verification. Do not relax tests or use mock exchange calls.

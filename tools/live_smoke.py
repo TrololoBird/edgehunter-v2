@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import sqlite3
 import subprocess
@@ -107,31 +108,62 @@ def parquet_report() -> dict[str, Any]:
     return {"path": str(PARQUET), "files": existing, "bytes": total_bytes}
 
 
+def endpoint_ok(name: str, result: dict[str, Any]) -> bool:
+    if result.get("http_status") != 200:
+        return False
+    body = result.get("body")
+    if not isinstance(body, dict):
+        return False
+    if name != "health":
+        return True
+    ready, core = body.get("ready_core_count"), body.get("core_symbols")
+    return (body.get("ok") is True and body.get("lifecycle_state") == "READY"
+            and type(ready) is int and isinstance(core, list) and 0 < ready == len(core)
+            and not body.get("runtime_errors"))
+
+
 def main() -> None:
-    checks: dict[str, Any] = {
-        "services": {name: service_report(name) for name in SERVICES},
-        "database": database_report(),
-        "parquet": parquet_report(),
-    }
-    ok = all(info.get("ActiveState") == "active" for info in checks["services"].values())
-    for name, path in (
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--health-only", action="store_true", help="check both units and live readiness only")
+    args = parser.parse_args()
+    services = {name: service_report(name) for name in SERVICES}
+    checks: dict[str, Any] = {"services": services}
+    ok = all(info.get("ActiveState") == "active" and info.get("SubState") == "running"
+             and str(info.get("MainPID", "")).isdigit() and int(info["MainPID"]) > 0
+             for info in services.values())
+    if not args.health_only:
+        checks.update(database=database_report(), parquet=parquet_report())
+    endpoints = (
         ("health", "/api/health"), ("macro", "/api/macro"),
         ("liquidations_btc", "/api/liquidations?symbol=BTCUSDT"),
         ("liquidations_elsa", "/api/liquidations?symbol=ELSAUSDT"),
         ("anomalies", "/api/anomalies"), ("funnel", "/api/funnel"),
-    ):
+    )
+    for name, path in (endpoints[:1] if args.health_only else endpoints):
         try:
             res = get_json(path)
-            checks[name] = res
-            status = res.get("http_status")
-            if name == "health" and status != 200:
-                ok = False
-            elif isinstance(status, int) and status >= 500:
-                ok = False
-        except Exception as error:  # noqa: BLE001 - report endpoint failures without changing service state.
-            checks[name] = {"error": f"{type(error).__name__}: {error}"}
+            endpoint_pass = endpoint_ok(name, res)
+            if name == "health":
+                body = res.get("body")
+                if isinstance(body, dict):
+                    endpoint_pass = endpoint_pass and all(
+                        str(body.get(key)) == services[unit]["MainPID"]
+                        for key, unit in zip(("engine_pid", "delivery_pid"), SERVICES)
+                    )
+            if args.health_only:
+                fields = ("status", "lifecycle_state", "ready_core_count", "engine_pid", "delivery_pid",
+                          "queue_drops_total", "engine_rss_bytes", "delivery_rss_bytes",
+                          "rest_circuit_breaker_openings", "rest_poll_errors")
+                body = res.get("body")
+                checks[name] = {"http_status": res.get("http_status"), "passed": endpoint_pass,
+                                **({k: body.get(k) for k in fields} if isinstance(body, dict) else {})}
+            else:
+                checks[name] = res
+            ok = endpoint_pass and ok
+        except Exception as error:  # Report failure and return nonzero without changing service state.
+            checks[name] = {"error_class": type(error).__name__}
             ok = False
-    print(json.dumps(checks, ensure_ascii=False, indent=2, default=str))
+    print(json.dumps(checks, ensure_ascii=False, indent=None if args.health_only else 2, default=str))
     if not ok:
         raise SystemExit(1)
 
