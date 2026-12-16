@@ -205,22 +205,25 @@ class WatchdogAlertMonitor:
             f"Состояние: READY (recovery_ms={rec_ms}) · ready_core={ready}/{core}",
         )
 
+    def _stale_spot_message(self, health, ok, spot_stale, ready, core, spot_anchors):
+        tickers = ", ".join(health.get("spot_stale_symbols") or spot_anchors or ())
+        ticker_txt = f" ({tickers})" if tickers else ""
+        title = "Система degraded" if ok is False else "Просрочка спота"
+        coverage = f" · готовность CORE {ready}/{core}" if ready is not None and core is not None else ""
+        causes = self._format_causes(health, include_spot_stale=False)
+        cause_line = f"\nНедоступные данные: {causes}" if causes else ""
+        return (
+            f"⚠️ <b>Watchdog · {title}</b>\n"
+            f"spot_stale={spot_stale}/{core or spot_stale}{ticker_txt}{coverage}{cause_line}"
+        )
+
     def _spot_incident_alert(self, health, ok, spot_stale, ready, core):
         spot_anchors = health.get("spot_stale_anchors") or ()
         spot_outage = ok is False or (spot_stale > 0 and (bool(spot_anchors) or spot_stale > 10))
         if not spot_outage:
             return None
         if spot_stale > 0:
-            tickers = ", ".join(health.get("spot_stale_symbols") or spot_anchors or ())
-            ticker_txt = f" ({tickers})" if tickers else ""
-            title = "Система degraded" if ok is False else "Просрочка спота"
-            coverage = f" · готовность CORE {ready}/{core}" if ready is not None and core is not None else ""
-            causes = self._format_causes(health, include_spot_stale=False)
-            cause_line = f"\nНедоступные данные: {causes}" if causes else ""
-            message = (
-                f"⚠️ <b>Watchdog · {title}</b>\n"
-                f"spot_stale={spot_stale}/{core or spot_stale}{ticker_txt}{coverage}{cause_line}"
-            )
+            message = self._stale_spot_message(health, ok, spot_stale, ready, core, spot_anchors)
         else:
             causes = self._format_causes(health)
             cause_line = f" · причины: {causes}" if causes else ""
