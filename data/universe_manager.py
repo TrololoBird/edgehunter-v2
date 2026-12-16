@@ -141,15 +141,23 @@ class UniverseManager:
             if volumes[name] >= MIN_RADAR_TURNOVER or name in core or name in protected
         }
         catalog = self.minute_symbols
-        for candidates in (self._radar_scheduled, self._radar_promotions):
-            for name in tuple(candidates):
-                if name not in catalog or name in core:
-                    del candidates[name]
+        self._prune_radar_candidates(catalog, core)
         self._all_spot_markets = spot_markets
         self.spot_market_symbols = new_spot
         self.spot_symbols = tuple(new_spot)
         for name in core:
             self._metadata(name, self._minute_ticker_24h[name][1])
+        self._retire_old_hot_symbols(catalog, core)
+        logger.info("Universe COURSE_CORE=%d PUMP_DUMP_RADAR=%d HOT_TRACKED=%d CORE_RADAR_RESERVE=%d",
+                    len(core), len(catalog), len(self.hot_symbols), radar_reserve)
+
+    def _prune_radar_candidates(self, catalog, core):
+        for candidates in (self._radar_scheduled, self._radar_promotions):
+            for name in tuple(candidates):
+                if name not in catalog or name in core:
+                    del candidates[name]
+
+    def _retire_old_hot_symbols(self, catalog, core):
         for name in tuple(self.hot_symbols):
             if name not in catalog or name in core:
                 self.pinned_symbols.pop(name, None)
@@ -157,8 +165,6 @@ class UniverseManager:
                 self.hot_symbols.pop(name, None)
                 logger.info(_HOT_DEMOTION_LOG, name,
                             "core_promotion" if name in core else "outside_radar")
-        logger.info("Universe COURSE_CORE=%d PUMP_DUMP_RADAR=%d HOT_TRACKED=%d CORE_RADAR_RESERVE=%d",
-                    len(core), len(catalog), len(self.hot_symbols), radar_reserve)
 
     def _metadata(self, symbol: str, volume: float | None = None, *, has_spot: bool | None = None) -> None:
         instrument = self.transport.instruments[BINANCE][symbol]
