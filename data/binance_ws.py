@@ -148,6 +148,12 @@ async def _subscribe_batched(listener: _WSListener, transport, params: Sequence[
             await asyncio.sleep(0.25)
 
 
+def _listener_factory(listener):
+    def listener_for_connection():
+        return listener
+    return listener_for_connection
+
+
 async def _run_socket(
     stream: BinanceShardedWS,
     params: Sequence[str],
@@ -180,7 +186,7 @@ async def _run_socket(
                 connection_url = binance_ws_url(desired[0], market=stream._market) if updates is not None else url
                 async with asyncio.timeout(15):
                     transport, _ = await picows.ws_connect(
-                        lambda: listener, connection_url, enable_auto_ping=True,
+                        _listener_factory(listener), connection_url, enable_auto_ping=True,
                         auto_ping_idle_timeout=15.0, auto_ping_reply_timeout=10.0,
                         auto_ping_strategy=picows.WSAutoPingStrategy.PING_WHEN_IDLE,
                     )

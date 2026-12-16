@@ -31,7 +31,8 @@ def test_parquet_keeps_complete_rows_and_replaces_equal_quality(tmp_path, candle
             await recorder.record_candle("BTCUSDT", "1m", missing)
             assert recorder.last_write_ms is None
             await recorder.flush()
-            assert recorder.pending_records == 0 and recorder.last_write_ms is not None
+            assert recorder.pending_records == 0
+            assert recorder.last_write_ms is not None
             assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 120_000) == (candle,)
             await recorder.record_candles("BTCUSDT", "1m", [replace(candle, close=104)])
             await recorder.record_candles("ETHUSDT", "1m", [candle])
@@ -295,7 +296,8 @@ def test_late_sparse_flow_across_hour_boundary_survives_recompaction(tmp_path):
         ]
         pl.DataFrame(rows).write_parquet(folder / f"stage-{sequence}-0001.parquet")
         result = compact(tmp_path, before_ms=86_400_000)
-        assert not result.errors and result.rows_after == 3
+        assert not result.errors
+        assert result.rows_after == 3
     rows = read_flow(tmp_path, "X", 0, 8_000_000)
     assert [r.ts_ms for r in rows] == [3_599_999, 3_600_000, 7_200_000]
     assert all((r.oi_agg_usd, r.oi_venues_mask, r.spot_cvd) == (20., None, 7.) for r in rows)

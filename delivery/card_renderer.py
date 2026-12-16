@@ -79,26 +79,32 @@ class CardRenderer:
     def close(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
 
+    @staticmethod
+    def _course_chart_source(data: Mapping[str, Any]):
+        snapshot = data["snapshot"]
+        plan = data["plan"]
+        tf = plan["setup"]["structure_tf"]
+        candles = closed_series(snapshot, tf, lookback=90)
+        if not candles:
+            raise ValueError(f"Нет закрытых свечей {snapshot.symbol} {tf}")
+        structures = data.get("structures")
+        derived = structures is None
+        if derived:
+            structures, _ = course_levels(snapshot)
+        zones = [zone for zone in structures if TF_RANK[zone.structure.timeframe] >= TF_RANK[tf]
+                 and on_active_side(zone, snapshot.price)]
+        present = {(zone.structure.timeframe, zone.side) for zone in zones}
+        for senior in SENIOR_CHART_TFS if derived else ():
+            if TF_RANK[senior] < TF_RANK[tf]:
+                continue
+            for side in ("support", "resistance"):
+                if (senior, side) not in present:
+                    zones.extend(senior_display_levels(snapshot, senior, side))
+        return snapshot, plan, tf, candles, zones
+
     def _render_sync(self, template: str, data: Mapping[str, Any]) -> RenderedCard:
         if template == "course_plan":
-            snapshot = data["snapshot"]
-            plan = data["plan"]
-            tf = plan["setup"]["structure_tf"]
-            candles = closed_series(snapshot, tf, lookback=90)
-            if not candles:
-                raise ValueError(f"Нет закрытых свечей {snapshot.symbol} {tf}")
-            structures = data.get("structures")
-            if structures is None:
-                structures, _ = course_levels(snapshot)
-            zones = [zone for zone in structures if TF_RANK[zone.structure.timeframe] >= TF_RANK[tf]
-                     and on_active_side(zone, snapshot.price)]
-            present = {(zone.structure.timeframe, zone.side) for zone in zones}
-            for senior in SENIOR_CHART_TFS:
-                if TF_RANK[senior] < TF_RANK[tf]:
-                    continue
-                for side in ("support", "resistance"):
-                    if data.get("structures") is None and (senior, side) not in present:
-                        zones.extend(senior_display_levels(snapshot, senior, side))
+            snapshot, plan, tf, candles, zones = self._course_chart_source(data)
         else:
             candles = data.get("candles", ())[-100:]
             if not candles:

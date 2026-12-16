@@ -80,14 +80,15 @@ def _btc_changes(snapshot, store):
         if not isfinite(price) or price <= 0:
             return None, None
 
-    def move(window):
-        selected = bars[-window:]
-        if (len(selected) != window or not isfinite(selected[0].open) or selected[0].open <= 0
-                or any(bar.ts_ms != boundary - (window - i) * minute for i, bar in enumerate(selected))):
-            return None
-        return 100 * (price / selected[0].open - 1)
+    return _btc_window_move(bars, boundary, price, minute, 15), _btc_window_move(bars, boundary, price, minute, 30)
 
-    return move(15), move(30)
+
+def _btc_window_move(bars, boundary, price, minute, window):
+    selected = bars[-window:]
+    if (len(selected) != window or not isfinite(selected[0].open) or selected[0].open <= 0
+            or any(bar.ts_ms != boundary - (window - i) * minute for i, bar in enumerate(selected))):
+        return None
+    return 100 * (price / selected[0].open - 1)
 
 
 async def course_admission_context(snapshot, store, state, repo):
@@ -169,35 +170,78 @@ def structure_telemetry(
     anchor = structure.breakout_at_ms - width
     bars = closed_series(snapshot, tf, lookback=512)
     base_level = flipped_from if structure.kind == "FLIP_POC" else structure
-    base = []
-    expected = 0
-    if base_level is not None:
-        base_end = base_level.breakout_at_ms - width
-        if base_level.kind in {"POC", "STOP_VOLUME"}:
-            base_end -= width  # The profile excludes both breakout confirmation candles.
-        elif base_level.kind == "RANGE":
-            base_end += width  # The range confirmation candle is still part of its base.
-        base = [bar for bar in bars if base_level.started_at_ms <= bar.ts_ms < base_end]
-        expected = (base_end - base_level.started_at_ms) // width
-    weekend_share = None
-    if base and len(base) == expected:
-        weekend_share = sum(datetime.fromtimestamp(bar.ts_ms / 1000, timezone.utc).weekday() >= 5
-                            for bar in base) / len(base)
+    return {
+        "is_weekend_base": _weekend_base_share(bars, base_level, width),
+        "price_vs_breakout_avwap_pct": _breakout_avwap_distance(bars, structure.kind, anchor, width, snapshot.price),
+    }
 
-    avwap_pct = None
+
+def _weekend_base_share(bars, base_level, width):
+    if base_level is None:
+        return None
+    base_end = base_level.breakout_at_ms - width
+    if base_level.kind in {"POC", "STOP_VOLUME"}:
+        base_end -= width  # The profile excludes both breakout confirmation candles.
+    elif base_level.kind == "RANGE":
+        base_end += width  # The range confirmation candle is still part of its base.
+    base = [bar for bar in bars if base_level.started_at_ms <= bar.ts_ms < base_end]
+    expected = (base_end - base_level.started_at_ms) // width
+    if not base or len(base) != expected:
+        return None
+    return sum(datetime.fromtimestamp(bar.ts_ms / 1000, timezone.utc).weekday() >= 5 for bar in base) / len(base)
+
+
+def _breakout_avwap_distance(bars, kind, anchor, width, price):
     post = [bar for bar in bars if bar.ts_ms >= anchor]
-    price = snapshot.price
-    if (structure.kind != "RANGE" and post and post[0].ts_ms == anchor
+    if not (kind != "RANGE" and post and post[0].ts_ms == anchor
             and price is not None and isfinite(price) and price > 0
             and all(bar.ts_ms == anchor + i * width and isfinite(bar.volume) and bar.volume >= 0
                     for i, bar in enumerate(post))):
-        volume = sum(bar.volume for bar in post)
-        if volume > 0:
-            avwap = sum((bar.high + bar.low + bar.close) / 3 * bar.volume for bar in post) / volume
-            if isfinite(avwap) and avwap > 0:
-                distance = 100 * (price / avwap - 1)
-                avwap_pct = distance if isfinite(distance) else None
-    return {"is_weekend_base": weekend_share, "price_vs_breakout_avwap_pct": avwap_pct}
+        return None
+    volume = sum(bar.volume for bar in post)
+    if volume <= 0:
+        return None
+    avwap = sum((bar.high + bar.low + bar.close) / 3 * bar.volume for bar in post) / volume
+    if not isfinite(avwap) or avwap <= 0:
+        return None
+    distance = 100 * (price / avwap - 1)
+    return distance if isfinite(distance) else None
+
+
+def _indicator_pivots(bars, tf, structure, side):
+    width = TIMEFRAME_MS[tf]
+    # Pivots and their right confirmation bars must precede admission.
+    pivots = [p for p in confirmed_pivots(bars) if p.side == side and
+              (structure is None or (p.bar.ts_ms < structure.started_at_ms
+               and p.bar.ts_ms + (PIVOT_RIGHT + 1) * width <= structure.breakout_at_ms))]
+    if structure is not None and tf == "15m" and len(pivots) >= 2:
+        first, last = pivots[-2:]
+        if all(structure.base_low <= p.price <= structure.base_high for p in (first, last)):
+            # Two pivots inside the base band don't independently confirm it.
+            return []
+    return pivots
+
+
+def _bb_width_metrics(prices):
+    if len(prices) < 119:
+        return None, None
+    widths = [4 * pstdev(prices[i-19:i+1]) / (sum(prices[i-19:i+1]) / 20)
+              for i in range(len(prices) - 100, len(prices))]
+    ranked = sorted(widths)
+    threshold = ranked[24] + .75 * (ranked[25] - ranked[24])
+    squeezes = ranked[-1] > ranked[0] and widths[-1] <= threshold
+    percentile = sum(value <= widths[-1] for value in widths)
+    return squeezes, percentile
+
+
+def _ma200_distances(prices, atr, anchors):
+    distances = {f"{name}200_{anchor}_atr": None for name in ("ema", "sma") for anchor, _ in anchors}
+    if len(prices) >= 200 and atr:
+        for name, average in (("ema", _ema(prices, 200)[-1]), ("sma", sum(prices[-200:]) / 200)):
+            for anchor, price in anchors:
+                if price is not None:
+                    distances[f"{name}200_{anchor}_atr"] = abs(price - average) / atr
+    return distances
 
 
 def _indicator_context(snapshot, tf, direction, entry, tp1=None, tp2=None, structure=None):
@@ -208,33 +252,11 @@ def _indicator_context(snapshot, tf, direction, entry, tp1=None, tp2=None, struc
     side = 0
     if direction is not None:
         side = -1 if direction == "LONG" else 1
-    width = TIMEFRAME_MS[tf]
-    # A pivot must precede the base and its full right confirmation window
-    # must have closed by the breakout. Two pivots inside the 15m base band
-    # cannot independently confirm the setup.
-    pivots = [p for p in confirmed_pivots(bars) if p.side == side and
-              (structure is None or (p.bar.ts_ms < structure.started_at_ms
-               and p.bar.ts_ms + (PIVOT_RIGHT + 1) * width <= structure.breakout_at_ms))]
-    if structure is not None and tf == "15m" and len(pivots) >= 2:
-        first, last = pivots[-2:]
-        if all(structure.base_low <= p.price <= structure.base_high for p in (first, last)):
-            pivots = []
-    squeezes = percentile = None
-    if len(prices) >= 119:
-        widths = [4 * pstdev(prices[i-19:i+1]) / (sum(prices[i-19:i+1]) / 20)
-                  for i in range(len(prices) - 100, len(prices))]
-        ranked = sorted(widths)
-        threshold = ranked[24] + .75 * (ranked[25] - ranked[24])
-        squeezes = ranked[-1] > ranked[0] and widths[-1] <= threshold
-        percentile = sum(value <= widths[-1] for value in widths)
+    pivots = _indicator_pivots(bars, tf, structure, side)
+    squeezes, percentile = _bb_width_metrics(prices)
     anchors = (("entry", entry), ("tp1", tp1), ("tp2", tp2))
-    distances = {f"{name}200_{anchor}_atr": None for name in ("ema", "sma") for anchor, _ in anchors}
     atr = atr14(closed_series(snapshot, tf))
-    if len(prices) >= 200 and atr:
-        for name, average in (("ema", _ema(prices, 200)[-1]), ("sma", sum(prices[-200:]) / 200)):
-            for anchor, price in anchors:
-                if price is not None:
-                    distances[f"{name}200_{anchor}_atr"] = abs(price - average) / atr
+    distances = _ma200_distances(prices, atr, anchors)
     return {
         "rsi14": rsi[-1] if rsi else None, "rsi_divergence": _divergence(pivots, rsi, side),
         "macd_line_divergence": _divergence(pivots, macd, side),

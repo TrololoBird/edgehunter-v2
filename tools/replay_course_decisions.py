@@ -28,27 +28,35 @@ VARIANTS = ("baseline", "range_half", "no_score")
 
 
 class ReplayJournal:
-    """In-memory implementation of the journal operations used by SignalBook."""
+    """Single-signal journal with the awaitable write interface used by SignalBook."""
 
     def __init__(self, row):
         self.row = row
         self.outcomes = {}
         self.events = []
 
+    def _require_signal(self, signal_id):
+        if signal_id != self.row["signal_id"]:
+            raise ValueError(f"Replay write for a different signal: {signal_id}")
+
     async def update_signal_state(self, signal_id, state, **changes):
+        self._require_signal(signal_id)
         details = changes.pop("event_details", None)
         self.row.update(state=state, **changes)
         if details:
             self.row.update(details)
 
     async def record_first_touch(self, signal_id, stamp, **kwargs):
+        self._require_signal(signal_id)
         self.row["first_touch_ms"] = stamp
 
     async def record_trade_events(self, signal_id, events):
+        self._require_signal(signal_id)
         self.events.extend(events)
 
-    async def record_ab_outcomes(self, *, track_a=None, track_b=None, track_c=None,
+    async def record_ab_outcomes(self, *, signal_id, track_a=None, track_b=None, track_c=None,
                                  close_signal=False, events=(), **kwargs):
+        self._require_signal(signal_id)
         self.events.extend(events)
         for track, outcome in zip(("a", "b", "c"), (track_a, track_b, track_c), strict=True):
             if outcome is not None:

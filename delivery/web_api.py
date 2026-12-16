@@ -2036,6 +2036,10 @@ async def _fetch_binance_klines(
             raw = await run_with_sem()
     else:
         raw = await run_with_sem()
+    return _parse_binance_klines(raw)
+
+
+def _parse_binance_klines(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
     candles = []
@@ -2079,6 +2083,19 @@ def _pump_move_pct(state: Mapping[str, Any]) -> float | None:
     return (reference / base - 1) * 100
 
 
+def _classify_rest_chart_candles(candles, width, as_of_ms) -> list[dict]:
+    visible = [bar for bar in candles if bar["ts_ms"] <= as_of_ms]
+    # Unbounded REST klines have no final bit. A stale response can still
+    # contain a forming tail even after its scheduled close on our clock.
+    return [
+        {**bar, "bar_status": (
+            "final" if index + 1 < len(visible) and bar["ts_ms"] + width <= as_of_ms
+            else "provisional"
+        )}
+        for index, bar in enumerate(visible)
+    ]
+
+
 async def _on_demand_coin_fallback(
     pool, symbol: str, timeframe: str, direction: str, *,
     session: aiohttp.ClientSession | None = None,
@@ -2093,16 +2110,7 @@ async def _on_demand_coin_fallback(
         return None
     as_of_ms = _now_ms()
     width = TIMEFRAME_MS[timeframe]
-    visible = [bar for bar in candles if bar["ts_ms"] <= as_of_ms]
-    # Unbounded REST klines have no final bit. A stale response can still
-    # contain a forming tail even after its scheduled close on our clock.
-    candles = [
-        {**bar, "bar_status": (
-            "final" if index + 1 < len(visible) and bar["ts_ms"] + width <= as_of_ms
-            else "provisional"
-        )}
-        for index, bar in enumerate(visible)
-    ]
+    candles = _classify_rest_chart_candles(candles, width, as_of_ms)
     price = candles[-1]["close"] if candles else (pd_state or {}).get("last_close")
     if price is None and pd_state is None:
         return None

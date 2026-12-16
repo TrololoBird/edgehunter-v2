@@ -288,6 +288,31 @@ class SignalsRepository:
             event_details,
         )
 
+    @staticmethod
+    def _invalidate_pending_conflicts(connection, signal_id, entered):
+        sym_row = connection.execute(
+            "SELECT symbol, json_extract(setup_json,'$.structure_tf') AS tf FROM signals WHERE signal_id=?",
+            (signal_id,),
+        ).fetchone()
+        if sym_row is not None:
+            entered_rank = TF_RANK.get(sym_row["tf"])
+            other_pending = connection.execute("""
+                SELECT signal_id, json_extract(setup_json,'$.structure_tf') AS tf
+                FROM signals WHERE symbol=? AND signal_id<>? AND state='PENDING'
+            """, (sym_row["symbol"], signal_id)).fetchall()
+            for other in other_pending:
+                other_rank = TF_RANK.get(other["tf"])
+                if entered_rank is not None and other_rank is not None and other_rank > entered_rank:
+                    continue
+                connection.execute("""
+                    UPDATE signals SET state='INVALIDATED',
+                        closed_at_ms=COALESCE(closed_at_ms, ?),
+                        reject_reason=COALESCE(reject_reason, 'CONFLICTING_SIGNAL_FILLED'),
+                        terminal_reason=COALESCE(terminal_reason, 'CONFLICTING_SIGNAL_FILLED')
+                    WHERE signal_id=? AND state='PENDING'
+                """, (entered, other["signal_id"]))
+                trade_journal.sync_model(connection, other["signal_id"])
+
     def _update_signal_state_sync(self, signal_id: str, new_state: str, triggered: Optional[int], entered: Optional[int], closed: Optional[int],
                                   entry_fill_px: Optional[float] = None, reject_reason: str | None = None,
                                   event_details: dict[str, Any] | None = None) -> None:
@@ -318,28 +343,7 @@ class SignalsRepository:
                  else None, signal_id),
             )
             if new_state == "IN_TRADE":
-                sym_row = connection.execute(
-                    "SELECT symbol, json_extract(setup_json,'$.structure_tf') AS tf FROM signals WHERE signal_id=?",
-                    (signal_id,),
-                ).fetchone()
-                if sym_row is not None:
-                    entered_rank = TF_RANK.get(sym_row["tf"])
-                    other_pending = connection.execute("""
-                        SELECT signal_id, json_extract(setup_json,'$.structure_tf') AS tf
-                        FROM signals WHERE symbol=? AND signal_id<>? AND state='PENDING'
-                    """, (sym_row["symbol"], signal_id)).fetchall()
-                    for other in other_pending:
-                        other_rank = TF_RANK.get(other["tf"])
-                        if entered_rank is not None and other_rank is not None and other_rank > entered_rank:
-                            continue
-                        connection.execute("""
-                            UPDATE signals SET state='INVALIDATED',
-                                closed_at_ms=COALESCE(closed_at_ms, ?),
-                                reject_reason=COALESCE(reject_reason, 'CONFLICTING_SIGNAL_FILLED'),
-                                terminal_reason=COALESCE(terminal_reason, 'CONFLICTING_SIGNAL_FILLED')
-                            WHERE signal_id=? AND state='PENDING'
-                        """, (entered, other["signal_id"]))
-                        trade_journal.sync_model(connection, other["signal_id"])
+                self._invalidate_pending_conflicts(connection, signal_id, entered)
                 connection.execute("""
                     INSERT OR IGNORE INTO signal_zone_uses
                     SELECT s.signal_id,s.symbol,s.zone_id,

@@ -121,19 +121,22 @@ def render_minute_card(row, *, tier1=False):
     if tier1:
         link = terminal_link(row["symbol"], tf="15m" if row["kind"].startswith("CREEPING_") else "1m", direction=row["direction"])
         return body + "\nНаблюдение за движением" + (f"\n{link}" if link else "")
-    if row.get("oi_error"):
-        oi = escape(row["oi_error"])
-    else:
-        values = [f"{label} {value:+.2f}%" for name, label in (("oi5", "5м"), ("oi15", "15м"), ("oi1h", "1ч"))
-                  if (value := row.get(name)) is not None]
-        if row.get("oi5") is not None:
-            values.append(oi_regime(row["dp5"], row["oi5"]))
-        oi = " · ".join(values) or "нет свежих данных"
+    oi = _minute_oi_summary(row)
     return (
         f"{body}\nΔOI: {oi}\n"
         "Наблюдение за движением · до постановки в очередь "
         f"{max(0, row.get('send_started_ms', 0) - row.get('received_ms', 0)) / 1000:.1f} с"
     )
+
+
+def _minute_oi_summary(row) -> str:
+    if row.get("oi_error"):
+        return escape(row["oi_error"])
+    values = [f"{label} {value:+.2f}%" for name, label in (("oi5", "5м"), ("oi15", "15м"), ("oi1h", "1ч"))
+              if (value := row.get(name)) is not None]
+    if row.get("oi5") is not None:
+        values.append(oi_regime(row["dp5"], row["oi5"]))
+    return " · ".join(values) or "нет свежих данных"
 
 
 def _signed_usd(value):
@@ -160,6 +163,19 @@ def _signed_num(value, decimals=2):
         return "—"
     prefix = "+\u2060" if value >= 0 else "-\u2060"
     return f"{prefix}{abs(value):.{decimals}f}"
+
+
+def _macro_rebound_pair_line(pair_status, pair_symbol) -> str | None:
+    if not isinstance(pair_status, dict) or not (pair_status.get("pair_symbol") or pair_symbol):
+        return None
+    p_sym = escape(str(pair_status.get("pair_symbol") or pair_symbol))
+    p_rec = pair_status.get("reclaim_ratio")
+    p_rec_txt = f"{p_rec * 100:.0f}%" if isinstance(p_rec, (int, float)) and isfinite(p_rec) else "—"
+    p_spot = _signed_usd(pair_status.get("delta_cvd_spot"))
+    if pair_status.get("synced"):
+        return f"Пара {p_sym}: синхронно (Reclaim {p_rec_txt} · ΔCVD spot {p_spot})"
+    p_phase = escape(str(pair_status.get("phase") or "IDLE"))
+    return f"Пара {p_sym} ({p_phase}): Reclaim {p_rec_txt} · ΔCVD spot {p_spot}"
 
 
 def render_macro_rebound_card(event) -> str:
@@ -206,17 +222,8 @@ def render_macro_rebound_card(event) -> str:
     )
 
     lines = [header, line_price, line_imp, line_flow, line_book]
-    pair_status = get("pair_status")
-    if isinstance(pair_status, dict) and (pair_status.get("pair_symbol") or pair_symbol):
-        p_sym = escape(str(pair_status.get("pair_symbol") or pair_symbol))
-        p_rec = pair_status.get("reclaim_ratio")
-        p_rec_txt = f"{p_rec * 100:.0f}%" if isinstance(p_rec, (int, float)) and isfinite(p_rec) else "—"
-        p_spot = _signed_usd(pair_status.get("delta_cvd_spot"))
-        if pair_status.get("synced"):
-            lines.append(f"Пара {p_sym}: синхронно (Reclaim {p_rec_txt} · ΔCVD spot {p_spot})")
-        else:
-            p_phase = escape(str(pair_status.get("phase") or "IDLE"))
-            lines.append(f"Пара {p_sym} ({p_phase}): Reclaim {p_rec_txt} · ΔCVD spot {p_spot}")
+    if pair_line := _macro_rebound_pair_line(get("pair_status"), pair_symbol):
+        lines.append(pair_line)
 
     tags = get("tags") or ()
     if tags:

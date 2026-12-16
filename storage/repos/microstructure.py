@@ -132,41 +132,49 @@ class MicrostructureRepository:
             )
         """, (outbox_id, candidate_id))
 
+    @staticmethod
+    def _save_minute_wave(db, symbol, wave):
+        if wave is None:
+            db.execute("DELETE FROM minute_impulse_waves WHERE symbol=?", (symbol,))
+            return
+        db.execute("""INSERT INTO minute_impulse_waves(symbol,state_json) VALUES (?,?)
+                      ON CONFLICT(symbol) DO UPDATE SET state_json=excluded.state_json""",
+                   (symbol, json.dumps(asdict(wave), allow_nan=False)))
+
+    def _save_minute_candidate(self, db, symbol, item, received_ms, evaluated_ms, oi15, tier1_delivery):
+        event, observed, reason, channel, episode = item
+        if observed:
+            cursor = db.execute("""
+                INSERT OR IGNORE INTO microstructure_events
+                (family,symbol,direction,ts_ms,kind,episode_ms,price,turnover,rvol,imbalance,
+                 oi15,received_ms,evaluated_ms)
+                VALUES ('minute',?,?,?,?,?,?,?,?,?,?,?,?)
+            """, (symbol, event.direction, event.ts_ms, event.kind, episode, event.price,
+                  event.turnover, event.rvol, event.imbalance, oi15, received_ms, evaluated_ms))
+            if not cursor.rowcount:
+                return
+        payload = asdict(event) | {"raw_kind": event.kind, "evaluated_ms": evaluated_ms,
+                                   "oi15": oi15, "episode_ms": episode, "wave_fsm": True}
+        candidate = db.execute("""
+            INSERT INTO minute_alert_candidates
+            (symbol,direction,ts_ms,received_ms,payload,reject_reason,delivery_channel)
+            VALUES (?,?,?,?,?,?,?)
+        """, (symbol, event.direction, event.ts_ms, received_ms,
+              json.dumps(payload, allow_nan=False), reason, channel))
+        if tier1_delivery is not None and event.kind in TIER1_MINUTE_KINDS and reason is None and channel == "telegram":
+            outbox = db.execute("""
+                INSERT INTO delivery_outbox(created_at_ms,payload_json) VALUES (?,?)
+            """, (time.time_ns() // 1_000_000, json.dumps(tier1_delivery, allow_nan=False)))
+            self._link_minute_delivery(db, candidate.lastrowid, outbox.lastrowid)
+
     async def save_minute_batch(self, symbol, wave, wave_changed, candidates, received_ms, evaluated_ms, oi15,
                                 *, tier1_delivery=None):
         def write():
             with self._connection() as db:
                 if wave_changed:
-                    if wave is None:
-                        db.execute("DELETE FROM minute_impulse_waves WHERE symbol=?", (symbol,))
-                    else:
-                        db.execute("""INSERT INTO minute_impulse_waves(symbol,state_json) VALUES (?,?)
-                                      ON CONFLICT(symbol) DO UPDATE SET state_json=excluded.state_json""",
-                                   (symbol, json.dumps(asdict(wave), allow_nan=False)))
-                for event, observed, reason, channel, episode in candidates:
-                    if observed:
-                        cursor = db.execute("""
-                            INSERT OR IGNORE INTO microstructure_events
-                            (family,symbol,direction,ts_ms,kind,episode_ms,price,turnover,rvol,imbalance,
-                             oi15,received_ms,evaluated_ms)
-                            VALUES ('minute',?,?,?,?,?,?,?,?,?,?,?,?)
-                        """, (symbol, event.direction, event.ts_ms, event.kind, episode, event.price,
-                              event.turnover, event.rvol, event.imbalance, oi15, received_ms, evaluated_ms))
-                        if not cursor.rowcount:
-                            continue
-                    payload = asdict(event) | {"raw_kind": event.kind, "evaluated_ms": evaluated_ms,
-                                               "oi15": oi15, "episode_ms": episode, "wave_fsm": True}
-                    candidate = db.execute("""
-                        INSERT INTO minute_alert_candidates
-                        (symbol,direction,ts_ms,received_ms,payload,reject_reason,delivery_channel)
-                        VALUES (?,?,?,?,?,?,?)
-                    """, (symbol, event.direction, event.ts_ms, received_ms,
-                          json.dumps(payload, allow_nan=False), reason, channel))
-                    if tier1_delivery is not None and event.kind in TIER1_MINUTE_KINDS and reason is None and channel == "telegram":
-                        outbox = db.execute("""
-                            INSERT INTO delivery_outbox(created_at_ms,payload_json) VALUES (?,?)
-                        """, (time.time_ns() // 1_000_000, json.dumps(tier1_delivery, allow_nan=False)))
-                        self._link_minute_delivery(db, candidate.lastrowid, outbox.lastrowid)
+                    self._save_minute_wave(db, symbol, wave)
+                for item in candidates:
+                    self._save_minute_candidate(db, symbol, item, received_ms, evaluated_ms, oi15, tier1_delivery)
         await self._run_write(write)
 
     async def load_zone_watches(self, symbol):

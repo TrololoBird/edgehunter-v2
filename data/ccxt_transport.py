@@ -153,19 +153,9 @@ class VenueBudget:
             return
         self.http_429 += status == 429
         delay = self.backoff * jitter_uniform(0.85, 1.15)
-        retry = headers.get("retry-after")
-        if retry:
-            try:
-                parsed_retry = float(retry)
-                if math.isfinite(parsed_retry):
-                    delay = parsed_retry
-            except ValueError:
-                try:
-                    parsed_retry = parsedate_to_datetime(retry).timestamp() - time.time()
-                    if math.isfinite(parsed_retry):
-                        delay = parsed_retry
-                except (TypeError, ValueError, OverflowError):
-                    pass
+        retry_delay = self._retry_after_seconds(headers.get("retry-after"))
+        if retry_delay is not None:
+            delay = retry_delay
         ban = _BAN_UNTIL.search(body or "")
         if ban:
             ban_delay = int(ban[1]) / 1000 - time.time()
@@ -175,6 +165,19 @@ class VenueBudget:
         delay = max(1.0, delay) if math.isfinite(delay) else 60.0
         self.resume_at = max(self.resume_at, time.monotonic() + delay)
         self.backoff = min(60.0, self.backoff * 2)
+
+    @staticmethod
+    def _retry_after_seconds(retry: str | None) -> float | None:
+        if not retry:
+            return None
+        try:
+            seconds = float(retry)
+        except ValueError:
+            try:
+                seconds = parsedate_to_datetime(retry).timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError):
+                return None
+        return seconds if math.isfinite(seconds) else None
 
 
 class _BudgetedClient:
@@ -428,23 +431,26 @@ class MultiExchangeTransport:
                         instruments[instrument.native_id] = instrument
                 previous = self.instruments.get(venue, {})
                 if instruments and instruments != previous:
-                    added = instruments.keys() - previous.keys()
-                    removed = previous.keys() - instruments.keys()
-                    changed = {key for key in instruments.keys() & previous.keys() if instruments[key] != previous[key]}
-                    self.instruments[venue] = instruments
-                    by_asset = defaultdict(list)
-                    for asset, contracts in self.by_asset.items():
-                        by_asset[asset].extend(item for item in contracts if item.venue != venue)
-                    for instrument in instruments.values():
-                        by_asset[instrument.asset].append(instrument)
-                    self.by_asset = by_asset
+                    self._apply_secondary_catalog(venue, instruments, previous)
                     catalog_changed = True
-                    logger.info("CCXT %s secondary catalog diff added=%s removed=%s changed=%s",
-                                venue, sorted(added), sorted(removed), sorted(changed))
             except Exception as error:
                 logger.warning("CCXT %s secondary catalog reload failed: %s", venue, type(error).__name__)
         if catalog_changed:
             self.catalog_updated.set()
+
+    def _apply_secondary_catalog(self, venue, instruments, previous) -> None:
+        added = instruments.keys() - previous.keys()
+        removed = previous.keys() - instruments.keys()
+        changed = {key for key in instruments.keys() & previous.keys() if instruments[key] != previous[key]}
+        self.instruments[venue] = instruments
+        by_asset = defaultdict(list)
+        for asset, contracts in self.by_asset.items():
+            by_asset[asset].extend(item for item in contracts if item.venue != venue)
+        for instrument in instruments.values():
+            by_asset[instrument.asset].append(instrument)
+        self.by_asset = by_asset
+        logger.info("CCXT %s secondary catalog diff added=%s removed=%s changed=%s",
+                    venue, sorted(added), sorted(removed), sorted(changed))
 
     async def __aenter__(self) -> MultiExchangeTransport:
         for client in self.clients.values():
@@ -655,23 +661,28 @@ class MultiExchangeTransport:
             venues_raw = entry[1]
             if not coin or not isinstance(venues_raw, (list, tuple)):
                 continue
-            by_venue: dict[str, float] = {}
-            for pair in venues_raw:
-                if not isinstance(pair, (list, tuple)) or len(pair) < 2 or not isinstance(pair[1], dict):
-                    continue
-                venue_name = str(pair[0] or "")
-                if venue_name not in {"BinPerp", "BybitPerp", "HlPerp"}:
-                    continue
-                try:
-                    rate = float(pair[1]["fundingRate"])
-                    hours = float(pair[1].get("fundingIntervalHours") or 8.0)
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if math.isfinite(rate) and math.isfinite(hours) and hours > 0:
-                    by_venue[venue_name] = rate * 8.0 / hours
+            by_venue = self._normalize_funding_rows(venues_raw)
             if by_venue:
                 out[coin] = by_venue
         return out
+
+    @staticmethod
+    def _normalize_funding_rows(venues_raw) -> dict[str, float]:
+        by_venue: dict[str, float] = {}
+        for pair in venues_raw:
+            if not isinstance(pair, (list, tuple)) or len(pair) < 2 or not isinstance(pair[1], dict):
+                continue
+            venue_name = str(pair[0] or "")
+            if venue_name not in {"BinPerp", "BybitPerp", "HlPerp"}:
+                continue
+            try:
+                rate = float(pair[1]["fundingRate"])
+                hours = float(pair[1].get("fundingIntervalHours") or 8.0)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(rate) and math.isfinite(hours) and hours > 0:
+                by_venue[venue_name] = rate * 8.0 / hours
+        return by_venue
 
     async def hyperliquid_hlp_children(self, vault_address: str) -> tuple[str, ...]:
         details = await self.rest(
@@ -763,31 +774,40 @@ class MultiExchangeTransport:
             except Exception as exc:
                 log_rest_failure(logger, venue, f"leverage_tiers {inst.symbol}", exc)
                 continue
-            if not tiers:
-                continue
-            tier0 = min(
-                (t for t in tiers if isinstance(t, dict) and t.get("maxLeverage") is not None),
-                key=lambda t: (int(t.get("tier") or 9999), -float(t.get("maxLeverage") or 0)),
-                default=None,
-            )
-            if tier0 is None:
-                continue
-            try:
-                max_lev = float(tier0["maxLeverage"])
-            except (TypeError, ValueError):
-                max_lev = None
-            if max_lev is not None and (not math.isfinite(max_lev) or max_lev <= 1.0):
-                max_lev = None
-            try:
-                mmr_raw = tier0.get("maintenanceMarginRate")
-                mmr = float(mmr_raw) if mmr_raw is not None else _DEFAULT_MMR
-            except (TypeError, ValueError):
-                mmr = _DEFAULT_MMR
-            if not math.isfinite(mmr) or not 0.0 < mmr < 0.5:
-                mmr = _DEFAULT_MMR
-            if max_lev is not None:
-                return max_lev, mmr
+            limits = self._tier_limits(tiers)
+            if limits is not None:
+                return limits
+        return self._binance_leverage_fallback(native_symbol)
 
+    @staticmethod
+    def _tier_limits(tiers) -> tuple[float, float] | None:
+        if not tiers:
+            return None
+        tier0 = min(
+            (t for t in tiers if isinstance(t, dict) and t.get("maxLeverage") is not None),
+            key=lambda t: (int(t.get("tier") or 9999), -float(t.get("maxLeverage") or 0)),
+            default=None,
+        )
+        if tier0 is None:
+            return None
+        try:
+            max_lev = float(tier0["maxLeverage"])
+        except (TypeError, ValueError):
+            max_lev = None
+        if max_lev is not None and (not math.isfinite(max_lev) or max_lev <= 1.0):
+            max_lev = None
+        try:
+            mmr_raw = tier0.get("maintenanceMarginRate")
+            mmr = float(mmr_raw) if mmr_raw is not None else _DEFAULT_MMR
+        except (TypeError, ValueError):
+            mmr = _DEFAULT_MMR
+        if not math.isfinite(mmr) or not 0.0 < mmr < 0.5:
+            mmr = _DEFAULT_MMR
+        if max_lev is not None:
+            return max_lev, mmr
+        return None
+
+    def _binance_leverage_fallback(self, native_symbol: str | None) -> tuple[float | None, float]:
         # Fallback: Binance exchangeInfo limits.leverage.max (if present) and default MMR=0.005.
         bn_client = self.clients.get(BINANCE_VENUE)
         bn_inst = self.instruments.get(BINANCE_VENUE, {}).get(native_symbol or "")
