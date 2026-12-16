@@ -2,7 +2,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: ['**']
   workflow_dispatch:
 
 permissions:
@@ -76,7 +76,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 0
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
@@ -107,7 +107,14 @@ jobs:
               elif suffix == ".sh":
                   with path.open("rb") as script:
                       shebang = script.readline().strip()
-                  shell = "sh" if shebang in {b"#!/bin/sh", b"#!/usr/bin/env sh"} else "bash"
+                  words = shebang.removeprefix(b"#!").split()
+                  if words and words[0] in {b"/usr/bin/env", b"/bin/env"}:
+                      words = words[1:]
+                      if words and words[0] == b"-S":
+                          words = words[1:]
+                  shell = pathlib.PurePosixPath(os.fsdecode(words[0])).name if words else ""
+                  if not shebang.startswith(b"#!") or shell not in {"sh", "bash", "dash"}:
+                      raise SystemExit(f"{path}: declare bash, dash or sh in the shebang")
                   subprocess.run([shell, "-n", "--", str(path)], check=True)
                   counts["shell"] += 1
               else:
@@ -126,7 +133,7 @@ jobs:
         run: |
           workdir=$(mktemp -d)
           trap 'rm -rf -- "$workdir"' EXIT
-          curl --fail --silent --show-error --location --max-time 60 \
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 60 \
             --output "$workdir/actionlint.tar.gz" \
             https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
           printf '%s  %s\n' 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 "$workdir/actionlint.tar.gz" | sha256sum --check -
@@ -134,9 +141,7 @@ jobs:
           "$workdir/actionlint" -shellcheck= -pyflakes=
       - name: Check pull request patch for whitespace errors
         if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: git diff --check "$BASE_SHA" HEAD
+        run: git diff --check HEAD^1 HEAD # Check the PR merge tree against its actual base parent.
 
   required:
     name: EdgeHunter CI gate
