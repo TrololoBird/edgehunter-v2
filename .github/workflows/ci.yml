@@ -34,7 +34,7 @@ jobs:
             requirements-dev.txt
             constraints.txt
       - name: Install constrained dependencies
-        run: python -m pip install -c constraints.txt -r requirements-dev.txt
+        run: python -m pip install --only-binary :all: -c constraints.txt -r requirements-dev.txt
       - name: Verify dependencies
         run: python -m pip check
       - name: Reject stale orjson in the resolved environment
