@@ -13,6 +13,15 @@ from engine.course_structure import (
 )
 
 
+def _same_chart_poc(parent_meta, flip_meta, tick: float) -> bool:
+    parent_price = parent_meta.get("poc")
+    flip_price = flip_meta.get("poc")
+    return (
+        parent_price is not None and flip_price is not None
+        and round_to_tick(parent_price, tick, "nearest") == round_to_tick(flip_price, tick, "nearest")
+    )
+
+
 def coalesce_chart_flips(zones: Sequence[dict[str, Any]], tick: float | None) -> list[dict[str, Any]]:
     """Render linked same-price flips as one line without changing structural levels."""
     if not tick or not math.isfinite(tick) or tick <= 0:
@@ -27,11 +36,7 @@ def coalesce_chart_flips(zones: Sequence[dict[str, Any]], tick: float | None) ->
         parent = by_id.get(meta.get("flipped_from"))
         if parent is None or parent["zone_id"] == flip["zone_id"] or parent["zone_id"] in hidden:
             continue
-        parent_price = (parent.get("structure") or {}).get("poc")
-        flip_price = meta.get("poc")
-        if parent_price is None or flip_price is None:
-            continue
-        if round_to_tick(parent_price, tick, "nearest") != round_to_tick(flip_price, tick, "nearest"):
+        if not _same_chart_poc(parent.get("structure") or {}, meta, tick):
             continue
         confirmed = bool(flip.get("is_active") and flip.get("confirmed_at") and not meta.get("invalidated"))
         keep, hide = (flip, parent) if confirmed else (parent, flip)

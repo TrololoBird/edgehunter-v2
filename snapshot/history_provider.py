@@ -59,19 +59,25 @@ class CandleHistoryProvider:
             cached = memory
         rows = {bar.ts_ms: bar for bar in cached if bar.ts_ms in opens}
         missing = set(opens) - rows.keys()
-        recovered = {}
-        if missing:
-            first, stop = min(missing), max(missing) + width
-            for start in range(first, stop, 499 * width):
-                end = min(start + 499 * width, stop)
-                if not any(stamp in missing for stamp in range(start, end, width)):
-                    continue
-                for bar in await fetch(symbol, timeframe, start, end):
-                    if start <= bar.ts_ms < end and bar.ts_ms in missing:
-                        recovered[bar.ts_ms] = bar
+        recovered = await self._recover_missing(symbol, timeframe, width, missing, fetch)
         rows.update(recovered)
         return (tuple(rows[stamp] for stamp in opens if stamp in rows),
                 tuple(recovered[stamp] for stamp in sorted(recovered)))
+
+    @staticmethod
+    async def _recover_missing(symbol, timeframe, width, missing, fetch):
+        if not missing:
+            return {}
+        recovered = {}
+        first, stop = min(missing), max(missing) + width
+        for start in range(first, stop, 499 * width):
+            end = min(start + 499 * width, stop)
+            if not any(stamp in missing for stamp in range(start, end, width)):
+                continue
+            for bar in await fetch(symbol, timeframe, start, end):
+                if start <= bar.ts_ms < end and bar.ts_ms in missing:
+                    recovered[bar.ts_ms] = bar
+        return recovered
 
     def candles(self, symbol, timeframe, *, as_of_ms, max_items, require_taker_buy_quote=False):
         if max_items <= 0:

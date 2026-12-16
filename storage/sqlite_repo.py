@@ -25,6 +25,7 @@ from storage.repos.microstructure import MicrostructureRepository
 
 
 DEFAULT_DB_PATH = Path("data/edgehunter_v2_clean.db")
+_DELIVERY_OUTBOX_INFO = "PRAGMA table_info(delivery_outbox)"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS minute_alert_candidates (
@@ -248,20 +249,27 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
         connection.execute("PRAGMA temp_store = MEMORY")
         return connection
 
+    def _writer_thread_connection(self) -> sqlite3.Connection:
+        tid = threading.get_ident()
+        if self._writer_conn is None or self._writer_thread_id != tid:
+            self._close_writer_connection()
+            self._writer_conn = self._connect()
+            self._writer_thread_id = tid
+        return self._writer_conn
+
+    def _rollback_connection(self, connection: sqlite3.Connection, *, reused: bool) -> None:
+        if not connection.in_transaction:
+            return
+        try:
+            connection.rollback()
+        except sqlite3.Error:
+            if reused:
+                self._close_writer_connection()
+
     @contextmanager
     def _connection(self, *, immediate: bool = True) -> Iterator[sqlite3.Connection]:
-        tid = threading.get_ident()
-        is_writer_thread = threading.current_thread().name.startswith("sqlite-writer")
-        reused = False
-        if is_writer_thread:
-            if self._writer_conn is None or self._writer_thread_id != tid:
-                self._close_writer_connection()
-                self._writer_conn = self._connect()
-                self._writer_thread_id = tid
-            connection = self._writer_conn
-            reused = True
-        else:
-            connection = self._connect()
+        reused = threading.current_thread().name.startswith("sqlite-writer")
+        connection = self._writer_thread_connection() if reused else self._connect()
         try:
             if immediate:
                 connection.execute("BEGIN IMMEDIATE")
@@ -269,12 +277,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             if connection.in_transaction:
                 connection.commit()
         except BaseException:
-            if connection.in_transaction:
-                try:
-                    connection.rollback()
-                except sqlite3.Error:
-                    if reused:
-                        self._close_writer_connection()
+            self._rollback_connection(connection, reused=reused)
             raise
         finally:
             if not reused:
@@ -491,6 +494,43 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             WHERE outbox_id=?
         """, (state, ack_ms, row_id))
 
+    @staticmethod
+    def _mark_claimed_zones_ambiguous(db, payload_json):
+        if not payload_json:
+            return
+        try:
+            payload = json.loads(payload_json)
+        except ValueError:
+            return
+        if not isinstance(payload, dict) or not (keys := payload.get("_zone_alert_keys")):
+            return
+        db.executemany("""
+            UPDATE breakout_zone_watch SET
+                status=CASE status WHEN 'RECLAIMED' THEN 'COMPLETED' ELSE 'BROKEN' END,
+                delivered_ms=NULL,delivery_reason='AMBIGUOUS_VERIFY'
+            WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
+        """, [(k[0], k[1]) for k in keys if isinstance(k, list) and len(k) == 2])
+
+    @staticmethod
+    def _mark_followup_ids_ambiguous(db, ids):
+        db.executemany("""
+            UPDATE trade_events SET tg_state='AMBIGUOUS_VERIFY',tg_retry_at_ms=? WHERE id=?
+        """, [(time.time_ns() // 1_000_000 + 120_000, event_id) for event_id in ids])
+
+    @staticmethod
+    def _recover_followup_row(db, row, linked):
+        state = row["state"]
+        if state == "PENDING":
+            return
+        if state == "AMBIGUOUS_VERIFY":
+            SQLiteRepo._mark_followup_ids_ambiguous(db, linked)
+            return
+        if state in {"AMBIGUOUS", "RETRY", "SENDING"}:
+            state = "SKIPPED_AMBIGUOUS"
+        db.executemany("""
+            UPDATE trade_events SET tg_state=?,tg_message_id=?,tg_retry_at_ms=NULL WHERE id=?
+        """, [(state, row["telegram_message_id"], event_id) for event_id in linked])
+
     async def recover_delivery_claims(self, cutoff_ms: int | None = None) -> int:
         def write():
             with self._connection() as db:
@@ -502,19 +542,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                 """, (cutoff_ms, cutoff_ms)).fetchall()
                 for row in rows:
                     self._update_linked_delivery(db, row["id"], "AMBIGUOUS_VERIFY")
-                    if row["payload_json"]:
-                        try:
-                            payload = json.loads(row["payload_json"])
-                            keys = (payload.get("_zone_alert_keys") or ()) if isinstance(payload, dict) else ()
-                        except ValueError:
-                            keys = ()
-                        if keys:
-                            db.executemany("""
-                                UPDATE breakout_zone_watch SET
-                                    status=CASE status WHEN 'RECLAIMED' THEN 'COMPLETED' ELSE 'BROKEN' END,
-                                    delivered_ms=NULL,delivery_reason='AMBIGUOUS_VERIFY'
-                                WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
-                            """, [(k[0], k[1]) for k in keys if isinstance(k, list) and len(k) == 2])
+                    self._mark_claimed_zones_ambiguous(db, row["payload_json"])
                 if cutoff_ms is None:
                     self._recover_followups(db)
                 return len(rows)
@@ -539,25 +567,12 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                 except ValueError:
                     continue
             linked = pending.intersection(trade_journal.normalize_followup_ids(ids))
-            if row["state"] != "PENDING":
-                state = row["state"]
-                if state == "AMBIGUOUS_VERIFY":
-                    db.executemany("""
-                        UPDATE trade_events SET tg_state='AMBIGUOUS_VERIFY',tg_retry_at_ms=? WHERE id=?
-                    """, [(time.time_ns() // 1_000_000 + 120_000, event_id) for event_id in linked])
-                    pending.difference_update(linked)
-                    continue
-                if state in {"AMBIGUOUS", "RETRY", "SENDING"}:
-                    state = "SKIPPED_AMBIGUOUS"
-                db.executemany("""
-                    UPDATE trade_events SET tg_state=?,tg_message_id=?,tg_retry_at_ms=NULL WHERE id=?
-                """, [(state, row["telegram_message_id"], event_id) for event_id in linked])
+            SQLiteRepo._recover_followup_row(db, row, linked)
             pending.difference_update(linked)
-            if not pending:
+            # The old AMBIGUOUS_VERIFY branch continued before testing whether pending was empty.
+            if not pending and row["state"] != "AMBIGUOUS_VERIFY":
                 break
-        db.executemany("""
-            UPDATE trade_events SET tg_state='AMBIGUOUS_VERIFY',tg_retry_at_ms=? WHERE id=?
-        """, [(time.time_ns() // 1_000_000 + 120_000, event_id) for event_id in pending])
+        SQLiteRepo._mark_followup_ids_ambiguous(db, pending)
 
     async def finish_delivery(self, row_id: int, state: str, *, ack_ms: int | None = None,
                               message_id: int | None = None, retry_at_ms: int | None = None,
@@ -890,7 +905,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
 
     @staticmethod
     def _migrate_radar_replies_v13(connection: sqlite3.Connection) -> None:
-        columns = {row["name"] for row in connection.execute("PRAGMA table_info(delivery_outbox)")}
+        columns = {row["name"] for row in connection.execute(_DELIVERY_OUTBOX_INFO)}
         for name, sql_type in (("reply_outbox_id", "INTEGER"), ("telegram_message_id", "INTEGER"),
                                ("reply_kind", "TEXT")):
             if name not in columns:
@@ -1065,7 +1080,7 @@ CREATE TABLE IF NOT EXISTS macro_rebound_outcomes (
 
     @staticmethod
     def _migrate_outbox_claims(connection: sqlite3.Connection) -> None:
-        columns = {row["name"] for row in connection.execute("PRAGMA table_info(delivery_outbox)")}
+        columns = {row["name"] for row in connection.execute(_DELIVERY_OUTBOX_INFO)}
         if "sending_started_at_ms" not in columns:
             connection.execute("ALTER TABLE delivery_outbox ADD COLUMN sending_started_at_ms INTEGER")
 
@@ -1092,7 +1107,7 @@ CREATE TABLE IF NOT EXISTS macro_rebound_outcomes (
 
     @staticmethod
     def _migrate_outcome_provenance(connection: sqlite3.Connection) -> None:
-        outbox_columns = {row["name"] for row in connection.execute("PRAGMA table_info(delivery_outbox)")}
+        outbox_columns = {row["name"] for row in connection.execute(_DELIVERY_OUTBOX_INFO)}
         if "next_attempt_at_ms" not in outbox_columns:
             connection.execute("ALTER TABLE delivery_outbox ADD COLUMN next_attempt_at_ms INTEGER")
         if "dedup_key" not in outbox_columns:

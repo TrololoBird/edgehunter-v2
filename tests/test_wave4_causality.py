@@ -102,9 +102,10 @@ def test_macro_rebound_requires_a_distinct_oi_sample_and_saves_outbox_atomically
         with repo._connection() as db:
             db.execute("""CREATE TRIGGER fail_outbox BEFORE INSERT ON delivery_outbox
                           BEGIN SELECT RAISE(ABORT, 'fixture rejection'); END""")
+        checkpoint_to_save = engine.checkpoint()
+        deliveries = {event.signal_id: payload}
         with pytest.raises(sqlite3.IntegrityError, match="fixture rejection"):
-            await repo.save_macro_rebound_checkpoint(end, engine.checkpoint(), [event],
-                                                     deliveries={event.signal_id: payload})
+            await repo.save_macro_rebound_checkpoint(end, checkpoint_to_save, [event], deliveries=deliveries)
         assert await repo.load_macro_rebound_checkpoint() is None
         assert await repo.pending_macro_rebound_signals(since_ms=0) == []
         with repo._connection() as db:

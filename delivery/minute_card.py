@@ -43,39 +43,42 @@ def render_zone_breakout_batch(kind, side, symbols, btc_change):
     return f"⚡ Синхронный {ZONE_LABELS[kind].lower()} {level} по рынку · {len(symbols)} пар ({tickers}) · BTC 15m {btc_change}"
 
 
+def _zone_breakout_label(kind: str, level_tf: str, side: str) -> str:
+    if kind == "DISPLACED":
+        return f"Пробой {level_tf} уровня ({side})"
+    if kind == "RECLAIMED":
+        return f"Ложный пробой {level_tf} уровня (SFP {side})"
+    return f"Наблюдение у {level_tf} уровня ({side})"
+
+
+def _zone_extreme_note(kind, extreme, tick_size, close_px) -> str:
+    if extreme is None:
+        return ""
+    formatted = _tick_price(extreme, tick_size)
+    if kind == "DISPLACED" and formatted == close_px:
+        return ""
+    label = "Сквиз до" if kind == "RECLAIMED" else "Экстремум"
+    return f" · {label} {formatted}"
+
+
 def render_zone_breakout_card(symbol, item, tick_size):
-    side = "поддержки" if item["side"] == "support" else "сопротивления"
+    support = item["side"] == "support"
+    side = "поддержки" if support else "сопротивления"
     kind = item["kind"]
     raw_tf = item["level_tf"]
     level_tf = escape(raw_tf)
     level_px = _tick_price(item["support"], tick_size)
     close_px = _tick_price(item["price"], tick_size)
-    extreme = item.get("sweep_extreme")
-    if kind == "DISPLACED":
-        body = (
-            f"<b>{escape(symbol)} · Пробой {level_tf} уровня ({side})</b>\n"
-            f"Уровень {level_tf}: {level_px} · Закрытие {level_tf}: {close_px}"
-        )
-        if extreme is not None and _tick_price(extreme, tick_size) != close_px:
-            body += f" · Экстремум {_tick_price(extreme, tick_size)}"
-        direction = "SHORT" if item["side"] == "support" else "LONG"
-    elif kind == "RECLAIMED":
-        body = (
-            f"<b>{escape(symbol)} · Ложный пробой {level_tf} уровня (SFP {side})</b>\n"
-            f"Уровень {level_tf}: {level_px} · Закрытие 1m: {close_px}"
-        )
-        if extreme is not None:
-            body += f" · Сквиз до {_tick_price(extreme, tick_size)}"
-        direction = "LONG" if item["side"] == "support" else "SHORT"
-    else:
-        body = (
-            f"<b>{escape(symbol)} · Наблюдение у {level_tf} уровня ({side})</b>\n"
-            f"Уровень {level_tf}: {level_px} · Закрытие 1m: {close_px}"
-        )
-        if extreme is not None:
-            body += f" · Экстремум {_tick_price(extreme, tick_size)}"
-        direction = "LONG" if item["side"] == "support" else "SHORT"
+    title = _zone_breakout_label(kind, level_tf, side)
+    close_tf = level_tf if kind == "DISPLACED" else "1m"
+    note = _zone_extreme_note(kind, item.get("sweep_extreme"), tick_size, close_px)
+    body = (
+        f"<b>{escape(symbol)} · {title}</b>\n"
+        f"Уровень {level_tf}: {level_px} · Закрытие {close_tf}: {close_px}{note}"
+    )
+    long_side = support if kind != "DISPLACED" else not support
     link_tf = raw_tf if raw_tf in {"1m", "5m", "15m", "1h", "4h", "1d"} else "15m"
+    direction = "LONG" if long_side else "SHORT"
     if link := terminal_link(symbol, tf=link_tf, direction=direction):
         body += f"\n{link}"
     return body
@@ -397,15 +400,14 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
             else None
         )
 
-    plan = (
-        None if sig_type == "DUMP_START"
-        else (
+    plan = None
+    if sig_type != "DUMP_START":
+        plan = (
             _valid_plan(getattr(pd_sig, "pump_trade_plan", None))
             or _valid_plan(getattr(pd_sig, "backside_short_plan", None))
-            or _valid_plan(getattr(state, "pump_trade_plan", None) if state is not None else None)
-            or _valid_plan(getattr(state, "backside_short_plan", None) if state is not None else None)
+            or _valid_plan(getattr(state, "pump_trade_plan", None))
+            or _valid_plan(getattr(state, "backside_short_plan", None))
         )
-    )
     if sig_type == "BSE_SHORT" and plan and plan.get("shadow") is True:
         entry, stop, target = (plan.get(key) for key in ("entry_price", "sl_price", "tp1_price"))
         if all(isinstance(value, (int, float)) and isfinite(value) and value > 0
@@ -483,7 +485,10 @@ def render_market_dump_batch(signals, *, btc_dp15: float | None = None) -> str:
         rvol = getattr(sig, "rvol_15m", 0.0) or 0.0
         oi15 = _signed_pct(getattr(sig, "oi_chg_15m", None), decimals=1)
         rules = tuple(getattr(sig, "rules_matched", ()) or ())
-        mech = "ликвидации" if "LIQUIDATION_CASCADE" in rules else ("набор шортов" if "SHORT_BUILDUP_DUMP" in rules else "слив")
+        if "LIQUIDATION_CASCADE" in rules:
+            mech = "ликвидации"
+        else:
+            mech = "набор шортов" if "SHORT_BUILDUP_DUMP" in rules else "слив"
         lines.append(f"• <b>{sym}</b>: {move} · RVOL {rvol:.1f}× · ΔOI {oi15} ({mech})")
     if len(ordered) > 5:
         lines.append(f"И ещё {len(ordered) - 5} пар в том же окне.")

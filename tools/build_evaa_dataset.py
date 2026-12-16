@@ -34,6 +34,37 @@ PARQUET_DIR = Path("/opt/edgehunter-v2-live/data/parquet/EVAAUSDT")
 SYMBOL = "EVAAUSDT"
 
 
+def _bybit_open_ms_rows(batch, start_ms, end_ms, earliest):
+    rows = []
+    for k in batch:
+        ts = int(k[0])
+        earliest = min(earliest, ts)
+        if start_ms <= ts <= end_ms:
+            rows.append({
+                "open_ms": ts,
+                "open": float(k[1]),
+                "high": float(k[2]),
+                "low": float(k[3]),
+                "close": float(k[4]),
+                "base_volume": float(k[5]),
+                "quote_volume": float(k[6]),
+            })
+    return earliest, rows
+
+
+def _bybit_funding_time_ms_rows(batch, start_ms, end_ms, earliest):
+    rows = []
+    for r in batch:
+        ts = int(r["fundingRateTimestamp"])
+        earliest = min(earliest, ts)
+        if start_ms <= ts <= end_ms:
+            rows.append({
+                "funding_time_ms": ts,
+                "funding_rate": float(r["fundingRate"]),
+            })
+    return earliest, rows
+
+
 async def _fetch_bybit_klines(
     session: aiohttp.ClientSession,
     interval: str,
@@ -56,21 +87,8 @@ async def _fetch_bybit_klines(
         batch = (data.get("result") or {}).get("list") or []
         if not batch:
             break
-        earliest = cur_end
-        for k in batch:
-            ts = int(k[0])
-            if ts < earliest:
-                earliest = ts
-            if start_ms <= ts <= end_ms:
-                rows.append({
-                    "open_ms": ts,
-                    "open": float(k[1]),
-                    "high": float(k[2]),
-                    "low": float(k[3]),
-                    "close": float(k[4]),
-                    "base_volume": float(k[5]),
-                    "quote_volume": float(k[6]),
-                })
+        earliest, current_rows = _bybit_open_ms_rows(batch, start_ms, end_ms, cur_end)
+        rows.extend(current_rows)
         if earliest <= start_ms or len(batch) < 1000:
             break
         cur_end = earliest - step_ms
@@ -97,16 +115,8 @@ async def _fetch_bybit_funding(
         batch = (data.get("result") or {}).get("list") or []
         if not batch:
             break
-        earliest = cur_end
-        for r in batch:
-            ts = int(r["fundingRateTimestamp"])
-            if ts < earliest:
-                earliest = ts
-            if start_ms <= ts <= end_ms:
-                rows.append({
-                    "funding_time_ms": ts,
-                    "funding_rate": float(r["fundingRate"]),
-                })
+        earliest, current_rows = _bybit_funding_time_ms_rows(batch, start_ms, end_ms, cur_end)
+        rows.extend(current_rows)
         if earliest <= start_ms or len(batch) < 200:
             break
         cur_end = earliest - 1
@@ -164,6 +174,120 @@ def _fetch_live_api(out_dir: Path) -> dict[str, bool]:
     return res
 
 
+async def _export_binance_oi(session, summary, start_28d, now_ms):
+    # 2. Binance OI 5m (28d)
+    oi_rows = await _fetch_futures_data_5m(session, "/futures/data/openInterestHist", SYMBOL, start_28d, now_ms)
+    oi_df = pl.DataFrame([
+        {
+            "ts_ms": int(r["timestamp"]),
+            "sum_open_interest_contracts": float(r["sumOpenInterest"]),
+            "sum_open_interest_usd": float(r["sumOpenInterestValue"]),
+        }
+        for r in oi_rows
+    ]).sort("ts_ms").unique(subset=["ts_ms"], keep="last") if oi_rows else pl.DataFrame()
+    if not oi_df.is_empty():
+        oi_df.write_parquet(EXPORT_DIR / "binance_oi_5m.parquet", compression="zstd")
+        summary["files"]["binance_oi_5m.parquet"] = {"rows": oi_df.height, "min_ms": oi_df["ts_ms"].min(), "max_ms": oi_df["ts_ms"].max()}
+
+
+async def _export_binance_lsr(session, summary, start_28d, now_ms):
+    # 3. Binance LSR & Taker 5m (28d)
+    lsr_map: dict[int, dict[str, Any]] = {}
+    for endpoint, kind in (
+        ("/futures/data/topLongShortAccountRatio", "top_acc"),
+        ("/futures/data/topLongShortPositionRatio", "top_pos"),
+        ("/futures/data/globalLongShortAccountRatio", "glob"),
+        ("/futures/data/takerlongshortRatio", "taker"),
+    ):
+        batch = await _fetch_futures_data_5m(session, endpoint, SYMBOL, start_28d, now_ms)
+        for r in batch:
+            ts = int(r["timestamp"])
+            rec = lsr_map.setdefault(ts, {"ts_ms": ts})
+            if kind == "top_acc":
+                rec["top_trader_ls_accounts"] = float(r["longShortRatio"])
+            elif kind == "top_pos":
+                rec["top_trader_ls_positions"] = float(r["longShortRatio"])
+            elif kind == "glob":
+                rec["global_ls_ratio"] = float(r["longShortRatio"])
+                rec["long_account_pct"] = float(r["longAccount"])
+                rec["short_account_pct"] = float(r["shortAccount"])
+            elif kind == "taker":
+                rec["taker_buy_sell_ratio"] = float(r["buySellRatio"])
+                rec["taker_buy_vol"] = float(r["buyVol"])
+                rec["taker_sell_vol"] = float(r["sellVol"])
+    if lsr_map:
+        lsr_df = pl.DataFrame([lsr_map[k] for k in sorted(lsr_map)])
+        lsr_df.write_parquet(EXPORT_DIR / "binance_lsr_5m.parquet", compression="zstd")
+        summary["files"]["binance_lsr_5m.parquet"] = {"rows": lsr_df.height, "min_ms": lsr_df["ts_ms"].min(), "max_ms": lsr_df["ts_ms"].max()}
+
+
+async def _export_binance_mark(session, summary, start_28d, now_ms):
+    # 4. Binance Mark/Index 5m (28d)
+    mark_rows = await _fetch_klines_paginated(
+        session, f"{FAPI_BASE}/fapi/v1/markPriceKlines", "symbol", SYMBOL, "5m", start_28d, now_ms, 300_000,
+    )
+    idx_rows = await _fetch_klines_paginated(
+        session, f"{FAPI_BASE}/fapi/v1/indexPriceKlines", "pair", SYMBOL, "5m", start_28d, now_ms, 300_000,
+    )
+    mark_map = {int(k[0]): float(k[4]) for k in mark_rows}
+    idx_map = {int(k[0]): float(k[4]) for k in idx_rows}
+    all_mi = sorted(set(mark_map) | set(idx_map))
+    if all_mi:
+        mi_df = pl.DataFrame([
+            {
+                "ts_ms": ts,
+                "mark_price": mark_map.get(ts),
+                "index_price": idx_map.get(ts),
+                "basis_pct": ((mark_map[ts] / idx_map[ts] - 1.0) * 100.0) if (mark_map.get(ts) and idx_map.get(ts)) else None,
+            }
+            for ts in all_mi
+        ])
+        mi_df.write_parquet(EXPORT_DIR / "binance_mark_index_5m.parquet", compression="zstd")
+        summary["files"]["binance_mark_index_5m.parquet"] = {"rows": mi_df.height}
+
+
+async def _export_binance_funding(session, summary, start_28d, now_ms, f_interval):
+    # 5. Binance Funding (28d)
+    f_hist = await _get_json(
+        session, f"{FAPI_BASE}/fapi/v1/fundingRate",
+        {"symbol": SYMBOL, "startTime": start_28d, "endTime": now_ms, "limit": 1000},
+    )
+    if f_hist:
+        f_df = pl.DataFrame([
+            {
+                "funding_time_ms": int(r["fundingTime"]),
+                "funding_rate": float(r["fundingRate"]),
+                "funding_interval_hours": f_interval,
+                "mark_price": float(r["markPrice"]) if r.get("markPrice") else None,
+            }
+            for r in f_hist
+        ]).sort("funding_time_ms")
+        f_df.write_parquet(EXPORT_DIR / "binance_funding.parquet", compression="zstd")
+        summary["files"]["binance_funding.parquet"] = {"rows": f_df.height}
+
+
+async def _export_bybit(session, summary, start_28d, now_ms, start_7d):
+    # 6. Bybit Linear (klines, OI, funding)
+    for tf_b, step_b, s_b, fname_b in (
+        ("5", 300_000, start_7d, "bybit_futures_5m.parquet"),
+        ("60", 3_600_000, start_28d, "bybit_futures_1h.parquet"),
+    ):
+        bdf = await _fetch_bybit_klines(session, tf_b, step_b, s_b, now_ms)
+        if not bdf.is_empty():
+            bdf.write_parquet(EXPORT_DIR / fname_b, compression="zstd")
+            summary["files"][fname_b] = {"rows": bdf.height}
+
+    boi = await _fetch_bybit_oi_5m(session, SYMBOL, start_7d, now_ms)
+    if not boi.is_empty():
+        boi.write_parquet(EXPORT_DIR / "bybit_oi_5m.parquet", compression="zstd")
+        summary["files"]["bybit_oi_5m.parquet"] = {"rows": boi.height}
+
+    bfund = await _fetch_bybit_funding(session, start_28d, now_ms)
+    if not bfund.is_empty():
+        bfund.write_parquet(EXPORT_DIR / "bybit_funding.parquet", compression="zstd")
+        summary["files"]["bybit_funding.parquet"] = {"rows": bfund.height}
+
+
 async def main() -> None:
     if EXPORT_DIR.exists():
         shutil.rmtree(EXPORT_DIR)
@@ -205,109 +329,15 @@ async def main() -> None:
             df.write_parquet(EXPORT_DIR / fname, compression="zstd")
             summary["files"][fname] = {"rows": df.height, "min_ms": df["open_ms"].min(), "max_ms": df["open_ms"].max()}
 
-        # 2. Binance OI 5m (28d)
-        oi_rows = await _fetch_futures_data_5m(session, "/futures/data/openInterestHist", SYMBOL, start_28d, now_ms)
-        oi_df = pl.DataFrame([
-            {
-                "ts_ms": int(r["timestamp"]),
-                "sum_open_interest_contracts": float(r["sumOpenInterest"]),
-                "sum_open_interest_usd": float(r["sumOpenInterestValue"]),
-            }
-            for r in oi_rows
-        ]).sort("ts_ms").unique(subset=["ts_ms"], keep="last") if oi_rows else pl.DataFrame()
-        if not oi_df.is_empty():
-            oi_df.write_parquet(EXPORT_DIR / "binance_oi_5m.parquet", compression="zstd")
-            summary["files"]["binance_oi_5m.parquet"] = {"rows": oi_df.height, "min_ms": oi_df["ts_ms"].min(), "max_ms": oi_df["ts_ms"].max()}
+        await _export_binance_oi(session, summary, start_28d, now_ms)
 
-        # 3. Binance LSR & Taker 5m (28d)
-        lsr_map: dict[int, dict[str, Any]] = {}
-        for endpoint, kind in (
-            ("/futures/data/topLongShortAccountRatio", "top_acc"),
-            ("/futures/data/topLongShortPositionRatio", "top_pos"),
-            ("/futures/data/globalLongShortAccountRatio", "glob"),
-            ("/futures/data/takerlongshortRatio", "taker"),
-        ):
-            batch = await _fetch_futures_data_5m(session, endpoint, SYMBOL, start_28d, now_ms)
-            for r in batch:
-                ts = int(r["timestamp"])
-                rec = lsr_map.setdefault(ts, {"ts_ms": ts})
-                if kind == "top_acc":
-                    rec["top_trader_ls_accounts"] = float(r["longShortRatio"])
-                elif kind == "top_pos":
-                    rec["top_trader_ls_positions"] = float(r["longShortRatio"])
-                elif kind == "glob":
-                    rec["global_ls_ratio"] = float(r["longShortRatio"])
-                    rec["long_account_pct"] = float(r["longAccount"])
-                    rec["short_account_pct"] = float(r["shortAccount"])
-                elif kind == "taker":
-                    rec["taker_buy_sell_ratio"] = float(r["buySellRatio"])
-                    rec["taker_buy_vol"] = float(r["buyVol"])
-                    rec["taker_sell_vol"] = float(r["sellVol"])
-        if lsr_map:
-            lsr_df = pl.DataFrame([lsr_map[k] for k in sorted(lsr_map)])
-            lsr_df.write_parquet(EXPORT_DIR / "binance_lsr_5m.parquet", compression="zstd")
-            summary["files"]["binance_lsr_5m.parquet"] = {"rows": lsr_df.height, "min_ms": lsr_df["ts_ms"].min(), "max_ms": lsr_df["ts_ms"].max()}
+        await _export_binance_lsr(session, summary, start_28d, now_ms)
 
-        # 4. Binance Mark/Index 5m (28d)
-        mark_rows = await _fetch_klines_paginated(
-            session, f"{FAPI_BASE}/fapi/v1/markPriceKlines", "symbol", SYMBOL, "5m", start_28d, now_ms, 300_000,
-        )
-        idx_rows = await _fetch_klines_paginated(
-            session, f"{FAPI_BASE}/fapi/v1/indexPriceKlines", "pair", SYMBOL, "5m", start_28d, now_ms, 300_000,
-        )
-        mark_map = {int(k[0]): float(k[4]) for k in mark_rows}
-        idx_map = {int(k[0]): float(k[4]) for k in idx_rows}
-        all_mi = sorted(set(mark_map) | set(idx_map))
-        if all_mi:
-            mi_df = pl.DataFrame([
-                {
-                    "ts_ms": ts,
-                    "mark_price": mark_map.get(ts),
-                    "index_price": idx_map.get(ts),
-                    "basis_pct": ((mark_map[ts] / idx_map[ts] - 1.0) * 100.0) if (mark_map.get(ts) and idx_map.get(ts)) else None,
-                }
-                for ts in all_mi
-            ])
-            mi_df.write_parquet(EXPORT_DIR / "binance_mark_index_5m.parquet", compression="zstd")
-            summary["files"]["binance_mark_index_5m.parquet"] = {"rows": mi_df.height}
+        await _export_binance_mark(session, summary, start_28d, now_ms)
 
-        # 5. Binance Funding (28d)
-        f_hist = await _get_json(
-            session, f"{FAPI_BASE}/fapi/v1/fundingRate",
-            {"symbol": SYMBOL, "startTime": start_28d, "endTime": now_ms, "limit": 1000},
-        )
-        if f_hist:
-            f_df = pl.DataFrame([
-                {
-                    "funding_time_ms": int(r["fundingTime"]),
-                    "funding_rate": float(r["fundingRate"]),
-                    "funding_interval_hours": f_interval,
-                    "mark_price": float(r["markPrice"]) if r.get("markPrice") else None,
-                }
-                for r in f_hist
-            ]).sort("funding_time_ms")
-            f_df.write_parquet(EXPORT_DIR / "binance_funding.parquet", compression="zstd")
-            summary["files"]["binance_funding.parquet"] = {"rows": f_df.height}
+        await _export_binance_funding(session, summary, start_28d, now_ms, f_interval)
 
-        # 6. Bybit Linear (klines, OI, funding)
-        for tf_b, step_b, s_b, fname_b in (
-            ("5", 300_000, start_7d, "bybit_futures_5m.parquet"),
-            ("60", 3_600_000, start_28d, "bybit_futures_1h.parquet"),
-        ):
-            bdf = await _fetch_bybit_klines(session, tf_b, step_b, s_b, now_ms)
-            if not bdf.is_empty():
-                bdf.write_parquet(EXPORT_DIR / fname_b, compression="zstd")
-                summary["files"][fname_b] = {"rows": bdf.height}
-
-        boi = await _fetch_bybit_oi_5m(session, SYMBOL, start_7d, now_ms)
-        if not boi.is_empty():
-            boi.write_parquet(EXPORT_DIR / "bybit_oi_5m.parquet", compression="zstd")
-            summary["files"]["bybit_oi_5m.parquet"] = {"rows": boi.height}
-
-        bfund = await _fetch_bybit_funding(session, start_28d, now_ms)
-        if not bfund.is_empty():
-            bfund.write_parquet(EXPORT_DIR / "bybit_funding.parquet", compression="zstd")
-            summary["files"]["bybit_funding.parquet"] = {"rows": bfund.height}
+        await _export_bybit(session, summary, start_28d, now_ms, start_7d)
 
     summary["sqlite_counts"] = _export_local_sqlite(EXPORT_DIR)
     summary["liquidations_rows"] = _export_local_liquidations(EXPORT_DIR)

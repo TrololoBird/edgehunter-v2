@@ -105,7 +105,8 @@ def test_coin_pump_event_selection_does_not_poison_coin_cache(tmp_path, repo):
                 )
                 assert with_sig.status_code == 200, with_sig.text
                 selected = with_sig.json().get("selected_pump_event")
-                assert selected is not None and selected["signal_id"] == "pd_cache_test"
+                assert selected is not None
+                assert selected["signal_id"] == "pd_cache_test"
                 assert selected["local_hl_5m"] == 99500.0
 
                 without_sig = await client.get(

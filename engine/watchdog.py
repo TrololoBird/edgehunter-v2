@@ -24,7 +24,7 @@ async def audit_runtime(fetch_all, feed, recorder, db_path, now_ms):
     gap_counts = {}
     for symbol in ("BTCUSDT", "ETHUSDT", "SOLUSDT"):
         bars = feed.store.candles(symbol, "1m", as_of_ms=now_ms, max_items=65, require_taker_buy_quote=False)
-        closed = set(bar.ts_ms for bar in bars)
+        closed = {bar.ts_ms for bar in bars}
         end = now_ms // minute * minute
         gap_counts[symbol] = sum(stamp not in closed for stamp in range(end - 60 * minute, end, minute))
     counts, = await fetch_all("""

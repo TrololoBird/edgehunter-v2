@@ -68,7 +68,8 @@ def test_score_card_preserves_all_nonzero_factors_and_clamp():
     factors = {"base": 35, "htf": 25, "structure": 15, "flow": 15, "oi_context": 8,
                "indicators": 5, "tp1": 5, "context_penalties": 0}
     line = render_course_score(100, factors)
-    assert "OI базы +8" in line and "лимит -8" in line
+    assert "OI базы +8" in line
+    assert "лимит -8" in line
     assert sum(map(int, re.findall(r"[+-]\d+", line))) == 100
 
 
@@ -132,7 +133,8 @@ def test_closed_bar_plan_stays_stable_and_active_signal_veto_is_rechecked(tmp_pa
         await repo.initialize()
         try:
             first, route, metrics = evaluate(snapshot)
-            assert route is None and first is not None
+            assert route is None
+            assert first is not None
             assert (first.entry, first.sl, first.tp1) == (100, 98.5, 103.15)
             assert first.rr_net == pytest.approx(1.90625)
             assert metrics["geometry"]["executable_rr_net"] == first.rr_net
@@ -155,7 +157,9 @@ def test_closed_bar_plan_stays_stable_and_active_signal_veto_is_rechecked(tmp_pa
                 assert evaluate(next_quote, phase_context={"phase": phase})[1] == "COURSE_PUMP_DUMP_REGIME"
             magnet = {"price": first.sl - 0.01, "side": "long", "hyperliquid_usd": 50_000, "cex_est_usd": 0}
             with_magnet, magnet_route, magnet_metrics = evaluate(next_quote, liquidation_bins=[magnet])
-            assert magnet_route is None and with_magnet is not None and with_magnet.sl == first.sl
+            assert magnet_route is None
+            assert with_magnet is not None
+            assert with_magnet.sl == first.sl
             assert magnet_metrics["sl_before_liq_magnet"]["price"] == magnet["price"]
             await repo.update_signal_state(previous.signal_id, "INVALIDATED", closed_at_ms=stamp + 1)
             again, route, fresh_metrics = evaluate(next_quote, futures_cvd_15m=-50_000)

@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "delivery" / "static"
 ARTIFACTS = ROOT / "artifacts" / "chart"
 FIXTURES = ROOT / "tests" / "fixtures" / "chart_public_bars.json"
+JSON_CONTENT_TYPE = "application/json"
 CHART_SUMMARY = "#chart-structure-summary"
 STATIC_FILES = {
     "/": "index.html",
@@ -57,15 +58,15 @@ def run() -> None:
                 key = f"{query.get('symbol', [''])[0]}.{query.get('tf', [''])[0]}"
                 if key in cases:
                     requests.append(key)
-                    self.send_body(200, json.dumps(cases[key]).encode(), "application/json")
+                    self.send_body(200, json.dumps(cases[key]).encode(), JSON_CONTENT_TYPE)
                     return
             if url.path == "/api/funnel":
                 funnel = {"stages": {"PENDING": [], "FORMING": []},
                           "stage_counts": {"PENDING": 24, "FORMING": "26"}}
-                self.send_body(200, json.dumps(funnel).encode(), "application/json")
+                self.send_body(200, json.dumps(funnel).encode(), JSON_CONTENT_TYPE)
                 return
             # Auxiliary API and WebSocket connections are deliberately not live.
-            self.send_body(404, b'{"detail":"Not covered by offline chart smoke"}', "application/json")
+            self.send_body(404, b'{"detail":"Not covered by offline chart smoke"}', JSON_CONTENT_TYPE)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), ReplayHandler) as server:
         server_thread = Thread(target=server.serve_forever, daemon=True)

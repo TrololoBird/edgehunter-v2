@@ -128,7 +128,11 @@ def higher_context(zone, levels, trends, market_price=None):
                      and any(z.structure.base_low <= price <= z.structure.base_high for price in prices)]
         opposing = [level for level in enclosing if level.direction != meta.direction]
         trend = trends.get(tf, 0)
-        direction = "LONG" if trend > 0 else "SHORT" if trend < 0 else None
+        direction = None
+        if trend > 0:
+            direction = "LONG"
+        elif trend < 0:
+            direction = "SHORT"
         source = "trend" if trend else None
         if opposing or (enclosing and direction in (None, meta.direction)):
             level = max(opposing or enclosing, key=lambda item: item.breakout_at_ms)
@@ -546,11 +550,10 @@ def price_admission(snapshot: MarketSnapshot, plan: SignalPlan, *, min_rr: float
     if plan.entry_mode == "limit":
         if beyond_tp1_progress_limit(price, plan.entry, plan.tp1, sign):
             return "COURSE_TOO_CLOSE_TO_TP1"
-        if extreme_price is not None and math.isfinite(extreme_price):
-            if sign * (extreme_price - plan.tp1) >= 0 or beyond_tp1_progress_limit(
-                extreme_price, plan.entry, plan.tp1, sign,
-            ):
-                return "COURSE_TOO_CLOSE_TO_TP1"
+        if extreme_price is not None and math.isfinite(extreme_price) and (
+            sign * (extreme_price - plan.tp1) >= 0 or beyond_tp1_progress_limit(extreme_price, plan.entry, plan.tp1, sign)
+        ):
+            return "COURSE_TOO_CLOSE_TO_TP1"
     if plan.entry_mode == "next_open":
         if plan.cost_pct is None or not math.isfinite(plan.cost_pct) or plan.cost_pct < 0:
             return "COURSE_COST_UNAVAILABLE"
@@ -561,7 +564,7 @@ def price_admission(snapshot: MarketSnapshot, plan: SignalPlan, *, min_rr: float
     return None
 
 
-def flush_blocks_entry(mode: str, freshness: str, price_z: bool, oi_cvd: bool, btc: bool) -> bool:
+def flush_blocks_entry(mode: str, price_z: bool, btc: bool) -> bool:
     return mode == "next_open" and (btc or price_z)
 
 
@@ -624,9 +627,9 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         and snapshot.as_of_ms - 1_800_000 <= event["ts_ms"] <= snapshot.as_of_ms
     )
     price_z = tuple(event["z_score"] for event in price_z_events)
-    spot = None if snapshot.has_spot_market is False else (
-        snapshot.spot_cvd_15m if spot_cvd_15m is None else spot_cvd_15m
-    )
+    spot = None
+    if snapshot.has_spot_market is not False:
+        spot = snapshot.spot_cvd_15m if spot_cvd_15m is None else spot_cvd_15m
     futures = snapshot.futures_cvd_15m if futures_cvd_15m is None else futures_cvd_15m
     oi_threshold = max(0.1, float(regime.get("adverse_flush_oi_pct", 1.5)))
     bars_15m = grouped["15m"]
@@ -641,8 +644,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             and bar.quote_volume is not None and math.isfinite(bar.quote_volume) and bar.quote_volume >= 0
             for i, bar in enumerate(minute_bars)
         )
-        turnover = (sum(bar.quote_volume or 0 for bar in minute_bars) if minute_complete else
-                    (bars_15m[-1].quote_volume or 0) if bars_15m else 0.0)
+        if minute_complete:
+            turnover = sum(bar.quote_volume or 0 for bar in minute_bars)
+        else:
+            turnover = (bars_15m[-1].quote_volume or 0) if bars_15m else 0.0
         return turnover if math.isfinite(turnover) and turnover >= 0 else 0.0
 
     live_turnover = quote_turnover(snapshot.as_of_ms)
@@ -738,9 +743,9 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             return None, "COURSE_ZONE_NOT_COMPACT"
         mode, close, retest_now, freshness, requires_watch_confirmation, confirmed_watch = entry_mode(zone, bars, atr)
         if requires_watch_confirmation:
+            watch_state = "retest_too_far" if confirmed_watch else "awaiting_retest"
             metrics["watch_confirmation"] = {
-                "state": ("confirmed" if mode == "next_open" else
-                          "retest_too_far" if confirmed_watch else "awaiting_retest"),
+                "state": "confirmed" if mode == "next_open" else watch_state,
                 "retest_at_ms": meta.retest_at_ms,
             }
         session_tag = session_tag_utc(close)
@@ -756,8 +761,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         htf = higher_context(zone, levels, trends, evaluation_price)
         counter_trend = _is_counter_trend(tf, htf, trends, meta.direction) or _has_htf_conflict(tf, htf, meta.direction)
         rsi_div = None
-        entry = (override_entry if override_entry is not None else
-                 round_to_tick(bars[-1].close if mode == "next_open" else meta.poc, tick, "nearest"))
+        entry = override_entry
+        if entry is None:
+            reference_entry = bars[-1].close if mode == "next_open" else meta.poc
+            entry = round_to_tick(reference_entry, tick, "nearest")
         low, high = structure_bounds(meta)
         low = min(low, meta.wick_low) if meta.wick_low is not None else low
         high = max(high, meta.wick_high) if meta.wick_high is not None else high
@@ -1004,8 +1011,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             "htf_context": next((item for item in htf if item["direction"]), None),
             "htf_contexts": htf, "entry_revision_ms": meta.entry_revision_ms,
         }
-        revision = (close if mode == "next_open" else
-                    meta.freshness_at_ms if freshness == "DOUBLE_TRAP" else None)
+        if mode == "next_open":
+            revision = close
+        else:
+            revision = meta.freshness_at_ms if freshness == "DOUBLE_TRAP" else None
         revision = revision or meta.entry_revision_ms or meta.breakout_at_ms
         key = f"v{SIGNAL_LOGIC_VERSION}:{zone.zone_id}:{meta.kind}:{revision}"
         plan = SignalPlan(key, snapshot.symbol, STRATEGIES[meta.kind], meta.direction, "PENDING",
@@ -1147,7 +1156,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         flags, price_z_age_s = adverse_context(sign, snapshot.as_of_ms, futures)
         metrics.update(price_z_age_s=price_z_age_s,
                        **{f"adverse_{label}": active for label, active in flags.items()})
-        if flush_blocks_entry(mode, freshness, flags["price_z"], flags["oi_cvd"], flags["btc"]):
+        if flush_blocks_entry(mode, flags["price_z"], flags["btc"]):
             return "COURSE_ADVERSE_FLUSH"
         funding_24h = regime.get("funding_24h")
         move_24h, funding_8h = regime.get("move_24h_pct"), regime.get("binance_funding_8h", regime.get("funding_8h"))

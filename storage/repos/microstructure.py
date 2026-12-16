@@ -395,6 +395,27 @@ class MicrostructureRepository:
                 ),
             )
 
+            context_json = None
+            if inserted.rowcount:
+                if signal.signal_type in SHADOW_SIGNAL_TYPES:
+                    outcome_method = "shadow_market_v1"
+                elif signal.signal_type == "BSE_SHORT":
+                    outcome_method = "bse_market_v1"
+                else:
+                    outcome_method = "entry_touch_v2"
+                plan = signal.pump_trade_plan if signal.sl_price is not None else None
+                context_json = _json_value({
+                    "outcome_method": outcome_method,
+                    "plan": plan,
+                    "local_hl_5m": signal.local_hl_5m,
+                    "spot_cvd_status": signal.spot_cvd_status,
+                    "funding_source": signal.funding_source,
+                    "binance_funding_8h": signal.funding_8h_norm,
+                    "binance_funding_raw": signal.binance_funding_raw,
+                    "cross_venue_funding_8h": signal.cross_venue_funding_8h,
+                    "funding_venues_count": signal.funding_venues_count,
+                }, None)
+
             connection.execute("""
                 UPDATE microstructure_events
                 SET bar_close_ms=?,lag_move_pct=?,oi_adv_available=?,observation_kind=?,is_trade_entry=?,
@@ -403,20 +424,7 @@ class MicrostructureRepository:
                 WHERE family='phase' AND signal_id=?
             """, (signal.bar_close_ms, signal.lag_move_pct, signal.oi_adv_available,
                   signal.observation_kind, signal.is_trade_entry, delivery_status,
-                  _json_value({
-                      "outcome_method": (
-                          "shadow_market_v1" if signal.signal_type in SHADOW_SIGNAL_TYPES else
-                          "bse_market_v1" if signal.signal_type == "BSE_SHORT" else "entry_touch_v2"
-                      ),
-                      "plan": signal.pump_trade_plan if signal.sl_price is not None else None,
-                      "local_hl_5m": signal.local_hl_5m,
-                      "spot_cvd_status": signal.spot_cvd_status,
-                      "funding_source": signal.funding_source,
-                      "binance_funding_8h": signal.funding_8h_norm,
-                      "binance_funding_raw": signal.binance_funding_raw,
-                      "cross_venue_funding_8h": signal.cross_venue_funding_8h,
-                      "funding_venues_count": signal.funding_venues_count,
-                  }, None) if inserted.rowcount else None, signal.signal_id))
+                  context_json, signal.signal_id))
 
     async def pending_pump_dump_signals(
         self, *, since_ms: int, before_ms: int | None = None, limit: int = -1,

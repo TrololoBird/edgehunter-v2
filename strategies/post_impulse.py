@@ -290,7 +290,13 @@ def snapshot_post_impulse(snapshot: MarketSnapshot) -> Optional[PostImpulseResul
     for index, volume in enumerate(volumes):
         history = volumes[max(0, index - 96):index]
         adv = sum(history) if len(history) == 96 and all(value is not None for value in history) else None
-        tiers.append((1 if adv >= 1_000_000_000 else 2 if adv >= 100_000_000 else 3) if adv else None)
+        if not adv:
+            tier = None
+        elif adv >= 1_000_000_000:
+            tier = 1
+        else:
+            tier = 2 if adv >= 100_000_000 else 3
+        tiers.append(tier)
         rvol.append(volume * 96 / adv if volume is not None and adv else None)
     daily = sorted((bar for bar in (snapshot.candles_1d or ())
                     if bar.ts_ms + TIMEFRAME_MS["1d"] <= snapshot.as_of_ms), key=lambda bar: bar.ts_ms)
@@ -305,6 +311,9 @@ def snapshot_post_impulse(snapshot: MarketSnapshot) -> Optional[PostImpulseResul
         closes = daily_closes[max(0, closed_count - 5):closed_count]
         mean_close = sum(closes) / len(closes)
         relative = closes[-1] / mean_close - 1 if mean_close > 0 else 0.0
-        trends.append("UP" if relative > 0.005 else "DOWN" if relative < -0.005 else "SIDE")
+        if relative > 0.005:
+            trends.append("UP")
+        else:
+            trends.append("DOWN" if relative < -0.005 else "SIDE")
     return analyze_post_impulse(bars, as_of_ms=snapshot.as_of_ms, bar_interval_ms=900_000,
                                 impulse_bars=4, tier=3, rvol=rvol, trend_1d=trends, historical_tiers=tiers)

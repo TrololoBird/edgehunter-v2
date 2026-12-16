@@ -66,25 +66,71 @@ class RuntimeConfig:
         return "paused" if self.vst_execution_paused or self.bingx_vst_readonly_only else "active"
 
 
-def load_runtime_config(
-    *, environ: Optional[Mapping[str, str]] = None,
-    config_path: Optional[str | Path] = None,
-) -> RuntimeConfig:
-    """Load supported v2 integration settings and legacy BingX credential aliases."""
-    env = os.environ if environ is None else environ
+def _load_runtime_toml(env, config_path):
     configured_path = config_path or env.get("EDGEHUNTER_V2_CONFIG")
     legacy_path = Path(configured_path) if configured_path else Path("config.local.toml")
     try:
         with legacy_path.open("rb") as handle:
             if tomllib is None:
                 raise RuntimeError("TOML parser unavailable")
-            config = tomllib.load(handle)
+            return tomllib.load(handle)
     except FileNotFoundError:
-        config = {}
+        return {}
     except (OSError, ValueError, RuntimeError) as exc:
         logging.getLogger(__name__).error("Unable to load runtime TOML configuration (%s)", type(exc).__name__)
         raise
 
+
+def _telegram_topic_ids(env, notify):
+    topic_ids: dict[str, int] = {}
+    for index, topic in enumerate(TOPICS, start=1):
+        raw_id = _first(env, f"EDGEHUNTER_TG_TOPIC_{index}", f"TG_TOPIC_{index}")
+        if raw_id is None and topic in _TOPIC_CONFIG_KEYS:
+            raw_id = _string(notify.get(_TOPIC_CONFIG_KEYS[topic]))
+        if raw_id is not None:
+            try:
+                value = int(raw_id)
+            except ValueError:
+                continue
+            if value > 0:
+                topic_ids[topic] = value
+    return topic_ids
+
+
+def _system_telegram_route(env):
+    system_chat_id = _first(env, "EDGEHUNTER_TG_SYSTEM_CHAT_ID")
+    raw_sys_topic = _first(env, "EDGEHUNTER_TG_SYSTEM_TOPIC_ID")
+    if raw_sys_topic is not None:
+        try:
+            val = int(raw_sys_topic)
+            if val > 0:
+                return system_chat_id, val
+        except ValueError:
+            return system_chat_id, None
+    return system_chat_id, None
+
+
+def _macro_endpoints(env, external):
+    endpoints: dict[str, str] = {}
+    macro = external.get("macro_endpoints")
+    if isinstance(macro, dict):
+        for key, value in macro.items():
+            if isinstance(key, str) and isinstance(value, str) and value.startswith("https://"):
+                endpoints[key] = value
+
+    for name in ("US10Y", "DXY", "USDJPY", "Gold", "Oil", "Nasdaq", "SPY", "VIX", "ETF_flows", "macro_calendar"):
+        if url := env.get(f"EDGEHUNTER_MACRO_{name.upper()}_URL"):
+            endpoints[name] = url
+    return endpoints
+
+
+def load_runtime_config(
+    *, environ: Optional[Mapping[str, str]] = None,
+    config_path: Optional[str | Path] = None,
+) -> RuntimeConfig:
+    """Load supported v2 integration settings and legacy BingX credential aliases."""
+    env = os.environ if environ is None else environ
+    config = _load_runtime_toml(env, config_path)
     notify = config.get("notify")
     notify = notify if isinstance(notify, dict) else {}
     v2 = config.get("v2")
@@ -101,40 +147,9 @@ def load_runtime_config(
     if chat_id is None:
         chat_id = _string(notify.get("group_chat_id")) or _first(env, "TELEGRAM_CHANNEL_ID")
 
-    topic_ids: dict[str, int] = {}
-    for index, topic in enumerate(TOPICS, start=1):
-        raw_id = _first(env, f"EDGEHUNTER_TG_TOPIC_{index}", f"TG_TOPIC_{index}")
-        if raw_id is None and topic in _TOPIC_CONFIG_KEYS:
-            raw_id = _string(notify.get(_TOPIC_CONFIG_KEYS[topic]))
-        if raw_id is not None:
-            try:
-                value = int(raw_id)
-            except ValueError:
-                continue
-            if value > 0:
-                topic_ids[topic] = value
-
-    system_chat_id = _first(env, "EDGEHUNTER_TG_SYSTEM_CHAT_ID")
-    system_topic_id: Optional[int] = None
-    raw_sys_topic = _first(env, "EDGEHUNTER_TG_SYSTEM_TOPIC_ID")
-    if raw_sys_topic is not None:
-        try:
-            val = int(raw_sys_topic)
-            if val > 0:
-                system_topic_id = val
-        except ValueError:
-            pass
-
-    endpoints: dict[str, str] = {}
-    macro = external.get("macro_endpoints")
-    if isinstance(macro, dict):
-        for key, value in macro.items():
-            if isinstance(key, str) and isinstance(value, str) and value.startswith("https://"):
-                endpoints[key] = value
-
-    for name in ("US10Y", "DXY", "USDJPY", "Gold", "Oil", "Nasdaq", "SPY", "VIX", "ETF_flows", "macro_calendar"):
-        if url := env.get(f"EDGEHUNTER_MACRO_{name.upper()}_URL"):
-            endpoints[name] = url
+    topic_ids = _telegram_topic_ids(env, notify)
+    system_chat_id, system_topic_id = _system_telegram_route(env)
+    endpoints = _macro_endpoints(env, external)
 
     key = _bingx_credential(env, config, "key")
     secret = _bingx_credential(env, config, "secret")

@@ -82,7 +82,10 @@ def flow_confirmation(
         values = []
         qualities = []
         for (label, stamp), point in zip(edges, nearest):
-            issue = "no_sample" if point is None else "stale" if stamp - point.ts_ms > max_age_ms else None
+            if point is None:
+                issue = "no_sample"
+            else:
+                issue = "stale" if stamp - point.ts_ms > max_age_ms else None
             if issue is not None:
                 if diagnostic:
                     issues.append(f"{field}.{label}.{issue}")

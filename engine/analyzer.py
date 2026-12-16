@@ -214,19 +214,8 @@ def _compute_course_stage(
     return evaluation, diagnostics
 
 
-def _build_plan_context(
-    snapshot: Any,
-    selection: Any,
-    state: Any,
-    diagnostics: dict[str, Any],
-    plan: Any,
-    zone: Any,
-) -> dict[str, Any]:
-    geometry = diagnostics[zone.zone_id]["geometry"]
-    flipped_from = next((level.structure for level in selection.structure_levels
-                         if level.zone_id == zone.structure.flipped_from), None)
+def _plan_target_zones(snapshot, selection, plan, geometry, long):
     target_zones = {}
-    long = plan.direction == "LONG"
     for target in ("tp1", "tp2"):
         source = geometry[f"{target}_source"]
         if source["kind"] != "zone":
@@ -243,12 +232,30 @@ def _build_plan_context(
         if candidates:
             match = min(candidates, key=lambda level: level.low if long else -level.high)
             target_zones[target] = (match.low, match.high)
+    return target_zones
+
+
+def _build_plan_context(
+    snapshot: Any,
+    selection: Any,
+    state: Any,
+    diagnostics: dict[str, Any],
+    plan: Any,
+    zone: Any,
+) -> dict[str, Any]:
+    geometry = diagnostics[zone.zone_id]["geometry"]
+    flipped_from = next((level.structure for level in selection.structure_levels
+                         if level.zone_id == zone.structure.flipped_from), None)
+    long = plan.direction == "LONG"
+    target_zones = _plan_target_zones(snapshot, selection, plan, geometry, long)
+    base_interval_extreme = None
+    if zone.structure.profile_method == "pivot_wick":
+        base_interval_extreme = zone.structure.wick_low if long else zone.structure.wick_high
     return {
         **state.market_context(),
         **indicator_context(snapshot, plan, zone.structure),
         **structure_telemetry(snapshot, zone.structure, flipped_from),
-        "base_interval_extreme": ((zone.structure.wick_low if long else zone.structure.wick_high)
-                                  if zone.structure.profile_method == "pivot_wick" else None),
+        "base_interval_extreme": base_interval_extreme,
         "pre_base_swing_extreme": geometry.get("pre_base_swing_extreme"),
         **{name: geometry[name] for name in (
             "flow_perp_ratio", "quote_vol_15m", "base_oi_build_pct", "trapped_oi_ratio", "oi_context",
@@ -262,14 +269,32 @@ def _build_plan_context(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _SnapshotFlows:
+    observations: tuple[Any, ...]
+    chart: tuple[Any, ...]
+    oi_samples: tuple[Any, ...]
+
+
+def _stop_magnet_risks(bins, active_signal_rows):
+    stop_risks = {}
+    if bins:
+        for row in active_signal_rows:
+            setup = json.loads(row["setup_json"] or "{}")
+            magnet = stop_liquidation_magnet(
+                row["direction"], row["sl_price"], setup.get("structure_atr"), bins,
+            )
+            if magnet is not None:
+                stop_risks[row["signal_id"]] = magnet
+    return stop_risks
+
+
 def _build_coin_snapshot_payload(
     snapshot: Any,
     state: Any,
     selection: Any,
     decisions: list[dict[str, Any]],
-    flows: tuple[Any, ...],
-    chart_flows: tuple[Any, ...],
-    oi_samples: tuple[Any, ...],
+    flow_evidence: _SnapshotFlows,
     live_candles: dict[str, dict[str, Any]],
     books: dict[str, Any],
     active_signal_rows: tuple[dict[str, Any], ...],
@@ -280,23 +305,14 @@ def _build_coin_snapshot_payload(
 ) -> CoinAnalysisSnapshot:
     bid, ask = (snapshot.bids or ((0, 0),))[0][0], (snapshot.asks or ((0, 0),))[0][0]
     spread = 20_000 * (ask - bid) / (ask + bid) if 0 < bid <= ask else None
-    stop_risks = {}
-    if state.liquidation.bins:
-        for row in active_signal_rows:
-            setup = json.loads(row["setup_json"] or "{}")
-            magnet = stop_liquidation_magnet(
-                row["direction"], row["sl_price"], setup.get("structure_atr"), state.liquidation.bins,
-            )
-            if magnet is not None:
-                stop_risks[row["signal_id"]] = magnet
-
-    context = flow_confirmation(snapshot, flows, oi_qty_samples=oi_samples)
+    stop_risks = _stop_magnet_risks(state.liquidation.bins, active_signal_rows)
+    context = flow_confirmation(snapshot, flow_evidence.observations, oi_qty_samples=flow_evidence.oi_samples)
     thin_book = thin_book_metrics(snapshot.candles_1m or (), None, books, as_of_ms=snapshot.as_of_ms)
     orderbook_ok, wide_spread = primary_book_checklist(snapshot.bids, snapshot.asks)
     has_oi = (
         (derivatives or {}).get("oi_usd") is not None
-        or bool(oi_samples)
-        or any(f.oi_usd is not None or f.oi_agg_usd is not None for f in flows[-10:])
+        or bool(flow_evidence.oi_samples)
+        or any(f.oi_usd is not None or f.oi_agg_usd is not None for f in flow_evidence.observations[-10:])
     )
     market: dict[str, Any] = {
         **thin_book,
@@ -344,7 +360,7 @@ def _build_coin_snapshot_payload(
             "anchor": "price",
         }
     return CoinAnalysisSnapshot.from_analysis(
-        snapshot, state, selection, decisions, chart_flows,
+        snapshot, state, selection, decisions, flow_evidence.chart,
         rvol=context.rvol, post_impulse=None, market=market,
     )
 
@@ -504,9 +520,7 @@ async def analyze_market(
             state,
             selection,
             list(decisions),
-            flows,
-            chart_flows,
-            oi_samples,
+            _SnapshotFlows(flows, chart_flows, oi_samples),
             live_candles,
             books,
             active_rows,
@@ -614,7 +628,7 @@ async def analyze_market(
         if repo is not None and decision.evaluation_status != "not_evaluated":
             reason = await admit_course_candidate(
                 repo, zone, plan, reason, as_of_ms,
-                lambda: _build_plan_context(snapshot, selection, state, diagnostics, plan, zone),
+                lambda plan=plan, zone=zone: _build_plan_context(snapshot, selection, state, diagnostics, plan, zone),
                 admit=admit_course,
             )
             if decision.final_reason is None:

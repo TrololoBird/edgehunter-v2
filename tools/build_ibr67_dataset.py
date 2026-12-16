@@ -241,6 +241,149 @@ async def _find_chop_case(session: aiohttp.ClientSession, now_ms: int) -> CaseSp
     )
 
 
+async def _export_case_candles(session, spec, cdir, tfs):
+    gap_notes: list[str] = []
+    # 1. Futures & Spot candles
+    for tf, step in tfs:
+        f_rows = await _fetch_klines_paginated(
+            session, f"{FAPI_BASE}/fapi/v1/klines", "symbol",
+            spec.symbol_futures, tf, spec.window_start_ms, spec.window_end_ms, step,
+        )
+        s_rows = await _fetch_klines_paginated(
+            session, f"{SPOT_BASE}/api/v3/klines", "symbol",
+            spec.symbol_spot, tf, spec.window_start_ms, spec.window_end_ms, step,
+        )
+        f_df = _klines_to_df(f_rows, include_taker=True)
+        s_df = _klines_to_df(s_rows, include_taker=True)
+        f_df.write_parquet(cdir / f"futures_{tf}.parquet", compression="zstd")
+        s_df.write_parquet(cdir / f"spot_{tf}.parquet", compression="zstd")
+        if tf == "1m":
+            expected = (spec.window_end_ms - spec.window_start_ms + 1) // 60_000
+            if f_df.height < expected:
+                gap_notes.append(f"futures_1m={f_df.height}/{expected}")
+            if s_df.height < expected:
+                gap_notes.append(f"spot_1m={s_df.height}/{expected}")
+    return gap_notes
+
+
+async def _export_case_oi(session, spec, cdir):
+    # 2. OI 5m
+    oi_rows = await _fetch_futures_data_5m(
+        session, "/futures/data/openInterestHist",
+        spec.symbol_futures, spec.window_start_ms, spec.window_end_ms,
+    )
+    oi_df = pl.DataFrame([
+        {
+            "ts_ms": int(r["timestamp"]),
+            "sum_open_interest_contracts": float(r["sumOpenInterest"]),
+            "sum_open_interest_usd": float(r["sumOpenInterestValue"]),
+        }
+        for r in oi_rows
+    ]) if oi_rows else pl.DataFrame()
+    if spec.case_id == "CASE_08":
+        bybit_df = await _fetch_bybit_oi_5m(
+            session, spec.symbol_futures, spec.window_start_ms, spec.window_end_ms,
+        )
+        if not bybit_df.is_empty() and not oi_df.is_empty():
+            oi_df = oi_df.join(bybit_df, on="ts_ms", how="left")
+    if not oi_df.is_empty():
+        oi_df.sort("ts_ms").unique(subset=["ts_ms"], keep="last").write_parquet(
+            cdir / "oi_5m.parquet", compression="zstd",
+        )
+    return oi_df
+
+
+async def _export_case_lsr(session, spec, cdir):
+    # 3. LSR & Taker Long/Short 5m
+    top_acc = await _fetch_futures_data_5m(
+        session, "/futures/data/topLongShortAccountRatio",
+        spec.symbol_futures, spec.window_start_ms, spec.window_end_ms,
+    )
+    top_pos = await _fetch_futures_data_5m(
+        session, "/futures/data/topLongShortPositionRatio",
+        spec.symbol_futures, spec.window_start_ms, spec.window_end_ms,
+    )
+    glob_ls = await _fetch_futures_data_5m(
+        session, "/futures/data/globalLongShortAccountRatio",
+        spec.symbol_futures, spec.window_start_ms, spec.window_end_ms,
+    )
+    taker_ls = await _fetch_futures_data_5m(
+        session, "/futures/data/takerlongshortRatio",
+        spec.symbol_futures, spec.window_start_ms, spec.window_end_ms,
+    )
+    lsr_map: dict[int, dict[str, Any]] = {}
+    for r in top_acc:
+        ts = int(r["timestamp"])
+        lsr_map.setdefault(ts, {"ts_ms": ts})["top_trader_ls_accounts"] = float(r["longShortRatio"])
+    for r in top_pos:
+        ts = int(r["timestamp"])
+        lsr_map.setdefault(ts, {"ts_ms": ts})["top_trader_ls_positions"] = float(r["longShortRatio"])
+    for r in glob_ls:
+        ts = int(r["timestamp"])
+        rec = lsr_map.setdefault(ts, {"ts_ms": ts})
+        rec["global_ls_ratio"] = float(r["longShortRatio"])
+        rec["long_account_pct"] = float(r["longAccount"])
+        rec["short_account_pct"] = float(r["shortAccount"])
+    for r in taker_ls:
+        ts = int(r["timestamp"])
+        rec = lsr_map.setdefault(ts, {"ts_ms": ts})
+        rec["taker_buy_sell_ratio"] = float(r["buySellRatio"])
+        rec["taker_buy_vol"] = float(r["buyVol"])
+        rec["taker_sell_vol"] = float(r["sellVol"])
+    if lsr_map:
+        pl.DataFrame([lsr_map[k] for k in sorted(lsr_map)]).write_parquet(
+            cdir / "lsr_5m.parquet", compression="zstd",
+        )
+
+
+async def _export_case_mark(session, spec, cdir):
+    # 4. Mark / Index 5m
+    mark_rows = await _fetch_klines_paginated(
+        session, f"{FAPI_BASE}/fapi/v1/markPriceKlines", "symbol",
+        spec.symbol_futures, "5m", spec.window_start_ms, spec.window_end_ms, 300_000,
+    )
+    idx_rows = await _fetch_klines_paginated(
+        session, f"{FAPI_BASE}/fapi/v1/indexPriceKlines", "pair",
+        spec.symbol_futures, "5m", spec.window_start_ms, spec.window_end_ms, 300_000,
+    )
+    mark_map = {int(k[0]): float(k[4]) for k in mark_rows}
+    idx_map = {int(k[0]): float(k[4]) for k in idx_rows}
+    all_mi = sorted(set(mark_map) | set(idx_map))
+    if all_mi:
+        mi_df = pl.DataFrame([
+            {
+                "ts_ms": ts,
+                "mark_price": mark_map.get(ts),
+                "index_price": idx_map.get(ts),
+                "basis_pct": ((mark_map[ts] / idx_map[ts] - 1.0) * 100.0)
+                if (mark_map.get(ts) and idx_map.get(ts)) else None,
+            }
+            for ts in all_mi
+        ])
+        mi_df.write_parquet(cdir / "mark_index_5m.parquet", compression="zstd")
+
+
+async def _export_case_funding(session, spec, cdir, interval_map):
+    # 5. Funding rate history
+    f_hist = await _get_json(
+        session, f"{FAPI_BASE}/fapi/v1/fundingRate",
+        {"symbol": spec.symbol_futures, "startTime": spec.window_start_ms, "endTime": spec.window_end_ms, "limit": 1000},
+    )
+    f_interval = interval_map.get(spec.symbol_futures, 8)
+    if f_hist:
+        f_df = pl.DataFrame([
+            {
+                "funding_time_ms": int(r["fundingTime"]),
+                "funding_rate": float(r["fundingRate"]),
+                "funding_interval_hours": f_interval,
+                "mark_price": float(r["markPrice"]) if r.get("markPrice") else None,
+            }
+            for r in f_hist
+        ]).sort("funding_time_ms")
+        f_df.write_parquet(cdir / "funding.parquet", compression="zstd")
+    return f_interval
+
+
 async def build() -> None:
     if EXPORT_ROOT.exists():
         shutil.rmtree(EXPORT_ROOT)
@@ -293,135 +436,15 @@ async def build() -> None:
             cdir.mkdir(parents=True, exist_ok=True)
             print(f"Downloading {spec.case_id} {spec.symbol_futures} ({spec.archetype})...")
 
-            gap_notes: list[str] = []
-            # 1. Futures & Spot candles
-            for tf, step in tfs:
-                f_rows = await _fetch_klines_paginated(
-                    session, f"{FAPI_BASE}/fapi/v1/klines", "symbol",
-                    spec.symbol_futures, tf, spec.window_start_ms, spec.window_end_ms, step,
-                )
-                s_rows = await _fetch_klines_paginated(
-                    session, f"{SPOT_BASE}/api/v3/klines", "symbol",
-                    spec.symbol_spot, tf, spec.window_start_ms, spec.window_end_ms, step,
-                )
-                f_df = _klines_to_df(f_rows, include_taker=True)
-                s_df = _klines_to_df(s_rows, include_taker=True)
-                f_df.write_parquet(cdir / f"futures_{tf}.parquet", compression="zstd")
-                s_df.write_parquet(cdir / f"spot_{tf}.parquet", compression="zstd")
-                if tf == "1m":
-                    expected = (spec.window_end_ms - spec.window_start_ms + 1) // 60_000
-                    if f_df.height < expected:
-                        gap_notes.append(f"futures_1m={f_df.height}/{expected}")
-                    if s_df.height < expected:
-                        gap_notes.append(f"spot_1m={s_df.height}/{expected}")
+            gap_notes = await _export_case_candles(session, spec, cdir, tfs)
 
-            # 2. OI 5m
-            oi_rows = await _fetch_futures_data_5m(
-                session, "/futures/data/openInterestHist",
-                spec.symbol_futures, spec.window_start_ms, spec.window_end_ms,
-            )
-            oi_df = pl.DataFrame([
-                {
-                    "ts_ms": int(r["timestamp"]),
-                    "sum_open_interest_contracts": float(r["sumOpenInterest"]),
-                    "sum_open_interest_usd": float(r["sumOpenInterestValue"]),
-                }
-                for r in oi_rows
-            ]) if oi_rows else pl.DataFrame()
-            if spec.case_id == "CASE_08":
-                bybit_df = await _fetch_bybit_oi_5m(
-                    session, spec.symbol_futures, spec.window_start_ms, spec.window_end_ms,
-                )
-                if not bybit_df.is_empty() and not oi_df.is_empty():
-                    oi_df = oi_df.join(bybit_df, on="ts_ms", how="left")
-            if not oi_df.is_empty():
-                oi_df.sort("ts_ms").unique(subset=["ts_ms"], keep="last").write_parquet(
-                    cdir / "oi_5m.parquet", compression="zstd",
-                )
+            oi_df = await _export_case_oi(session, spec, cdir)
 
-            # 3. LSR & Taker Long/Short 5m
-            top_acc = await _fetch_futures_data_5m(
-                session, "/futures/data/topLongShortAccountRatio",
-                spec.symbol_futures, spec.window_start_ms, spec.window_end_ms,
-            )
-            top_pos = await _fetch_futures_data_5m(
-                session, "/futures/data/topLongShortPositionRatio",
-                spec.symbol_futures, spec.window_start_ms, spec.window_end_ms,
-            )
-            glob_ls = await _fetch_futures_data_5m(
-                session, "/futures/data/globalLongShortAccountRatio",
-                spec.symbol_futures, spec.window_start_ms, spec.window_end_ms,
-            )
-            taker_ls = await _fetch_futures_data_5m(
-                session, "/futures/data/takerlongshortRatio",
-                spec.symbol_futures, spec.window_start_ms, spec.window_end_ms,
-            )
-            lsr_map: dict[int, dict[str, Any]] = {}
-            for r in top_acc:
-                ts = int(r["timestamp"])
-                lsr_map.setdefault(ts, {"ts_ms": ts})["top_trader_ls_accounts"] = float(r["longShortRatio"])
-            for r in top_pos:
-                ts = int(r["timestamp"])
-                lsr_map.setdefault(ts, {"ts_ms": ts})["top_trader_ls_positions"] = float(r["longShortRatio"])
-            for r in glob_ls:
-                ts = int(r["timestamp"])
-                rec = lsr_map.setdefault(ts, {"ts_ms": ts})
-                rec["global_ls_ratio"] = float(r["longShortRatio"])
-                rec["long_account_pct"] = float(r["longAccount"])
-                rec["short_account_pct"] = float(r["shortAccount"])
-            for r in taker_ls:
-                ts = int(r["timestamp"])
-                rec = lsr_map.setdefault(ts, {"ts_ms": ts})
-                rec["taker_buy_sell_ratio"] = float(r["buySellRatio"])
-                rec["taker_buy_vol"] = float(r["buyVol"])
-                rec["taker_sell_vol"] = float(r["sellVol"])
-            if lsr_map:
-                pl.DataFrame([lsr_map[k] for k in sorted(lsr_map)]).write_parquet(
-                    cdir / "lsr_5m.parquet", compression="zstd",
-                )
+            await _export_case_lsr(session, spec, cdir)
 
-            # 4. Mark / Index 5m
-            mark_rows = await _fetch_klines_paginated(
-                session, f"{FAPI_BASE}/fapi/v1/markPriceKlines", "symbol",
-                spec.symbol_futures, "5m", spec.window_start_ms, spec.window_end_ms, 300_000,
-            )
-            idx_rows = await _fetch_klines_paginated(
-                session, f"{FAPI_BASE}/fapi/v1/indexPriceKlines", "pair",
-                spec.symbol_futures, "5m", spec.window_start_ms, spec.window_end_ms, 300_000,
-            )
-            mark_map = {int(k[0]): float(k[4]) for k in mark_rows}
-            idx_map = {int(k[0]): float(k[4]) for k in idx_rows}
-            all_mi = sorted(set(mark_map) | set(idx_map))
-            if all_mi:
-                mi_df = pl.DataFrame([
-                    {
-                        "ts_ms": ts,
-                        "mark_price": mark_map.get(ts),
-                        "index_price": idx_map.get(ts),
-                        "basis_pct": ((mark_map[ts] / idx_map[ts] - 1.0) * 100.0)
-                        if (mark_map.get(ts) and idx_map.get(ts)) else None,
-                    }
-                    for ts in all_mi
-                ])
-                mi_df.write_parquet(cdir / "mark_index_5m.parquet", compression="zstd")
+            await _export_case_mark(session, spec, cdir)
 
-            # 5. Funding rate history
-            f_hist = await _get_json(
-                session, f"{FAPI_BASE}/fapi/v1/fundingRate",
-                {"symbol": spec.symbol_futures, "startTime": spec.window_start_ms, "endTime": spec.window_end_ms, "limit": 1000},
-            )
-            f_interval = interval_map.get(spec.symbol_futures, 8)
-            if f_hist:
-                f_df = pl.DataFrame([
-                    {
-                        "funding_time_ms": int(r["fundingTime"]),
-                        "funding_rate": float(r["fundingRate"]),
-                        "funding_interval_hours": f_interval,
-                        "mark_price": float(r["markPrice"]) if r.get("markPrice") else None,
-                    }
-                    for r in f_hist
-                ]).sort("funding_time_ms")
-                f_df.write_parquet(cdir / "funding.parquet", compression="zstd")
+            f_interval = await _export_case_funding(session, spec, cdir, interval_map)
 
             # 6. Local liquidations if available
             liqs = _load_local_liquidations(spec.symbol_futures, spec.window_start_ms, spec.window_end_ms)

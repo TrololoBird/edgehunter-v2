@@ -65,20 +65,24 @@ ALERT_PRIORITY = {
 }
 
 
+def _creeping_liquidity_rejection(event, config: MinuteAlertConfig) -> str | None:
+    adv = event.get("quote_24h")
+    if adv is None:
+        return "missing_quote_24h"
+    if adv < config.min_quote_vol_24h_usdt:
+        return "low_vol_24h"
+    if event["turnover"] < config.min_creeping_quote_vol_15m_usdt:
+        return "low_vol_15m"
+    change = event.get("dp15")
+    if change is None:
+        return "missing_price_history"
+    sign = 1 if event["direction"] == "LONG" else -1
+    return "flat_price" if sign * change < config.min_creeping_dp15 else None
+
+
 def liquidity_rejection(event, config: MinuteAlertConfig) -> str | None:
     if event["kind"].startswith("CREEPING_"):
-        adv = event.get("quote_24h")
-        if adv is None:
-            return "missing_quote_24h"
-        if adv < config.min_quote_vol_24h_usdt:
-            return "low_vol_24h"
-        if event["turnover"] < config.min_creeping_quote_vol_15m_usdt:
-            return "low_vol_15m"
-        change = event.get("dp15")
-        if change is None:
-            return "missing_price_history"
-        sign = 1 if event["direction"] == "LONG" else -1
-        return "flat_price" if sign * change < config.min_creeping_dp15 else None
+        return _creeping_liquidity_rejection(event, config)
     minimum = (config.min_quote_vol_1m_spike_usdt if event["kind"] == "WATCH"
                else config.min_quote_vol_1m_usdt)
     for metric, threshold, reason in (
@@ -132,7 +136,7 @@ class MinuteBaseline:
 
     def evaluate(self, symbol: str, bar: Candle, stamp: int, closed: bool):
         q, buy = bar.quote_volume, bar.taker_buy_quote
-        if (bar.ts_ms != self.end_ms or not bar.open > 0 or q is None or buy is None
+        if (bar.ts_ms != self.end_ms or math.isnan(bar.open) or bar.open <= 0 or q is None or buy is None
                 or not 0 <= buy <= q or q < max(10_000, 8 * self.turnover)):
             return None
         delta = 2 * buy / q - 1
@@ -337,10 +341,10 @@ def observe_impulse_wave(
         if stamp <= state.last_ms:
             return state, False
         sign = 1 if state.direction == "LONG" else -1
-        threshold = (
-            state.retrace_dist if state.retrace_dist is not None and state.retrace_dist > 0
-            else (2.0 * state.atr if state.kind.startswith("CREEPING_") else 0.5 * state.atr)
-        )
+        if state.retrace_dist is not None and state.retrace_dist > 0:
+            threshold = state.retrace_dist
+        else:
+            threshold = 2.0 * state.atr if state.kind.startswith("CREEPING_") else 0.5 * state.atr
         retraced = sign * bar.close <= sign * state.extreme - threshold
         reversed_impulse = event is not None and event.direction != state.direction
         if not retraced and not reversed_impulse:

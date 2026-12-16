@@ -439,6 +439,121 @@ def _coin_oi_p90_ok(s: SymbolSeries, idx: int, lookback: int = 288, min_pts: int
     return bool(s.coin_oi[idx] >= np.quantile(win, 0.90))
 
 
+def _target_price(entry, risk, side, multiple):
+    if multiple is None:
+        return None
+    distance = multiple * risk
+    return entry + distance if side == "LONG" else entry - distance
+
+
+def _trade_entry(s, entry_bar_idx):
+    entry_ts = int(s.ts[entry_bar_idx] + MS_5M)
+    # Taker entry: next 1m open, then aligned 5m open, then signal close.
+    j1 = int(np.searchsorted(s.m1_ts, entry_ts, side="left"))
+    use_1m = j1 < len(s.m1_ts) and abs(int(s.m1_ts[j1]) - entry_ts) <= MS_1M
+    if use_1m:
+        entry_px = float(s.m1_open[j1])
+    elif entry_bar_idx + 1 < len(s.ts) and s.ts[entry_bar_idx + 1] == entry_ts:
+        entry_px = float(s.open[entry_bar_idx + 1])
+    else:
+        entry_px = float(s.close[entry_bar_idx])
+    return entry_ts, entry_px, j1, use_1m
+
+
+def _trade_risk(entry_px, sl_px, side):
+    if side == "LONG":
+        return entry_px - sl_px if 0.0 < sl_px < entry_px else None
+    return sl_px - entry_px if sl_px > entry_px > 0.0 else None
+
+
+def _trade_bars(s, entry_bar_idx, entry_ts, j1, use_1m):
+    if use_1m and s.m1_ts[-1] >= entry_ts:
+        return j1, MS_1M, s.m1_ts, s.m1_high, s.m1_low, s.m1_close
+    return entry_bar_idx + 1, MS_5M, s.ts, s.high, s.low, s.close
+
+
+@dataclass(frozen=True, slots=True)
+class _ExitRules:
+    side: str
+    entry: float
+    risk: float
+    stop: float
+    target: float | None
+    target_r: float | None
+    partial_target: float | None
+    partial_r: float | None
+    partial_fraction: float
+    horizon: int
+    checkpoint_min_r: float
+
+    def reached(self, price, high, low):
+        return high >= price if self.side == "LONG" else low <= price
+
+    def stopped(self, high, low):
+        return low <= self.stop if self.side == "LONG" else high >= self.stop
+
+    def return_at(self, close):
+        if self.side == "LONG":
+            return (close - self.entry) / self.risk
+        return (self.entry - close) / self.risk
+
+
+@dataclass(slots=True)
+class _ExitState:
+    checkpoint: int | None
+    realized_r: float = 0.0
+    remaining: float = 1.0
+    partial_taken: bool = False
+
+    def apply(self, rules, ts, high, low, close):
+        # Conservative stop-first ordering remains the same for 1m and 5m.
+        if rules.stopped(high, low):
+            self.realized_r += self.remaining * (-1.0)
+            reason = "PARTIAL_THEN_SL" if self.partial_taken else "SL"
+            return self.realized_r, ts, reason
+        self.take_partial(rules, high, low)
+        if rules.target is not None and rules.target_r is not None and rules.reached(rules.target, high, low):
+            self.realized_r += self.remaining * rules.target_r
+            return self.realized_r, ts, "TP"
+        if self.checkpoint is not None and ts >= self.checkpoint:
+            cur_r = rules.return_at(close)
+            if cur_r < rules.checkpoint_min_r:
+                self.realized_r += self.remaining * cur_r
+                return self.realized_r, ts, "COND_TS"
+            self.checkpoint = None
+        if ts >= rules.horizon:
+            self.realized_r += self.remaining * rules.return_at(close)
+            reason = "PARTIAL_THEN_TS" if self.partial_taken else "HARD_TS"
+            return self.realized_r, ts, reason
+        return None
+
+    def take_partial(self, rules, high, low):
+        if self.partial_taken or rules.partial_target is None or rules.partial_r is None:
+            return
+        if rules.reached(rules.partial_target, high, low):
+            self.realized_r += rules.partial_fraction * rules.partial_r
+            self.remaining -= rules.partial_fraction
+            self.partial_taken = True
+
+
+def _simulate_exits(bars, rules, checkpoint):
+    start, interval, timestamps, highs, lows, closes = bars
+    state = _ExitState(checkpoint)
+    last = None
+    for k in range(start, len(timestamps)):
+        ts = int(timestamps[k])
+        if ts >= rules.horizon:
+            break
+        last = float(closes[k]), ts + interval
+        result = state.apply(rules, last[1], float(highs[k]), float(lows[k]), last[0])
+        if result is not None:
+            return result
+    if last is None:
+        return None
+    close, close_ts = last
+    return state.realized_r + state.remaining * rules.return_at(close), close_ts, "EOD"
+
+
 def simulate_trade(
     s: SymbolSeries,
     entry_bar_idx: int,
@@ -455,172 +570,26 @@ def simulate_trade(
     partial_frac: float = 0.5,
 ) -> TradeResult | None:
     """Strictly causal bar-by-bar simulation starting at close of `entry_bar_idx`."""
-    entry_ts = int(s.ts[entry_bar_idx] + MS_5M)
-    # Taker entry price = open of next 1m bar at entry_ts if available, else next 5m open, else close[t]
-    j1 = int(np.searchsorted(s.m1_ts, entry_ts, side="left"))
-    use_1m = j1 < len(s.m1_ts) and abs(int(s.m1_ts[j1]) - entry_ts) <= MS_1M
-    if use_1m:
-        entry_px = float(s.m1_open[j1])
-    elif entry_bar_idx + 1 < len(s.ts) and s.ts[entry_bar_idx + 1] == entry_ts:
-        entry_px = float(s.open[entry_bar_idx + 1])
-    else:
-        entry_px = float(s.close[entry_bar_idx])
-
-    if side == "LONG":
-        if not (0.0 < sl_px < entry_px):
-            return None
-        risk = entry_px - sl_px
-    else:
-        if not (sl_px > entry_px > 0.0):
-            return None
-        risk = sl_px - entry_px
+    entry_ts, entry_px, j1, use_1m = _trade_entry(s, entry_bar_idx)
+    risk = _trade_risk(entry_px, sl_px, side)
+    if risk is None:
+        return None
     risk_pct = risk / entry_px
     if risk_pct <= 1e-5:
         return None
 
     horizon_ts = entry_ts + hard_ts_min * MS_1M
     cond_ts = entry_ts + cond_ts_min * MS_1M if cond_ts_min is not None else None
-    tp_px = (entry_px + tp_r * risk if side == "LONG" else entry_px - tp_r * risk) if tp_r is not None else None
-    ptp_px = (
-        (entry_px + partial_tp_r * risk if side == "LONG" else entry_px - partial_tp_r * risk)
-        if partial_tp_r is not None
-        else None
+    rules = _ExitRules(
+        side, entry_px, risk, sl_px, _target_price(entry_px, risk, side, tp_r), tp_r,
+        _target_price(entry_px, risk, side, partial_tp_r), partial_tp_r, partial_frac,
+        horizon_ts, cond_min_r,
     )
-
-    partial_taken = False
-    realized_r = 0.0
-    rem = 1.0
-    exit_ts = horizon_ts
-    exit_reason = "HARD_TS"
-    r_gross: float | None = None
-
-    # Use 1m bars if complete or starting at entry_ts; otherwise 5m bars
-    if use_1m and s.m1_ts[-1] >= entry_ts:
-        k = j1
-        while k < len(s.m1_ts) and s.m1_ts[k] < horizon_ts:
-            bt = int(s.m1_ts[k])
-            b_close_ts = bt + MS_1M
-            hi = float(s.m1_high[k])
-            lo = float(s.m1_low[k])
-            cl = float(s.m1_close[k])
-
-            # Conservative SL-first inside every 1m candle
-            sl_hit = lo <= sl_px if side == "LONG" else hi >= sl_px
-            if sl_hit:
-                realized_r += rem * (-1.0)
-                exit_ts = b_close_ts
-                exit_reason = "SL" if not partial_taken else "PARTIAL_THEN_SL"
-                r_gross = realized_r
-                break
-
-            if ptp_px is not None and not partial_taken:
-                ptp_hit = hi >= ptp_px if side == "LONG" else lo <= ptp_px
-                if ptp_hit and partial_tp_r is not None:
-                    realized_r += partial_frac * partial_tp_r
-                    rem -= partial_frac
-                    partial_taken = True
-
-            if tp_px is not None:
-                tp_hit = hi >= tp_px if side == "LONG" else lo <= tp_px
-                if tp_hit and tp_r is not None:
-                    realized_r += rem * tp_r
-                    exit_ts = b_close_ts
-                    exit_reason = "TP"
-                    r_gross = realized_r
-                    break
-
-            if cond_ts is not None and b_close_ts >= cond_ts:
-                cur_r = (cl - entry_px) / risk if side == "LONG" else (entry_px - cl) / risk
-                if cur_r < cond_min_r:
-                    realized_r += rem * cur_r
-                    exit_ts = b_close_ts
-                    exit_reason = "COND_TS"
-                    r_gross = realized_r
-                    break
-                cond_ts = None  # Passed checkpoint once
-
-            if b_close_ts >= horizon_ts:
-                cur_r = (cl - entry_px) / risk if side == "LONG" else (entry_px - cl) / risk
-                realized_r += rem * cur_r
-                exit_ts = b_close_ts
-                exit_reason = "HARD_TS" if not partial_taken else "PARTIAL_THEN_TS"
-                r_gross = realized_r
-                break
-            k += 1
-
-        if r_gross is None:
-            # Data ended before horizon_ts: mark-to-market at last available 1m bar
-            if k > j1:
-                last_k = k - 1
-                cl = float(s.m1_close[last_k])
-                cur_r = (cl - entry_px) / risk if side == "LONG" else (entry_px - cl) / risk
-                r_gross = realized_r + rem * cur_r
-                exit_ts = int(s.m1_ts[last_k] + MS_1M)
-                exit_reason = "EOD"
-            else:
-                return None
-    else:
-        # 5m fallback if 1m bars absent
-        b = entry_bar_idx + 1
-        while b < len(s.ts) and s.ts[b] < horizon_ts:
-            b_close_ts = int(s.ts[b] + MS_5M)
-            hi = float(s.high[b])
-            lo = float(s.low[b])
-            cl = float(s.close[b])
-
-            sl_hit = lo <= sl_px if side == "LONG" else hi >= sl_px
-            if sl_hit:
-                realized_r += rem * (-1.0)
-                exit_ts = b_close_ts
-                exit_reason = "SL" if not partial_taken else "PARTIAL_THEN_SL"
-                r_gross = realized_r
-                break
-
-            if ptp_px is not None and not partial_taken:
-                ptp_hit = hi >= ptp_px if side == "LONG" else lo <= ptp_px
-                if ptp_hit and partial_tp_r is not None:
-                    realized_r += partial_frac * partial_tp_r
-                    rem -= partial_frac
-                    partial_taken = True
-
-            if tp_px is not None:
-                tp_hit = hi >= tp_px if side == "LONG" else lo <= tp_px
-                if tp_hit and tp_r is not None:
-                    realized_r += rem * tp_r
-                    exit_ts = b_close_ts
-                    exit_reason = "TP"
-                    r_gross = realized_r
-                    break
-
-            if cond_ts is not None and b_close_ts >= cond_ts:
-                cur_r = (cl - entry_px) / risk if side == "LONG" else (entry_px - cl) / risk
-                if cur_r < cond_min_r:
-                    realized_r += rem * cur_r
-                    exit_ts = b_close_ts
-                    exit_reason = "COND_TS"
-                    r_gross = realized_r
-                    break
-                cond_ts = None
-
-            if b_close_ts >= horizon_ts:
-                cur_r = (cl - entry_px) / risk if side == "LONG" else (entry_px - cl) / risk
-                realized_r += rem * cur_r
-                exit_ts = b_close_ts
-                exit_reason = "HARD_TS" if not partial_taken else "PARTIAL_THEN_TS"
-                r_gross = realized_r
-                break
-            b += 1
-
-        if r_gross is None:
-            if b > entry_bar_idx + 1:
-                last_b = b - 1
-                cl = float(s.close[last_b])
-                cur_r = (cl - entry_px) / risk if side == "LONG" else (entry_px - cl) / risk
-                r_gross = realized_r + rem * cur_r
-                exit_ts = int(s.ts[last_b] + MS_5M)
-                exit_reason = "EOD"
-            else:
-                return None
+    bars = _trade_bars(s, entry_bar_idx, entry_ts, j1, use_1m)
+    result = _simulate_exits(bars, rules, cond_ts)
+    if result is None:
+        return None
+    r_gross, exit_ts, exit_reason = result
 
     cost_1x_r = COST_1X / risk_pct
     cost_2x_r = COST_2X / risk_pct
@@ -1034,57 +1003,61 @@ def summarize(trades: list[TradeResult]) -> list[dict[str, Any]]:
     for t in trades:
         by_key.setdefault((t.model, t.variant), []).append(t)
 
-    rows: list[dict[str, Any]] = []
-    for (model, variant), grp in sorted(by_key.items()):
-        grp_sorted = sorted(grp, key=lambda x: (x.entry_ts, x.symbol))
-        # Calendar episode clustering (overlapping [entry_ts, exit_ts])
-        episodes: list[list[TradeResult]] = []
-        ep_end = -1
-        for t in grp_sorted:
-            if not episodes or t.entry_ts > ep_end:
-                episodes.append([t])
-                ep_end = t.exit_ts
-            else:
-                episodes[-1].append(t)
-                ep_end = max(ep_end, t.exit_ts)
+    return [_summarize_group(model, variant, grp) for (model, variant), grp in sorted(by_key.items())]
 
-        r0 = [t.r_gross for t in grp_sorted]
-        r1 = [t.r_1x for t in grp_sorted]
-        r2 = [t.r_2x for t in grp_sorted]
-        wins_1x = sum(1 for x in r1 if x > 0)
-        pos1 = sum(x for x in r1 if x > 0)
-        neg1 = abs(sum(x for x in r1 if x < 0))
-        pf_1x = (pos1 / neg1) if neg1 > 0 else (math.inf if pos1 > 0 else 0.0)
 
-        # Max drawdown in R at 1x cost
-        eq = 0.0
-        peak = 0.0
-        max_dd = 0.0
-        for x in r1:
-            eq += x
-            if eq > peak:
-                peak = eq
-            dd = peak - eq
-            if dd > max_dd:
-                max_dd = dd
+def _summarize_group(model, variant, grp):
+    grp_sorted = sorted(grp, key=lambda x: (x.entry_ts, x.symbol))
+    # Calendar episode clustering (overlapping [entry_ts, exit_ts])
+    episodes: list[list[TradeResult]] = []
+    ep_end = -1
+    for t in grp_sorted:
+        if not episodes or t.entry_ts > ep_end:
+            episodes.append([t])
+            ep_end = t.exit_ts
+        else:
+            episodes[-1].append(t)
+            ep_end = max(ep_end, t.exit_ts)
 
-        ep_ev_1x = fmean(fmean(t.r_1x for t in ep) for ep in episodes) if episodes else 0.0
-        rows.append({
-            "model": model,
-            "variant": variant,
-            "n": len(grp_sorted),
-            "n_eff": len(episodes),
-            "wr_gross": sum(1 for x in r0 if x > 0) / len(r0),
-            "wr_1x": wins_1x / len(r1),
-            "avg_r_gross": fmean(r0),
-            "ev_1x": fmean(r1),
-            "ev_2x": fmean(r2),
-            "ep_ev_1x": ep_ev_1x,
-            "pf_1x": pf_1x,
-            "max_dd_r": max_dd,
-            "m1_pct": sum(1 for t in grp_sorted if t.used_1m) / len(grp_sorted),
-        })
-    return rows
+    r0 = [t.r_gross for t in grp_sorted]
+    r1 = [t.r_1x for t in grp_sorted]
+    r2 = [t.r_2x for t in grp_sorted]
+    wins_1x = sum(1 for x in r1 if x > 0)
+    pos1 = sum(x for x in r1 if x > 0)
+    neg1 = abs(sum(x for x in r1 if x < 0))
+    if neg1 > 0:
+        pf_1x = pos1 / neg1
+    else:
+        pf_1x = math.inf if pos1 > 0 else 0.0
+
+    # Max drawdown in R at 1x cost
+    eq = 0.0
+    peak = 0.0
+    max_dd = 0.0
+    for x in r1:
+        eq += x
+        if eq > peak:
+            peak = eq
+        dd = peak - eq
+        if dd > max_dd:
+            max_dd = dd
+
+    ep_ev_1x = fmean(fmean(t.r_1x for t in ep) for ep in episodes) if episodes else 0.0
+    return {
+        "model": model,
+        "variant": variant,
+        "n": len(grp_sorted),
+        "n_eff": len(episodes),
+        "wr_gross": sum(1 for x in r0 if x > 0) / len(r0),
+        "wr_1x": wins_1x / len(r1),
+        "avg_r_gross": fmean(r0),
+        "ev_1x": fmean(r1),
+        "ev_2x": fmean(r2),
+        "ep_ev_1x": ep_ev_1x,
+        "pf_1x": pf_1x,
+        "max_dd_r": max_dd,
+        "m1_pct": sum(1 for t in grp_sorted if t.used_1m) / len(grp_sorted),
+    }
 
 
 def print_table(title: str, rows: list[dict[str, Any]]) -> None:

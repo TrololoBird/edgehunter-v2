@@ -8,14 +8,21 @@ Daily job OUTSIDE the bot (systemd timer / cron, ~08:30 UTC): spot-ETF net flows
 - us_calendar.json  {"closed": [weekday holidays], "early": [13:00 ET closes]} for the next 400 days, from
   exchange_calendars (XNYS): the bot gets the NYSE session flag without importing pandas.
 
-    python tools/farside_flows.py [--out-dir /opt/edgehunter-v2-live] [--html saved_page.html]   # --html: parse a local file (no network)
+    python tools/farside_flows.py --html-stdin < saved_page.html  # parse without making a network request
 """
 import argparse
 import json
+import math
 import os
 import sys
 from html.parser import HTMLParser
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from datetime import date, datetime, timedelta, timezone
+
+PROJECT_DIR = Path(__file__).resolve().parents[1]
+ETF_FLOWS_PATH = PROJECT_DIR / 'etf_flows.json'
+NYSE_CALENDAR_PATH = PROJECT_DIR / 'us_calendar.json'
 
 FARSIDE = 'https://farside.co.uk/btc/'                 # the latest ~2 weeks
 FARSIDE_ALL = 'https://farside.co.uk/bitcoin-etf-flow-all-data/'     # since the launch (2024-01-11): --history once
@@ -31,6 +38,8 @@ def num(cell):
     try:
         v = float(t)
     except ValueError:
+        return None
+    if not math.isfinite(v):
         return None
     return -v if neg else v
 
@@ -86,11 +95,19 @@ def parse_flows(html: str) -> dict:
     return best
 
 
-def write_json(path, obj):
-    tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(obj, f)
-    os.replace(tmp, path)
+def write_json(path: Path, obj: dict) -> None:
+    tmp = None
+    try:
+        with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                prefix=f'.{path.name}-', delete=False) as stream:
+            tmp = Path(stream.name)
+            json.dump(obj, stream, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        tmp.replace(path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def calendar_days(days=400):
@@ -110,18 +127,18 @@ def calendar_days(days=400):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--out-dir', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+    ap.add_argument('--out-dir', help='legacy option; must match the project directory')
     ap.add_argument('--history', action='store_true', help='read the all-data page (first run / backtest)')
-    ap.add_argument('--html', default=None, help='parse a saved page instead of fetching')
+    ap.add_argument('--html-stdin', action='store_true', help='parse HTML from standard input without fetching')
     args = ap.parse_args()
-    path = os.path.join(args.out_dir, 'etf_flows.json')
+    if args.out_dir is not None and Path(args.out_dir).resolve() != PROJECT_DIR:
+        ap.error('--out-dir must match the project directory')
     try:
-        write_json(os.path.join(args.out_dir, 'us_calendar.json'), calendar_days())
+        write_json(NYSE_CALENDAR_PATH, calendar_days())
     except Exception as e:                                # the bot falls back to weekday + hours
         print(f"us_calendar.json not written: {e!r}")
-    if args.html:
-        with open(args.html, encoding='utf-8') as f:
-            html = f.read()
+    if args.html_stdin:
+        html = sys.stdin.read()
     else:
         from curl_cffi import requests
         r = requests.get(FARSIDE_ALL if args.history else FARSIDE, impersonate='chrome', timeout=30)
@@ -133,12 +150,12 @@ def main():
         sys.exit('farside: no flow rows parsed (page layout changed?)')
     old = {}
     try:
-        with open(path, encoding='utf-8') as f:
+        with ETF_FLOWS_PATH.open(encoding='utf-8') as f:
             old = json.load(f)
     except (OSError, ValueError):
         pass
     old.update(new)                                       # the whole table is re-read: the revised days overwrite
-    write_json(path, dict(sorted(old.items())))
+    write_json(ETF_FLOWS_PATH, dict(sorted(old.items())))
     print(f"etf_flows.json: {len(old)} days, last {max(old)} = {old[max(old)]}")
 
 

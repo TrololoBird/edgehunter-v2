@@ -49,14 +49,18 @@ def test_pump_outcome_uses_contiguous_prefix_before_exit():
     bars[-1] = replace(bars[-1], low=98)
     outcome = evaluate_outcome_horizon(direction="LONG", entry_price=100, candles_1m=bars, ts_ms=start,
                                        horizon_ms=60 * 60_000, sl_price=99, tp1_price=110)
-    assert outcome is not None and outcome.failure_tag == "SL_FIRST"
+    assert outcome is not None
+    assert outcome.failure_tag == "SL_FIRST"
     assert evaluate_outcome_horizon(direction="LONG", entry_price=100, candles_1m=bars, ts_ms=start,
                                     horizon_ms=60 * 60_000) is None
     reversal = replace(bars[0], high=102, low=99.5)
     be = evaluate_outcome_horizon(direction="LONG", entry_price=100, candles_1m=(reversal,), ts_ms=start,
                                   horizon_ms=60 * 60_000, sl_price=99, tp1_price=110, be_after_1r=True)
-    assert be is not None and be.intrabar_exit_ambiguous and be.failure_tag == "BE_AFTER_1R"
-    assert be.mfe_pct is not None and be.mfe_pct >= 1.0
+    assert be is not None
+    assert be.intrabar_exit_ambiguous
+    assert be.failure_tag == "BE_AFTER_1R"
+    assert be.mfe_pct is not None
+    assert be.mfe_pct >= 1.0
 
 
 def test_flat_result_is_not_classified_as_loss():
@@ -175,9 +179,12 @@ def test_exit_and_full_window_returns_are_independent(side, stop, target, end):
     args = dict(direction=side, entry_price=100, sl_price=stop, tp1_price=target,
                 ts_ms=stamp, horizon_ms=120_000, cost_pct=.0015)
     result = evaluate_outcome_horizon(candles_1m=bars, **args)
-    assert result is not None and result.failure_tag == "TP1_FIRST"
+    assert result is not None
+    assert result.failure_tag == "TP1_FIRST"
     assert result.ret_close_pct == pytest.approx(3)
     assert result.net_ret_close_pct == pytest.approx(2.85)
     assert result.window_close_pct == pytest.approx(-2)
     early = evaluate_outcome_horizon(candles_1m=bars[:1], **args)
-    assert early is not None and early.window_close_pct is None and early.ret_close_pct == result.ret_close_pct
+    assert early is not None
+    assert early.window_close_pct is None
+    assert early.ret_close_pct == result.ret_close_pct

@@ -50,7 +50,8 @@ def test_outbox_worker_recovers_sending_and_defers_rate_limit_without_blocking_u
         async def send(self, *, text, topic, urgent=False, deadline_monotonic=None):
             if text == "defer":
                 raise TelegramRetryAfter(120)
-            assert text == "urgent" and urgent
+            assert text == "urgent"
+            assert urgent
             return {"message_id": 42}
 
         async def send_card(self, photo, caption, *, topic):

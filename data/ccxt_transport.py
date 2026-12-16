@@ -119,9 +119,10 @@ class VenueBudget:
             self.minute, self.used = bucket, 0
 
     async def acquire(self, *, interactive: bool, weight: int) -> None:
-        ceiling = self.limit if interactive else (
-            self.limit - self.reserve_p0 if self.reserve_p0 > 0 else int(self.limit * 0.75)
-        )
+        if interactive:
+            ceiling = self.limit
+        else:
+            ceiling = self.limit - self.reserve_p0 if self.reserve_p0 > 0 else int(self.limit * 0.75)
         if not 0 < weight <= ceiling:
             raise ValueError("REST weight exceeds request budget")
         while True:
@@ -598,7 +599,14 @@ class MultiExchangeTransport:
                              *, interactive: bool = False, start_ms: int | None = None,
                              end_ms: int | None = None) -> list[list[Any]]:
         # Unified OHLCV omits quote volume and taker-buy quote volume.
-        weight = 1 if limit < 100 else 2 if limit < 500 else 5 if limit <= 1000 else 10
+        if limit < 100:
+            weight = 1
+        elif limit < 500:
+            weight = 2
+        elif limit <= 1000:
+            weight = 5
+        else:
+            weight = 10
         params = {"symbol": symbol, "interval": timeframe, "limit": limit}
         if start_ms is not None:
             params["startTime"] = start_ms

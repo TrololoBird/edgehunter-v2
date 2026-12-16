@@ -21,24 +21,28 @@ EVENTS = """
 """
 
 
+def _entry_plan(row, bars, start, full_plan, macro_baseline, use_macro_availability):
+    if full_plan:
+        return row["entry_price"], row["sl_price"], row["tp1_price"]
+    if macro_baseline:
+        entry = row["available_price"] if use_macro_availability else row["entry_price"]
+    else:
+        entry = bars[0].open if bars and bars[0].ts_ms == start else None
+    return entry, None, None
+
+
 def evaluate(history, row, horizon, *, published):
     stamp = row["tg_ack_ms"] if published else row["ts_ms"]
     if stamp is None:
         return {"reason": "ACK_UNAVAILABLE"}
     macro = row["family"] == "macro_rebound"
-    if macro and not published:
-        stamp = row["available_at_ms"] if row["available_at_ms"] is not None else stamp
+    use_macro_availability = macro and not published and row["available_at_ms"] is not None
+    if use_macro_availability:
+        stamp = row["available_at_ms"]
     start, end = outcome_window(stamp, horizon)
     bars = history.window(row["symbol"], "1m", start_ms=start, end_ms=end)
     full_plan = not macro and all((row[key] or 0) > 0 for key in ("entry_price", "sl_price", "tp1_price"))
-    if full_plan:
-        entry, stop, target = (row[k] for k in ("entry_price", "sl_price", "tp1_price"))
-    elif macro and not published:
-        entry = row["available_price"] if row["available_at_ms"] is not None else row["entry_price"]
-        stop = target = None
-    else:
-        entry = bars[0].open if bars and bars[0].ts_ms == start else None
-        stop = target = None
+    entry, stop, target = _entry_plan(row, bars, start, full_plan, macro and not published, use_macro_availability)
     if not entry:
         return {"reason": "ENTRY_PRICE_UNAVAILABLE", "anchor_ms": stamp}
     outcome = evaluate_outcome_horizon(
