@@ -126,3 +126,40 @@ def test_cusum_seed_matches_normal_consistency_constant_for_median():
     returns = [-.001, .002, -.003, .004, -.005, .006, -.007, .008,
                -.009, .010, -.011, .012, -.013, .014, -.015, .05]
     assert cusum_seed_sigma(returns) == pytest.approx(.008 * 1.4826)
+
+
+@pytest.mark.parametrize(("side", "sign"), [("LONG", 1), ("SHORT", -1)])
+def test_historical_path_gate_requests_trade_order_for_one_r_and_be(side, sign):
+    from core.types import SignalPlan
+    from data.live_touch_tracker import needs_intraminute_order, validated_path
+    from execution.signal_book import SignalBook
+
+    def price(long_price):
+        return 100 + sign * (long_price - 100)
+
+    def candle(stamp, opening, best, worst, close):
+        high, low = sorted((price(best), price(worst)), reverse=True)
+        return Candle(stamp, price(opening), high, low, price(close), 1)
+
+    minute = candle(60_000, 101, 102.5, 99.5, 101)
+    final = candle(120_000, 101, 109, 101, 108)
+    row = {"direction": side, "state": "IN_TRADE", "entry_price": 100., "entry_fill_px": 100.,
+           "sl_price": price(98), "tp1_price": price(105), "tp2_price": price(108), "cost_pct": .001}
+    plan = SignalPlan("p", "BTCUSDT", "SFP_REVERSAL", side, "IN_TRADE", 0, None,
+                      100., price(98), price(105), price(108), .001, 4., "z", None,
+                      setup_kind="PP_TRUE", structure_tf="1h", trigger_tf="15m")
+
+    async def ordered(replay):
+        book = SignalBook()
+        book.open_trade(plan, entry_ms=0, deadline_ms=600_000, timeframe_ms=60_000)
+        path = validated_path(minute, [(minute.ts_ms + i, i, price(px)) for i, px in enumerate(replay)])
+        assert len(path) == 4
+        assert await book.on_closed_candle("p", minute, as_of_ms=120_000, trade_path=path) is None
+        result = await book.on_closed_candle("p", final, as_of_ms=180_000)
+        return result["track_c"].exit_reason
+
+    assert asyncio.run(ordered((101, 102.5, 99.5, 101))) == "BE"
+    assert asyncio.run(ordered((101, 99.5, 102.5, 101))) == "TP2"
+    assert needs_intraminute_order(row, minute)
+    assert not needs_intraminute_order(row, candle(60_000, 101, 101.9, 99.5, 101))
+    assert not needs_intraminute_order(row, candle(60_000, 101, 102.5, 100.2, 101))

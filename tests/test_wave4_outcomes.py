@@ -188,3 +188,40 @@ def test_exit_and_full_window_returns_are_independent(side, stop, target, end):
     assert early is not None
     assert early.window_close_pct is None
     assert early.ret_close_pct == result.ret_close_pct
+
+
+@pytest.mark.parametrize(("side", "sign"), [("LONG", 1), ("SHORT", -1)])
+@pytest.mark.parametrize("tp1_full", [False, True])
+def test_replay_journals_only_targets_in_exit_policy(repo, side, sign, tp1_full):
+    from core.types import course_exit_policy
+
+    def px(price):
+        return 100 + sign * (price - 100)
+
+    async def exercise():
+        stamp = 600_000
+        zone = Zone("z", "BTCUSDT", 100., 100., "support" if sign > 0 else "resistance", 7., (), (),
+                    0, None, stamp, True)
+        plan = SignalPlan("s", zone.symbol, "SFP_REVERSAL", side, "PENDING", stamp, None,
+                          100., px(98), px(105), px(108), .001, 3., zone.zone_id, None,
+                          setup_kind="PP_TRUE", structure_tf="1h", trigger_tf="15m", entry_mode="next_open",
+                          counter_trend=tp1_full, exit_policy=course_exit_policy(tp1_full))
+        assert await repo.admit_signal(zone, plan, stamp, lambda: {"data_complete": True}) is None
+        await repo.update_signal_state(plan.signal_id, "IN_TRADE", entered_at_ms=stamp, entry_fill_px=100.,
+                                       event_details={"entry_at_open": True})
+        row = await repo.get_signal(plan.signal_id)
+        minute = Candle(stamp, 100., max(px(109), 100.), min(px(109), 100.), px(109), 1)
+        await SignalBook(repo).replay_active(
+            row, [minute], as_of_ms=stamp + 60_000, trade_paths={stamp: ((stamp, 100.), (stamp + 1_000, px(109)))},
+        )
+        with sqlite3.connect(repo.db_path) as connection:
+            touched = connection.execute(
+                "SELECT DISTINCT track FROM trade_events WHERE signal_id='s' AND kind='TP_TOUCHED' ORDER BY track",
+            ).fetchall()
+            exited = connection.execute(
+                "SELECT reason FROM trade_events WHERE signal_id='s' AND kind='TRACK_CLOSED' ORDER BY track",
+            ).fetchall()
+        assert exited == [("TP1" if tp1_full else "TP2",)] * 3
+        assert touched == ([("TP1",)] if tp1_full else [("TP1",), ("TP2",)])
+
+    asyncio.run(exercise())

@@ -1176,7 +1176,8 @@ class BingXVSTAdapter:
                 pass
         if mark is not None:
             sign = 1 if row["direction"] == "LONG" else -1
-            tp_labels = ("TP1",) if execution["targets"]["TP1"] == execution["targets"]["TP2"] else ("TP1", "TP2")
+            tp1_only = execution.get("counter_trend") or execution["targets"]["TP1"] == execution["targets"]["TP2"]
+            tp_labels = ("TP1",) if tp1_only else ("TP1", "TP2")
             for label in tp_labels:
                 price = Decimal(execution["targets"][label])
                 if sign * (mark - price) >= 0:
