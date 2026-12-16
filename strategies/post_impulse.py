@@ -202,6 +202,18 @@ def _measure_impulse_followthrough(ordered, event, start_index, end_index, sign)
     return updated_before_50, hit38, hit50, mfe, mae
 
 
+def _separated_horizon_bounds(ordered, event, horizon_bars, as_of_ms, bar_interval_ms, impulse_bars, previous_end):
+    end_index = event.index + horizon_bars
+    if end_index >= len(ordered) or ordered[end_index].ts_ms + bar_interval_ms > as_of_ms:
+        return None
+    if ordered[end_index].ts_ms - ordered[event.index].ts_ms != horizon_bars * bar_interval_ms:
+        return None
+    start_index = event.index - impulse_bars
+    if ordered[start_index].ts_ms < previous_end + 4 * 3_600_000:
+        return None
+    return start_index, end_index
+
+
 def _summarize_horizon(ordered, analogs, hours, as_of_ms, bar_interval_ms, impulse_bars, sign):
     horizon_bars = math.ceil(hours * 3_600_000 / bar_interval_ms)
     update_count = retrace_382_count = retrace_50_count = 0
@@ -213,14 +225,11 @@ def _summarize_horizon(ordered, analogs, hours, as_of_ms, bar_interval_ms, impul
     previous_end = -math.inf
     used_analogs = set()
     for event in analogs:
-        end_index = event.index + horizon_bars
-        if end_index >= len(ordered) or ordered[end_index].ts_ms + bar_interval_ms > as_of_ms:
+        bounds = _separated_horizon_bounds(ordered, event, horizon_bars, as_of_ms, bar_interval_ms,
+                                           impulse_bars, previous_end)
+        if bounds is None:
             continue
-        if ordered[end_index].ts_ms - ordered[event.index].ts_ms != horizon_bars * bar_interval_ms:
-            continue
-        start_index = event.index - impulse_bars
-        if ordered[start_index].ts_ms < previous_end + 4 * 3_600_000:
-            continue
+        start_index, end_index = bounds
         measurement = _measure_impulse_followthrough(ordered, event, start_index, end_index, sign)
         if measurement is None:
             continue
