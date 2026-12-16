@@ -193,7 +193,7 @@ def test_weakened_pp_requires_new_confirmed_mtf_break(side, evidence, admit):
         assert decision.evaluation_status == "rejected"
         assert decision.final_reason == "COURSE_WATCH_CONFIRMATION"
         assert decision.plan is None
-        assert watch != "confirmed"
+        assert watch == "awaiting_mtf_break"
 
 
 @pytest.mark.parametrize(("sign", "early"), [(1, False), (-1, False), (1, True), (-1, True)])

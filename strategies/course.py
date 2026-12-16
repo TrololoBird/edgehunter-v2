@@ -862,9 +862,14 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             return None, "COURSE_ZONE_NOT_COMPACT"
         mode, close, retest_now, freshness, requires_watch_confirmation, confirmed_watch = entry_mode(zone, bars, atr)
         if requires_watch_confirmation:
-            watch_state = "retest_too_far" if confirmed_watch else "awaiting_retest"
+            if confirmed_watch:
+                watch_state = "confirmed" if mode == "next_open" else "retest_too_far"
+            elif freshness == "WEAKENED" and meta.retest_at_ms == close:
+                watch_state = "awaiting_mtf_break"
+            else:
+                watch_state = "awaiting_retest"
             metrics["watch_confirmation"] = {
-                "state": "confirmed" if mode == "next_open" and confirmed_watch else watch_state,
+                "state": watch_state,
                 "retest_at_ms": meta.retest_at_ms,
             }
         session_tag = session_tag_utc(close)
