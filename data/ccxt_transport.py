@@ -791,8 +791,9 @@ class MultiExchangeTransport:
                 if max_lev is not None and (not math.isfinite(max_lev) or max_lev <= 1.0):
                     max_lev = None
                 return max_lev, _DEFAULT_MMR
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Leverage metadata fallback failed for %s (%s)",
+                               bn_inst.symbol, type(exc).__name__)
         return None, _DEFAULT_MMR
 
     async def funding_rate_history(

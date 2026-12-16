@@ -2484,8 +2484,9 @@ class EdgeHunterApp:
                 if now_mono - last_wal_check_mono >= 60.0:
                     try:
                         last_wal_noop = await self.repo.wal_checkpoint_noop()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        last_wal_noop = None
+                        self._record_error("wal_checkpoint_noop", exc, as_of_ms=stamp)
                     last_wal_check_mono = now_mono
                 if stamp - audit.get("as_of_ms", 0) >= 180_000:
                     previous_audit = audit
@@ -2730,7 +2731,8 @@ class EdgeHunterApp:
         if self.settings.vst_mode != "active":
             return
         key, secret = self.settings.bingx_api_key, self.settings.bingx_api_secret
-        assert key and secret
+        if not (key and secret):
+            raise RuntimeError("BingX demo mode is active without credentials")
         watermark = await self.repo.get_or_init_vst_watermark(_exchange_now_ms())
         async with BingXVSTClient(key, secret) as client:
             self._vst_client = client

@@ -657,8 +657,9 @@ class MarketFeed(UniverseManager, GapRecovery):
                     raw = number(rate.get("fundingRate"))
                     next_funding = number((rate.get("info") or {}).get("nextFundingTime"))
                     self._radar_funding[symbol] = (stamp, hours, raw, int(next_funding) if next_funding else None)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._rest_errors += 1
+                logger.warning("Funding warmup failed for %s (%s)", symbol, type(exc).__name__)
         await self._live_alert_oi(symbol, interactive=False)
         if self.on_recovered_candles is not None:
             bars_1m = self.store.candles(symbol, "1m", as_of_ms=now_ms(), max_items=120,
