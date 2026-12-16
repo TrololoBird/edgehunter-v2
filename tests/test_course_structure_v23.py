@@ -1,7 +1,10 @@
 from dataclasses import replace
 
+import pytest
+
 from core.types import Candle, MarketSnapshot, StructureLevel, Zone
-from engine.course_structure import Pivot, is_level_sawed, range_levels, reversal_levels
+from engine.course_structure import base_profile, confirmed_pivots, is_level_sawed, range_levels, reversal_levels
+from snapshot.store import TIMEFRAME_MS
 
 
 def bar(index, close, *, high=None, low=None, opening=None, volume=1):
@@ -25,19 +28,38 @@ def test_neutral_envelope_produces_range_and_stop_volume():
     assert {z.structure.kind for z in result if z.structure} >= {"RANGE", "STOP_VOLUME"}
 
 
-def test_reversal_uses_wider_context_for_continuation():
-    bars = [bar(i, 105) for i in range(24)]
-    pivots = []
-    for i, (side, price) in enumerate(((1, 120), (-1, 110), (1, 115), (-1, 100),
-                                        (1, 110), (-1, 103), (1, 115))):
-        idx = 2 * i
-        bars[idx] = replace(bars[idx], **({"high": price} if side > 0 else {"low": price}))
-        pivots.append(Pivot(idx, side, bars[idx]))
-    support = pivots[-2]
-    bars[15:17] = [bar(15, 101), bar(16, 100)]
-    result = reversal_levels("TESTUSDT", "15m", tuple(bars), tuple(pivots), lambda _: -1)
-    selected = next(z.structure for z in result if z.structure and z.structure.started_at_ms == support.bar.ts_ms)
-    assert selected.kind == "POC"
+@pytest.mark.parametrize("sign", [1, -1])
+def test_continuation_swing_is_not_a_volume_poc(sign):
+    timeframe = "15m"
+    width = TIMEFRAME_MS[timeframe]
+    # A local higher-high/higher-low reversal nested in an older falling trend.
+    # Reflection around 110 makes the corresponding LONG case.
+    anchors = ((0, 116.), (6, 120.), (11, 110.), (16, 115.), (21, 100.), (26, 110.),
+               (31, 103.), (36, 115.), (37, 111.), (38, 107.), (39, 102.), (40, 101.), (41, 100.))
+    bars = []
+    for (start, first), (stop, last) in zip(anchors, anchors[1:]):
+        for index in range(start, stop):
+            price = 110 + sign * (first + (last - first) * (index - start) / (stop - start) - 110)
+            bars.append(bar(index, price + sign * .01, high=price + .05, low=price - .05,
+                            opening=price - sign * .01, volume=100))
+    series = tuple(bars)
+    pivots = confirmed_pivots(series)
+    assert [p.index for p in pivots[-4:]] == [21, 26, 31, 36]
+    assert all(b.low <= min(b.open, b.close) <= max(b.open, b.close) <= b.high for b in series)
+    # After only one closed confirming body, nothing may appear at the reference swing.
+    assert all(z.structure.started_at_ms != 31 * width
+               for z in reversal_levels("TESTUSDT", timeframe, series[:-1], pivots))
+    levels = reversal_levels("TESTUSDT", timeframe, series, pivots)
+    selected, = (z.structure for z in levels if z.structure.started_at_ms == 31 * width)
+    assert selected.direction == ("SHORT" if sign > 0 else "LONG")
+    assert selected.breakout_at_ms == 41 * width
+    assert selected.kind == "PP_TRUE"
+    assert selected.profile_method == "pivot_wick"
+    assert selected.volume_poc is None
+    interval = series[31:39]
+    profile = base_profile(interval, min(row.low for row in interval), max(row.high for row in interval), width, {})
+    assert profile is not None
+    assert selected.poc != pytest.approx(profile[0][0])
 
 
 def test_course_levels_and_bias_do_not_read_future_closed_market_bars():

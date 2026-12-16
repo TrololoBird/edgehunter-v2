@@ -690,17 +690,7 @@ def _confirmed_reversal(bars, ready, edge, sign):
     return None
 
 
-def _reversal_kind(pivots, index, endpoint, sign, true_reversal, senior_trend, closed_at):
-    broad = [p for p in pivots[:index + 1] if endpoint.index - p.index <= 48]
-    broad_trend = structural_trend(tuple(broad[:-2]))
-    senior = senior_trend(closed_at) if senior_trend else 0
-    if broad_trend == sign and senior == sign:
-        return "POC"
-    # The local four-pivot setup is sufficient; older context may be absent.
-    return "PP_TRUE" if true_reversal else "PP_EARLY"
-
-
-def _reversal_zone(symbol, tf, bars, pivots, index, candidate, senior_trend, width):
+def _reversal_zone(symbol, tf, bars, candidate, width):
     reference, endpoint, sign, true_reversal, low, high = candidate
     edge = high if sign > 0 else low
     breakout = _confirmed_reversal(bars, endpoint.index + PIVOT_RIGHT, edge, sign)
@@ -711,7 +701,7 @@ def _reversal_zone(symbol, tf, bars, pivots, index, candidate, senior_trend, wid
     base_high = min(max(high, endpoint.bar.high), edge + 2.5 * atr) if sign < 0 else high
     interval = bars[reference.index:j + 1]
     closed_at = bars[j].ts_ms + width
-    kind = _reversal_kind(pivots, index, endpoint, sign, true_reversal, senior_trend, closed_at)
+    kind = "PP_TRUE" if true_reversal else "PP_EARLY"
     meta = StructureLevel(tf, kind, "LONG" if sign > 0 else "SHORT", reference.bar.ts_ms,
                           closed_at, base_low, base_high,
                           edge, max(low, base_low), min(high, base_high), 0, 0.0, "pivot_wick",
@@ -720,14 +710,14 @@ def _reversal_zone(symbol, tf, bars, pivots, index, candidate, senior_trend, wid
     return _zone(symbol, meta, bars[j+1:], sign)
 
 
-def reversal_levels(symbol: str, tf: str, bars: tuple[Candle, ...], pivots: tuple[Pivot, ...], senior_trend=None) -> list[Zone]:
+def reversal_levels(symbol: str, tf: str, bars: tuple[Candle, ...], pivots: tuple[Pivot, ...]) -> list[Zone]:
     levels = []
     # Keep timeframe validation even when there are no candidate pivots.
     width = TIMEFRAME_MS[tf]
     for index in range(2, len(pivots)):
         candidate = _reversal_candidate(pivots, index)
         if candidate is not None:
-            zone = _reversal_zone(symbol, tf, bars, pivots, index, candidate, senior_trend, width)
+            zone = _reversal_zone(symbol, tf, bars, candidate, width)
             if zone is not None:
                 levels.append(zone)
     return levels
@@ -954,7 +944,7 @@ def _native_course_geometry(snapshot, tf, bars, pivots, historical_trend, minute
                      if (trend := historical_trend(other, stamp))), 0)
 
     yield from range_levels(snapshot, tf, bars, pivots, dominant, minutes)
-    yield from reversal_levels(snapshot.symbol, tf, bars, pivots, dominant)
+    yield from reversal_levels(snapshot.symbol, tf, bars, pivots)
 
 
 def _collect_course_geometry(snapshot, rows, pivots, historical_trend, minutes, minute_revision, cached):
