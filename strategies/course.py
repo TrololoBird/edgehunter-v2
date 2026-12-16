@@ -65,22 +65,20 @@ def min_target_net_r(*, counter_trend: bool = False, setup_kind: str | None = No
     return TARGET_NET_R
 
 
-def _has_mtf_break_confirm(zone: Zone, levels: list[Zone], trends: dict[str, int], sign: int, close_ms: int) -> bool:
+def _has_mtf_break_confirm(zone: Zone, levels: list[Zone], close_ms: int) -> bool:
     meta = zone.structure
-    if meta is None:
+    if meta is None or meta.freshness_at_ms is None:
         return False
     mtf_tf = MTF_OF.get(meta.timeframe)
     if not mtf_tf:
         return False
-    if trends.get(mtf_tf, 0) == sign:
-        return True
-    since_ms = meta.freshness_at_ms or meta.breakout_at_ms
     for other in levels:
-        om = other.structure
-        if (other.is_active and om is not None and om.timeframe == mtf_tf
-                and om.direction == meta.direction
-                and om.kind in {"PP_TRUE", "PP_EARLY", "STOP_VOLUME", "POC"}
-                and since_ms <= om.breakout_at_ms <= close_ms):
+        event = other.structure
+        if (other.is_active and event is not None and event.timeframe == mtf_tf
+                and event.direction == meta.direction and event.kind in {"PP_TRUE", "PP_EARLY"}
+                and meta.freshness_at_ms < event.breakout_at_ms <= close_ms
+                and (other.structure_confirmed_at is None
+                     or other.structure_confirmed_at <= close_ms)):
             return True
     return False
 
@@ -811,10 +809,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         freshness = meta.freshness or ("USED" if zone.touches or meta.reacted else "FRESH")
         requires = freshness == "WEAKENED" or (meta.timeframe == "15m" and freshness != "DOUBLE_TRAP")
         confirmed = (requires and meta.retest_at_ms == close and
-                     (freshness != "WEAKENED" or _has_mtf_break_confirm(
-                         zone, levels, trends, 1 if meta.direction == "LONG" else -1, close)))
+                     (freshness != "WEAKENED" or _has_mtf_break_confirm(zone, levels, close)))
         retest = meta.kind.startswith("PP_") and meta.retest_at_ms == close
-        mode = "next_open" if (retest or confirmed) and abs(bars[-1].close - meta.poc) <= .35 * atr else "limit"
+        can_enter_on_open = confirmed if freshness == "WEAKENED" else retest or confirmed
+        mode = "next_open" if can_enter_on_open and abs(bars[-1].close - meta.poc) <= .35 * atr else "limit"
         return mode, close, retest, freshness, requires, confirmed
 
     refinement_kinds = {"PP_EARLY", "PP_TRUE", "RANGE"}
@@ -866,7 +864,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if requires_watch_confirmation:
             watch_state = "retest_too_far" if confirmed_watch else "awaiting_retest"
             metrics["watch_confirmation"] = {
-                "state": "confirmed" if mode == "next_open" else watch_state,
+                "state": "confirmed" if mode == "next_open" and confirmed_watch else watch_state,
                 "retest_at_ms": meta.retest_at_ms,
             }
         session_tag = session_tag_utc(close)
@@ -1268,7 +1266,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if macro_window:
             return "COURSE_MACRO_WINDOW"
         bars = grouped[tf]
-        mode, _, _, freshness, _, _ = entry_mode(zone, bars, atr)
+        mode, _, _, freshness, _, confirmed_watch = entry_mode(zone, bars, atr)
         sign = 1 if meta.direction == "LONG" else -1
         flags, price_z_age_s = adverse_context(sign, snapshot.as_of_ms, futures)
         metrics.update(price_z_age_s=price_z_age_s,
@@ -1290,10 +1288,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             return "COURSE_PUMP_DUMP_REGIME"
         if freshness == "USED":
             return "COURSE_USED_LEVEL"
+        if freshness == "WEAKENED" and (not confirmed_watch or mode != "next_open"):
+            return "COURSE_WATCH_CONFIRMATION"
         if plan is None:
             return bar_reason
-        if freshness == "WEAKENED" and mode == "limit":
-            return "COURSE_WATCH_CONFIRMATION"
         if plan.entry is None:
             raise RuntimeError('Course plan passed admission without an entry price')
         distance = abs(price - plan.entry)
