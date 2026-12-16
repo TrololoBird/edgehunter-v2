@@ -92,64 +92,80 @@ TIMEFRAME_NAMES = {"1m": "candles_1m", "5m": "candles_5m", "15m": "candles_15m",
                    "1h": "candles_1h", "4h": "candles_4h", "1d": "candles_1d", "1w": "candles_1w"}
 
 
-def _extract_v18_and_vst(
-    setup: dict[str, Any] | None,
-    row: dict[str, Any],
-) -> tuple[dict[str, bool], float | None, dict[str, Any] | None]:
+def _v18_flags(setup):
     geometry = ((setup or {}).get("context_snapshot") or {}).get("geometry") or {}
     refined = geometry.get("mtf_refined_entry")
     bob = geometry.get("base_on_base")
-    v18_flags = {
+    return {
         "counter_trend": bool(geometry.get("counter_trend")),
         "mtf_refined": bool(isinstance(refined, dict) and (refined.get("applied") or refined.get("entry") is not None)),
         "base_on_base": bool(isinstance(bob, dict) and (bob.get("applied") or bob.get("sl") is not None or bob.get("short_stop_warning"))),
     }
-    raw_exec = row.pop("vst_execution_json", None)
-    vst_state = row.pop("vst_state", None)
-    vst_pos_status = row.pop("vst_position_status", None)
-    vst_entry_status = row.pop("vst_entry_order_status", None)
-    vst_reason = row.pop("vst_reason", None)
-    vst_pnl = row.pop("vst_pnl_usdt", None)
-    vst_fill_px = row.pop("vst_fill_px", None)
-    vst_filled_qty = row.pop("vst_filled_qty", None)
 
+
+def _vst_execution(raw_exec):
     if isinstance(raw_exec, str) and raw_exec:
-        ex = json.loads(raw_exec)
-    else:
-        ex = raw_exec if isinstance(raw_exec, dict) else {}
-    risk_usdt: float | None = None
-    if isinstance(ex.get("risk_usdt"), (int, float)) and ex["risk_usdt"] > 0:
-        risk_usdt = float(ex["risk_usdt"])
-    else:
-        try:
-            req = ex.get("request") or {}
-            targets = ex.get("targets") or {}
-            qty = float(vst_filled_qty if vst_filled_qty is not None else req.get("quantity") or 0)
-            entry_px = float(vst_fill_px if vst_fill_px is not None else req.get("price") or row.get("entry_fill_px") or row.get("entry_price") or 0)
-            sl_px = float(targets.get("SL") or row.get("sl_price") or 0)
-            if qty > 0 and entry_px > 0 and sl_px > 0:
-                risk_usdt = abs(entry_px - sl_px) * qty
-        except (TypeError, ValueError):
-            risk_usdt = None
+        return json.loads(raw_exec)
+    return raw_exec if isinstance(raw_exec, dict) else {}
 
-    vst: dict[str, Any] | None = None
-    if vst_state is not None or vst_pos_status is not None or vst_entry_status is not None:
-        legs_raw = ex.get("legs") or {}
-        legs = [
-            name for name in ("SL", "TP1", "TP2", "MARKET_EXIT")
-            if isinstance(legs_raw.get(name), dict) and (legs_raw[name].get("order_id") or legs_raw[name].get("client_id"))
-        ]
-        vst = {
-            "state": vst_state,
-            "position_status": vst_pos_status,
-            "entry_order_status": vst_entry_status,
-            "reason": vst_reason,
-            "realized_pnl_usdt": vst_pnl,
-            "owned_stop_live": ex.get("owned_stop_live"),
-            "trap_be_armed": bool(ex.get("trap_be_armed")),
-            "legs": legs,
-        }
-    return v18_flags, risk_usdt, vst
+
+def _vst_risk_usdt(execution, row, fill_px, filled_qty):
+    declared_risk = execution.get("risk_usdt")
+    if isinstance(declared_risk, (int, float)) and declared_risk > 0:
+        return float(declared_risk)
+    try:
+        req = execution.get("request") or {}
+        targets = execution.get("targets") or {}
+        qty = float(filled_qty if filled_qty is not None else req.get("quantity") or 0)
+        entry_px = float(fill_px if fill_px is not None else req.get("price") or row.get("entry_fill_px") or row.get("entry_price") or 0)
+        sl_px = float(targets.get("SL") or row.get("sl_price") or 0)
+    except (TypeError, ValueError):
+        return None
+    if qty > 0 and entry_px > 0 and sl_px > 0:
+        return abs(entry_px - sl_px) * qty
+    return None
+
+
+def _vst_legs(execution):
+    legs = execution.get("legs") or {}
+    return [
+        name for name in ("SL", "TP1", "TP2", "MARKET_EXIT")
+        if isinstance(legs.get(name), dict) and (legs[name].get("order_id") or legs[name].get("client_id"))
+    ]
+
+
+def _vst_publication(execution, state, position_status, entry_order_status, reason, pnl):
+    if state is None and position_status is None and entry_order_status is None:
+        return None
+    legs = _vst_legs(execution)
+    return {
+        "state": state,
+        "position_status": position_status,
+        "entry_order_status": entry_order_status,
+        "reason": reason,
+        "realized_pnl_usdt": pnl,
+        "owned_stop_live": execution.get("owned_stop_live"),
+        "trap_be_armed": bool(execution.get("trap_be_armed")),
+        "legs": legs,
+    }
+
+
+def _extract_v18_and_vst(
+    setup: dict[str, Any] | None,
+    row: dict[str, Any],
+) -> tuple[dict[str, bool], float | None, dict[str, Any] | None]:
+    flags = _v18_flags(setup)
+    raw_exec = row.pop("vst_execution_json", None)
+    state = row.pop("vst_state", None)
+    position_status = row.pop("vst_position_status", None)
+    entry_order_status = row.pop("vst_entry_order_status", None)
+    reason = row.pop("vst_reason", None)
+    pnl = row.pop("vst_pnl_usdt", None)
+    fill_px = row.pop("vst_fill_px", None)
+    filled_qty = row.pop("vst_filled_qty", None)
+    execution = _vst_execution(raw_exec)
+    risk = _vst_risk_usdt(execution, row, fill_px, filled_qty)
+    return flags, risk, _vst_publication(execution, state, position_status, entry_order_status, reason, pnl)
 
 
 class ReadOnlySQLitePool:
@@ -568,7 +584,7 @@ def create_app(
         venue_stats = getattr(app.state.feed, "venue_stats", None)
         return {"venues": venue_stats() if venue_stats else {}}
 
-    @app.get("/api/market-derivatives")
+    @app.get("/api/market-derivatives", responses={422: DOMAIN_VALIDATION_RESPONSE})
     async def market_derivatives(symbol: str = "BTCUSDT") -> dict[str, Any]:
         symbol = _normalize_symbol(symbol)
         if projections_only:
@@ -2278,6 +2294,60 @@ def _scalp_setup(row):
     }
 
 
+def _scalp_watch(coin):
+    zone_by_id = {zone["zone_id"]: zone for zone in coin.get("zones", ())}
+    for decision in coin.get("structure_decisions", ()):
+        if (decision.get("zone_tier") != "WATCH_BY_FACT"
+                and decision.get("reject_reason") != "COURSE_WATCH_CONFIRMATION"):
+            continue
+        zone = zone_by_id.get(decision["zone_id"])
+        if zone:
+            reason = decision.get("reject_reason")
+            return {
+                "direction": decision["direction"], "zone": zone,
+                "reject_reason": reason, "reject_reason_ru": REJECT_REASONS_RU.get(reason, reason),
+                "watch_confirmation": decision.get("watch_confirmation"),
+                "course_score": decision.get("course_score"),
+                "score_breakdown": decision.get("score_breakdown"),
+            }
+    return None
+
+
+def _scalp_oi_delta(coin, market):
+    oi_delta = market.get("oi_delta_15m_usd")
+    if oi_delta is not None:
+        return oi_delta
+    oi_chg = market.get("oi_chg_15m")
+    venues = (coin.get("derivatives") or {}).get("venues") or {}
+    binance_oi_usd = venues.get("binanceusdm", {}).get("oi_usd")
+    if oi_chg is None or binance_oi_usd is None:
+        return None
+    percent = float(oi_chg)
+    denominator = 100.0 + percent
+    if not denominator:
+        return None
+    return float(binance_oi_usd) * percent / denominator
+
+
+def _scalp_projection_item(coin, setup):
+    market = coin["coin_state"]
+    watch = _scalp_watch(coin) if setup is None else None
+    zone = setup["zone"] if setup else (watch or {}).get("zone")
+    oi_delta = _scalp_oi_delta(coin, market)
+    stage = "WATCH" if watch else None
+    if setup:
+        stage = setup["state"]
+    return {
+        "symbol": coin["symbol"], "price": coin["price"], "coin_state": market, "rvol": coin.get("rvol"),
+        "setup": setup, "watch": watch, "stage": stage,
+        "latest_anomaly": coin.get("latest_anomaly"),
+        "zone_distance_atr": distance_to_zone(coin["price"], coin.get("atr_15m"), zone) if zone else None,
+        "spot_cvd": market["spot_cvd_15m"], "futures_cvd": market["futures_cvd_15m"],
+        "oi_delta": oi_delta,
+        "top_magnet": (market["top_magnet"] or {}).get("price"),
+    }
+
+
 def _build_scalp_projection(rows, snapshots, now_ms):
     setups = {}
     for row in rows:
@@ -2285,42 +2355,7 @@ def _build_scalp_projection(rows, snapshots, now_ms):
     items = []
     for row in snapshots:
         coin = meteorjson.loads(row["payload_json"])
-        setup = setups.get(coin["symbol"])
-        market = coin["coin_state"]
-        watch = None
-        if setup is None:
-            zone_by_id = {zone["zone_id"]: zone for zone in coin.get("zones", ())}
-            for decision in coin.get("structure_decisions", ()):
-                if (decision.get("zone_tier") == "WATCH_BY_FACT"
-                        or decision.get("reject_reason") == "COURSE_WATCH_CONFIRMATION"):
-                    zone = zone_by_id.get(decision["zone_id"])
-                    if zone:
-                        reason = decision.get("reject_reason")
-                        watch = {"direction": decision["direction"], "zone": zone,
-                                 "reject_reason": reason, "reject_reason_ru": REJECT_REASONS_RU.get(reason, reason),
-                                 "watch_confirmation": decision.get("watch_confirmation"),
-                                 "course_score": decision.get("course_score"),
-                                 "score_breakdown": decision.get("score_breakdown")}
-                        break
-        zone = setup["zone"] if setup else (watch or {}).get("zone")
-        oi_delta = market.get("oi_delta_15m_usd")
-        if oi_delta is None:
-            oi_chg = market.get("oi_chg_15m")
-            binance_oi_usd = ((coin.get("derivatives") or {}).get("venues") or {}).get("binanceusdm", {}).get("oi_usd")
-            if oi_chg is not None and binance_oi_usd is not None and (100.0 + float(oi_chg)) != 0:
-                oi_delta = float(binance_oi_usd) * float(oi_chg) / (100.0 + float(oi_chg))
-        stage = "WATCH" if watch else None
-        if setup:
-            stage = setup["state"]
-        items.append({
-            "symbol": coin["symbol"], "price": coin["price"], "coin_state": market, "rvol": coin.get("rvol"),
-            "setup": setup, "watch": watch, "stage": stage,
-            "latest_anomaly": coin.get("latest_anomaly"),
-            "zone_distance_atr": distance_to_zone(coin["price"], coin.get("atr_15m"), zone) if zone else None,
-            "spot_cvd": market["spot_cvd_15m"], "futures_cvd": market["futures_cvd_15m"],
-            "oi_delta": oi_delta,
-            "top_magnet": (market["top_magnet"] or {}).get("price"),
-        })
+        items.append(_scalp_projection_item(coin, setups.get(coin["symbol"])))
     return {"items": items, "as_of_ms": now_ms}
 
 

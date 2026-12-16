@@ -461,6 +461,10 @@ class EdgeHunterApp:
                 await self.bot.close()
             except Exception as exc:
                 self._record_error("bot_close", exc)
+        await self._drain_tasks_for_shutdown()
+        await self._close_engine_resources()
+
+    async def _drain_tasks_for_shutdown(self):
         warmups = tuple(self._warmup_tasks.values())
         for task in warmups:
             task.cancel()
@@ -480,6 +484,8 @@ class EdgeHunterApp:
                 if error is not None:
                     self._record_error(f"task:{task.get_name()}", error)
         self._tasks.clear()
+
+    async def _close_engine_resources(self):
         try:
             await self.course_archive.close()
         except TimeoutError as exc:
@@ -495,6 +501,18 @@ class EdgeHunterApp:
                 self._record_error("feed_close", exc)
             finally:
                 self.feed = None
+        await self._close_parquet_recorder()
+        if self.renderer is not None:
+            try:
+                self.renderer.close()
+            except Exception as exc:
+                self._record_error("renderer_close", exc)
+        try:
+            await self.repo.close()
+        except Exception as exc:
+            self._record_error("repo_close", exc)
+
+    async def _close_parquet_recorder(self):
         try:
             await self.recorder.close(timeout_s=20)
         except TimeoutError:
@@ -506,15 +524,6 @@ class EdgeHunterApp:
             logger.error("Parquet drain aborted; pending_records=%d", self.recorder.pending_records)
         else:
             logger.info("Parquet drain complete; pending_records=%d", self.recorder.pending_records)
-        if self.renderer is not None:
-            try:
-                self.renderer.close()
-            except Exception as exc:
-                self._record_error("renderer_close", exc)
-        try:
-            await self.repo.close()
-        except Exception as exc:
-            self._record_error("repo_close", exc)
 
     async def _seed_parquet(self) -> None:
         if self.feed is None:
@@ -779,37 +788,45 @@ class EdgeHunterApp:
                 )
             return complete
 
+    def _needs_rest_replay_path(self, row, bar, now, symbol):
+        age = now - bar.ts_ms
+        return (
+            needs_intraminute_order(row, bar) and 0 < age < 48 * 3_600_000
+            and (bar.ts_ms < self._process_start_ms or symbol not in self.feed.symbols)
+        )
+
+    async def _resolve_one_replay_path(self, row, bar, now, symbol):
+        key = symbol, bar.ts_ms, bar.open, bar.high, bar.low, bar.close
+        cached = self._historical_paths.get(key)
+        if cached is not None:
+            return cached
+        path = self.feed.trade_touches.path(symbol, bar)
+        if not path:
+            path = None
+            if self._needs_rest_replay_path(row, bar, now, symbol):
+                try:
+                    trades = await self.feed.transport.binance_minute_trades(symbol, bar.ts_ms)
+                    path = validated_path(bar, trades)
+                except IncompleteTradePagination:
+                    return None
+                except Exception as exc:
+                    self._record_error("agg_trade_replay", exc, symbol=symbol)
+                    return None
+        if path is not None:
+            if len(self._historical_paths) >= 128:
+                self._historical_paths.pop(next(iter(self._historical_paths)))
+            self._historical_paths[key] = path
+        return path
+
     async def _resolve_replay_paths(self, row, candles):
         now = _exchange_now_ms()
         symbol = row["symbol"]
         paths = {}
         for bar in candles:
-            if not may_touch_plan(row, bar):
-                continue
-            key = symbol, bar.ts_ms, bar.open, bar.high, bar.low, bar.close
-            path = self._historical_paths.get(key)
-            if path is None:
-                live = self.feed.trade_touches.path(symbol, bar)
-                age = now - bar.ts_ms
-                if not live and needs_intraminute_order(row, bar) and 0 < age < 48 * 3_600_000 and (
-                    bar.ts_ms < self._process_start_ms or symbol not in self.feed.symbols
-                ):
-                    try:
-                        trades = await self.feed.transport.binance_minute_trades(symbol, bar.ts_ms)
-                        path = validated_path(bar, trades)
-                    except IncompleteTradePagination:
-                        continue
-                    except Exception as exc:
-                        self._record_error("agg_trade_replay", exc, symbol=symbol)
-                        continue
-                elif live:
-                    path = live
-                if path is not None:
-                    if len(self._historical_paths) >= 128:
-                        self._historical_paths.pop(next(iter(self._historical_paths)))
-                    self._historical_paths[key] = path
-            if path:
-                paths[bar.ts_ms] = path
+            if may_touch_plan(row, bar):
+                path = await self._resolve_one_replay_path(row, bar, now, symbol)
+                if path:
+                    paths[bar.ts_ms] = path
         return paths
 
     async def _retire_course_pending(self, snapshot, decisions, levels):
@@ -1412,6 +1429,19 @@ class EdgeHunterApp:
             except TimeoutError:
                 pass
 
+    async def _load_outcome_candles(self, symbol, stamp, start, end, recent_ms, expiry_ms, archive_rows,
+                                    since_ms, now_ms):
+        if stamp >= recent_ms:
+            window = await self.feed.signal_candles(symbol, start_ms=start, end_ms=end, history=self.history)
+            return window.candles
+        if stamp < expiry_ms:
+            return await asyncio.to_thread(read_closed_candles, Path(self.parquet_path), symbol, "1m", start, end)
+        if symbol not in archive_rows:
+            archive_rows[symbol] = await asyncio.to_thread(
+                read_closed_candles, Path(self.parquet_path), symbol, "1m", since_ms, now_ms,
+            )
+        return archive_rows[symbol]
+
     async def _evaluate_macro_rebound_outcomes(self, now_ms: int) -> None:
         if self.feed is None:
             raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
@@ -1443,20 +1473,9 @@ class EdgeHunterApp:
                     )
                     continue
                 try:
-                    symbol = row["symbol"]
-                    if ts_ms >= recent_ms:
-                        window = await self.feed.signal_candles(symbol, start_ms=start, end_ms=end, history=self.history)
-                        candles = window.candles
-                    elif ts_ms < expiry_ms:
-                        candles = await asyncio.to_thread(
-                            read_closed_candles, Path(self.parquet_path), symbol, "1m", start, end,
-                        )
-                    else:
-                        if symbol not in archive_rows:
-                            archive_rows[symbol] = await asyncio.to_thread(
-                                read_closed_candles, Path(self.parquet_path), symbol, "1m", since_ms, now_ms,
-                            )
-                        candles = archive_rows[symbol]
+                    candles = await self._load_outcome_candles(
+                        row["symbol"], ts_ms, start, end, recent_ms, expiry_ms, archive_rows, since_ms, now_ms,
+                    )
                 except Exception as exc:
                     self._record_error("macro_rebound_outcome_candles", exc, symbol=row["symbol"])
                     continue
@@ -1783,6 +1802,27 @@ class EdgeHunterApp:
             if self._phase_oi_queued.get(symbol) == anchor:
                 self._phase_oi_queued.pop(symbol, None)
 
+    def _potential_5m_ignition(self, symbol, event_ms):
+        recent = self.feed.store.candles(symbol, "5m", as_of_ms=event_ms, max_items=6,
+                                         require_taker_buy_quote=False)
+        if len(recent) < 4:
+            return False
+        current = recent[-1]
+        if current.close <= current.open:
+            return False
+        low = min(bar.low for bar in recent)
+        previous = recent[:-1]
+        avg_range = sum(bar.high - bar.low for bar in previous) / len(previous) if previous else 0.0
+        return not (low <= 0 or ((current.close - low) / low < 0.08 and avg_range > 0
+                                 and (current.close - current.open) < 2.5 * avg_range))
+
+    def _phase_5m_worth_evaluating(self, state, symbol, event_ms, trigger_kind):
+        if state.phase == "DUMP" and state.backside_short_plan is None:
+            return False
+        if state.phase in {"NEUTRAL", "COMPRESSION"}:
+            return trigger_kind == "5m" and self._potential_5m_ignition(symbol, event_ms)
+        return state.phase in {"PUMP_QUALIFIED", "DUMP"}
+
     async def _evaluate_phase_5m(self, symbol: str, closed_at: int | None, trigger_kind: str) -> None:
         if self.feed is None:
             raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
@@ -1795,23 +1835,7 @@ class EdgeHunterApp:
         if trigger_bar is None or (closed_at is not None and trigger_bar.ts_ms + TIMEFRAME_MS[trigger_tf] != closed_at):
             return
         state = self.pump_dump_engine.get_state(symbol)
-        if state.phase == "DUMP" and state.backside_short_plan is None:
-            return
-        if state.phase in {"NEUTRAL", "COMPRESSION"}:
-            if trigger_kind != "5m":
-                return
-            recent_5m = self.feed.store.candles(symbol, "5m", as_of_ms=event_ms, max_items=6, require_taker_buy_quote=False)
-            if len(recent_5m) < 4:
-                return
-            cur_5m = recent_5m[-1]
-            if cur_5m.close <= cur_5m.open:
-                return
-            lo_6 = min(b.low for b in recent_5m)
-            prev_5m = recent_5m[:-1]
-            avg_range = sum(b.high - b.low for b in prev_5m) / len(prev_5m) if prev_5m else 0.0
-            if lo_6 <= 0 or ((cur_5m.close - lo_6) / lo_6 < 0.08 and avg_range > 0 and (cur_5m.close - cur_5m.open) < 2.5 * avg_range):
-                return
-        elif state.phase not in {"PUMP_QUALIFIED", "DUMP"}:
+        if not self._phase_5m_worth_evaluating(state, symbol, event_ms, trigger_kind):
             return
         if self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True):
             return
@@ -2703,6 +2727,23 @@ class EdgeHunterApp:
                 has_spot_market=metadata.has_spot_market,
             )
 
+    @staticmethod
+    def _pump_outcome_variants(row, label, outcome, args):
+        if outcome.failure_tag == "CENSORED_DATA_GAP":
+            return {}
+        if row["signal_type"] not in SHADOW_SIGNAL_TYPES and row["signal_type"] != "BSE_SHORT":
+            return {}
+        distances = row["vwap_dist_pct"]
+        variants = {}
+        for rule, options in (
+            ("be_after_1r", {"be_after_1r": True}),
+            ("vwap_reclaim_exit", {"reclaim_vwap": row["entry_price"] / (1 + distances / 100)}
+             if distances is not None and distances > -100 else None),
+        ):
+            if options is not None and (variant := evaluate_outcome_horizon(**args, **options)) is not None:
+                variants[f"{label}:{rule}"] = variant
+        return variants
+
     async def _evaluate_pump_dump_outcomes(self, now_ms: int) -> None:
         if self.feed is None:
             raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
@@ -2729,20 +2770,9 @@ class EdgeHunterApp:
                 if label in done or now_ms < end:
                     continue
                 try:
-                    symbol = row["symbol"]
-                    if ts_ms >= recent_ms:
-                        window = await self.feed.signal_candles(symbol, start_ms=start, end_ms=end, history=self.history)
-                        candles = window.candles
-                    elif ts_ms < expiry_ms:
-                        candles = await asyncio.to_thread(
-                            read_closed_candles, Path(self.parquet_path), symbol, "1m", start, end,
-                        )
-                    else:
-                        if symbol not in archive_rows:
-                            archive_rows[symbol] = await asyncio.to_thread(
-                                read_closed_candles, Path(self.parquet_path), symbol, "1m", since_ms, now_ms,
-                            )
-                        candles = archive_rows[symbol]
+                    candles = await self._load_outcome_candles(
+                        row["symbol"], ts_ms, start, end, recent_ms, expiry_ms, archive_rows, since_ms, now_ms,
+                    )
                 except Exception as exc:
                     self._record_error("pump_dump_outcome_candles", exc, symbol=row["symbol"])
                     continue
@@ -2756,18 +2786,7 @@ class EdgeHunterApp:
                 if outcome is None and ts_ms < expiry_ms:
                     outcome = HorizonOutcome(None, None, None, "CENSORED_DATA_GAP")
                 if outcome is not None:
-                    variants = {}
-                    if outcome.failure_tag != "CENSORED_DATA_GAP" and (
-                        row["signal_type"] in SHADOW_SIGNAL_TYPES or row["signal_type"] == "BSE_SHORT"
-                    ):
-                        distances = row["vwap_dist_pct"]
-                        for rule, options in (
-                            ("be_after_1r", {"be_after_1r": True}),
-                            ("vwap_reclaim_exit", {"reclaim_vwap": row["entry_price"] / (1 + distances / 100)}
-                             if distances is not None and distances > -100 else None),
-                        ):
-                            if options is not None and (variant := evaluate_outcome_horizon(**args, **options)) is not None:
-                                variants[f"{label}:{rule}"] = variant
+                    variants = self._pump_outcome_variants(row, label, outcome, args)
                     await self.repo.record_pump_dump_outcome(
                         row["signal_id"], label, now_ms, row["entry_price"], outcome, variants=variants,
                     )

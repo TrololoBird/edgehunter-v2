@@ -368,29 +368,21 @@ class MarketFeed(UniverseManager, GapRecovery):
         spot_trade_stale = []
         spot_feed_stale = []
         for symbol in self.symbols:
-            futures_live = self._trade_stream_live(BINANCE, symbol, as_of_ms)
-            spot_live = self._trade_stream_live("binance-spot", symbol, as_of_ms)
-            if not futures_live or symbol not in self._futures_cvd:
-                futures_missing.append(symbol)
-            if symbol in spot_expected and (
-                    not spot_live or symbol not in self._spot_cvd):
-                spot_missing.append(symbol)
+            spot_live, futures_live = self._append_flow_trade_coverage(
+                symbol, as_of_ms, spot_expected, futures_missing, spot_missing,
+            )
             if not futures_live:
                 futures_trade_stale.append(symbol)
             if symbol in spot_expected and not spot_live:
                 spot_trade_stale.append(symbol)
             if symbol in spot_expected and not self.spot_feed_live(symbol, as_of_ms):
                 spot_feed_stale.append(symbol)
-            candle = self.store.latest_candle(symbol, "1m", as_of_ms=as_of_ms)
-            if candle is None or as_of_ms - candle.ts_ms > 180_000:
+            no_candle, no_baseline, stale_oi = self._flow_history_gaps(symbol, as_of_ms)
+            if no_candle:
                 candles_missing.append(symbol)
-            base = self._minute_baselines.get(symbol)
-            if base is None or as_of_ms - base.end_ms > 75_000 or (
-                symbol in self._minute_gaps or symbol == self._gap_inflight
-            ):
+            if no_baseline:
                 minute_history_incomplete.append(symbol)
-            latest_oi_ms = max(self._binance_oi_qty.get(symbol, ()), default=0)
-            if not 0 <= as_of_ms - latest_oi_ms <= 300_000:
+            if stale_oi:
                 oi_stale.append(symbol)
         core_ready, core_total = self.core_signal_readiness(as_of_ms)
         return {"course_signal_ready": core_ready, "course_signal_total": core_total,
@@ -402,6 +394,25 @@ class MarketFeed(UniverseManager, GapRecovery):
                 "hot_refresh_completed_ms": self._last_hot_refresh_ms,
                 "bingx_books": self.bingx_book_summary(as_of_ms),
                 "clock_offset_ms": self.clock_offset_ms}
+
+    def _append_flow_trade_coverage(self, symbol, as_of_ms, spot_expected, futures_missing, spot_missing):
+        futures_live = self._trade_stream_live(BINANCE, symbol, as_of_ms)
+        spot_live = self._trade_stream_live("binance-spot", symbol, as_of_ms)
+        if not futures_live or symbol not in self._futures_cvd:
+            futures_missing.append(symbol)
+        if symbol in spot_expected and (not spot_live or symbol not in self._spot_cvd):
+            spot_missing.append(symbol)
+        return spot_live, futures_live
+
+    def _flow_history_gaps(self, symbol: str, as_of_ms: int) -> tuple[bool, bool, bool]:
+        candle = self.store.latest_candle(symbol, "1m", as_of_ms=as_of_ms)
+        candle_missing = candle is None or as_of_ms - candle.ts_ms > 180_000
+        base = self._minute_baselines.get(symbol)
+        baseline_missing = base is None or as_of_ms - base.end_ms > 75_000 or (
+            symbol in self._minute_gaps or symbol == self._gap_inflight
+        )
+        latest_oi_ms = max(self._binance_oi_qty.get(symbol, ()), default=0)
+        return candle_missing, baseline_missing, not 0 <= as_of_ms - latest_oi_ms <= 300_000
 
     def _spot_shard_live(self, symbol: str, as_of_ms: int) -> bool:
         shard = self._spot_trade_streams.get(symbol)
@@ -612,16 +623,23 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._radar_funding[name] = (stamp, hours, raw, int(next_funding) if next_funding else None)
             if name in self.hot_symbols and quote is not None:
                 self._metadata(name, quote, has_spot=name in self._all_spot_markets)
-            components = []
-            if change is not None:
-                components.append(abs(change) / 18)
-            if hours == 1:
-                components.append(1.0)
-            if raw is not None:
-                components.append(abs(raw) * 8 / hours / 0.0005)
-            if components and (score := max(components)) >= 1:
+            score = self._radar_score(change, hours, raw)
+            if score is not None:
                 scores.append((score, name))
         return sorted(scores, key=lambda item: (-item[0], item[1]))
+
+    @staticmethod
+    def _radar_score(change: float | None, hours: float, raw: float | None) -> float | None:
+        components = []
+        if change is not None:
+            components.append(abs(change) / 18)
+        if hours == 1:
+            components.append(1.0)
+        if raw is not None:
+            components.append(abs(raw) * 8 / hours / 0.0005)
+        if components and (score := max(components)) >= 1:
+            return score
+        return None
 
     async def scan_pump_radar(self) -> list[str]:
         return [name for _, name in await self.scan_pump_radar_scored()]
@@ -972,29 +990,33 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._ingest_oi_rows(symbol, hist_15m, store_flow=True)
         self._ingest_oi_rows(symbol, hist_5m, store_flow=True)
         if not interactive:
-            price_by_ts = {}
-            for row in hist_15m:
-                stamp = row.get("timestamp")
-                val = number(row.get("openInterestValue"))
-                amt = number((row.get("info") or {}).get("sumOpenInterest")) or number(row.get("openInterestAmount"))
-                if stamp is not None and val is not None and amt is not None and amt > 0:
-                    price_by_ts[int(stamp)] = val / amt
-            async def load_alt_oi(alt):
-                async with self._secondary_sem:
-                    try:
-                        alt_rows = await self.transport.open_interest_history(alt, "15m", 96, interactive=False)
-                    except Exception as exc:
-                        log_rest_failure(logger, alt.venue, f"OI hist {alt.symbol}", exc)
-                        return
-                    contract_scale = 1.0 if alt.venue == "bybit" else float(alt.contract_size or 1.0)
-                    qty_scale = contract_scale * alt.multiplier / instrument.multiplier
-                    points = [historical_alt_oi_point(row, price_by_ts, qty_scale=qty_scale) for row in alt_rows]
-                    for point in sorted((p for p in points if p is not None), key=lambda p: p.ts_ms):
-                        self.transport.record_derivative(alt, point)
+            await self._load_secondary_oi(instrument, hist_15m)
 
-            alts = [alt for alt in self.transport.by_asset.get(instrument.asset, ()) if alt.venue in ("bybit", "okx")]
-            if alts:
-                await asyncio.gather(*(load_alt_oi(alt) for alt in alts), return_exceptions=True)
+    async def _load_secondary_oi(self, instrument, history_15m) -> None:
+        price_by_ts = {}
+        for row in history_15m:
+            stamp = row.get("timestamp")
+            val = number(row.get("openInterestValue"))
+            amt = number((row.get("info") or {}).get("sumOpenInterest")) or number(row.get("openInterestAmount"))
+            if stamp is not None and val is not None and amt is not None and amt > 0:
+                price_by_ts[int(stamp)] = val / amt
+
+        alts = [alt for alt in self.transport.by_asset.get(instrument.asset, ()) if alt.venue in ("bybit", "okx")]
+        if alts:
+            await asyncio.gather(*(self._record_secondary_oi(alt, instrument, price_by_ts) for alt in alts), return_exceptions=True)
+
+    async def _record_secondary_oi(self, alt, instrument, price_by_ts) -> None:
+        async with self._secondary_sem:
+            try:
+                alt_rows = await self.transport.open_interest_history(alt, "15m", 96, interactive=False)
+            except Exception as exc:
+                log_rest_failure(logger, alt.venue, f"OI hist {alt.symbol}", exc)
+                return
+            contract_scale = 1.0 if alt.venue == "bybit" else float(alt.contract_size or 1.0)
+            qty_scale = contract_scale * alt.multiplier / instrument.multiplier
+            points = [historical_alt_oi_point(row, price_by_ts, qty_scale=qty_scale) for row in alt_rows]
+            for point in sorted((p for p in points if p is not None), key=lambda p: p.ts_ms):
+                self.transport.record_derivative(alt, point)
 
     async def _load_ls_ratio(self, symbol: str, *, limit: int = 96, interactive: bool = False) -> None:
         rows = await self.transport.top_long_short_position_history(
@@ -1240,20 +1262,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 errors[0] if errors else None
             )
 
-        has_spot = symbol in self.spot_symbols
-        spot_code: str | None = None
-        if not has_spot and self.transport._spot is not None:
-            spot_client = self.transport._spot
-            candidate = f"{spot_client.safe_currency_code(symbol.removesuffix('USDT'))}/USDT"
-            if candidate in spot_client.markets:
-                has_spot = True
-                spot_code = candidate
-        metadata = self.store.asset_metadata(symbol)
-        ticker_ms, volume, _ = self._minute_ticker_24h.get(symbol, (0, None, None))
-        if now_ms() - ticker_ms > 120_000:
-            volume = metadata.adv_24h if metadata else None
-        self._metadata(symbol, volume, has_spot=has_spot)
-
+        has_spot, spot_code = self._install_on_demand_metadata(symbol)
         instrument = self.transport.instruments[BINANCE][symbol]
         extras = await asyncio.gather(
             self.transport.rest(BINANCE, "fetch_order_book", instrument.symbol, 20,
@@ -1273,6 +1282,22 @@ class MarketFeed(UniverseManager, GapRecovery):
             await self._seed_spot_cvd_from_1m(symbol, spot_code, as_of_ms=now_ms())
         self._on_demand_at[symbol] = now_ms()
         return self.store.build_snapshot(symbol, as_of_ms=now_ms())
+
+    def _install_on_demand_metadata(self, symbol: str) -> tuple[bool, str | None]:
+        has_spot = symbol in self.spot_symbols
+        spot_code: str | None = None
+        if not has_spot and self.transport._spot is not None:
+            spot_client = self.transport._spot
+            candidate = f"{spot_client.safe_currency_code(symbol.removesuffix('USDT'))}/USDT"
+            if candidate in spot_client.markets:
+                has_spot = True
+                spot_code = candidate
+        metadata = self.store.asset_metadata(symbol)
+        ticker_ms, volume, _ = self._minute_ticker_24h.get(symbol, (0, None, None))
+        if now_ms() - ticker_ms > 120_000:
+            volume = metadata.adv_24h if metadata else None
+        self._metadata(symbol, volume, has_spot=has_spot)
+        return has_spot, spot_code
 
     def _install_on_demand_quote(self, symbol: str, book_res, ticker_res) -> None:
         if isinstance(book_res, dict) and book_res.get("bids") and book_res.get("asks"):
@@ -1952,19 +1977,24 @@ class MarketFeed(UniverseManager, GapRecovery):
             except Exception:
                 logger.exception("HOT refresh housekeeping failed")
                 continue
-            active = [s for s in self.hot_symbols if s not in self.symbols]
-            for symbol in active:
-                if self._stop.is_set():
-                    return
-                try:
-                    instrument = self.transport.instruments.get(BINANCE, {}).get(symbol)
-                    if instrument is None:
-                        continue
-                    await self._refresh_hot_symbol_context(symbol, instrument, now_m)
-                except Exception as exc:
-                    logger.warning("HOT refresh %s skipped: %s", symbol, type(exc).__name__)
-                await asyncio.sleep(0.15)
+            if not await self._refresh_active_hot_symbols(now_m):
+                return
             self._last_hot_refresh_ms = now_ms()
+
+    async def _refresh_active_hot_symbols(self, now_m: float) -> bool:
+        active = [s for s in self.hot_symbols if s not in self.symbols]
+        for symbol in active:
+            if self._stop.is_set():
+                return False
+            try:
+                instrument = self.transport.instruments.get(BINANCE, {}).get(symbol)
+                if instrument is None:
+                    continue
+                await self._refresh_hot_symbol_context(symbol, instrument, now_m)
+            except Exception as exc:
+                logger.warning("HOT refresh %s skipped: %s", symbol, type(exc).__name__)
+            await asyncio.sleep(0.15)
+        return True
 
     async def _refresh_hot_symbol_context(self, symbol, instrument, now_m: float) -> None:
         book_res = await self.transport.rest(
@@ -2323,13 +2353,8 @@ class MarketFeed(UniverseManager, GapRecovery):
         if not math.isfinite(value):
             return
         key = venue, symbol
-        last, seen = self._trade_cursors.get(key, (0, set()))
-        if stamp < last or (stamp == last and identity in seen):
+        if not self._stage_unique_trade(key, stamp, identity):
             return
-        if stamp > last:
-            seen = set()
-        seen.add(identity)
-        self._trade_cursors[key] = (stamp, seen)
         signed = value if side == "buy" else -value
         if value > 0 and stamp >= self._cvd_reseed_after.get(key, 0):
             self._accumulate_diagnostic_trade(key, stamp, value, signed)
@@ -2338,10 +2363,19 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._latest_ws_delay = max(0, now_ms() - stamp)
         if venue == BINANCE:
             self.last_binance_trade_ms = max(self.last_binance_trade_ms or 0, stamp)
-        if venue == BINANCE:
             self._apply_binance_futures_cvd(symbol, stamp, signed)
         else:
             self._apply_binance_spot_cvd(symbol, stamp, signed, value)
+
+    def _stage_unique_trade(self, key: tuple[str, str], stamp: int, identity: object) -> bool:
+        last, seen = self._trade_cursors.get(key, (0, set()))
+        if stamp < last or (stamp == last and identity in seen):
+            return False
+        if stamp > last:
+            seen = set()
+        seen.add(identity)
+        self._trade_cursors[key] = (stamp, seen)
+        return True
 
     def _apply_binance_futures_cvd(self, symbol: str, stamp: int, signed: float) -> None:
         cutoff = self._cvd_seed_cutoffs.get(symbol)
