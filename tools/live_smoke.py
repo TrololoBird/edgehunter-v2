@@ -6,9 +6,9 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
-import subprocess
-import urllib.error
-import urllib.request
+import subprocess  # nosec B404 # Used only for the two reviewed absolute-path utility invocations.
+from contextlib import closing
+from http.client import HTTPConnection
 from pathlib import Path
 from typing import Any
 
@@ -17,25 +17,26 @@ ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / "data" / "edgehunter_v2_clean.db"
 PARQUET = ROOT / "data" / "parquet"
 SERVICES = ("edgehunter-engine.service", "edgehunter-delivery.service")
-BASE_URL = "http://127.0.0.1:8765"
+HEALTH_HOST = "127.0.0.1"
+HEALTH_PORT = 8765
 
 
 def systemctl(*args: str) -> str:
-    result = subprocess.run(
-        ["systemctl", *args], capture_output=True, text=True, timeout=10, check=False,
+    result = subprocess.run(  # nosec B603 # Absolute system binary, internal arguments, no shell.
+        ["/usr/bin/systemctl", *args], capture_output=True, text=True, timeout=10, check=False,
     )
     return result.stdout.strip() if result.returncode == 0 else result.stderr.strip()
 
 
 def get_json(path: str) -> dict[str, Any]:
-    request = urllib.request.Request(BASE_URL + path, headers={"Accept": "application/json"})
-    try:
-        response = urllib.request.urlopen(request, timeout=20)
-    except urllib.error.HTTPError as error:
-        response = error
-    with response:
-        payload = json.load(response)
-        return {"http_status": response.status, "body": payload}
+    if not path.startswith("/api/"):
+        raise ValueError("Smoke check requires a local API path")
+    # A readiness probe must check this Delivery process, not follow redirects.
+    with closing(HTTPConnection(HEALTH_HOST, HEALTH_PORT, timeout=20)) as connection:
+        connection.request("GET", path, headers={"Accept": "application/json"})
+        with connection.getresponse() as response:
+            payload = json.load(response)
+            return {"http_status": response.status, "body": payload}
 
 
 def service_report(service_name: str) -> dict[str, Any]:
@@ -51,7 +52,7 @@ def service_report(service_name: str) -> dict[str, Any]:
                 break
         else:
             result["VmRSS_kB"] = None
-        cpu = subprocess.run(["ps", "-p", pid, "-o", "%cpu="], capture_output=True, text=True, check=False)
+        cpu = subprocess.run(["/usr/bin/ps", "-p", pid, "-o", "%cpu="], capture_output=True, text=True, check=False)  # nosec B603 # Absolute system binary, internal arguments, no shell.
         result["CPU_percent"] = cpu.stdout.strip() if cpu.returncode == 0 else None
     else:
         result.update({"VmRSS_kB": None, "CPU_percent": None})
@@ -76,7 +77,7 @@ def database_report() -> dict[str, Any]:
         for table in ("assets_meta", "zones", "microstructure_events", "anomalies", "signals",
                       "trades_outcomes", "macro_events"):
             if table in relations:
-                counts[table] = int(connection.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0])
+                counts[table] = int(connection.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0])  # nosec B608 # Fixed relation allowlist intersected with the local schema.
         anomaly_groups = None
         if "anomalies" in relations:
             columns = {row[1] for row in connection.execute("PRAGMA table_info(anomalies)")}

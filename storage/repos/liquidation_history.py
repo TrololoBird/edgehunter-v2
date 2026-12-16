@@ -4,7 +4,7 @@ import math
 import sqlite3
 from collections import Counter
 
-import orjson
+import meteorjson
 
 from snapshot.store import LiquidationPoint
 
@@ -53,7 +53,7 @@ def save(db: sqlite3.Connection, symbol: str, stamp: int, payload_json: str,
         return last_saved_ms, last_cleanup_ms
     bucket = stamp // FRAME_MS * FRAME_MS
     if db.execute("SELECT 1 FROM liquidation_frames WHERE symbol=? AND bucket_ms=?", (symbol, bucket)).fetchone() is None:
-        liquidation = orjson.loads(payload_json).get("liquidation") or {}
+        liquidation = meteorjson.loads(payload_json).get("liquidation") or {}
         observed = liquidation.get("as_of_ms")
         if isinstance(observed, int) and bucket <= observed <= stamp:
             bins = [
@@ -62,11 +62,12 @@ def save(db: sqlite3.Connection, symbol: str, stamp: int, payload_json: str,
             ]
             db.execute(
                 "INSERT INTO liquidation_frames VALUES(?,?,?,?)",
-                (symbol, bucket, observed, orjson.dumps(bins).decode()),
+                (symbol, bucket, observed, meteorjson.dumps(bins).decode()),
             )
     if stamp - last_cleanup_ms >= FRAME_MS:
-        for table, column in (("liquidation_frames", "bucket_ms"), ("liquidation_executions", "ts_ms")):
-            db.execute(f"DELETE FROM {table} WHERE symbol=? AND {column}<?", (symbol, stamp - RETENTION_MS))
+        cutoff_ms = stamp - RETENTION_MS
+        db.execute("DELETE FROM liquidation_frames WHERE symbol=? AND bucket_ms<?", (symbol, cutoff_ms))
+        db.execute("DELETE FROM liquidation_executions WHERE symbol=? AND ts_ms<?", (symbol, cutoff_ms))
         last_cleanup_ms = stamp
 
     cutoff = max(stamp - WINDOW_MS, last_saved_ms - 2_000)

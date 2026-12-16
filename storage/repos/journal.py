@@ -108,14 +108,13 @@ class JournalRepository:
                 if not siblings:
                     return []
                 claim_ids = [row["id"], *(s["id"] for s in siblings)]
-                placeholders = ",".join("?" for _ in claim_ids)
-                changed = connection.execute(f"""
+                changed = connection.execute("""
                     UPDATE trade_events SET tg_state='SENDING'
-                    WHERE id IN ({placeholders}) AND tg_state IN ('PENDING','RETRY') AND NOT EXISTS (
+                    WHERE id IN (SELECT value FROM json_each(?)) AND tg_state IN ('PENDING','RETRY') AND NOT EXISTS (
                         SELECT 1 FROM trade_events pause WHERE pause.signal_id=?
                           AND pause.tg_state IN ('AMBIGUOUS_VERIFY','ROOT_UNAVAILABLE','SENDING')
                     )
-                """, (*claim_ids, row["signal_id"]))
+                """, (json.dumps(claim_ids), row["signal_id"]))
                 if changed.rowcount != len(claim_ids):
                     connection.rollback()
                     return []
@@ -171,13 +170,12 @@ class JournalRepository:
         ids = trade_journal.normalize_followup_ids(event_id)
         if not ids:
             return
-        placeholders = ",".join("?" for _ in ids)
         def write():
             with self._connection() as connection:
-                connection.execute(f"""
+                connection.execute("""
                     UPDATE trade_events SET tg_state=?,tg_message_id=?,tg_retry_at_ms=?
-                    WHERE id IN ({placeholders}) AND tg_state='SENDING'
-                """, (status, message_id, retry_at_ms, *ids))
+                    WHERE id IN (SELECT value FROM json_each(?)) AND tg_state='SENDING'
+                """, (status, message_id, retry_at_ms, json.dumps(ids)))
         await self._run_write(write)
 
     async def record_trade_events(self, signal_id: str, events, *, source: str = trade_journal.MODEL) -> None:
@@ -222,7 +220,8 @@ class JournalRepository:
             trade_journal.write_events(connection, signal_id, trade_journal.MODEL,
                                        (e for e in events if e["kind"] != "TRACK_CLOSED"))
             if close_signal:
-                assert track_a is not None and track_b is not None
+                if track_a is None or track_b is None:
+                    raise RuntimeError('Closing a model trade requires both A and B outcomes')
                 exits = [track_a["exit_ts_ms"], track_b["exit_ts_ms"]]
                 if track_c is not None:
                     exits.append(track_c["exit_ts_ms"])

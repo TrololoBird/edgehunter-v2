@@ -9,7 +9,7 @@ from dataclasses import fields
 from pathlib import Path
 from uuid import uuid4
 
-import orjson
+import meteorjson
 
 from core.types import Candle, MarketSnapshot
 from engine.liq_map import LiqBin, LiquidationMagnet
@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 
 def encode(value):
-    return orjson.dumps(value, option=orjson.OPT_SORT_KEYS)
+    return meteorjson.dumps(value, option=meteorjson.OPT_SORT_KEYS)
 
 
 def decision_data(decision):
@@ -40,7 +40,7 @@ def restore_inputs(root: Path, packet):
         block = (root / "blocks" / digest[:2] / f"{digest}.json").read_bytes()
         if hashlib.sha256(block).hexdigest() != digest:
             raise ValueError(f"Invalid Course candle block {digest}")
-        snapshot[field] = tuple(Candle(**row) for row in orjson.loads(block))
+        snapshot[field] = tuple(Candle(**row) for row in meteorjson.loads(block))
     if snapshot.get("live_candle_1d"):
         snapshot["live_candle_1d"] = Candle(**snapshot["live_candle_1d"])
     context = dict(packet["context"] or {})
@@ -58,7 +58,7 @@ def iter_packets(root: Path):
     for path in sorted((root / "decisions").glob("*/*.jsonl")):
         with path.open("rb") as source:
             for line in source:
-                yield orjson.loads(line)
+                yield meteorjson.loads(line)
 
 
 def _publish(path: Path, content: bytes):

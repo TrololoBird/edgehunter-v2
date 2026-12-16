@@ -595,7 +595,8 @@ class SignalBook:
             a = trade.tracks["TRACK_A_BE"].outcome
             b = trade.tracks["TRACK_B_HOLD"].outcome
             c = trade.tracks["TRACK_C_BE_1R"].outcome
-            assert a is not None and b is not None
+            if a is None or b is None:
+                raise RuntimeError('Closed model trade is missing an A or B outcome')
             result = {
                 "signal_id": signal_id,
                 "track_a": a,
@@ -700,7 +701,8 @@ class SignalBook:
     def _advance_track(self, trade: _Trade, track: _Track, candle: Candle, ts_ms: int, *, ordered: bool = False) -> None:
         plan, sign = trade.plan, trade.direction_sign
         sl, tp1, tp2 = plan.sl, plan.tp1, plan.tp2
-        assert sl is not None and tp1 is not None and tp2 is not None
+        if sl is None or tp1 is None or tp2 is None:
+            raise RuntimeError('Model trade is missing its stop or target prices')
         stop_touched = candle.low <= sl if sign > 0 else candle.high >= sl
         tp1_touched = candle.high >= tp1 if sign > 0 else candle.low <= tp1
         tp2_touched = candle.high >= tp2 if sign > 0 else candle.low <= tp2

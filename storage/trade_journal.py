@@ -137,7 +137,7 @@ def sync_model(db, signal_id, *, state_event=True, details=None):
             state=excluded.state,updated_at_ms=excluded.updated_at_ms,
             entered_at_ms=excluded.entered_at_ms,closed_at_ms=excluded.closed_at_ms,
             reason=excluded.reason,entry_fill_px=excluded.entry_fill_px
-    """, (signal_id,))
+    """, (signal_id,))  # nosec B608 # Module SQL constants; signal_id is bound.
     if not state_event:
         return
     row = db.execute("SELECT * FROM working_trades WHERE signal_id=? AND source=?", (signal_id, MODEL)).fetchone()
