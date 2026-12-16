@@ -1,18 +1,77 @@
 name: ci
-on: [push, pull_request]
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  check:
-    runs-on: ubuntu-latest
+  python:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
     strategy:
+      fail-fast: false
       matrix:
-        python: ["3.13", "3.14"]
+        python: ['3.13', '3.14']
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
-      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install -r requirements.txt -c constraints.txt "ruff>=0.17" "pytest>=8.4,<10" "httpx>=0.28,<1"
-      - run: python -m compileall -q .
-      - run: ruff check .
-      - run: pytest -q
-      - run: EDGEHUNTER_PYTHON=python deploy/precheck.sh
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            constraints.txt
+      - name: Install constrained dependencies
+        run: python -m pip install -c constraints.txt -r requirements-dev.txt
+      - name: Verify dependencies
+        run: python -m pip check
+      - name: Check Python syntax
+        run: python -m compileall -q .
+      - name: Lint
+        run: python -m ruff check .
+      - name: Run existing suite
+        run: python -m pytest -q
+      - name: Verify deployment imports without starting services
+        run: EDGEHUNTER_PYTHON=python sh deploy/precheck.sh
+
+  assets:
+    name: Frontend and shell syntax
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: node --check delivery/static/app.js
+      - run: bash -n scripts/check_all.sh && sh -n deploy/precheck.sh
+
+  required:
+    name: EdgeHunter CI gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    if: ${{ always() }}
+    needs: [python, assets]
+    env:
+      PYTHON_RESULT: ${{ needs.python.result }}
+      ASSETS_RESULT: ${{ needs.assets.result }}
+    steps:
+      - name: Require success from every prerequisite
+        run: |
+          printf 'Python matrix: %s; frontend and shell: %s\n' "$PYTHON_RESULT" "$ASSETS_RESULT"
+          test "$PYTHON_RESULT" = success && test "$ASSETS_RESULT" = success
