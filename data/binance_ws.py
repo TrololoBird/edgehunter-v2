@@ -1,4 +1,4 @@
-"""Unified direct picows + orjson Binance WebSocket client with 23h Blue-Green rotation."""
+"""Unified direct picows + meteorjson Binance WebSocket client with 23h Blue-Green rotation."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import random
 import time
 from typing import Callable, Sequence
 
-import orjson
+import meteorjson
 import picows
 
 logger = logging.getLogger(__name__)
@@ -53,7 +53,7 @@ class _WSListener(picows.WSListener):
         ack = asyncio.get_running_loop().create_future()
         self._acknowledgements[request_id] = ack
         try:
-            transport.send(picows.WSMsgType.TEXT, orjson.dumps({
+            transport.send(picows.WSMsgType.TEXT, meteorjson.dumps({
                 "method": method, "params": list(params), "id": request_id,
             }))
             async with asyncio.timeout(30):
@@ -92,8 +92,8 @@ class _WSListener(picows.WSListener):
         else:
             raw = payload
         try:
-            msg = orjson.loads(raw)
-        except orjson.JSONDecodeError:
+            msg = meteorjson.loads(raw)
+        except meteorjson.JSONDecodeError:
             self._on_error("decode")
             return
         finally:

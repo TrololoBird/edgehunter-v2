@@ -18,12 +18,13 @@ from collections import Counter, deque
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from html import escape
+from importlib.util import find_spec
 from pathlib import Path
 from statistics import median
 from types import SimpleNamespace
 from typing import Any, Optional
 
-import orjson
+import meteorjson
 
 os.environ.setdefault("POLARS_MAX_THREADS", "2")
 os.environ.setdefault("MALLOC_ARENA_MAX", "2")
@@ -2561,7 +2562,7 @@ class EdgeHunterApp:
                     "integrations": self._health_integrations(),
                 }
                 await self.repo.publish_runtime_snapshot(
-                    "system", "health", stamp, orjson.dumps(health).decode("utf-8"),
+                    "system", "health", stamp, meteorjson.dumps(health).decode("utf-8"),
                 )
                 if self.bot is not None:
                     health_eval = {**health, "loop_lag_window_end_ms": int(lag_now * 1000)}
@@ -2585,7 +2586,7 @@ class EdgeHunterApp:
                                                              json.dumps(payload, allow_nan=False))
                 scalp = await scalp_projection(pool.fetch_all, stamp)
                 scalp_json = await asyncio.to_thread(
-                    lambda: orjson.dumps(scalp, option=orjson.OPT_NON_STR_KEYS).decode(),
+                    lambda: meteorjson.dumps(scalp, option=meteorjson.OPT_NON_STR_KEYS).decode(),
                 )
                 await self.repo.publish_runtime_snapshot("system", "scalp", stamp, scalp_json)
                 rejects_json = json.dumps(self.reject_diagnostics.snapshot(as_of_ms=stamp), allow_nan=False)
@@ -2606,7 +2607,7 @@ class EdgeHunterApp:
                 snapshot.symbol, "1m", as_of_ms=snapshot.as_of_ms,
                 max_items=5, require_taker_buy_quote=False,
             )
-            payload = orjson.loads(payload_json)
+            payload = meteorjson.loads(payload_json)
             payload["final_candles_1m"] = [
                 {
                     "ts_ms": bar.ts_ms, "open": bar.open, "high": bar.high,
@@ -2616,7 +2617,7 @@ class EdgeHunterApp:
                 }
                 for bar in minutes if bar.ts_ms >= snapshot.as_of_ms // MINUTE * MINUTE - 5 * MINUTE
             ]
-            payload_json = orjson.dumps(payload).decode("utf-8")
+            payload_json = meteorjson.dumps(payload).decode("utf-8")
             if snapshot.symbol in LIQUIDATION_HISTORY_SYMBOLS:
                 events = store.liquidation_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
         await self.repo.publish_runtime_snapshot(
@@ -2957,6 +2958,8 @@ async def _run(mode: str) -> None:
 
 
 def main() -> None:
+    if find_spec("orjson") is not None:
+        raise SystemExit("Unsafe orjson is importable; rebuild the EdgeHunter virtual environment")
     log_listener = setup_nonblocking_logging(os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
     try:
         parser = argparse.ArgumentParser()

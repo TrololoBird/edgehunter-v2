@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-import orjson
+import meteorjson
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runtime_snapshots (
@@ -45,7 +45,7 @@ class CoinAnalysisSnapshot:
             "structure_decisions": decisions,
             **(market or {}),
         }
-        return cls(snapshot.symbol, snapshot.as_of_ms, orjson.dumps(payload, option=orjson.OPT_NON_STR_KEYS).decode())
+        return cls(snapshot.symbol, snapshot.as_of_ms, meteorjson.dumps(payload, option=meteorjson.OPT_NON_STR_KEYS).decode())
 
 
 def save(db, kind: str, key: str, as_of_ms: int, payload_json: str) -> None:

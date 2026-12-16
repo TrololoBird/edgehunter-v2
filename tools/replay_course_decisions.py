@@ -11,7 +11,7 @@ from pathlib import Path
 from random import Random
 from statistics import mean
 
-import orjson
+import meteorjson
 
 from core.types import OUTCOME_POLICY_ID
 from engine.course_structure import course_levels
@@ -180,8 +180,8 @@ async def run(args):
             coverage["unreadable"] += 1
             discrepancies.append({"symbol": packet["snapshot"]["symbol"], "as_of_ms": stamp, "reason": str(exc)})
             continue
-        if (orjson.loads(encode(levels)) != packet["structures"] or trends != packet["trends"]
-                or orjson.loads(encode([decision_data(d) for d in results])) != packet["decisions"]):
+        if (meteorjson.loads(encode(levels)) != packet["structures"] or trends != packet["trends"]
+                or meteorjson.loads(encode([decision_data(d) for d in results])) != packet["decisions"]):
             coverage["mismatched"] += 1
             discrepancies.append({"symbol": snapshot.symbol, "as_of_ms": stamp, "reason": "BASELINE_DIFFERS"})
             continue
@@ -251,7 +251,7 @@ async def run(args):
             "baseline_plans": base, "alternative_plans": alternative,
         }
     with args.output.open("xb") as dest:
-        dest.write(orjson.dumps(report, option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS) + b"\n")
+        dest.write(meteorjson.dumps(report, option=meteorjson.OPT_INDENT_2 | meteorjson.OPT_SORT_KEYS) + b"\n")
     return not discrepancies and bool(coverage["reproduced"])
 
 

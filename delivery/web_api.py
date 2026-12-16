@@ -18,7 +18,7 @@ from typing import Any, Callable, Mapping, Optional
 from urllib.parse import urlencode
 
 import aiohttp
-import orjson
+import meteorjson
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -2250,7 +2250,7 @@ def _build_scalp_projection(rows, snapshots, now_ms):
         setups.setdefault(row["symbol"], _scalp_setup(row))
     items = []
     for row in snapshots:
-        coin = orjson.loads(row["payload_json"])
+        coin = meteorjson.loads(row["payload_json"])
         setup = setups.get(coin["symbol"])
         market = coin["coin_state"]
         watch = None
