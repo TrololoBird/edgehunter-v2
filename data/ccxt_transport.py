@@ -591,18 +591,24 @@ class MultiExchangeTransport:
                 breaker.probe = False
             raise
         except Exception as exc:
-            if not breaker.until or probe:
-                breaker.finish(time.monotonic(), network_failure=self._is_rest_network_failure(exc))
+            self._finish_rest_attempt(breaker, probe, exc)
             if watch_oi and isinstance(exc, RequestTimeout):
                 raise RestStageTimeout("http", exc) from exc
             raise
         else:
-            if not breaker.until or probe:
-                breaker.finish(time.monotonic())
+            self._finish_rest_attempt(breaker, probe)
             return result
         finally:
             _watch_oi_budget.reset(stage_token)
             _priority.reset(token)
+
+    def _finish_rest_attempt(self, breaker: RestBreaker, probe: bool, error: Exception | None = None) -> None:
+        if breaker.until and not probe:
+            return
+        if error is None:
+            breaker.finish(time.monotonic())
+        else:
+            breaker.finish(time.monotonic(), network_failure=self._is_rest_network_failure(error))
 
     @staticmethod
     def _is_rest_network_failure(exc: Exception) -> bool:
@@ -711,16 +717,22 @@ class MultiExchangeTransport:
         )
         out: dict[str, float] = {}
         for row in (state or {}).get("assetPositions") or ():
-            pos = (row or {}).get("position") or {}
-            coin = str(pos.get("coin") or "").upper()
-            try:
-                size = float(pos.get("szi") or 0.0)
-                val = abs(float(pos.get("positionValue") or 0.0))
-            except (TypeError, ValueError):
-                continue
-            if coin and self._is_valid_open_position(size, val):
-                out[coin] = out.get(coin, 0.0) + (val if size > 0.0 else -val)
+            if (position := self._signed_clearinghouse_position(row)) is not None:
+                coin, notional = position
+                out[coin] = out.get(coin, 0.0) + notional
         return out
+
+    def _signed_clearinghouse_position(self, row) -> tuple[str, float] | None:
+        pos = (row or {}).get("position") or {}
+        coin = str(pos.get("coin") or "").upper()
+        try:
+            size = float(pos.get("szi") or 0.0)
+            val = abs(float(pos.get("positionValue") or 0.0))
+        except (TypeError, ValueError):
+            return None
+        if not coin or not self._is_valid_open_position(size, val):
+            return None
+        return coin, val if size > 0.0 else -val
 
     @staticmethod
     def _is_valid_open_position(size: float, value: float) -> bool:

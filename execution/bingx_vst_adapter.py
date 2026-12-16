@@ -326,14 +326,19 @@ class BingXVSTClient:
         row = (data.get("order") or data) if isinstance(data, dict) else {}
         return row if order_id(row) else None
 
-    async def place_entry(self, request, *, not_after_ms: int | None = None):
-        # Any outcome that might have reached the exchange is resolved by deterministic client ID.
+    @staticmethod
+    def _entry_payload(request):
         payload = dict(request)
         cid = payload.get("clientOrderId")
         if not cid:
             raw_key = f"{payload.get('symbol')}:{payload.get('side')}:{payload.get('type')}:{payload.get('quantity')}:{payload.get('price', '')}"
             cid = "eh-det-" + hashlib.sha256(raw_key.encode()).hexdigest()[:26]
             payload["clientOrderId"] = cid
+        return payload, cid
+
+    async def place_entry(self, request, *, not_after_ms: int | None = None):
+        # Any outcome that might have reached the exchange is resolved by deterministic client ID.
+        payload, cid = self._entry_payload(request)
         for attempt in range(len(TRANSIENT_RETRY_BACKOFFS_S) + 1):
             error = None
             try:
@@ -502,6 +507,30 @@ def _entry_rejection(
     return None
 
 
+def _entry_quantity(contract, reference, stop, tp1, tp2, margin, leverage, risk_usdt, *, counter_trend, structure_tf):
+    cap_qty = Decimal(str(margin)) * Decimal(str(leverage)) / reference
+    risk_budget = Decimal(str(risk_usdt or 0.0))
+    if (counter_trend or structure_tf == "15m") and risk_budget > 0:
+        risk_budget = risk_budget * Decimal("0.5")
+    if risk_budget > 0:
+        stop_dist = abs(reference - stop)
+        if stop_dist <= 0:
+            return None, risk_budget, "VST_GEOMETRY_REJECTED"
+        raw_qty = min(risk_budget / stop_dist, cap_qty)
+    else:
+        raw_qty = cap_qty
+    qty = quantize(raw_qty, contract.qty_step)
+    min_lot = max(contract.min_qty, contract.qty_step)
+    min_px = min(reference, tp1, tp2)
+    if qty <= 0 or qty < min_lot or qty * min_px < contract.min_notional:
+        return None, risk_budget, "VST_SIZE_BELOW_MINIMUM"
+    if not counter_trend:
+        half = quantize(qty / 2, contract.qty_step)
+        if half <= 0 or half < min_lot or half * min_px < contract.min_notional:
+            return None, risk_budget, "VST_SIZE_BELOW_MINIMUM"
+    return qty, risk_budget, None
+
+
 def make_entry(row, contract, dual_side, mark, margin, leverage, *, risk_usdt: float = 0.0):
     scale = symbol_multiplier(contract.symbol) / symbol_multiplier(row["symbol"])
     long = row["direction"] == "LONG"
@@ -524,26 +553,12 @@ def make_entry(row, contract, dual_side, mark, margin, leverage, *, risk_usdt: f
     ):
         return None, reason
     reference = mark if mode == "next_open" else entry
-    cap_qty = Decimal(str(margin)) * Decimal(str(leverage)) / reference
-    risk_budget = Decimal(str(risk_usdt or 0.0))
-    if (counter_trend or setup.get("structure_tf") == "15m") and risk_budget > 0:
-        risk_budget = risk_budget * Decimal("0.5")
-    if risk_budget > 0:
-        stop_dist = abs(reference - stop)
-        if stop_dist <= 0:
-            return None, "VST_GEOMETRY_REJECTED"
-        raw_qty = min(risk_budget / stop_dist, cap_qty)
-    else:
-        raw_qty = cap_qty
-    qty = quantize(raw_qty, contract.qty_step)
-    min_lot = max(contract.min_qty, contract.qty_step)
-    min_px = min(reference, tp1, tp2)
-    if qty <= 0 or qty < min_lot or qty * min_px < contract.min_notional:
-        return None, "VST_SIZE_BELOW_MINIMUM"
-    if not counter_trend:
-        half = quantize(qty / 2, contract.qty_step)
-        if half <= 0 or half < min_lot or half * min_px < contract.min_notional:
-            return None, "VST_SIZE_BELOW_MINIMUM"
+    qty, risk_budget, size_reason = _entry_quantity(
+        contract, reference, stop, tp1, tp2, margin, leverage, risk_usdt,
+        counter_trend=counter_trend, structure_tf=setup.get("structure_tf"),
+    )
+    if size_reason is not None:
+        return None, size_reason
     position_side = row["direction"] if dual_side else "BOTH"
     request = {
         "symbol": contract.symbol, "type": "MARKET" if mode == "next_open" else "LIMIT",
@@ -559,6 +574,17 @@ def make_entry(row, contract, dual_side, mark, margin, leverage, *, risk_usdt: f
             "risk_usdt": float(risk_budget), "reference_price": float(reference),
             "cost_pct": decimal_str(cost), "counter_trend": counter_trend,
             "min_target_r": required_rr, "initial_sl": decimal_str(stop), "legs": {}}, None
+
+
+def _compatible_protection(candidate, row, request, side, kind, price, entry_id) -> bool:
+    if (order_id(candidate) == entry_id or candidate.get("symbol") != row["exchange_symbol"]
+            or candidate.get("positionSide") != request["positionSide"]
+            or candidate.get("side") != side
+            or str(candidate.get("type") or "").upper() != kind
+            or decimal(candidate.get("stopPrice")) != price):
+        return False
+    parent = identifier(candidate, "parentOrderId", "parentOrderID", "sourceOrderId", "linkOrderId")
+    return not parent or parent == entry_id
 
 
 def _price_event(kind, stamp, *, track="", price=None, qty=None, reason=None, details=None):
@@ -940,20 +966,29 @@ class BingXVSTAdapter:
         cutoff = leg.get("attempted_at_ms", execution["submit_started_ms"])
         compatible = []
         for candidate in view.orders.values():
-            if (order_id(candidate) == entry_id or candidate.get("symbol") != row["exchange_symbol"]
-                    or candidate.get("positionSide") != request["positionSide"]
-                    or candidate.get("side") != wanted_side
-                    or str(candidate.get("type") or "").upper() != kind
-                    or decimal(candidate.get("stopPrice")) != price):
-                continue
-            parent = identifier(candidate, "parentOrderId", "parentOrderID", "sourceOrderId", "linkOrderId")
-            if parent and parent != entry_id:
+            if not _compatible_protection(candidate, row, request, wanted_side, kind, price, entry_id):
                 continue
             if label == "SL" or (timestamp(candidate, 0) >= cutoff - 2_000
                     and ("qty" not in leg or decimal(candidate.get("origQty")) == Decimal(leg["qty"]))):
                 compatible.append(candidate)
         active = [candidate for candidate in compatible if order_status(candidate) in ORDER_ACTIVE]
         return (active[0] if active else None), False
+
+    @staticmethod
+    def _protective_order_request(row, execution, label, qty, position, client_id):
+        entry = execution["request"]
+        request = {
+            "symbol": row["exchange_symbol"], "side": "SELL" if entry["side"] == "BUY" else "BUY",
+            "positionSide": entry["positionSide"], "quantity": qty,
+            "type": "STOP_MARKET" if label == "SL" else "TAKE_PROFIT_MARKET",
+            "workingType": "MARK_PRICE", "stopPrice": execution["targets"][label], "clientOrderId": client_id,
+        }
+        position_id = identifier(position, "positionId")
+        if position_id and entry["positionSide"] != "BOTH":
+            request["positionId"] = position_id
+        if entry["positionSide"] == "BOTH":
+            request["reduceOnly"] = "true"
+        return request
 
     async def _submit_leg(self, row, execution, label, quantity, position, *, resize: bool = False):
         stamp = now_ms()
@@ -973,18 +1008,7 @@ class BingXVSTAdapter:
                        **({"pending_cancel_ids": list(dict.fromkeys(previous["pending_cancel_ids"]))}
                           if previous.get("pending_cancel_ids") else {})}
         await self.repo.save_vst_trade(row["signal_id"], stamp, {"execution_json": execution})
-        entry = execution["request"]
-        request = {
-            "symbol": row["exchange_symbol"], "side": "SELL" if entry["side"] == "BUY" else "BUY",
-            "positionSide": entry["positionSide"], "quantity": qty,
-            "type": "STOP_MARKET" if label == "SL" else "TAKE_PROFIT_MARKET",
-            "workingType": "MARK_PRICE", "stopPrice": execution["targets"][label], "clientOrderId": client_id,
-        }
-        position_id = identifier(position, "positionId")
-        if position_id and entry["positionSide"] != "BOTH":
-            request["positionId"] = position_id
-        if entry["positionSide"] == "BOTH":
-            request["reduceOnly"] = "true"
+        request = self._protective_order_request(row, execution, label, qty, position, client_id)
         placed = False
         try:
             data = await self.client.request("POST", ORDER, request)
@@ -1684,6 +1708,27 @@ class BingXVSTAdapter:
         return bool(definite_failure and leg.get("attempts", 0) < 3
                     and stamp - leg.get("attempted_at_ms", 0) >= 30_000)
 
+    async def _missing_entry_mark_check(self, row, execution, symbol, sid, stamp):
+        request = execution["request"]
+        mark = await self.client.market_price(symbol)
+        mode = "limit" if request["type"] == "LIMIT" else "next_open"
+        entry = Decimal(request["price"]) if mode == "limit" else mark
+        stop, tp1, tp2 = (Decimal(execution["targets"][label]) for label in ("SL", "TP1", "TP2"))
+        cost = decimal(execution.get("cost_pct", 0))
+        sign = 1 if row["direction"] == "LONG" else -1
+        required_rr = float(execution.get("min_target_r") or TARGET_NET_R)
+        if reason := _entry_rejection(
+            mark, entry, stop, tp1, tp2, cost, sign=sign, mode=mode,
+            min_rr=required_rr, counter_trend=bool(execution.get("counter_trend")),
+        ):
+            if (execution.get("retry_rejection") or {}).get("reason") != reason:
+                execution["retry_rejection"] = {
+                    "mark_price": float(mark), "reason": reason, "observed_at_ms": now_ms(),
+                }
+                await self.repo.save_vst_trade(sid, stamp, {"execution_json": execution})
+            return mark, reason
+        return mark, None
+
     async def _reconcile_missing_entry(self, row, execution, view):
         stamp = view.observed_ms
         sid, symbol = row["signal_id"], row["exchange_symbol"]
@@ -1692,23 +1737,8 @@ class BingXVSTAdapter:
                 and stamp < execution["entry_expires_ms"])
         if (live and not conflict and not self.settings.bingx_vst_readonly_only
                 and execution["entry_attempts"] < 2 and stamp - execution.get("last_entry_attempt_ms", 0) >= 15_000):
-            request = execution["request"]
-            mark = await self.client.market_price(symbol)
-            mode = "limit" if request["type"] == "LIMIT" else "next_open"
-            entry = Decimal(request["price"]) if mode == "limit" else mark
-            stop, tp1, tp2 = (Decimal(execution["targets"][label]) for label in ("SL", "TP1", "TP2"))
-            cost = decimal(execution.get("cost_pct", 0))
-            sign = 1 if row["direction"] == "LONG" else -1
-            required_rr = float(execution.get("min_target_r") or TARGET_NET_R)
-            if reason := _entry_rejection(
-                mark, entry, stop, tp1, tp2, cost, sign=sign, mode=mode,
-                min_rr=required_rr, counter_trend=bool(execution.get("counter_trend")),
-            ):
-                if (execution.get("retry_rejection") or {}).get("reason") != reason:
-                    execution["retry_rejection"] = {
-                        "mark_price": float(mark), "reason": reason, "observed_at_ms": now_ms(),
-                    }
-                    await self.repo.save_vst_trade(sid, stamp, {"execution_json": execution})
+            mark, reason = await self._missing_entry_mark_check(row, execution, symbol, sid, stamp)
+            if reason is not None:
                 return reason
             await self._post_entry(sid, row["symbol"], execution, view, mark=mark)
             return None

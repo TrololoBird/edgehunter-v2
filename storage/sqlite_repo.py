@@ -734,6 +734,143 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                 return (int(row[0]), int(row[1]), int(row[2])) if row is not None else (0, 0, 0)
         return await self._run_write(write)
 
+    @staticmethod
+    def _ensure_liquidation_schema(connection: sqlite3.Connection) -> None:
+        _execute_schema(connection, liquidation_history.SCHEMA)
+        liquidation_columns = {row["name"] for row in connection.execute("PRAGMA table_info(liquidation_executions)")}
+        for field in ("price_kind", "qty_source"):
+            if field not in liquidation_columns:
+                connection.execute(f"ALTER TABLE liquidation_executions ADD COLUMN {field} TEXT")
+
+    def _migrate_legacy_schema(self, connection: sqlite3.Connection, version: int) -> None:
+        if version == 1:
+            _execute_schema(connection, runtime.SCHEMA)
+        if version < 4:
+            _execute_schema(connection, runtime.OUTBOX_SCHEMA)
+            self._migrate_diagnostics(connection)
+        ordered_migrations = (
+            (5, self._migrate_indexes),
+            (6, self._migrate_outbox_claims),
+            (7, self._migrate_pump_observations),
+            (8, self._migrate_signal_lifecycle),
+            (9, self._migrate_macro_rebound),
+            (10, self._migrate_indexes_v10),
+            (11, self._migrate_track_c_v11),
+            (12, self._migrate_radar_delivery_v12),
+            (13, self._migrate_radar_replies_v13),
+        )
+        for target_version, migrate in ordered_migrations:
+            if version < target_version:
+                migrate(connection)
+        self._migrate_nullable_pump_outcomes_v14(connection)
+        self._migrate_outcome_provenance(connection)
+        self._migrate_model_policy_v15(connection)
+
+    @staticmethod
+    def _bootstrap_delivery_columns(connection: sqlite3.Connection) -> None:
+        event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
+        if "payload_json" not in event_columns:
+            connection.execute("ALTER TABLE trade_events ADD COLUMN "
+                               "payload_json TEXT GENERATED ALWAYS AS (details_json) VIRTUAL")
+        macro_columns = {row["name"] for row in connection.execute("PRAGMA table_info(macro_events)")}
+        if "notified_at_ms" not in macro_columns:
+            connection.execute("ALTER TABLE macro_events ADD COLUMN notified_at_ms INTEGER")
+        minute_columns = {row["name"] for row in connection.execute("PRAGMA table_info(minute_alert_candidates)")}
+        if "delivery_channel" not in minute_columns:
+            connection.execute(
+                "ALTER TABLE minute_alert_candidates ADD COLUMN delivery_channel TEXT NOT NULL DEFAULT 'telegram'"
+            )
+        connection.execute("DROP INDEX IF EXISTS idx_minute_alert_pending")
+        connection.execute("""CREATE INDEX IF NOT EXISTS idx_minute_telegram_pending
+            ON minute_alert_candidates(received_ms)
+            WHERE delivery_channel='telegram' AND reject_reason IS NULL AND delivered_ms IS NULL""")
+
+    @staticmethod
+    def _bootstrap_market_columns(connection: sqlite3.Connection) -> None:
+        asset_columns = {row["name"] for row in connection.execute("PRAGMA table_info(assets_meta)")}
+        if "has_spot_market" not in asset_columns:
+            connection.execute(
+                "ALTER TABLE assets_meta ADD COLUMN has_spot_market "
+                "INTEGER CHECK (has_spot_market IS NULL OR has_spot_market IN (0, 1))"
+            )
+        signal_columns = {row["name"] for row in connection.execute("PRAGMA table_info(signals)")}
+        for name, sql_type in (("logic_version", "INTEGER"), ("setup_json", "TEXT"), ("entry_fill_px", "REAL"),
+                               ("tg_published_at_ms", "INTEGER"), ("tg_chat_id", "TEXT")):
+            if name not in signal_columns:
+                connection.execute(f"ALTER TABLE signals ADD COLUMN {name} {sql_type}")
+        zone_columns = {row["name"] for row in connection.execute("PRAGMA table_info(zones)")}
+        if "structure_json" not in zone_columns:
+            connection.execute("ALTER TABLE zones ADD COLUMN structure_json TEXT")
+        vst_columns = {row["name"] for row in connection.execute("PRAGMA table_info(vst_demo_orders)")}
+        for name, sql_type in (("next_check_at_ms", "INTEGER NOT NULL DEFAULT 0"),
+                               ("fill_price", "REAL"), ("filled_qty", "REAL")):
+            if name not in vst_columns:
+                connection.execute(f"ALTER TABLE vst_demo_orders ADD COLUMN {name} {sql_type}")
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(trades_outcomes)")}
+        for name, sql_type in (("vst_order_id", "TEXT"), ("vst_fill_px", "REAL"),
+                               ("vst_slippage_bps", "REAL"), ("vst_pnl_usdt", "REAL")):
+            if name not in columns:
+                connection.execute(f"ALTER TABLE trades_outcomes ADD COLUMN {name} {sql_type}")
+
+    @staticmethod
+    def _bootstrap_trade_journal(connection: sqlite3.Connection) -> None:
+        connection.execute("DROP VIEW IF EXISTS outcomes_ab")
+        _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA)
+        connection.execute("""
+            INSERT OR IGNORE INTO signal_zone_uses
+            SELECT s.signal_id, s.symbol, s.zone_id, z.low_price, z.high_price,
+                   s.entered_at_ms
+            FROM signals s JOIN zones z USING(zone_id)
+            WHERE s.strategy_id IN ('SFP_REVERSAL','TREND_BREAKOUT')
+              AND s.entered_at_ms IS NOT NULL
+        """)
+        trade_journal.backfill_model(connection)
+        trade_journal.backfill_vst(connection)
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_vst_demo_order_id ON vst_demo_orders(order_id)")
+        connection.execute("""CREATE INDEX IF NOT EXISTS idx_vst_fill_trigger
+            ON vst_fills(CAST(json_extract(raw_json,'$.triggerOrderId') AS TEXT))""")
+        working_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(working_trades)")}
+        for name, column in (
+            ("vst_fee_usdt", "REAL"), ("vst_slippage_bps", "REAL"),
+            ("vst_qty", "REAL GENERATED ALWAYS AS (filled_qty) VIRTUAL"),
+            ("vst_position_state", "TEXT GENERATED ALWAYS AS (position_status) VIRTUAL"),
+            ("vst_pnl_usdt", "REAL GENERATED ALWAYS AS (realized_pnl_usdt) VIRTUAL"),
+        ):
+            if name not in working_columns:
+                connection.execute(f"ALTER TABLE working_trades ADD COLUMN {name} {column}")
+        connection.execute("""
+            UPDATE vst_fills AS f SET signal_id=(
+                SELECT d.signal_id FROM vst_demo_orders d WHERE d.order_id=f.order_id
+                    AND d.exchange_symbol=f.exchange_symbol
+            ) WHERE f.signal_id IS NULL AND EXISTS (
+                SELECT 1 FROM vst_demo_orders d WHERE d.order_id=f.order_id AND d.exchange_symbol=f.exchange_symbol
+            )
+        """)
+
+    def _bootstrap_schema(self, connection: sqlite3.Connection) -> None:
+        _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
+        self._bootstrap_delivery_columns(connection)
+        self._bootstrap_market_columns(connection)
+        self._bootstrap_trade_journal(connection)
+        migrate_microstructure(connection)
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_vst_snapshot_observed "
+                           "ON vst_reconcile_snapshots(observed_at_ms)")
+        _execute_schema(connection, runtime.SCHEMA)
+        _execute_schema(connection, runtime.OUTBOX_SCHEMA)
+        self._migrate_diagnostics(connection)
+        self._migrate_indexes(connection)
+        self._migrate_outbox_claims(connection)
+        self._migrate_pump_observations(connection)
+        self._migrate_signal_lifecycle(connection)
+        self._migrate_macro_rebound(connection)
+        self._migrate_indexes_v10(connection)
+        self._migrate_track_c_v11(connection)
+        self._migrate_radar_delivery_v12(connection)
+        self._migrate_radar_replies_v13(connection)
+        self._migrate_nullable_pump_outcomes_v14(connection)
+        self._migrate_outcome_provenance(connection)
+        self._migrate_model_policy_v15(connection)
+
     def _initialize_sync(self) -> None:
         with self._connection(immediate=False) as connection:
             connection.execute("PRAGMA journal_mode=WAL")
@@ -741,11 +878,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if version > 16:
                 raise RuntimeError(f"Unsupported SQLite schema version: {version}")
-            _execute_schema(connection, liquidation_history.SCHEMA)
-            liquidation_columns = {row["name"] for row in connection.execute("PRAGMA table_info(liquidation_executions)")}
-            for field in ("price_kind", "qty_source"):
-                if field not in liquidation_columns:
-                    connection.execute(f"ALTER TABLE liquidation_executions ADD COLUMN {field} TEXT")
+            self._ensure_liquidation_schema(connection)
             if version == 16:
                 return
             if version == 15:
@@ -756,124 +889,9 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                 self._migrate_model_policy_v15(connection)
                 return
             if version:
-                if version == 1:
-                    _execute_schema(connection, runtime.SCHEMA)
-                if version < 4:
-                    _execute_schema(connection, runtime.OUTBOX_SCHEMA)
-                    self._migrate_diagnostics(connection)
-                if version < 5:
-                    self._migrate_indexes(connection)
-                if version < 6:
-                    self._migrate_outbox_claims(connection)
-                if version < 7:
-                    self._migrate_pump_observations(connection)
-                if version < 8:
-                    self._migrate_signal_lifecycle(connection)
-                if version < 9:
-                    self._migrate_macro_rebound(connection)
-                if version < 10:
-                    self._migrate_indexes_v10(connection)
-                if version < 11:
-                    self._migrate_track_c_v11(connection)
-                if version < 12:
-                    self._migrate_radar_delivery_v12(connection)
-                if version < 13:
-                    self._migrate_radar_replies_v13(connection)
-                self._migrate_nullable_pump_outcomes_v14(connection)
-                self._migrate_outcome_provenance(connection)
-                self._migrate_model_policy_v15(connection)
-                return
-            _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA + trade_journal.SCHEMA)
-            event_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(trade_events)")}
-            if "payload_json" not in event_columns:
-                connection.execute("ALTER TABLE trade_events ADD COLUMN "
-                                   "payload_json TEXT GENERATED ALWAYS AS (details_json) VIRTUAL")
-            macro_columns = {row["name"] for row in connection.execute("PRAGMA table_info(macro_events)")}
-            if "notified_at_ms" not in macro_columns:
-                connection.execute("ALTER TABLE macro_events ADD COLUMN notified_at_ms INTEGER")
-            minute_columns = {row["name"] for row in connection.execute("PRAGMA table_info(minute_alert_candidates)")}
-            if "delivery_channel" not in minute_columns:
-                connection.execute(
-                    "ALTER TABLE minute_alert_candidates ADD COLUMN delivery_channel TEXT NOT NULL DEFAULT 'telegram'"
-                )
-            connection.execute("DROP INDEX IF EXISTS idx_minute_alert_pending")
-            connection.execute("""CREATE INDEX IF NOT EXISTS idx_minute_telegram_pending
-                ON minute_alert_candidates(received_ms)
-                WHERE delivery_channel='telegram' AND reject_reason IS NULL AND delivered_ms IS NULL""")
-            asset_columns = {row["name"] for row in connection.execute("PRAGMA table_info(assets_meta)")}
-            if "has_spot_market" not in asset_columns:
-                connection.execute(
-                    "ALTER TABLE assets_meta ADD COLUMN has_spot_market "
-                    "INTEGER CHECK (has_spot_market IS NULL OR has_spot_market IN (0, 1))"
-                )
-            signal_columns = {row["name"] for row in connection.execute("PRAGMA table_info(signals)")}
-            for name, sql_type in (("logic_version", "INTEGER"), ("setup_json", "TEXT"), ("entry_fill_px", "REAL"),
-                                   ("tg_published_at_ms", "INTEGER"), ("tg_chat_id", "TEXT")):
-                if name not in signal_columns:
-                    connection.execute(f"ALTER TABLE signals ADD COLUMN {name} {sql_type}")
-            zone_columns = {row["name"] for row in connection.execute("PRAGMA table_info(zones)")}
-            if "structure_json" not in zone_columns:
-                connection.execute("ALTER TABLE zones ADD COLUMN structure_json TEXT")
-            vst_columns = {row["name"] for row in connection.execute("PRAGMA table_info(vst_demo_orders)")}
-            for name, sql_type in (("next_check_at_ms", "INTEGER NOT NULL DEFAULT 0"),
-                                   ("fill_price", "REAL"), ("filled_qty", "REAL")):
-                if name not in vst_columns:
-                    connection.execute(f"ALTER TABLE vst_demo_orders ADD COLUMN {name} {sql_type}")
-            columns = {row["name"] for row in connection.execute("PRAGMA table_info(trades_outcomes)")}
-            for name, sql_type in (("vst_order_id", "TEXT"), ("vst_fill_px", "REAL"),
-                                   ("vst_slippage_bps", "REAL"), ("vst_pnl_usdt", "REAL")):
-                if name not in columns:
-                    connection.execute(f"ALTER TABLE trades_outcomes ADD COLUMN {name} {sql_type}")
-            connection.execute("DROP VIEW IF EXISTS outcomes_ab")
-            _execute_schema(connection, _SCHEMA + MICROSTRUCTURE_SCHEMA)
-            connection.execute("""
-                INSERT OR IGNORE INTO signal_zone_uses
-                SELECT s.signal_id, s.symbol, s.zone_id, z.low_price, z.high_price,
-                       s.entered_at_ms
-                FROM signals s JOIN zones z USING(zone_id)
-                WHERE s.strategy_id IN ('SFP_REVERSAL','TREND_BREAKOUT')
-                  AND s.entered_at_ms IS NOT NULL
-            """)
-            trade_journal.backfill_model(connection)
-            trade_journal.backfill_vst(connection)
-            connection.execute("CREATE INDEX IF NOT EXISTS idx_vst_demo_order_id ON vst_demo_orders(order_id)")
-            connection.execute("""CREATE INDEX IF NOT EXISTS idx_vst_fill_trigger
-                ON vst_fills(CAST(json_extract(raw_json,'$.triggerOrderId') AS TEXT))""")
-            working_columns = {row["name"] for row in connection.execute("PRAGMA table_xinfo(working_trades)")}
-            for name, column in (
-                ("vst_fee_usdt", "REAL"), ("vst_slippage_bps", "REAL"),
-                ("vst_qty", "REAL GENERATED ALWAYS AS (filled_qty) VIRTUAL"),
-                ("vst_position_state", "TEXT GENERATED ALWAYS AS (position_status) VIRTUAL"),
-                ("vst_pnl_usdt", "REAL GENERATED ALWAYS AS (realized_pnl_usdt) VIRTUAL"),
-            ):
-                if name not in working_columns:
-                    connection.execute(f"ALTER TABLE working_trades ADD COLUMN {name} {column}")
-            connection.execute("""
-                UPDATE vst_fills AS f SET signal_id=(
-                    SELECT d.signal_id FROM vst_demo_orders d WHERE d.order_id=f.order_id
-                        AND d.exchange_symbol=f.exchange_symbol
-                ) WHERE f.signal_id IS NULL AND EXISTS (
-                    SELECT 1 FROM vst_demo_orders d WHERE d.order_id=f.order_id AND d.exchange_symbol=f.exchange_symbol
-                )
-            """)
-            migrate_microstructure(connection)
-            connection.execute("CREATE INDEX IF NOT EXISTS idx_vst_snapshot_observed "
-                               "ON vst_reconcile_snapshots(observed_at_ms)")
-            _execute_schema(connection, runtime.SCHEMA)
-            _execute_schema(connection, runtime.OUTBOX_SCHEMA)
-            self._migrate_diagnostics(connection)
-            self._migrate_indexes(connection)
-            self._migrate_outbox_claims(connection)
-            self._migrate_pump_observations(connection)
-            self._migrate_signal_lifecycle(connection)
-            self._migrate_macro_rebound(connection)
-            self._migrate_indexes_v10(connection)
-            self._migrate_track_c_v11(connection)
-            self._migrate_radar_delivery_v12(connection)
-            self._migrate_radar_replies_v13(connection)
-            self._migrate_nullable_pump_outcomes_v14(connection)
-            self._migrate_outcome_provenance(connection)
-            self._migrate_model_policy_v15(connection)
+                self._migrate_legacy_schema(connection, version)
+            else:
+                self._bootstrap_schema(connection)
 
     @staticmethod
     def _migrate_model_policy_v15(connection: sqlite3.Connection) -> None:

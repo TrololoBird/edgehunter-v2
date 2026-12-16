@@ -235,145 +235,172 @@ class VstRepository:
                 """, (stamp - _SNAPSHOT_RETENTION_MS,)).rowcount
         return await self._run_write(write)
 
+    @staticmethod
+    def _write_vst_snapshot(db, stamp, positions, open_orders, orders_count, fills):
+        previous = db.execute(
+            "SELECT observed_at_ms,positions_json,open_orders_json "
+            "FROM vst_reconcile_snapshots ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if (previous is None or stamp >= previous["observed_at_ms"] + _SNAPSHOT_HEARTBEAT_MS
+                or _snapshot_digest(positions, open_orders) != _snapshot_digest(
+                    json.loads(previous["positions_json"]), json.loads(previous["open_orders_json"])
+                )):
+            current = _canonical_vst_snapshot(positions, open_orders)
+            db.execute("""
+                INSERT INTO vst_reconcile_snapshots
+                    (observed_at_ms,positions_json,open_orders_json,orders_count,fills_count)
+                VALUES (?,?,?,?,?)
+            """, (stamp, *current, orders_count, len(fills)))
+
+    def _store_vst_fills(self, db, fills):
+        entries = set()
+        closing_without_pnl: list[tuple[str, str, float, float]] = []
+        for fill in fills:
+            owner = self._vst_fill_owner(db, fill)
+            signal_id = owner["signal_id"] if owner else None
+            db.execute("""
+                INSERT INTO vst_fills (fill_id,signal_id,exchange_symbol,order_id,side,
+                    fill_ts_ms,price,quantity,realized_pnl_usdt,fee_usdt,raw_json)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(fill_id) DO UPDATE SET
+                    signal_id=COALESCE(vst_fills.signal_id,excluded.signal_id),
+                    realized_pnl_usdt=COALESCE(NULLIF(excluded.realized_pnl_usdt,0),vst_fills.realized_pnl_usdt),
+                    raw_json=CASE WHEN excluded.realized_pnl_usdt != 0 THEN excluded.raw_json
+                                  ELSE vst_fills.raw_json END,
+                    fee_usdt=COALESCE(excluded.fee_usdt,vst_fills.fee_usdt)
+            """, (fill["fill_id"], signal_id, fill["symbol"], fill["order_id"], fill["side"], fill["ts_ms"],
+                  fill["price"], fill["qty"], fill["pnl"], fill["fee"], json.dumps(fill["raw"])))
+            if owner and owner["is_entry"]:
+                entries.add((signal_id, fill["order_id"]))
+            elif owner and signal_id and not fill["pnl"]:
+                closing_without_pnl.append((fill["fill_id"], signal_id, float(fill["price"]), float(fill["qty"])))
+        return entries, closing_without_pnl
+
+    @staticmethod
+    def _record_estimated_exit_pnl(db, fill_id, gross):
+        db.execute(
+            """UPDATE vst_fills
+               SET realized_pnl_usdt=? + COALESCE(fee_usdt,0),
+                   raw_json=json_set(raw_json,'$.edgehunter_pnl_source','estimated_exit_fee',
+                                     '$.edgehunter_pnl_gross',?)
+               WHERE fill_id=? AND COALESCE(realized_pnl_usdt,0)=0""",
+            (gross, gross, fill_id),
+        )
+
+    def _estimate_missing_exit_pnl(self, db, fill_id, signal_id, exit_px, exit_qty):
+        trade_row = db.execute("""
+            SELECT w.vst_fill_px, w.entry_order_id, s.direction
+            FROM working_trades w JOIN signals s USING(signal_id)
+            WHERE w.signal_id=? AND w.source='bingx_vst'
+        """, (signal_id,)).fetchone()
+        if trade_row is None:
+            return
+        entry_px = _positive_number(trade_row["vst_fill_px"])
+        if entry_px is None and trade_row["entry_order_id"]:
+            avg_row = db.execute("""
+                SELECT SUM(price*quantity)/SUM(quantity)
+                FROM vst_fills WHERE signal_id=? AND order_id=? AND quantity>0
+            """, (signal_id, trade_row["entry_order_id"])).fetchone()
+            if avg_row is not None:
+                entry_px = _positive_number(avg_row[0])
+        if entry_px is not None and exit_px > 0 and exit_qty > 0:
+            sign = 1.0 if trade_row["direction"] == "LONG" else -1.0
+            calc_pnl = sign * (exit_px - entry_px) * exit_qty
+            self._record_estimated_exit_pnl(db, fill_id, calc_pnl)
+
     async def save_vst_snapshot(self, stamp: int, positions, open_orders, orders_count: int, fills) -> None:
         def write():
             with self._connection() as db:
-                previous = db.execute(
-                    "SELECT observed_at_ms,positions_json,open_orders_json "
-                    "FROM vst_reconcile_snapshots ORDER BY id DESC LIMIT 1"
-                ).fetchone()
-                if (previous is None or stamp >= previous["observed_at_ms"] + _SNAPSHOT_HEARTBEAT_MS
-                        or _snapshot_digest(positions, open_orders) != _snapshot_digest(
-                            json.loads(previous["positions_json"]), json.loads(previous["open_orders_json"])
-                        )):
-                    current = _canonical_vst_snapshot(positions, open_orders)
-                    db.execute("""
-                        INSERT INTO vst_reconcile_snapshots
-                            (observed_at_ms,positions_json,open_orders_json,orders_count,fills_count)
-                        VALUES (?,?,?,?,?)
-                    """, (stamp, *current, orders_count, len(fills)))
-                entries = set()
-                closing_without_pnl: list[tuple[str, str, float, float]] = []
-                for fill in fills:
-                    owner = self._vst_fill_owner(db, fill)
-                    signal_id = owner["signal_id"] if owner else None
-                    db.execute("""
-                        INSERT INTO vst_fills (fill_id,signal_id,exchange_symbol,order_id,side,
-                            fill_ts_ms,price,quantity,realized_pnl_usdt,fee_usdt,raw_json)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(fill_id) DO UPDATE SET
-                            signal_id=COALESCE(vst_fills.signal_id,excluded.signal_id),
-                            realized_pnl_usdt=COALESCE(NULLIF(excluded.realized_pnl_usdt,0),vst_fills.realized_pnl_usdt),
-                            raw_json=CASE WHEN excluded.realized_pnl_usdt != 0 THEN excluded.raw_json
-                                          ELSE vst_fills.raw_json END,
-                            fee_usdt=COALESCE(excluded.fee_usdt,vst_fills.fee_usdt)
-                    """, (fill["fill_id"], signal_id, fill["symbol"], fill["order_id"], fill["side"], fill["ts_ms"],
-                          fill["price"], fill["qty"], fill["pnl"], fill["fee"], json.dumps(fill["raw"])))
-                    if owner and owner["is_entry"]:
-                        entries.add((signal_id, fill["order_id"]))
-                    elif owner and signal_id and not fill["pnl"]:
-                        closing_without_pnl.append((fill["fill_id"], signal_id, float(fill["price"]), float(fill["qty"])))
+                self._write_vst_snapshot(db, stamp, positions, open_orders, orders_count, fills)
+                entries, closing_without_pnl = self._store_vst_fills(db, fills)
                 for signal_id, order_id in sorted(entries):
                     self._record_vst_entry_fill(db, signal_id, order_id, stamp)
                 for fill_id, signal_id, exit_px, exit_qty in closing_without_pnl:
-                    trade_row = db.execute("""
-                        SELECT w.vst_fill_px, w.entry_order_id, s.direction
-                        FROM working_trades w JOIN signals s USING(signal_id)
-                        WHERE w.signal_id=? AND w.source='bingx_vst'
-                    """, (signal_id,)).fetchone()
-                    if trade_row is None:
-                        continue
-                    entry_px = _positive_number(trade_row["vst_fill_px"])
-                    if entry_px is None and trade_row["entry_order_id"]:
-                        avg_row = db.execute("""
-                            SELECT SUM(price*quantity)/SUM(quantity)
-                            FROM vst_fills WHERE signal_id=? AND order_id=? AND quantity>0
-                        """, (signal_id, trade_row["entry_order_id"])).fetchone()
-                        if avg_row is not None:
-                            entry_px = _positive_number(avg_row[0])
-                    if entry_px is not None and exit_px > 0 and exit_qty > 0:
-                        sign = 1.0 if trade_row["direction"] == "LONG" else -1.0
-                        calc_pnl = sign * (exit_px - entry_px) * exit_qty
-                        db.execute(
-                            """UPDATE vst_fills
-                               SET realized_pnl_usdt=? + COALESCE(fee_usdt,0),
-                                   raw_json=json_set(raw_json,'$.edgehunter_pnl_source','estimated_exit_fee',
-                                                     '$.edgehunter_pnl_gross',?)
-                               WHERE fill_id=? AND COALESCE(realized_pnl_usdt,0)=0""",
-                            (calc_pnl, calc_pnl, fill_id),
-                        )
+                    self._estimate_missing_exit_pnl(db, fill_id, signal_id, exit_px, exit_qty)
         await self._run_write(write)
+
+    @staticmethod
+    def _update_vst_working_trade(db, signal_id, stamp, changes):
+        fields = ("state", "entered_at_ms", "closed_at_ms", "reason", "vst_fill_px", "entry_order_id",
+                  "entry_order_status", "position_status", "filled_qty", "realized_pnl_usdt", "execution_json",
+                  "vst_fee_usdt", "vst_slippage_bps")
+        updates = {field: changes[field] for field in fields if field in changes}
+        if "execution_json" in updates:
+            updates["execution_json"] = json.dumps(updates["execution_json"], allow_nan=False)
+        assignments = ", ".join(field + "=?" for field in updates)
+        db.execute(
+            f"UPDATE working_trades SET updated_at_ms=?{', ' + assignments if assignments else ''} "
+            "WHERE signal_id=? AND source='bingx_vst'", (stamp, *updates.values(), signal_id),  # nosec B608 # Assignment columns are allowlisted; all values are bound.
+        )
+        return updates
+
+    def _record_vst_submission_timing(self, db, signal_id, entry_attempt, response_ms):
+        if entry_attempt is not None:
+            attempt_ms, mark_price, touch_ms = entry_attempt
+            if touch_ms is not None:
+                self._record_first_touch(db, signal_id, touch_ms, "binanceusdm", "agg_trade")
+            db.execute("""
+                UPDATE signals
+                SET vst_attempt_ms=?,vst_mark_price=?,
+                    vst_touched_before_submit=CASE WHEN first_touch_ms<? THEN 1 END
+                WHERE signal_id=? AND vst_attempt_ms IS NULL
+            """, (attempt_ms, mark_price, attempt_ms, signal_id))
+        if response_ms is not None:
+            db.execute("""
+                UPDATE signals SET vst_response_ms=COALESCE(vst_response_ms,?)
+                WHERE signal_id=? AND vst_attempt_ms IS NOT NULL
+            """, (response_ms, signal_id))
+
+    @staticmethod
+    def _record_vst_terminal_reason(db, signal_id, updates):
+        if updates.get("reason") and updates.get("state") in {"REJECTED", "NO_FILL_CLOSED"}:
+            db.execute(
+                "UPDATE signals SET terminal_reason=? WHERE signal_id=? AND state NOT IN ('PENDING','IN_TRADE')",
+                (updates["reason"], signal_id),
+            )
+
+    def _link_vst_fills(self, db, signal_id, order_ids, fill_pnls):
+        for order_id in order_ids:
+            db.execute("""
+                UPDATE vst_fills SET signal_id=? WHERE signal_id IS NULL
+                  AND (order_id=? OR CAST(json_extract(raw_json,'$.triggerOrderId') AS TEXT)=?)
+                  AND exchange_symbol=(SELECT exchange_symbol FROM working_trades
+                                       WHERE signal_id=? AND source='bingx_vst')
+            """, (signal_id, order_id, order_id, signal_id))
+        if fill_pnls:
+            for fid, fpnl in fill_pnls.items():
+                if fpnl is not None and math.isfinite(fpnl):
+                    self._record_estimated_exit_pnl(db, fid, float(fpnl))
+
+    @staticmethod
+    def _update_vst_demo_order(db, signal_id, updates):
+        if "entry_order_status" in updates:
+            state = {"FILLED": "FILLED", "CANCELLED": "CANCELLED",
+                     "EXPIRED": "EXPIRED", "FAILED": "FAILED", "REJECTED": "FAILED",
+                     "NEW": "OPEN", "PENDING": "OPEN", "PARTIALLYFILLED": "OPEN",
+                     "PARTIALLY_FILLED": "OPEN"}.get(
+                         updates["entry_order_status"], "SUBMITTING")
+            db.execute("""
+                UPDATE vst_demo_orders SET state=?,order_id=COALESCE(?,order_id),
+                    fill_price=COALESCE(?,fill_price),filled_qty=COALESCE(?,filled_qty),
+                    completion_json=COALESCE(?,completion_json)
+                WHERE signal_id=?
+            """, (state, updates.get("entry_order_id"), updates.get("vst_fill_px"), updates.get("filled_qty"),
+                  json.dumps({"reason": updates["reason"], **(json.loads(updates.get("execution_json") or "{}")
+                              .get("entry_cancellation") or {})}) if updates.get("reason") else
+                  updates.get("execution_json"), signal_id))
 
     async def save_vst_trade(self, signal_id: str, stamp: int, changes: dict, events=(), order_ids=(), *,
                              entry_attempt: tuple[int, float, int | None] | None = None,
                              response_ms: int | None = None,
                              fill_pnls: dict[str, float] | None = None) -> None:
-        fields = ("state", "entered_at_ms", "closed_at_ms", "reason", "vst_fill_px", "entry_order_id",
-                  "entry_order_status", "position_status", "filled_qty", "realized_pnl_usdt", "execution_json",
-                  "vst_fee_usdt", "vst_slippage_bps")
         def write():
             with self._connection() as db:
-                updates = {field: changes[field] for field in fields if field in changes}
-                if "execution_json" in updates:
-                    updates["execution_json"] = json.dumps(updates["execution_json"], allow_nan=False)
-                assignments = ", ".join(field + "=?" for field in updates)
-                db.execute(
-                    f"UPDATE working_trades SET updated_at_ms=?{', ' + assignments if assignments else ''} "
-                    "WHERE signal_id=? AND source='bingx_vst'", (stamp, *updates.values(), signal_id),  # nosec B608 # Assignment columns are allowlisted; all values are bound.
-                )
-                if entry_attempt is not None:
-                    attempt_ms, mark_price, touch_ms = entry_attempt
-                    if touch_ms is not None:
-                        self._record_first_touch(db, signal_id, touch_ms, "binanceusdm", "agg_trade")
-                    db.execute("""
-                        UPDATE signals
-                        SET vst_attempt_ms=?,vst_mark_price=?,
-                            vst_touched_before_submit=CASE WHEN first_touch_ms<? THEN 1 END
-                        WHERE signal_id=? AND vst_attempt_ms IS NULL
-                    """, (attempt_ms, mark_price, attempt_ms, signal_id))
-                if response_ms is not None:
-                    db.execute("""
-                        UPDATE signals SET vst_response_ms=COALESCE(vst_response_ms,?)
-                        WHERE signal_id=? AND vst_attempt_ms IS NOT NULL
-                    """, (response_ms, signal_id))
-                if updates.get("reason") and updates.get("state") in {"REJECTED", "NO_FILL_CLOSED"}:
-                    db.execute(
-                        "UPDATE signals SET terminal_reason=? WHERE signal_id=? AND state NOT IN ('PENDING','IN_TRADE')",
-                        (updates["reason"], signal_id),
-                    )
-                for order_id in order_ids:
-                    db.execute("""
-                        UPDATE vst_fills SET signal_id=? WHERE signal_id IS NULL
-                          AND (order_id=? OR CAST(json_extract(raw_json,'$.triggerOrderId') AS TEXT)=?)
-                          AND exchange_symbol=(SELECT exchange_symbol FROM working_trades
-                                               WHERE signal_id=? AND source='bingx_vst')
-                    """, (signal_id, order_id, order_id, signal_id))
-                if fill_pnls:
-                    for fid, fpnl in fill_pnls.items():
-                        if fpnl is not None and math.isfinite(fpnl):
-                            db.execute(
-                                """UPDATE vst_fills
-                                   SET realized_pnl_usdt=? + COALESCE(fee_usdt,0),
-                                       raw_json=json_set(raw_json,'$.edgehunter_pnl_source','estimated_exit_fee',
-                                                         '$.edgehunter_pnl_gross',?)
-                                   WHERE fill_id=? AND COALESCE(realized_pnl_usdt,0)=0""",
-                                (float(fpnl), float(fpnl), fid),
-                            )
+                updates = self._update_vst_working_trade(db, signal_id, stamp, changes)
+                self._record_vst_submission_timing(db, signal_id, entry_attempt, response_ms)
+                self._record_vst_terminal_reason(db, signal_id, updates)
+                self._link_vst_fills(db, signal_id, order_ids, fill_pnls)
                 trade_journal.write_events(db, signal_id, trade_journal.VST, events)
-                if "entry_order_status" in updates:
-                    state = {"FILLED": "FILLED", "CANCELLED": "CANCELLED",
-                             "EXPIRED": "EXPIRED", "FAILED": "FAILED", "REJECTED": "FAILED",
-                             "NEW": "OPEN", "PENDING": "OPEN", "PARTIALLYFILLED": "OPEN",
-                             "PARTIALLY_FILLED": "OPEN"}.get(
-                                 updates["entry_order_status"], "SUBMITTING")
-                    db.execute("""
-                        UPDATE vst_demo_orders SET state=?,order_id=COALESCE(?,order_id),
-                            fill_price=COALESCE(?,fill_price),filled_qty=COALESCE(?,filled_qty),
-                            completion_json=COALESCE(?,completion_json)
-                        WHERE signal_id=?
-                    """, (state, updates.get("entry_order_id"), updates.get("vst_fill_px"), updates.get("filled_qty"),
-                          json.dumps({"reason": updates["reason"], **(json.loads(updates.get("execution_json") or "{}")
-                                      .get("entry_cancellation") or {})}) if updates.get("reason") else
-                          updates.get("execution_json"), signal_id))
+                self._update_vst_demo_order(db, signal_id, updates)
         await self._run_write(write)
 
     async def vst_fills_for_orders(self, order_ids: tuple[str, ...]) -> list[dict[str, Any]]:

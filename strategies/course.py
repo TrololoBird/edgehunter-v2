@@ -194,23 +194,27 @@ def _fallback_swing_levels(bars, meta, sign, atr):
         yield level, is_spike
 
 
+def _fallback_target_in_range(level, entry, sign, min_dist):
+    if sign * (level - entry) <= 0:
+        return False
+    if min_dist > 0 and abs(level - entry) < min_dist:
+        return False
+    return True
+
+
 def _fallback_target(zone, bars, entry, sign, atr, *, viable):
     meta = zone.structure
     bound = meta.base_low if sign < 0 else meta.base_high
     clean, clamped = [], []
     min_dist = atr if (atr is not None and atr > 0) else 0.0
 
-    def _viable(level: float) -> bool:
-        if sign * (level - entry) <= 0:
-            return False
-        if min_dist > 0 and abs(level - entry) < min_dist:
-            return False
-        return viable(level)
+    def is_viable(level):
+        return _fallback_target_in_range(level, entry, sign, min_dist) and viable(level)
 
-    if bound is not None and math.isfinite(bound) and _viable(bound):
+    if bound is not None and math.isfinite(bound) and is_viable(bound):
         clean.append((bound, meta.timeframe, "base"))
     for level, is_spike in _fallback_swing_levels(bars, meta, sign, atr):
-        if _viable(level):
+        if is_viable(level):
             target_list = clamped if is_spike else clean
             target_list.append((level, meta.timeframe, "swing"))
     return min(clean or clamped, key=lambda candidate: abs(candidate[0] - entry), default=None)
@@ -257,31 +261,43 @@ def _profile_target(profile, timeframe, sign, entry, viable):
     return None
 
 
+def _ordered_structural_targets(pool):
+    return [candidate[:3] for candidate in pool if candidate[3]] or [candidate[:3] for candidate in pool]
+
+
+def _target_geometry_viable(price, entry, stop, sign, cost, tick, meta, counter_trend, max_atr_dist):
+    rounded = round_to_tick(price, tick, "floor" if sign > 0 else "ceil")
+    required_r = min_target_net_r(counter_trend=counter_trend, setup_kind=meta.kind)
+    if rounded <= 0 or abs(rounded - entry) / entry > TP2_MAX_FRACTION[meta.timeframe]:
+        return False
+    if max_atr_dist is not None and abs(rounded - entry) > max_atr_dist:
+        return False
+    return net_reward_risk(entry, stop, rounded, sign, cost) >= required_r
+
+
+def _choose_course_target(zone, bars, entry, sign, atr, viable, same_pool, htf_pool, distance):
+    target = min((candidate for candidate in same_pool if viable(candidate[0])), key=distance, default=None)
+    if target is None:
+        target = min((candidate for candidate in htf_pool if viable(candidate[0])), key=distance, default=None)
+    if target is None:
+        target = _fallback_target(zone, bars, entry, sign, atr, viable=viable)
+    return target
+
+
 def _targets(zone, levels, entry, sign, bars, atr, *, stop, cost, tick, counter_trend: bool = False, profile=None):
     meta = zone.structure
     intermediate, same_tf_main, htf_main = _structural_target_pools(meta, levels, entry, sign)
-
     max_atr_dist = (TP2_MAX_ATR.get(meta.timeframe, 10.0) * atr) if (atr is not None and atr > 0) else None
 
     def viable(price):
-        rounded = round_to_tick(price, tick, "floor" if sign > 0 else "ceil")
-        required_r = min_target_net_r(counter_trend=counter_trend, setup_kind=meta.kind)
-        if rounded <= 0 or abs(rounded - entry) / entry > TP2_MAX_FRACTION[meta.timeframe]:
-            return False
-        if max_atr_dist is not None and abs(rounded - entry) > max_atr_dist:
-            return False
-        return net_reward_risk(entry, stop, rounded, sign, cost) >= required_r
+        return _target_geometry_viable(price, entry, stop, sign, cost, tick, meta, counter_trend, max_atr_dist)
 
     def distance(candidate):
         return abs(candidate[0] - entry)
 
-    same_pool = [c[:3] for c in same_tf_main if c[3]] or [c[:3] for c in same_tf_main]
-    htf_pool = [c[:3] for c in htf_main if c[3]] or [c[:3] for c in htf_main]
-    target = min((c for c in same_pool if viable(c[0])), key=distance, default=None)
-    if target is None:
-        target = min((c for c in htf_pool if viable(c[0])), key=distance, default=None)
-    if target is None:
-        target = _fallback_target(zone, bars, entry, sign, atr, viable=viable)
+    same_pool = _ordered_structural_targets(same_tf_main)
+    htf_pool = _ordered_structural_targets(htf_main)
+    target = _choose_course_target(zone, bars, entry, sign, atr, viable, same_pool, htf_pool, distance)
     if profile is not None:
         if target is None:
             target = _profile_target(profile, meta.timeframe, sign, entry, viable)
@@ -289,8 +305,7 @@ def _targets(zone, levels, entry, sign, bars, atr, *, stop, cost, tick, counter_
             intermediate.extend((p, meta.timeframe, "hvn_profile") for p in profile(meta.timeframe))
     if target is None:
         # Keep the rejected geometry available for diagnostics.
-        all_pool = same_pool or htf_pool
-        target = min(all_pool, key=distance, default=None)
+        target = min(same_pool or htf_pool, key=distance, default=None)
     return intermediate, target
 
 
@@ -333,6 +348,39 @@ def _ordered_targets(entry, tp1, tp2, sign, counter_trend):
     return sign * (tp1 - entry) > 0 and (sign * (tp2 - tp1) > 0 or counter_trend and tp1 == tp2)
 
 
+def _tp1_corridor_check(px, entry, stop, risk, upper, sign, cost, tolerance, counter_trend):
+    return (px > 0 and risk - tolerance <= sign * (px - entry) <= upper + tolerance
+            and (not counter_trend or net_reward_risk(entry, stop, px, sign, cost) >= TARGET_NET_R_COUNTER_TREND))
+
+
+def _first_viable_profile_node(hvns, tick, rounding, viable):
+    for price, tf, kind in hvns:
+        px = round_to_tick(price, tick, rounding)
+        if viable(px):
+            return px, tf, kind
+    return None
+
+
+def _liquidation_tp1(magnet, turnover, atr, sign, tick, rounding, viable):
+    if not (magnet is not None and magnet.notional_usd >= max(15_000, .05 * turnover)):
+        return None
+    buffer = min(.05 * atr, .001 * magnet.price) if atr > 0 else .001 * magnet.price
+    px = round_to_tick(magnet.price - sign * max(tick, buffer), tick, rounding)
+    return px if viable(px) else None
+
+
+def _record_tp1_source(telemetry, hvns, selected):
+    if telemetry is not None and hvns:
+        telemetry["tp1_hvn_reject_reason"] = selected
+
+
+def _fallback_tp1(entry, sign, risk, reward, upper, tick, rounding, viable):
+    fallback = round_to_tick(entry + sign * min(upper, max(risk, .50 * reward)), tick, rounding)
+    if not viable(fallback):
+        fallback = round_to_tick(entry + sign * risk, tick, "ceil" if sign > 0 else "floor")
+    return fallback if viable(fallback) else entry
+
+
 def select_course_tp1(meta, intermediate, entry, stop, tp2, risk, reward, sign, cost, tick, rounding, *,
                       counter_trend: bool = False, telemetry: dict | None = None, atr: float = 0,
                       magnet: LiquidationMagnet | None = None, turnover: float = 0):
@@ -341,8 +389,7 @@ def select_course_tp1(meta, intermediate, entry, stop, tp2, risk, reward, sign, 
     tolerance = tick * 1e-8
 
     def viable(px):
-        return (px > 0 and risk - tolerance <= sign * (px - entry) <= upper + tolerance
-                and (not counter_trend or net_reward_risk(entry, stop, px, sign, cost) >= TARGET_NET_R_COUNTER_TREND))
+        return _tp1_corridor_check(px, entry, stop, risk, upper, sign, cost, tolerance, counter_trend)
 
     if telemetry is not None:
         telemetry.update(tp1_hvn_candidates=[item[0] for item in hvns],
@@ -350,28 +397,19 @@ def select_course_tp1(meta, intermediate, entry, stop, tp2, risk, reward, sign, 
     zones = [(round_to_tick(px, tick, rounding), tf, kind) for px, tf, kind in intermediate if kind == "zone"]
     zones = [item for item in zones if viable(item[0])]
     if zones:
-        if telemetry is not None and hvns:
-            telemetry["tp1_hvn_reject_reason"] = "structural_target_selected"
+        _record_tp1_source(telemetry, hvns, "structural_target_selected")
         return min(zones, key=lambda item: abs(item[0] - entry))
-    if magnet is not None and magnet.notional_usd >= max(15_000, .05 * turnover):
-        buffer = min(.05 * atr, .001 * magnet.price) if atr > 0 else .001 * magnet.price
-        px = round_to_tick(magnet.price - sign * max(tick, buffer), tick, rounding)
-        if viable(px):
-            if telemetry is not None and hvns:
-                telemetry["tp1_hvn_reject_reason"] = "liquidation_target_selected"
-            return px, meta.timeframe, "liq_magnet"
-    for price, tf, kind in hvns:
-        px = round_to_tick(price, tick, rounding)
-        if viable(px):
-            if telemetry is not None:
-                telemetry["tp1_hvn_reject_reason"] = None
-            return px, tf, kind
+    px = _liquidation_tp1(magnet, turnover, atr, sign, tick, rounding, viable)
+    if px is not None:
+        _record_tp1_source(telemetry, hvns, "liquidation_target_selected")
+        return px, meta.timeframe, "liq_magnet"
+    node = _first_viable_profile_node(hvns, tick, rounding, viable)
+    if node is not None:
+        _record_tp1_source(telemetry, hvns, None)
+        return node
     if counter_trend:
         return tp2, None, "main_target"
-    fallback = round_to_tick(entry + sign * min(upper, max(risk, .50 * reward)), tick, rounding)
-    if not viable(fallback):
-        fallback = round_to_tick(entry + sign * risk, tick, "ceil" if sign > 0 else "floor")
-    return (fallback if viable(fallback) else entry), None, "struct_mid"
+    return _fallback_tp1(entry, sign, risk, reward, upper, tick, rounding, viable), None, "struct_mid"
 
 
 def internal_entry_nodes(nodes, low, high, raw_entry, market, stop, tick, sign, atr, min_stop_pct):
@@ -449,83 +487,123 @@ def _stop_buffer(meta, fraction, bars, entry):
     return min(0.02 * entry, max(0.01 * entry, raw))
 
 
-def _nested_geometry(zone, levels, sign, atr, tick, fraction, entry, stop, tp2, cost):
-    meta = zone.structure
-    tf = meta.timeframe
-    boundary = structure_bounds(meta)[0 if sign > 0 else 1]
-    rounding = "floor" if sign > 0 else "ceil"
-    peers = [other for other in levels if other.zone_id != zone.zone_id and other.is_active
-             and other.structure is not None and other.structure.kind in STRATEGIES
-             and other.structure.direction == meta.direction and other.structure.freshness in {"FRESH", "DOUBLE_TRAP"}]
+def _nearest_stacked_base(peers, boundary, sign, atr):
     stacked = []
     for other in peers:
         base = other.structure
         facing = base.base_high if sign > 0 else base.base_low
         if 0 <= sign * (boundary - facing) <= 1.5 * atr:
             stacked.append((abs(boundary - facing), other.zone_id, base))
-    result = {}
-    if stacked:
-        distance, zone_id, base = min(stacked)
-        outer = structure_bounds(base)[0 if sign > 0 else 1]
-        bob_buffer = min(0.05 * entry, min(fraction, 0.15) * (base.base_high - base.base_low))
-        protected = round_to_tick(outer - sign * bob_buffer, tick, rounding)
-        if protected > 0 and sign * (stop - protected) > 0:
-            result["base_on_base"] = {
-                "zone_id": zone_id, "sl": protected, "boundary": outer, "distance_atr": distance / atr,
-                "poc": base.poc, "short_stop_warning": True,
-                "risk_pct": 100 * sign * (entry - protected) / entry,
-                "rr_net": net_reward_risk(entry, protected, tp2, sign, cost),
-            }
-    enclosing_htf = []
+    return min(stacked) if stacked else None
+
+
+def _nearest_enclosing_senior_zone(zone, levels, sign, boundary, stop):
+    meta = zone.structure
+    tf = meta.timeframe
+    enclosing = []
     for other in levels:
         base = other.structure
         if (other.zone_id == zone.zone_id or not other.is_active or base is None
                 or base.kind not in STRATEGIES or base.direction != meta.direction
                 or TF_RANK[base.timeframe] <= TF_RANK[tf]):
             continue
-        if base.base_low <= stop <= base.base_high:
-            outer = structure_bounds(base)[0 if sign > 0 else 1]
-            if sign * (boundary - outer) > 0:
-                enclosing_htf.append((abs(outer - stop), other.zone_id, base, outer))
-    if enclosing_htf:
-        _, htf_zone_id, htf_base, htf_outer = min(enclosing_htf)
-        htf_buf = _stop_buffer(htf_base, fraction, (), entry)
-        htf_protected = round_to_tick(htf_outer - sign * htf_buf, tick, rounding)
-        if htf_protected > 0 and sign * (stop - htf_protected) > 0:
-            result["enclosing_htf_zone"] = {
-                "zone_id": htf_zone_id, "sl": htf_protected, "boundary": htf_outer,
-                "tf": htf_base.timeframe, "risk_pct": 100 * sign * (entry - htf_protected) / entry,
-                "rr_net": net_reward_risk(entry, htf_protected, tp2, sign, cost),
-            }
+        if not base.base_low <= stop <= base.base_high:
+            continue
+        outer = structure_bounds(base)[0 if sign > 0 else 1]
+        if sign * (boundary - outer) > 0:
+            enclosing.append((abs(outer - stop), other.zone_id, base, outer))
+    return min(enclosing) if enclosing else None
+
+
+def _other_timeframe_candidates(meta, peers, sign, entry, atr, tick):
     matches = []
     refined = []
-    if meta.freshness in {"FRESH", "DOUBLE_TRAP"}:
-        for other in peers:
-            base = other.structure
-            if TF_RANK[base.timeframe] == TF_RANK[tf]:
-                continue
-            junior, senior = (base, meta) if TF_RANK[base.timeframe] < TF_RANK[tf] else (meta, base)
-            if (senior.timeframe in {"1h", "4h"} and senior.value_low <= junior.poc <= senior.value_high
-                    and junior.value_low <= senior.poc <= junior.value_high
-                    and abs(junior.poc - senior.poc) <= max(tick, .15 * atr)):
-                matches.append(other)
-            if (tf in {"1h", "4h"} and base.timeframe == "15m"
-                    and meta.value_low <= base.poc <= meta.value_high and sign * (entry - base.poc) > 0):
-                refined.append(other)
+    if meta.freshness not in {"FRESH", "DOUBLE_TRAP"}:
+        return matches, refined
+    tf = meta.timeframe
+    for other in peers:
+        base = other.structure
+        if TF_RANK[base.timeframe] == TF_RANK[tf]:
+            continue
+        junior, senior = (base, meta) if TF_RANK[base.timeframe] < TF_RANK[tf] else (meta, base)
+        if (senior.timeframe in {"1h", "4h"} and senior.value_low <= junior.poc <= senior.value_high
+                and junior.value_low <= senior.poc <= junior.value_high
+                and abs(junior.poc - senior.poc) <= max(tick, .15 * atr)):
+            matches.append(other)
+        if (tf in {"1h", "4h"} and base.timeframe == "15m"
+                and meta.value_low <= base.poc <= meta.value_high and sign * (entry - base.poc) > 0):
+            refined.append(other)
+    return matches, refined
+
+
+def _stacked_stop_geometry(stacked, sign, atr, tick, fraction, entry, stop, tp2, cost, rounding):
+    if stacked is None:
+        return None
+    distance, zone_id, base = stacked
+    outer = structure_bounds(base)[0 if sign > 0 else 1]
+    buffer = min(0.05 * entry, min(fraction, 0.15) * (base.base_high - base.base_low))
+    protected = round_to_tick(outer - sign * buffer, tick, rounding)
+    if not (protected > 0 and sign * (stop - protected) > 0):
+        return None
+    return {
+        "zone_id": zone_id, "sl": protected, "boundary": outer, "distance_atr": distance / atr,
+        "poc": base.poc, "short_stop_warning": True,
+        "risk_pct": 100 * sign * (entry - protected) / entry,
+        "rr_net": net_reward_risk(entry, protected, tp2, sign, cost),
+    }
+
+
+def _senior_stop_geometry(enclosing, sign, tick, fraction, entry, stop, tp2, cost, rounding):
+    if enclosing is None:
+        return None
+    _, htf_zone_id, htf_base, htf_outer = enclosing
+    htf_buf = _stop_buffer(htf_base, fraction, (), entry)
+    htf_protected = round_to_tick(htf_outer - sign * htf_buf, tick, rounding)
+    if not (htf_protected > 0 and sign * (stop - htf_protected) > 0):
+        return None
+    return {
+        "zone_id": htf_zone_id, "sl": htf_protected, "boundary": htf_outer,
+        "tf": htf_base.timeframe, "risk_pct": 100 * sign * (entry - htf_protected) / entry,
+        "rr_net": net_reward_risk(entry, htf_protected, tp2, sign, cost),
+    }
+
+
+def _refined_mtf_entry(refined, meta, sign, boundary, tick, fraction, entry, stop, tp2, cost, rounding):
+    if not refined:
+        return None
+    other = min(refined, key=lambda item: (sign * item.structure.poc, item.zone_id))
+    alternate = round_to_tick(other.structure.poc, tick, "nearest")
+    protective = round_to_tick(boundary - sign * _stop_buffer(meta, fraction, (), entry), tick, rounding)
+    protective = min(protective, stop) if sign > 0 else max(protective, stop)
+    if not (0 < protective and 0 < sign * (alternate - protective) <= .05 * alternate
+            and sign * (entry - alternate) > 0):
+        return None
+    rr = net_reward_risk(alternate, protective, tp2, sign, cost)
+    if rr > net_reward_risk(entry, stop, tp2, sign, cost):
+        return {"zone_id": other.zone_id, "entry": alternate, "sl": protective, "rr_net": rr}
+    return None
+
+
+def _nested_geometry(zone, levels, sign, atr, tick, fraction, entry, stop, tp2, cost):
+    meta = zone.structure
+    boundary = structure_bounds(meta)[0 if sign > 0 else 1]
+    rounding = "floor" if sign > 0 else "ceil"
+    peers = [other for other in levels if other.zone_id != zone.zone_id and other.is_active
+             and other.structure is not None and other.structure.kind in STRATEGIES
+             and other.structure.direction == meta.direction and other.structure.freshness in {"FRESH", "DOUBLE_TRAP"}]
+    result = {}
+    stacked = _nearest_stacked_base(peers, boundary, sign, atr)
+    if geometry := _stacked_stop_geometry(stacked, sign, atr, tick, fraction, entry, stop, tp2, cost, rounding):
+        result["base_on_base"] = geometry
+    enclosing = _nearest_enclosing_senior_zone(zone, levels, sign, boundary, stop)
+    if geometry := _senior_stop_geometry(enclosing, sign, tick, fraction, entry, stop, tp2, cost, rounding):
+        result["enclosing_htf_zone"] = geometry
+    matches, refined = _other_timeframe_candidates(meta, peers, sign, entry, atr, tick)
     if matches:
         other = min(matches, key=lambda item: (abs(item.structure.poc - meta.poc), item.zone_id))
         result["sniper_confluence"] = {"zone_id": other.zone_id, "tf": other.structure.timeframe}
-    if refined:
-        other = min(refined, key=lambda item: (sign * item.structure.poc, item.zone_id))
-        alternate = round_to_tick(other.structure.poc, tick, "nearest")
-        protective = round_to_tick(boundary - sign * _stop_buffer(meta, fraction, (), entry), tick, rounding)
-        protective = min(protective, stop) if sign > 0 else max(protective, stop)
-        if (0 < protective and 0 < sign * (alternate - protective) <= .05 * alternate
-                and sign * (entry - alternate) > 0):
-            rr = net_reward_risk(alternate, protective, tp2, sign, cost)
-            if rr > net_reward_risk(entry, stop, tp2, sign, cost):
-                result["mtf_refined_entry"] = {"zone_id": other.zone_id, "entry": alternate,
-                                               "sl": protective, "rr_net": rr}
+    if geometry := _refined_mtf_entry(refined, meta, sign, boundary, tick, fraction, entry, stop, tp2, cost, rounding):
+        result["mtf_refined_entry"] = geometry
     return result
 
 
