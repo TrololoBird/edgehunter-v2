@@ -1840,6 +1840,16 @@
   }
 
   function scenarioRejectReason(scenario, zoneTf, coinData) {
+    if (scenario?.reject_reason === 'COURSE_PUMP_DUMP_REGIME' && Array.isArray(scenario.live_veto_codes)) {
+      const reasons = Object.entries({
+        COURSE_REGIME_PHASE: 'активная фаза пампа/дампа',
+        COURSE_REGIME_MOVE_24H: 'движение за 24 ч ≥ 30%',
+        COURSE_REGIME_FUNDING_INTERVAL: 'фандинг начисляется каждый час',
+        COURSE_REGIME_FUNDING_8H: 'фандинг за 8 ч по модулю ≥ 0,08%',
+        COURSE_REGIME_FUNDING_24H: 'фандинг за 24 ч по модулю ≥ 0,4%',
+      }).filter(([code]) => scenario.live_veto_codes.includes(code)).map(([, label]) => label);
+      if (reasons.length) return ['Фильтр режима', ...reasons].join(' · ');
+    }
     if (scenario?.reject_reason === 'COURSE_WATCH_CONFIRMATION') {
       const watch = scenario.watch_confirmation?.state;
       if (watch === 'retest_too_far') return 'Защищённый ретест есть · закрытие дальше 0,35 ATR от уровня входа';
