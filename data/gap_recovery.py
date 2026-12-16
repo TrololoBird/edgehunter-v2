@@ -70,26 +70,33 @@ class GapRecovery:
         self._macro_gaps[key] = (start_ms, end_ms)
         self._gap_pending.set()
 
-    async def _repair_macro_gap(self, symbol: str, timeframe: str, start_ms: int, end_ms: int) -> int:
-        width = TIMEFRAME_MS[timeframe]
-        if start_ms >= end_ms:
-            return end_ms
-        # 1) Try resampling from continuous 1m archive first.
-        rolled: list = []
-        still_missing: list[int] = []
+    async def _publish_recovered_macro_bars(self, symbol, timeframe, bars, width, *, archive_rows):
+        if not bars:
+            return
+        self.store.merge_candles(symbol, timeframe, bars)
+        if self.on_recovered_candles is not None:
+            await self.on_recovered_candles(symbol, timeframe, archive_rows)
+        for bar in bars:
+            self._publish_structure_close(symbol, timeframe, bar.ts_ms + width)
+
+    def _try_rollup_macro_buckets(self, symbol, timeframe, start_ms, end_ms, width):
+        rolled, missing = [], []
         for bucket_start in range(start_ms, end_ms, width):
             bar = (self.store._rollup_closed_bucket(symbol, timeframe, bucket_start + width)
                    if timeframe not in {"1d", "1w"} else None)
             if bar is not None:
                 rolled.append(bar)
             else:
-                still_missing.append(bucket_start)
-        if rolled:
-            self.store.merge_candles(symbol, timeframe, rolled)
-            if self.on_recovered_candles is not None:
-                await self.on_recovered_candles(symbol, timeframe, tuple(rolled))
-            for bar in rolled:
-                self._publish_structure_close(symbol, timeframe, bar.ts_ms + width)
+                missing.append(bucket_start)
+        return rolled, missing
+
+    async def _repair_macro_gap(self, symbol: str, timeframe: str, start_ms: int, end_ms: int) -> int:
+        width = TIMEFRAME_MS[timeframe]
+        if start_ms >= end_ms:
+            return end_ms
+        # 1) Try resampling from continuous 1m archive first.
+        rolled, still_missing = self._try_rollup_macro_buckets(symbol, timeframe, start_ms, end_ms, width)
+        await self._publish_recovered_macro_bars(symbol, timeframe, rolled, width, archive_rows=tuple(rolled))
         if not still_missing:
             return end_ms
         # 2) REST-backfill remaining gaps for this timeframe.
@@ -103,16 +110,38 @@ class GapRecovery:
             bar for bar in self._ingest_klines(symbol, timeframe, rows, as_of_ms=rest_end, install=False)
             if rest_start <= bar.ts_ms < rest_end and (bar.ts_ms - rest_start) % width == 0
         )
-        if recovered:
-            self.store.merge_candles(symbol, timeframe, recovered)
-            if self.on_recovered_candles is not None:
-                await self.on_recovered_candles(symbol, timeframe, recovered)
-            for bar in recovered:
-                self._publish_structure_close(symbol, timeframe, bar.ts_ms + width)
+        await self._publish_recovered_macro_bars(symbol, timeframe, recovered, width, archive_rows=recovered)
         present = {bar.ts_ms for bar in self.store.candles(symbol, timeframe, as_of_ms=rest_end, max_items=500, require_taker_buy_quote=False)}
         first_missing = next((ts for ts in range(rest_start, rest_end, width) if ts not in present), rest_end)
         self.minute_counts["macro_gap_rest_candles"] += len(recovered)
         return first_missing
+
+    async def _archive_repaired_minutes(self, symbol, recovered):
+        self.store.merge_candles(symbol, "1m", recovered)
+        if self.on_recovered_candles is not None:
+            await self.on_recovered_candles(symbol, "1m", recovered)
+        for tf, group in self.store.repair_rollups_from_1m(symbol, recovered, as_of_ms=now_ms()).items():
+            if self.on_recovered_candles is not None:
+                await self.on_recovered_candles(symbol, tf, group)
+            for bar in group:
+                self._publish_structure_close(symbol, tf, bar.ts_ms + TIMEFRAME_MS[tf])
+
+    def _refresh_repaired_minute_history(self, symbol, by_stamp, *, tracked):
+        merged = dict(by_stamp)
+        if tracked:
+            merged.update({bar.ts_ms: bar for bar in self.store.candles(
+                symbol, "1m", as_of_ms=now_ms(), max_items=60,
+            )})
+        merged.update({bar.ts_ms: bar for bar in self._minute_history.get(symbol, ())})
+        history = deque((merged[ts] for ts in sorted(merged)[-60:]), maxlen=60)
+        if not history:
+            return
+        self._minute_history[symbol] = history
+        baseline = MinuteBaseline.from_bars(tuple(history))
+        if baseline is not None:
+            self._minute_baselines[symbol] = baseline
+        else:
+            self._minute_baselines.pop(symbol, None)
 
     async def _repair_minute_gap(self, symbol: str, start_ms: int, end_ms: int) -> int:
         tracked = symbol in self.symbols or symbol in self.hot_symbols
@@ -133,28 +162,8 @@ class GapRecovery:
         }
         recovered = tuple(by_stamp[ts] for ts in sorted(by_stamp))
         if tracked and recovered:
-            self.store.merge_candles(symbol, "1m", recovered)
-            if self.on_recovered_candles is not None:
-                await self.on_recovered_candles(symbol, "1m", recovered)
-            for tf, group in self.store.repair_rollups_from_1m(symbol, recovered, as_of_ms=now_ms()).items():
-                if self.on_recovered_candles is not None:
-                    await self.on_recovered_candles(symbol, tf, group)
-                for bar in group:
-                    self._publish_structure_close(symbol, tf, bar.ts_ms + TIMEFRAME_MS[tf])
-        merged = dict(by_stamp)
-        if tracked:
-            merged.update({bar.ts_ms: bar for bar in self.store.candles(
-                symbol, "1m", as_of_ms=now_ms(), max_items=60,
-            )})
-        merged.update({bar.ts_ms: bar for bar in self._minute_history.get(symbol, ())})
-        history = deque((merged[ts] for ts in sorted(merged)[-60:]), maxlen=60)
-        if history:
-            self._minute_history[symbol] = history
-            baseline = MinuteBaseline.from_bars(tuple(history))
-            if baseline is not None:
-                self._minute_baselines[symbol] = baseline
-            else:
-                self._minute_baselines.pop(symbol, None)
+            await self._archive_repaired_minutes(symbol, recovered)
+        self._refresh_repaired_minute_history(symbol, by_stamp, tracked=tracked)
         first_missing = next((ts for ts in range(start_ms, chunk_end, MINUTE_MS) if ts not in by_stamp), chunk_end)
         if first_missing < chunk_end:
             self.minute_counts["gap_partial_responses"] += 1

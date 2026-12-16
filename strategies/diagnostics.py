@@ -20,6 +20,32 @@ class StrategyRejectDiagnostics:
         self._latest_zone_decisions: OrderedDict[str, tuple[int, str | None]] = OrderedDict()
         self.last_run_ms: int | None = None
 
+    def _bucket_for(self, ts_ms):
+        if self._buckets and ts_ms == self._buckets[-1][0]:
+            _, bucket, fields, stages = self._buckets[-1]
+            return bucket, fields, stages
+        bucket, fields, stages = {}, {}, Counter()
+        self._buckets.append((ts_ms, bucket, fields, stages))
+        return bucket, fields, stages
+
+    @staticmethod
+    def _merge_positive_counts(destination, source):
+        for strategy, counts in source.items():
+            counter = destination.setdefault(strategy, Counter())
+            for name, count in counts.items():
+                if count > 0:
+                    counter[name] += int(count)
+
+    def _record_zone_decisions(self, ts_ms, decisions, stages):
+        for decision in decisions:
+            if tf := decision.get("tf"):
+                stages[f"{tf}.evaluation.{decision.get('evaluation_status', 'unknown')}"] += 1
+                stages[f"{tf}.admission.{decision.get('admission_status', 'unknown')}"] += 1
+            zone_id = str(decision["zone_id"])
+            reason = decision.get("reject_reason")
+            self._latest_zone_decisions[zone_id] = (ts_ms, str(reason) if reason else None)
+            self._latest_zone_decisions.move_to_end(zone_id)
+
     def record(
         self,
         ts_ms: int,
@@ -30,38 +56,17 @@ class StrategyRejectDiagnostics:
     ) -> None:
         if self._buckets and ts_ms < self._buckets[-1][0]:
             return
-        if self._buckets and ts_ms == self._buckets[-1][0]:
-            bucket = self._buckets[-1][1]
-            field_bucket = self._buckets[-1][2]
-            stages = self._buckets[-1][3]
-        else:
-            bucket = {}
-            field_bucket = {}
-            stages = Counter()
-            self._buckets.append((ts_ms, bucket, field_bucket, stages))
-        for strategy, reasons in counts.items():
-            counter = bucket.setdefault(strategy, Counter())
-            for reason, count in reasons.items():
-                if count > 0:
-                    counter[reason] += int(count)
-        for strategy, fields in (degraded_fields or {}).items():
-            counter = field_bucket.setdefault(strategy, Counter())
-            for name, count in fields.items():
-                if count > 0:
-                    counter[name] += int(count)
+        bucket, fields, stages = self._bucket_for(ts_ms)
+        self._merge_positive_counts(bucket, counts)
+        self._merge_positive_counts(fields, degraded_fields or {})
         for tf, by_stage in (structure_counts or {}).items():
             for stage, n in by_stage.items():
                 stages[f"{tf}.{stage}"] += n
-        for decision in zone_decisions:
-            if tf := decision.get("tf"):
-                stages[f"{tf}.evaluation.{decision.get('evaluation_status', 'unknown')}"] += 1
-                stages[f"{tf}.admission.{decision.get('admission_status', 'unknown')}"] += 1
-            zone_id = str(decision["zone_id"])
-            reason = decision.get("reject_reason")
-            self._latest_zone_decisions[zone_id] = (ts_ms, str(reason) if reason else None)
-            self._latest_zone_decisions.move_to_end(zone_id)
+        self._record_zone_decisions(ts_ms, zone_decisions, stages)
         self.last_run_ms = ts_ms
-        cutoff = ts_ms - self.window_ms
+        self._prune(ts_ms - self.window_ms)
+
+    def _prune(self, cutoff):
         while self._buckets and self._buckets[0][0] < cutoff:
             self._buckets.popleft()
         self._prune_zone_decisions(cutoff)
@@ -72,9 +77,7 @@ class StrategyRejectDiagnostics:
 
     def snapshot(self, *, as_of_ms: int) -> dict[str, object]:
         cutoff = as_of_ms - self.window_ms
-        while self._buckets and self._buckets[0][0] < cutoff:
-            self._buckets.popleft()
-        self._prune_zone_decisions(cutoff)
+        self._prune(cutoff)
         unique = Counter(reason for _, reason in self._latest_zone_decisions.values() if reason is not None)
         totals: dict[str, Counter[str]] = {}
         degraded_by_strategy: dict[str, Counter[str]] = {}
