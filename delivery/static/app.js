@@ -1840,14 +1840,16 @@
   }
 
   function scenarioRejectReason(scenario, zoneTf, coinData) {
-    const retestTooFar = scenario?.reject_reason === 'COURSE_WATCH_CONFIRMATION'
-      && scenario.watch_confirmation?.state === 'retest_too_far';
+    if (scenario?.reject_reason === 'COURSE_WATCH_CONFIRMATION') {
+      const watch = scenario.watch_confirmation?.state;
+      if (watch === 'retest_too_far') return 'Защищённый ретест есть · закрытие дальше 0,35 ATR от уровня входа';
+      if (watch === 'awaiting_mtf_break') return 'Ретест есть · ждём подтверждённый переприор на младшем ТФ';
+    }
     const htf1h = (scenario?.geometry?.htf_contexts || []).find(item => item.tf === '1h');
     const trend1h = coinData?.structure_trends?.['1h'] ?? coinData?.course_htf?.['1h'] ?? coinData?.coin_state?.context_tags?.course_htf?.['1h'];
     const neutral1hFor15m = scenario?.reject_reason === 'COURSE_HTF_CONFLICT'
       && (zoneTf === '15m' || scenario?.tf === '15m')
       && (htf1h ? htf1h.direction == null : !trend1h);
-    if (retestTooFar) return 'Защищённый ретест есть · закрытие дальше 0,35 ATR от POC';
     if (neutral1hFor15m) return 'Нет подтверждения тренда 1h';
     return humanRejectReason(scenario?.reject_reason_ru) || 'Нет подтверждённого сценария';
   }
