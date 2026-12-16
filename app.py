@@ -1846,7 +1846,6 @@ class EdgeHunterApp:
         previous_phase = state.phase
         previous_state = asdict(state)
         working_state = SymbolPumpDumpState.from_dict(asdict(state))
-        breakout_px = snapshot.price if trigger_kind == "breakout_short" else None
         samples = tuple(self.feed.pump_dump_oi(symbol))
         liqs = tuple(self.feed.store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms))
         derivs = _shallow_derivatives(self.feed.phase_derivatives(symbol, event_ms))
@@ -1855,7 +1854,6 @@ class EdgeHunterApp:
             self.pump_dump_engine.evaluate_5m_state,
             working_state, snapshot, spot_flow, liqs,
             derivatives=derivs, oi_samples=samples, oi_as_of_ms=event_ms,
-            breakout_price=breakout_px,
         )
         state = working_state
         updated = asdict(state)
@@ -1865,10 +1863,13 @@ class EdgeHunterApp:
             )
             self.pump_dump_engine.states[symbol] = state
         self._update_hot_phase(symbol, previous_phase, state.phase)
+        await self._deliver_phase_5m_signal(self.feed, symbol, pd_sig, state, now_ms)
+
+    async def _deliver_phase_5m_signal(self, feed, symbol, pd_sig, state, now_ms):
         if (pd_sig is not None and pd_sig.send_to_telegram and self.bot is not None
                 and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
-                and not self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True)):
-            meta = self.feed.store.asset_metadata(symbol)
+                and not feed.incomplete_signal_data(symbol, now_ms, allow_hot=True)):
+            meta = feed.store.asset_metadata(symbol)
             await self._deliver_market_event(
                 symbol,
                 render_pump_dump_card(pd_sig, state, tick_size=meta.tick_size if meta else None),

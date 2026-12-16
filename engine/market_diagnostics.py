@@ -247,10 +247,7 @@ def _basis_regime_tag(current, values, p10, p90):
     return None
 
 
-def basis_history_metrics(
-    samples, *, current_basis: float | None = None, as_of_ms: int | None = None,
-) -> dict:
-    """Use fractional rates throughout: 0.0015 is a basis of 0.15%."""
+def _basis_window_values(samples, as_of_ms):
     points = sorted(
         (int(ts), float(val))
         for ts, val in (samples or ())
@@ -259,10 +256,17 @@ def basis_history_metrics(
     ref_ms = as_of_ms
     if ref_ms is None and points:
         ref_ms = points[-1][0]
-    vals = [
+    return [
         val for ts, val in points
         if ref_ms is None or ts >= ref_ms - 86_400_000
     ]
+
+
+def basis_history_metrics(
+    samples, *, current_basis: float | None = None, as_of_ms: int | None = None,
+) -> dict:
+    """Use fractional rates throughout: 0.0015 is a basis of 0.15%."""
+    vals = _basis_window_values(samples, as_of_ms)
     med = median(vals) if vals else None
     p10 = percentile(vals, 0.10) if len(vals) >= 8 else None
     p90 = percentile(vals, 0.90) if len(vals) >= 8 else None

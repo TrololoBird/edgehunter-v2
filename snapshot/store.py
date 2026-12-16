@@ -1147,6 +1147,8 @@ class SnapshotStore:
         meta = metadata
         liq = tuple((row.price, row.notional_usd, row.side) for row in self.liquidation_points(symbol, as_of_ms=as_of_ms))
         book = self.latest_book(symbol, as_of_ms=as_of_ms, max_age_ms=30_000)
+        funding_rate, ls_global, top_ratio = aux[2:] if aux is not None else (None, None, None)
+        bids, asks, book_ts = (book.bids, book.asks, book.ts_ms) if book is not None else (None, None, None)
         return MarketSnapshot(
             symbol=symbol,
             as_of_ms=as_of_ms,
@@ -1167,13 +1169,13 @@ class SnapshotStore:
             zones=None,
             anomalies=None,
             liq_levels=liq or None,
-            funding_rate=aux[2] if aux is not None else None,
-            ls_global=aux[3] if aux is not None else None,
-            top_ratio=aux[4] if aux is not None else None,
+            funding_rate=funding_rate,
+            ls_global=ls_global,
+            top_ratio=top_ratio,
             live_candle_1d=self._live_daily(symbol, bars, as_of_ms),
-            bids=book.bids if book is not None else None,
-            asks=book.asks if book is not None else None,
-            orderbook_ts_ms=book.ts_ms if book is not None else None,
+            bids=bids,
+            asks=asks,
+            orderbook_ts_ms=book_ts,
             has_spot_market=meta.has_spot_market if meta else None,
             **self._snapshot_flow_fields(symbol, as_of_ms, meta),
         )
