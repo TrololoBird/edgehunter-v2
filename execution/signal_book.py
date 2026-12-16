@@ -914,7 +914,8 @@ class SignalBook:
     ) -> None:
         sign = trade.direction_sign
         exact_be = reason in BE_EXIT_REASONS and price == trade.be_price
-        net_pct = 0.0 if exact_be else sign * (price - trade.entry) / trade.entry - trade.cost_pct
+        gross_pct = sign * (price - trade.entry) / trade.entry
+        net_pct = 0.0 if exact_be else gross_pct - trade.cost_pct
         leg_r = net_pct / trade.risk_pct
         track.realized_pnl_pct += fraction * net_pct
         track.realized_r += fraction * leg_r * trade.risk_scale
@@ -922,6 +923,8 @@ class SignalBook:
         track.exit_legs.append((ts_ms, fraction))
         track.remaining = max(0.0, track.remaining - fraction)
         if terminal:
+            # The modeled exit belongs to this track even when the OHLC path was clipped at the stop.
+            mae_r = min(trade.mae_r, gross_pct / trade.risk_pct) if trade.plan.setup_kind else trade.mae_r
             track.outcome = TrackOutcome(
                 track.track_type,
                 ts_ms,
@@ -930,5 +933,5 @@ class SignalBook:
                 track.realized_pnl_pct,
                 track.realized_r,
                 trade.mfe_r,
-                trade.mae_r,
+                mae_r,
             )

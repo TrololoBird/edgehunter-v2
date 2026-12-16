@@ -225,3 +225,31 @@ def test_replay_journals_only_targets_in_exit_policy(repo, side, sign, tp1_full)
         assert touched == ([("TP1",)] if tp1_full else [("TP1",), ("TP2",)])
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("side", "sign"), [("LONG", 1), ("SHORT", -1)])
+@pytest.mark.parametrize("ordered", [False, True])
+def test_stop_gap_mae_includes_the_recorded_exit_price(side, sign, ordered):
+    def px(price):
+        return 100 + sign * (price - 100)
+
+    async def exercise():
+        plan = SignalPlan("s", "BTCUSDT", "SFP_REVERSAL", side, "IN_TRADE", 0, None, 100.,
+                          px(98), px(105), px(108), .001, 4., "z", None,
+                          setup_kind="PP_TRUE", structure_tf="1h", trigger_tf="15m")
+        book = SignalBook()
+        book.open_trade(plan, entry_ms=0, deadline_ms=600_000, timeframe_ms=60_000)
+        stamp = 60_000
+        minute = Candle(stamp, 100., max(100., px(95)), min(100., px(95)), px(95), 1)
+        path = ((stamp, 100.), (stamp + 100, px(95))) if ordered else ()
+        result = await book.on_closed_candle("s", minute, as_of_ms=120_000, trade_path=path)
+        assert result is not None
+        adverse_distance = 5. if ordered else 2.
+        for name in ("track_a", "track_b", "track_c"):
+            outcome = result[name]
+            assert outcome.exit_price == px(100. - adverse_distance)
+            assert outcome.exit_reason == "SL"
+            assert outcome.mae_r == pytest.approx(-adverse_distance / 2.1)
+            assert outcome.pnl_r_net == pytest.approx(-(adverse_distance + .1) / 2.1)
+
+    asyncio.run(exercise())
