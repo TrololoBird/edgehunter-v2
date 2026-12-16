@@ -5,6 +5,7 @@ import os
 import time
 from datetime import datetime, timezone
 from decimal import Decimal
+from functools import partial
 from html import escape
 from math import isfinite
 from urllib.parse import urlencode, urlsplit
@@ -244,6 +245,17 @@ def _context_regimes(ctx) -> list[str]:
     return regime_parts
 
 
+def _split_terminal_links(body):
+    body_lines = []
+    link_lines = []
+    for line in str(body).splitlines():
+        if line.startswith('<a href="') and line.endswith(">Открыть терминал</a>"):
+            link_lines.append(line)
+        else:
+            body_lines.append(line)
+    return body_lines, link_lines
+
+
 def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_oi=True,
                         market_price=None, as_of_ms=None):
     oi = ctx.get("oi_chg_15m")
@@ -260,13 +272,7 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_o
     perp_cvd = ctx.get("futures_cvd_15m")
     has_cvd = (spot_cvd is not None and isfinite(spot_cvd)) or (perp_cvd is not None and isfinite(perp_cvd))
     regime_parts = _context_regimes(ctx)
-    body_lines = []
-    link_lines = []
-    for line in str(body).splitlines():
-        if line.startswith('<a href="') and line.endswith(">Открыть терминал</a>"):
-            link_lines.append(line)
-        else:
-            body_lines.append(line)
+    body_lines, link_lines = _split_terminal_links(body)
     lines = []
     if parts:
         lines.append(" · ".join(parts))
@@ -307,34 +313,15 @@ def render_course_score(score: int, breakdown: dict[str, int]) -> str:
     return " · ".join([f"Скор: {score}/100", *(f"{labels.get(key, key)} {value:+}" for key, value in factors)])
 
 
-def render_course_card(
-    row,
-    *,
-    tick_size=None,
-    market_price=None,
-    stop_magnet=None,
-    vst_risk_usdt: float | None = None,
-    vst_mode: str | None = None,
-    course_metadata=None,
-):
-    setup = row.get("setup") or {}
-    context = setup.get("context_snapshot") or {}
-    geometry = context.get("geometry") or {}
-    tags = context.get("context_tags") or {}
-    direction = row["direction"] if row["direction"] in SIDES else "—"
-    symbol = str(row["symbol"])[:32]
-    tf = setup.get("structure_tf")
-    tf = tf if tf in {"15m", "1h", "4h", "5m"} else "15m"
-    name = SETUPS.get(setup.get("setup_kind"), "Сценарий")
-    mode = "Вход по рынку / на открытии (next_open)" if setup.get("entry_mode") == "next_open" else "Лимит"
-    in_trade = row.get("state") == "IN_TRADE"
-    verdict = f"⚠️ УЖЕ В РАБОТЕ / НАБЛЮДЕНИЕ · {mode}" if in_trade else mode
+def _card_expiry_text(row, setup):
     expiry = row.get("expires_at_ms")
     if expiry is None and row.get("formed_at_ms") is not None:
         expiry, _ = _replay_limits({**row, "setup_json": json.dumps(setup)})
     until = datetime.fromtimestamp(expiry / 1000, timezone.utc).strftime("%d.%m %H:%M UTC") if expiry else "—"
-    entry = row.get("entry_price")
-    atr = setup.get("structure_atr") or geometry.get("structure_atr")
+    return until
+
+
+def _card_entry_distance(in_trade, market_price, entry, atr):
     distance = ""
     if not in_trade and market_price is not None and entry and entry > 0:
         gap = abs(market_price - entry)
@@ -343,25 +330,20 @@ def render_course_card(
             atr_gap = gap / atr
             distance += f" / {atr_gap:.2f} ATR" if atr_gap < 1_000_000 else f" / {atr_gap:.4g} ATR"
 
-    def level(value):
-        text = _pool_price(value, tick_size) if value is not None and isfinite(value) else "—"
-        return f"<code>{escape(text if len(text) <= 22 else _price(value))}</code>"
+    return distance
 
-    levels = " · ".join(f"{label} {level(row.get(key))}" for label, key in (
-        ("Entry", "entry_price"), ("SL", "sl_price"), ("TP1", "tp1_price"), ("TP2", "tp2_price"),
-    ))
-    risk = geometry.get("risk_pct")
-    rr = row.get("rr_net")
-    rr_text = f"{rr:.2f}" if rr is not None and isfinite(rr) else "—"
-    risk_line = f"Риск {_percent(risk)} · RR_net {rr_text}"
+
+def _card_htf_text(tags, geometry):
     trend = tags.get("course_htf") or {}
     saved = {item["tf"]: {"LONG": "↑", "SHORT": "↓"}[item["direction"]]
              for item in (geometry.get("htf_contexts") or ())
              if item.get("tf") and item.get("direction") in SIDES}
     htf = " / ".join(f"{frame} {saved.get(frame) or {1: '↑', -1: '↓'}.get(trend.get(frame), '—')}"
                      for frame in ("1h", "4h", "1d") if frame in trend or frame in saved)
-    freshness = {"WEAKENED": "WATCH", "FRESH": "FRESH", "DOUBLE_TRAP": "DOUBLE_TRAP"}.get(geometry.get("freshness"))
-    verdict = " · ".join(filter(None, (verdict, freshness, "SNIPER" if geometry.get("sniper_confluence") else None)))
+    return htf
+
+
+def _card_alternatives(geometry, level):
     refined = geometry.get("mtf_refined_entry") or {}
     backup = geometry.get("base_on_base") or {}
     alternative = []
@@ -371,19 +353,10 @@ def render_course_card(
         alternative.append(f"MTF Entry {level(refined['entry'])} / SL {level(refined['sl'])}{suffix}")
     if backup.get("sl") is not None:
         alternative.append(f"BASE_ON_BASE SL {level(backup['sl'])}")
-    basis = tags.get("basis")
-    funding = tags.get("funding_8h", context.get("funding_8h"))
-    f24 = tags.get("funding_cum_24h")
-    context_line = (
-        f"Course HTF {htf or '—'} · OI15 {_percent(context.get('oi_chg_15m'), signed=True)}"
-        f" · CVD S/P {_money(context.get('spot_cvd_15m'), signed=True)} / {_money(context.get('futures_cvd_15m'), signed=True)}"
-        f" · Basis {_percent(100 * basis if basis is not None else None)}"
-        f" · F8 {_percent(100 * funding if funding is not None else None)}"
-    )
-    if f24 is not None and isfinite(f24):
-        context_line += f" · F24 {_percent(100 * f24, signed=True)}"
-    if (tags.get("daily_keltner") or {}).get("touched") and direction == "LONG":
-        context_line += " · 1D Keltner ↓"
+    return refined, backup, alternative
+
+
+def _card_flow_label(context, tags):
     lead = tags.get("spot_perp_lead")
     spot_cvd = context.get("spot_cvd_15m")
     perp_cvd = context.get("futures_cvd_15m")
@@ -402,25 +375,51 @@ def render_course_card(
         "SPOT_PERP_DIVERGENT": "Спот и перп разнонаправлены",
     }
     if lead in {"SPOT_PERP_ALIGNED", "SPOT_PERP_DIVERGENT"} and _spot_cvd_is_neutral(spot_cvd, perp_cvd):
-        context_line += " · Нейтральный спот"
-    elif lead in flow_labels:
-        context_line += f" · {flow_labels[lead]}"
+        return " · Нейтральный спот"
+    return f" · {flow_labels[lead]}" if lead in flow_labels else ""
+
+
+def _card_context_details(tags, geometry):
+    details = ""
     cvd_pattern = tags.get("cvd_pattern")
     if cvd_pattern:
-        context_line += f" · {cvd_pattern}"
+        details += f" · {cvd_pattern}"
     if tags.get("oi_round_trip_80"):
-        context_line += " · OI_ROUND_TRIP_80"
+        details += " · OI_ROUND_TRIP_80"
     session_tag = geometry.get("session_tag") or tags.get("session_tag")
     if session_tag:
-        context_line += f" · {session_tag}"
+        details += f" · {session_tag}"
     absorption = tags.get("absorption_ratio")
     if absorption is not None and isfinite(absorption) and absorption >= 0.01:
-        context_line += f" · Abs {absorption:.2f}"
+        details += f" · Abs {absorption:.2f}"
     breadth = tags.get("core_breadth") or {}
     if breadth.get("covered"):
-        context_line += (
+        details += (
             f" · CORE S/R {_percent(breadth.get('support_pct'))} / {_percent(breadth.get('resistance_pct'))}"
         )
+    return details
+
+
+def _card_context_line(context, tags, geometry, htf, direction):
+    basis = tags.get("basis")
+    funding = tags.get("funding_8h", context.get("funding_8h"))
+    f24 = tags.get("funding_cum_24h")
+    context_line = (
+        f"Course HTF {htf or '—'} · OI15 {_percent(context.get('oi_chg_15m'), signed=True)}"
+        f" · CVD S/P {_money(context.get('spot_cvd_15m'), signed=True)} / {_money(context.get('futures_cvd_15m'), signed=True)}"
+        f" · Basis {_percent(100 * basis if basis is not None else None)}"
+        f" · F8 {_percent(100 * funding if funding is not None else None)}"
+    )
+    if f24 is not None and isfinite(f24):
+        context_line += f" · F24 {_percent(100 * f24, signed=True)}"
+    if (tags.get("daily_keltner") or {}).get("touched") and direction == "LONG":
+        context_line += " · 1D Keltner ↓"
+    context_line += _card_flow_label(context, tags)
+    context_line += _card_context_details(tags, geometry)
+    return context_line
+
+
+def _card_logic_version(row):
     logic_ver = row.get("logic_version")
     if logic_ver is None:
         sig_id = str(row.get("signal_id") or "")
@@ -429,6 +428,10 @@ def render_course_card(
             logic_ver = int(prefix) if prefix.isdigit() else SIGNAL_LOGIC_VERSION
         else:
             logic_ver = SIGNAL_LOGIC_VERSION
+    return logic_ver
+
+
+def _card_meta_lines(setup, geometry, refined, backup, logic_ver, vst_risk_usdt, vst_mode, course_metadata):
     metadata = course_metadata or course_delivery_metadata(setup)
     vst_available = metadata["vst_available"]
     meta_parts = [f"v{logic_ver}"]
@@ -452,6 +455,10 @@ def render_course_card(
         )
         meta_parts.append(f"Риск VST ${risk_num}")
     meta_line = " · ".join(meta_parts)
+    return meta_line, score_line
+
+
+def _card_risks(geometry, tags, logic_ver):
     risks = [label for label, active in (
         ("Контртренд", geometry.get("counter_trend")),
         ("1D Wick Trap", geometry.get("wick_trap_1d")),
@@ -464,11 +471,10 @@ def render_course_card(
         ("Macro", tags.get("macro_window")),
         (str(tags.get("basis_regime_tag") or "Basis"), tags.get("basis_regime_tag") or tags.get("basis_warning")),
     ) if active]
-    lines = [
-        f"<b>{escape(symbol)} · {escape(tf)} · {escape(direction)} · {name}</b>",
-        f"<b>{verdict}</b>" + ("" if in_trade else f" · до {until}{distance}"),
-        levels, risk_line, escape(meta_line), *([escape(score_line)] if score_line else []), *alternative, escape(context_line),
-    ]
+    return risks
+
+
+def _finish_course_caption(row, lines, context_line, stop_magnet, risks, tick_size, symbol, tf, direction):
     context_idx = len(lines) - 1
     if caption_units("\n".join(lines)) > 668:
         lines[context_idx] = escape(" · ".join(context_line.split(" · ")[:6]))
@@ -483,6 +489,64 @@ def render_course_card(
         lines.pop(context_idx)
         caption = "\n".join(lines)
     return TelegramBot.trim_caption(caption, limit=750)
+
+
+def _card_level(value, *, tick_size):
+    text = _pool_price(value, tick_size) if value is not None and isfinite(value) else "—"
+    return f"<code>{escape(text if len(text) <= 22 else _price(value))}</code>"
+
+
+def render_course_card(
+    row,
+    *,
+    tick_size=None,
+    market_price=None,
+    stop_magnet=None,
+    vst_risk_usdt: float | None = None,
+    vst_mode: str | None = None,
+    course_metadata=None,
+):
+    setup = row.get("setup") or {}
+    context = setup.get("context_snapshot") or {}
+    geometry = context.get("geometry") or {}
+    tags = context.get("context_tags") or {}
+    direction = row["direction"] if row["direction"] in SIDES else "—"
+    symbol = str(row["symbol"])[:32]
+    tf = setup.get("structure_tf")
+    tf = tf if tf in {"15m", "1h", "4h", "5m"} else "15m"
+    name = SETUPS.get(setup.get("setup_kind"), "Сценарий")
+    mode = "Вход по рынку / на открытии (next_open)" if setup.get("entry_mode") == "next_open" else "Лимит"
+    in_trade = row.get("state") == "IN_TRADE"
+    verdict = f"⚠️ УЖЕ В РАБОТЕ / НАБЛЮДЕНИЕ · {mode}" if in_trade else mode
+    until = _card_expiry_text(row, setup)
+    entry = row.get("entry_price")
+    atr = setup.get("structure_atr") or geometry.get("structure_atr")
+    distance = _card_entry_distance(in_trade, market_price, entry, atr)
+
+    level = partial(_card_level, tick_size=tick_size)
+    levels = " · ".join(f"{label} {level(row.get(key))}" for label, key in (
+        ("Entry", "entry_price"), ("SL", "sl_price"), ("TP1", "tp1_price"), ("TP2", "tp2_price"),
+    ))
+    risk = geometry.get("risk_pct")
+    rr = row.get("rr_net")
+    rr_text = f"{rr:.2f}" if rr is not None and isfinite(rr) else "—"
+    risk_line = f"Риск {_percent(risk)} · RR_net {rr_text}"
+    htf = _card_htf_text(tags, geometry)
+    freshness = {"WEAKENED": "WATCH", "FRESH": "FRESH", "DOUBLE_TRAP": "DOUBLE_TRAP"}.get(geometry.get("freshness"))
+    verdict = " · ".join(filter(None, (verdict, freshness, "SNIPER" if geometry.get("sniper_confluence") else None)))
+    refined, backup, alternative = _card_alternatives(geometry, level)
+    context_line = _card_context_line(context, tags, geometry, htf, direction)
+    logic_ver = _card_logic_version(row)
+    meta_line, score_line = _card_meta_lines(
+        setup, geometry, refined, backup, logic_ver, vst_risk_usdt, vst_mode, course_metadata,
+    )
+    risks = _card_risks(geometry, tags, logic_ver)
+    lines = [
+        f"<b>{escape(symbol)} · {escape(tf)} · {escape(direction)} · {name}</b>",
+        f"<b>{verdict}</b>" + ("" if in_trade else f" · до {until}{distance}"),
+        levels, risk_line, escape(meta_line), *([escape(score_line)] if score_line else []), *alternative, escape(context_line),
+    ]
+    return _finish_course_caption(row, lines, context_line, stop_magnet, risks, tick_size, symbol, tf, direction)
 
 
 def _cancel_reason_details(event) -> str | None:

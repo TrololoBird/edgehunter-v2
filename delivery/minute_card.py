@@ -178,6 +178,17 @@ def _macro_rebound_pair_line(pair_status, pair_symbol) -> str | None:
     return f"Пара {p_sym} ({p_phase}): Reclaim {p_rec_txt} · ΔCVD spot {p_spot}"
 
 
+def _macro_impulse_line(get):
+    imp_parts = []
+    if get("dp_15m") is not None:
+        imp_parts.append(f"15м {_signed_pct(get('dp_15m'))}")
+    if get("dp_30m") is not None:
+        imp_parts.append(f"30м {_signed_pct(get('dp_30m'))}")
+    if get("price_z_30m") is not None:
+        imp_parts.append(f"z30 {get('price_z_30m'):+.2f}")
+    return "Пролив: " + (" · ".join(imp_parts) if imp_parts else "—")
+
+
 def render_macro_rebound_card(event) -> str:
     """Render concise V-rebound Telegram HTML card capped at 750 caption units."""
     get = event.get if isinstance(event, dict) else lambda k, d=None: getattr(event, k, d)
@@ -201,14 +212,7 @@ def render_macro_rebound_card(event) -> str:
         f"Отскок {_signed_pct(bounce)} · Reclaim {reclaim * 100:.0f}%"
     ).replace(",", "\u00a0")
 
-    imp_parts = []
-    if get("dp_15m") is not None:
-        imp_parts.append(f"15м {_signed_pct(get('dp_15m'))}")
-    if get("dp_30m") is not None:
-        imp_parts.append(f"30м {_signed_pct(get('dp_30m'))}")
-    if get("price_z_30m") is not None:
-        imp_parts.append(f"z30 {get('price_z_30m'):+.2f}")
-    line_imp = "Пролив: " + (" · ".join(imp_parts) if imp_parts else "—")
+    line_imp = _macro_impulse_line(get)
 
     line_flow = (
         f"ΔCVD spot/perp: {_signed_usd(get('delta_cvd_spot'))} / {_signed_usd(get('delta_cvd_perp'))} · "
