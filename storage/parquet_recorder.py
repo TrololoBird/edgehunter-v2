@@ -24,24 +24,28 @@ _DAY_FILE = "day.parquet"
 _PARQUET_FILES = "*.parquet"
 
 
-def _read_market_files(files, predicate, schema):
+def _try_batch_market_files(paths, predicate, schema):
     global _scan_fallbacks
+    reason = "different physical schemas or missing ingested_ns"
+    try:
+        # Validate physical schemas in one batch scan, without opening every footer twice.
+        scan = pl.scan_parquet(paths, missing_columns="raise", extra_columns="raise")
+        if "ingested_ns" in scan.collect_schema():
+            frame = scan.filter(predicate).collect()
+            return [] if frame.is_empty() else [normalized(frame, schema)]
+    except pl.exceptions.PolarsError as exc:
+        reason = type(exc).__name__
+    _scan_fallbacks += 1
+    logger.debug("Parquet per-segment scan fallback #%d (%s): %d files", _scan_fallbacks, reason, len(paths))
+    return None
+
+
+def _read_market_files(files, predicate, schema):
     paths = sorted(files)
-    if not paths:
-        return []
     if len(paths) > 1 and all(p.name == _DAY_FILE or p.name.startswith("stage-") for p in paths):
-        reason = "different physical schemas or missing ingested_ns"
-        try:
-            # Let the strict batch scan validate schemas instead of opening every footer twice.
-            # Old files without ingestion stamps still need the per-file normalization below.
-            scan = pl.scan_parquet(paths, missing_columns="raise", extra_columns="raise")
-            if "ingested_ns" in scan.collect_schema():
-                frame = scan.filter(predicate).collect()
-                return [] if frame.is_empty() else [normalized(frame, schema)]
-        except pl.exceptions.PolarsError as exc:
-            reason = type(exc).__name__
-        _scan_fallbacks += 1
-        logger.debug("Parquet per-segment scan fallback #%d (%s): %d files", _scan_fallbacks, reason, len(paths))
+        frames = _try_batch_market_files(paths, predicate, schema)
+        if frames is not None:
+            return frames
     frames = []
     for path in paths:
         frame = (

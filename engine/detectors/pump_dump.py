@@ -448,8 +448,15 @@ def volume_profile_poc(bars: Sequence[Candle], start_ms: int = 0) -> float | Non
     return low + (bins.index(max(bins)) + 0.5) * width
 
 
+def _session_quote_bars(snapshot, tf, first, end, width):
+    return {bar.ts_ms: bar for bar in (getattr(snapshot, f"candles_{tf}") or ())
+            if first <= bar.ts_ms and bar.ts_ms + width <= end and (bar.ts_ms - first) % width == 0
+            and bar.quote_volume is not None and math.isfinite(bar.quote_volume) and bar.quote_volume >= 0}
+
+
 def _session_volume_poc(snapshot, start, end, *, current, listing_at_ms):
     coverage = 0.0
+    threshold = 80 if current else 100
     for tf in ("1m", "15m", "1h"):
         width = TIMEFRAME_MS[tf]
         first = start
@@ -458,12 +465,9 @@ def _session_volume_poc(snapshot, start, end, *, current, listing_at_ms):
         count = (end - first) // width
         if not count:
             continue
-        bars = {bar.ts_ms: bar for bar in (getattr(snapshot, f"candles_{tf}") or ())
-                if first <= bar.ts_ms and bar.ts_ms + width <= end and (bar.ts_ms - first) % width == 0
-                and bar.quote_volume is not None and math.isfinite(bar.quote_volume) and bar.quote_volume >= 0}
+        bars = _session_quote_bars(snapshot, tf, first, end, width)
         share = 100.0 * len(bars) / count
         coverage = max(coverage, share)
-        threshold = 80 if current else 100
         if share >= threshold and min(bars) <= first + width:
             poc = volume_profile_poc(tuple(bars.values()))
             if poc is not None:

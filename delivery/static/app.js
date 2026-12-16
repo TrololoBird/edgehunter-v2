@@ -502,6 +502,17 @@
     return Number.isFinite(event.ts_ms) && event.notional_usd > 0 && ['long', 'short'].includes(event.side);
   }
 
+  function addLiquidationBuckets(events, width, buckets, venues) {
+    for (const event of events || []) {
+      if (!validLiquidation(event)) continue;
+      const time = Math.floor(event.ts_ms / (width * 1000)) * width;
+      const bucket = buckets.get(time) || { time, long: 0, short: 0 };
+      bucket[event.side] += event.notional_usd;
+      buckets.set(time, bucket);
+      if (event.venue) venues.add(event.venue === 'binanceusdm' ? 'Binance' : event.venue);
+    }
+  }
+
   function liquidationBuckets(data) {
     const width = widths[data.timeframe];
     const liquidations = new Map();
@@ -509,14 +520,7 @@
     if (width) {
       const archive = liquidationArchive.get(data.symbol)?.data;
       const events = heatEnabled() ? archive?.executions : data.liquidation?.observed_events;
-      for (const event of events || []) {
-        if (!validLiquidation(event)) continue;
-        const time = Math.floor(event.ts_ms / (width * 1000)) * width;
-        const bucket = liquidations.get(time) || { time, long: 0, short: 0 };
-        bucket[event.side] += event.notional_usd;
-        liquidations.set(time, bucket);
-        if (event.venue) venues.add(event.venue === 'binanceusdm' ? 'Binance' : event.venue);
-      }
+      addLiquidationBuckets(events, width, liquidations, venues);
     }
     const suffix = venues.size ? ' · ' + [...venues].join(', ') : '';
     return {
