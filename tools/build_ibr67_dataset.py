@@ -204,8 +204,8 @@ def _load_local_liquidations(symbol: str, start_ms: int, end_ms: int) -> list[di
                     "price": float(row["price"]),
                     "notional_usd": float(row["notional_usd"]),
                 })
-        except Exception:
-            continue
+        except Exception as exc:
+            raise ValueError(f"Cannot build a complete liquidation dataset from {f}") from exc
     return sorted(out, key=lambda x: x["ts_ms"])
 
 

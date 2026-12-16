@@ -145,6 +145,13 @@ LEGACY = {
 }
 
 
+def quote_sql_identifier(name: str) -> str:
+    """Quote an identifier read from the existing SQLite schema, not a SQL value."""
+    if not name or "\x00" in name:
+        raise ValueError("Invalid SQLite identifier")
+    return '"' + name.replace('"', '""') + '"'
+
+
 def migrate(connection: sqlite3.Connection) -> None:
     for table, (family, columns) in LEGACY.items():
         existing = connection.execute("SELECT type FROM sqlite_master WHERE name=?", (table,)).fetchone()
@@ -158,10 +165,10 @@ def migrate(connection: sqlite3.Connection) -> None:
                     SELECT 1 FROM microstructure_events m
                     WHERE m.family='minute' AND m.symbol={table}.symbol AND m.ts_ms={table}.ts_ms
                     AND {table}.kind=('impulse_' || lower(m.kind) || '_' || lower(m.direction))
-                )"""
-            expected = connection.execute(f"SELECT COUNT(*) FROM {table} {predicate}").fetchone()[0]
+                )"""  # nosec B608 # Static legacy schema map or quoted SQLite metadata identifiers.
+            expected = connection.execute(f"SELECT COUNT(*) FROM {table} {predicate}").fetchone()[0]  # nosec B608 # Static legacy schema map or quoted SQLite metadata identifiers.
             copied = connection.execute(
-                f"INSERT INTO microstructure_events(family,{fields}) SELECT ?,{fields} FROM {table} {predicate}",
+                f"INSERT INTO microstructure_events(family,{fields}) SELECT ?,{fields} FROM {table} {predicate}",  # nosec B608 # Static legacy schema map or quoted SQLite metadata identifiers.
                 (family,),
             ).rowcount
             if copied != expected:
@@ -169,7 +176,7 @@ def migrate(connection: sqlite3.Connection) -> None:
             connection.execute(f"DROP TABLE {table}")
         if existing is None or existing[0] == "table":
             connection.execute(f"""CREATE VIEW {table} AS
-                SELECT {", ".join(columns)} FROM microstructure_events WHERE family='{family}'""")
+                SELECT {", ".join(columns)} FROM microstructure_events WHERE family='{family}'""")  # nosec B608 # Static legacy schema map or quoted SQLite metadata identifiers.
 
 
 def extend_phase_schema(connection: sqlite3.Connection, definitions: tuple[tuple[str, str], ...]) -> None:
@@ -183,5 +190,5 @@ def extend_phase_schema(connection: sqlite3.Connection, definitions: tuple[tuple
         connection.execute("DROP VIEW pump_dump_signals")
         connection.execute(f"""
             CREATE VIEW pump_dump_signals AS
-            SELECT {', '.join(columns + extra)} FROM microstructure_events WHERE family='phase'
-        """)
+            SELECT {', '.join(map(quote_sql_identifier, columns + extra))} FROM microstructure_events WHERE family='phase'
+        """)  # nosec B608 # Static legacy schema map or quoted SQLite metadata identifiers.

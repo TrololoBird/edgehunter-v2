@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
-import subprocess
+import subprocess  # nosec B404 # Used only for the two reviewed absolute-path utility invocations.
 from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
@@ -22,7 +22,7 @@ HEALTH_PORT = 8765
 
 
 def systemctl(*args: str) -> str:
-    result = subprocess.run(
+    result = subprocess.run(  # nosec B603 # Absolute system binary, internal arguments, no shell.
         ["/usr/bin/systemctl", *args], capture_output=True, text=True, timeout=10, check=False,
     )
     return result.stdout.strip() if result.returncode == 0 else result.stderr.strip()
@@ -52,7 +52,7 @@ def service_report(service_name: str) -> dict[str, Any]:
                 break
         else:
             result["VmRSS_kB"] = None
-        cpu = subprocess.run(["/usr/bin/ps", "-p", pid, "-o", "%cpu="], capture_output=True, text=True, check=False)
+        cpu = subprocess.run(["/usr/bin/ps", "-p", pid, "-o", "%cpu="], capture_output=True, text=True, check=False)  # nosec B603 # Absolute system binary, internal arguments, no shell.
         result["CPU_percent"] = cpu.stdout.strip() if cpu.returncode == 0 else None
     else:
         result.update({"VmRSS_kB": None, "CPU_percent": None})
@@ -77,7 +77,7 @@ def database_report() -> dict[str, Any]:
         for table in ("assets_meta", "zones", "microstructure_events", "anomalies", "signals",
                       "trades_outcomes", "macro_events"):
             if table in relations:
-                counts[table] = int(connection.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0])
+                counts[table] = int(connection.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0])  # nosec B608 # Fixed relation allowlist intersected with the local schema.
         anomaly_groups = None
         if "anomalies" in relations:
             columns = {row[1] for row in connection.execute("PRAGMA table_info(anomalies)")}

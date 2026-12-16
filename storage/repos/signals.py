@@ -72,11 +72,10 @@ class SignalsRepository:
         with self._connection() as connection:
             zone_ids = tuple(zone.zone_id for zone in zones if zone.is_active)
             if zone_ids:
-                placeholders = ",".join("?" for _ in zone_ids)
                 connection.execute(
-                    f"UPDATE zones SET is_active=0 WHERE symbol=? AND is_active=1 "
-                    f"AND zone_id NOT IN ({placeholders})",
-                    (symbol, *zone_ids),
+                    "UPDATE zones SET is_active=0 WHERE symbol=? AND is_active=1 "
+                    "AND zone_id NOT IN (SELECT value FROM json_each(?))",
+                    (symbol, json.dumps(zone_ids)),
                 )
             else:
                 connection.execute("UPDATE zones SET is_active=0 WHERE symbol=? AND is_active=1", (symbol,))

@@ -144,7 +144,7 @@ def compare(base, alternative, args, coverage):
             or not coverage["packets"] or 5 * coverage["reproduced"] < 4 * coverage["packets"]):
         return result
     days = [(sum(deltas[day]), len(deltas[day])) for day in sorted(deltas)]
-    rng = Random(2504)
+    rng = Random(2504)  # nosec B311 # Seeded research bootstrap, not used for security.
     estimates = []
     for _ in range(2000):
         sample = rng.choices(days, k=len(days))

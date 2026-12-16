@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-import random
 import time
 from collections import deque
 from engine.microstructure import (
@@ -13,6 +12,8 @@ from engine.microstructure import (
 from snapshot.store import TIMEFRAME_MS
 from data.feed_values import MINUTE_MS, SignalCandleWindow, now_ms
 
+
+from core.retry_delay import jitter_uniform
 
 logger = logging.getLogger(__name__)
 
@@ -218,6 +219,6 @@ class GapRecovery:
                 self.minute_counts[recovered_count] += 1
             else:
                 count = retries.get(key, (0, 0))[1] + 1 if advanced <= start else 0
-                delay = min(60.0, 2 ** min(count, 6)) * random.uniform(0.85, 1.15) if count else 0.0
+                delay = min(60.0, 2 ** min(count, 6)) * jitter_uniform(0.85, 1.15) if count else 0.0
                 retries[key] = (time.monotonic() + delay, count)
             await asyncio.sleep(0.05)

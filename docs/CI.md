@@ -20,3 +20,20 @@ than upgrading it in place: pip does not uninstall an obsolete transitive
 dependency, and CCXT prefers orjson when it remains importable. Run pip check
 and verify orjson is absent before service cutover. Functional CI is not an
 exchange transport or production performance acceptance test.
+
+## Reviewed Bandit false positives
+
+The security job still scans the same paths at the same severity settings.
+Each inline `nosec` names a specific rule and records the reviewed data flow.
+Do not reuse these exceptions for new queries or callers. Run the same command
+with `--ignore-nosec` to see the underlying findings for re-review.
+
+- B608: Delivery composes fixed cohort fragments and binds request values;
+  repository writes use a fixed column allowlist and bind every value.
+  Migrations use a fixed legacy schema map or double-quoted SQLite metadata;
+  operator exports use fixed table sets. Queries that did not need SQL
+  composition were changed to fixed statements with bound parameters.
+- B603/B404: smoke probes call two absolute system binaries, without a shell,
+  with internal arguments or a validated numeric PID.
+- B311: the research bootstrap is deliberately seeded to reproduce reports;
+  it does not generate secrets or tokens. Runtime retry jitter is separate.

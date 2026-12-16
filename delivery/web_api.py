@@ -1191,7 +1191,7 @@ def create_app(
             FROM signals s
             LEFT JOIN working_trades w ON w.signal_id=s.signal_id AND w.source='bingx_vst'
             WHERE {where} ORDER BY s.formed_at_ms DESC LIMIT 1000
-        """, params)
+        """, params)  # nosec B608 # Fixed cohort SQL fragments; request values are bound.
         for row in rows:
             row["setup"] = json.loads(row.pop("setup_json") or "null")
             row["fill_rr_net"] = fill_rr(row, row["setup"])
@@ -1204,7 +1204,7 @@ def create_app(
             row["risk_usdt"] = risk_usdt
             row["vst"] = vst
         grouped = {state: [row for row in rows if row["state"] == state] for state in STAGES}
-        counts = await pool.fetch_all(f"SELECT state, COUNT(DISTINCT signal_id) AS n FROM signals s WHERE {where} GROUP BY state", params)
+        counts = await pool.fetch_all(f"SELECT state, COUNT(DISTINCT signal_id) AS n FROM signals s WHERE {where} GROUP BY state", params)  # nosec B608 # Fixed cohort SQL fragments; request values are bound.
         stage_counts = {row["state"]: row["n"] for row in counts}
         diagnostics = (app.state.reject_diagnostics.snapshot(as_of_ms=_now_ms())
                        if app.state.reject_diagnostics is not None else await read_snapshot(pool, "system", "rejects"))
@@ -1658,14 +1658,14 @@ def create_app(
             WHERE {where}
             GROUP BY s.logic_version,s.decision_policy_id,t.outcome_policy_id
             ORDER BY s.logic_version DESC,s.decision_policy_id,t.outcome_policy_id
-        """, params)
+        """, params)  # nosec B608 # Fixed cohort SQL fragments; request values are bound.
         selected, selected_params = outcome_cohort(where, params, outcome_policy_id)
         lifecycle = await lifecycle_summary(pool, where, params)
         vst_rows = await pool.fetch_all(f"""
             SELECT w.state,w.entered_at_ms,w.position_status,w.realized_pnl_usdt,w.entry_order_status
             FROM working_trades w JOIN signals s USING(signal_id)
             WHERE w.source='bingx_vst' AND {where}
-        """, params) if source != "candle_simulation" else []
+        """, params) if source != "candle_simulation" else []  # nosec B608 # Fixed cohort SQL fragments; request values are bound.
         vst = vst_summary(vst_rows)
         if source == "bingx_vst":
             return _safe({"source": source, "logic_version": version, "since_ms": cutoff,
@@ -1685,7 +1685,7 @@ def create_app(
                 JOIN selected_outcomes b ON b.signal_id=s.signal_id AND b.track_type='TRACK_B_HOLD'
                      AND b.outcome_policy_id IS a.outcome_policy_id
                 ORDER BY COALESCE(o.track_b_exit_ts_ms,o.track_a_exit_ts_ms),s.signal_id
-            """, selected_params),
+            """, selected_params),  # nosec B608 # Fixed cohort SQL fragments; request values are bound.
             pool.fetch_all(f"""{selected}
                 SELECT COUNT(DISTINCT o.signal_id) AS n,
                        AVG(o.pnl_r_net) AS mean_r,
@@ -1695,7 +1695,7 @@ def create_app(
                        SUM(CASE WHEN o.exit_reason LIKE 'AMBIGUOUS%' THEN 1 ELSE 0 END) AS ambiguous_intrabar_count
                 FROM selected_outcomes o
                 WHERE o.track_type='TRACK_C_BE_1R'
-            """, (*selected_params, json.dumps(BE_EXIT_REASONS))),
+            """, (*selected_params, json.dumps(BE_EXIT_REASONS))),  # nosec B608 # Fixed cohort SQL fragments; request values are bound.
             pool.fetch_all(f"""
                 SELECT e.signal_id,
                        MIN(CASE WHEN e.kind='TP1_PARTIAL' THEN e.event_ts_ms END) AS tp1_partial,
@@ -1703,14 +1703,14 @@ def create_app(
                 FROM trade_events e JOIN signals s USING(signal_id)
                 WHERE e.source='candle_simulation' AND e.kind IN ('TP1_PARTIAL','TP_TOUCHED') AND {where}
                 GROUP BY e.signal_id
-            """, params),
+            """, params),  # nosec B608 # Fixed cohort SQL fragments; request values are bound.
             pool.fetch_all(f"""
                 SELECT COUNT(json_extract(e.payload_json,'$.min_gap_to_entry_pct')) AS missed_gap_count,
                        AVG(json_extract(e.payload_json,'$.min_gap_to_entry_pct')) AS min_gap_to_entry_pct,
                        AVG(json_extract(e.payload_json,'$.min_gap_to_entry_atr')) AS min_gap_to_entry_atr
                 FROM trade_events e JOIN signals s USING(signal_id)
                 WHERE e.source='candle_simulation' AND e.kind='MISSED' AND s.state='MISSED' AND {where}
-            """, params),
+            """, params),  # nosec B608 # Fixed cohort SQL fragments; request values are bound.
             pool.fetch_all(f"""{selected}, unique_plans AS (
                     SELECT DISTINCT s.strategy_id,tag.value AS reason,s.signal_id,s.symbol,s.direction,
                            json_extract(s.setup_json,'$.structure_tf') AS tf,
@@ -1722,7 +1722,7 @@ def create_app(
                                ORDER BY event_ms DESC,signal_id) AS rank FROM unique_plans
                 )
                 SELECT * FROM ranked WHERE rank <= 5 ORDER BY strategy_id,reason,rank
-            """, selected_params),
+            """, selected_params),  # nosec B608 # Fixed cohort SQL fragments; request values are bound.
         )
         outcomes = all_outcomes
         calendar_groups = {"WEEKDAY": [], "WEEKEND": []}
@@ -1804,7 +1804,7 @@ def create_app(
             LEFT JOIN selected_outcomes b ON b.signal_id=s.signal_id AND b.track_type='TRACK_B_HOLD'
             ORDER BY s.formed_at_ms DESC
             LIMIT 40
-        """, selected_params)
+        """, selected_params)  # nosec B608 # Fixed cohort SQL fragments; request values are bound.
         recent_trades: list[dict[str, Any]] = []
         for row in recent_rows:
             setup = json.loads(row.pop("setup_json") or "null") or {}

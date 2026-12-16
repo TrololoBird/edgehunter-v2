@@ -65,8 +65,9 @@ def save(db: sqlite3.Connection, symbol: str, stamp: int, payload_json: str,
                 (symbol, bucket, observed, meteorjson.dumps(bins).decode()),
             )
     if stamp - last_cleanup_ms >= FRAME_MS:
-        for table, column in (("liquidation_frames", "bucket_ms"), ("liquidation_executions", "ts_ms")):
-            db.execute(f"DELETE FROM {table} WHERE symbol=? AND {column}<?", (symbol, stamp - RETENTION_MS))
+        cutoff_ms = stamp - RETENTION_MS
+        db.execute("DELETE FROM liquidation_frames WHERE symbol=? AND bucket_ms<?", (symbol, cutoff_ms))
+        db.execute("DELETE FROM liquidation_executions WHERE symbol=? AND ts_ms<?", (symbol, cutoff_ms))
         last_cleanup_ms = stamp
 
     cutoff = max(stamp - WINDOW_MS, last_saved_ms - 2_000)

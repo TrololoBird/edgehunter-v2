@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from storage.microstructure_events import SCHEMA as MICROSTRUCTURE_SCHEMA
-from storage.microstructure_events import extend_phase_schema
+from storage.microstructure_events import extend_phase_schema, quote_sql_identifier
 from storage.microstructure_events import migrate as migrate_microstructure
 from core.types import OUTCOME_POLICY_ID
 from storage import trade_journal
@@ -881,9 +881,9 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                 PRIMARY KEY (signal_id, horizon)
             )
         """)
-        cols = ", ".join(row["name"] for row in info)
+        cols = ", ".join(quote_sql_identifier(row["name"]) for row in info)
         connection.execute(
-            f"INSERT INTO pump_dump_outcomes_v14 ({cols}) SELECT {cols} FROM pump_dump_outcomes",
+            f"INSERT INTO pump_dump_outcomes_v14 ({cols}) SELECT {cols} FROM pump_dump_outcomes",  # nosec B608 # Column identifiers come from SQLite and are double-quoted.
         )
         connection.execute("DROP TABLE pump_dump_outcomes")
         connection.execute("ALTER TABLE pump_dump_outcomes_v14 RENAME TO pump_dump_outcomes")
@@ -944,8 +944,8 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             )
         """)
         cols = [r["name"] for r in connection.execute("PRAGMA table_info(trades_outcomes)")]
-        col_list = ", ".join(cols)
-        connection.execute(f"INSERT INTO trades_outcomes_v11 ({col_list}) SELECT {col_list} FROM trades_outcomes")
+        col_list = ", ".join(map(quote_sql_identifier, cols))
+        connection.execute(f"INSERT INTO trades_outcomes_v11 ({col_list}) SELECT {col_list} FROM trades_outcomes")  # nosec B608 # Column identifiers come from SQLite and are double-quoted.
         connection.execute("DROP TABLE trades_outcomes")
         connection.execute("ALTER TABLE trades_outcomes_v11 RENAME TO trades_outcomes")
         connection.execute("""

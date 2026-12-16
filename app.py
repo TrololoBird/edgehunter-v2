@@ -9,7 +9,6 @@ import json
 import logging
 import math
 import os
-import random
 import re
 import signal
 import time
@@ -32,6 +31,7 @@ os.environ.setdefault("_RJEM_MALLOC_CONF", "dirty_decay_ms:500,muzzy_decay_ms:0"
 
 
 from config import TOPICS, VST_BASE_URL, load_runtime_config
+from core.retry_delay import jitter_uniform
 from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
 from data.ccxt_transport import IncompleteTradePagination
 from data.feed_values import now_ms as _exchange_now_ms
@@ -270,7 +270,7 @@ class EdgeHunterApp:
                     self.request_stop()
                     return
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=5.0 * random.uniform(0.85, 1.15))
+                await asyncio.wait_for(self._stop.wait(), timeout=5.0 * jitter_uniform(0.85, 1.15))
             except TimeoutError:
                 pass
 

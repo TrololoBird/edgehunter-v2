@@ -6,13 +6,13 @@ import asyncio
 import ccxt
 import logging
 import math
-import random
 import time
 from collections import Counter, deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
+from core.retry_delay import jitter_uniform
 from core.math_utils import wilder_atr
 from core.types import Candle, MarketSnapshot
 from data.binance_ws import (
@@ -2027,7 +2027,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 self._reconnects += 1
                 self._stream_keys.discard(key)
                 logger.warning("CCXT %s %s failed (%s): %s", venue, kind, type(exc).__name__, str(exc)[:180])
-                await asyncio.sleep(delay * random.uniform(.85, 1.15))
+                await asyncio.sleep(delay * jitter_uniform(.85, 1.15))
                 delay = min(30, delay * 2)
 
     @property
@@ -2541,7 +2541,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                             symbol, stamp, spot_cvd=None, futures_cvd=None,
                             oi_agg_usd=agg_oi, oi_venues_mask=deriv.get("oi_venues_mask", 0),
                         )
-            await asyncio.sleep(max(0, 60 * random.uniform(.85, 1.15) - (time.monotonic() - cycle_start)))
+            await asyncio.sleep(max(0, 60 * jitter_uniform(.85, 1.15) - (time.monotonic() - cycle_start)))
 
     def _publish_derivatives(self, symbol, asset):
         now = now_ms()

@@ -9,8 +9,9 @@ from pathlib import Path
 import shutil
 import sqlite3
 from typing import Any
-import urllib.request
 import zipfile
+
+from tools.live_smoke import get_json
 
 import aiohttp
 import polars as pl
@@ -127,7 +128,7 @@ def _export_local_sqlite(out_dir: Path) -> dict[str, int]:
         counts["assets_meta"] = len(meta)
 
         for tbl in ("zones", "anomalies", "signals", "minute_impulses", "pump_dump_signals"):
-            rows = [dict(r) for r in conn.execute(f"SELECT * FROM {tbl} WHERE symbol = ?", (SYMBOL,)).fetchall()]
+            rows = [dict(r) for r in conn.execute(f"SELECT * FROM {tbl} WHERE symbol = ?", (SYMBOL,)).fetchall()]  # nosec B608 # Relation comes from the fixed export tuple; symbol is bound.
             counts[tbl] = len(rows)
             if rows:
                 pl.DataFrame(rows, infer_schema_length=None).write_parquet(
@@ -149,13 +150,13 @@ def _export_local_liquidations(out_dir: Path) -> int:
 
 def _fetch_live_api(out_dir: Path) -> dict[str, bool]:
     res: dict[str, bool] = {}
-    for name, url in (
-        ("coin", f"http://127.0.0.1:8765/api/coin?symbol={SYMBOL}"),
-        ("liquidations", f"http://127.0.0.1:8765/api/liquidations?symbol={SYMBOL}"),
-    ):
+    for name in ("coin", "liquidations"):
         try:
-            with urllib.request.urlopen(url, timeout=10) as resp:
-                data = resp.read().decode("utf-8")
+            response = get_json(f"/api/{name}?symbol={SYMBOL}")
+            if response["http_status"] != 200:
+                res[name] = False
+                continue
+            data = json.dumps(response["body"], ensure_ascii=False, allow_nan=False)
             (out_dir / f"edgehunter_live_{name}.json").write_text(data, encoding="utf-8")
             res[name] = True
         except Exception:
