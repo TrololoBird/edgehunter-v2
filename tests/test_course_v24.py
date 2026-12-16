@@ -120,3 +120,77 @@ def test_missing_quarter_anchor_is_reported_without_an_admission_candidate():
     assert decision.evaluation_status == "not_evaluated"
     assert decision.final_reason == "COURSE_NO_15M_ANCHOR"
     assert decision.plan is None
+
+
+def _weakened_pp_example(side):
+    sign = 1 if side == "LONG" else -1
+    snapshot, zone = sample("1h", "PP_TRUE", side, freshness="WEAKENED", retest=True)
+    width = TIMEFRAME_MS["1h"]
+    bars = tuple(Candle(i * width, 100 + sign * .18, 101.22, 98.82, 100 + sign * .18, 1_000, 250_000)
+                 for i in range(19))
+    bars += (Candle(19 * width, 100 + sign * .18, 101.25, 98.8, 100 + sign * .05, 1_000, 250_000),)
+    price = bars[-1].close
+    active = replace(
+        zone, touches=2,
+        structure=replace(zone.structure, base_low=97.8, base_high=102.2,
+                          freshness_at_ms=snapshot.as_of_ms - width,
+                          wick_low=97.8 if sign > 0 else None, wick_high=102.2 if sign < 0 else None),
+    )
+    opposing = "SHORT" if sign > 0 else "LONG"
+    target_price = 100 + sign * 7
+    target = replace(
+        zone, zone_id="target", low=target_price, high=target_price, side="resistance" if sign > 0 else "support",
+        structure=replace(zone.structure, kind="POC", direction=opposing, base_low=target_price - .2,
+                          base_high=target_price + .2, poc=target_price, value_low=target_price,
+                          value_high=target_price, retest_at_ms=None, freshness="FRESH"),
+    )
+    snapshot = replace(snapshot, candles_1h=bars, price=price, bids=((price - .005, 1),), asks=((price + .005, 1),))
+    return snapshot, active, target, sign
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize(("evidence", "admit"), [
+    ("absent", False),
+    ("trend_only", False),
+    ("poc_only", False),
+    ("stop_volume_only", False),
+    ("at_first_touch", False),
+    ("future_break", False),
+    ("future_confirmation", False),
+    ("opposite_break", False),
+    ("true_break", True),
+    ("early_break_at_close", True),
+])
+def test_weakened_pp_requires_new_confirmed_mtf_break(side, evidence, admit):
+    snapshot, active, target, sign = _weakened_pp_example(side)
+    close = snapshot.as_of_ms
+    trends = {"4h": sign, "1d": sign}
+    zones = [active, target]
+    if evidence == "trend_only":
+        trends["15m"] = sign
+    elif evidence != "absent":
+        kind = {"poc_only": "POC", "stop_volume_only": "STOP_VOLUME",
+                "early_break_at_close": "PP_EARLY"}.get(evidence, "PP_TRUE")
+        stamp = {"at_first_touch": active.structure.freshness_at_ms, "future_break": close + 1,
+                 "early_break_at_close": close}.get(evidence, close - 15 * 60_000)
+        confirmation = close + 1 if evidence == "future_confirmation" else stamp
+        direction = target.structure.direction if evidence == "opposite_break" else side
+        zones.append(replace(
+            active, zone_id="mtf", confirmed_at=confirmation, structure_confirmed_at=confirmation,
+            structure=replace(active.structure, timeframe="15m", kind=kind,
+                              direction=direction, breakout_at_ms=stamp, retest_at_ms=None, freshness="FRESH"),
+        ))
+    diagnostics = {}
+    decision = next(d for d in course_decisions(
+        snapshot, zones, trends, diagnostics=diagnostics, futures_cvd_15m=sign * 100_000,
+    ) if d.zone.zone_id == active.zone_id)
+    watch = diagnostics[active.zone_id]["watch_confirmation"]["state"]
+    if admit:
+        assert decision.evaluation_status == "passed"
+        assert decision.plan.entry_mode == "next_open"
+        assert watch == "confirmed"
+    else:
+        assert decision.evaluation_status == "rejected"
+        assert decision.final_reason == "COURSE_WATCH_CONFIRMATION"
+        assert decision.plan is None
+        assert watch != "confirmed"
