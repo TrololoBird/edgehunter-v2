@@ -543,10 +543,10 @@ class EdgeHunterApp:
 
         symbols = tuple(self.feed.symbols)
 
-        async def archive_rows(read_many, read_one, label, *window):
+        async def archive_rows(read_many, read_one, label, *window, symbol_batch=8):
             # Bound Polars' sort/dedup working set during startup while WS keeps ingesting.
-            for offset in range(0, len(symbols), 8):
-                batch = symbols[offset:offset + 8]
+            for offset in range(0, len(symbols), symbol_batch):
+                batch = symbols[offset:offset + symbol_batch]
                 try:
                     rows = await asyncio.to_thread(read_many, root, batch, *window)
                 except Exception as exc:
@@ -582,17 +582,46 @@ class EdgeHunterApp:
         loaded = 0
         for timeframe, width in TIMEFRAME_MS.items():
             cap = DEFAULT_CANDLE_CAPACITY.get(timeframe, 500)
-            async for symbol, rows in archive_rows(
-                read_closed_candles_many, read_closed_candles, timeframe,
-                timeframe, cutoff_ms - (cap + 1) * width, cutoff_ms,
-            ):
+            started = time.monotonic()
+            loaded_before = loaded
+            first_open_ms = cutoff_ms - (cap + 1) * width
+            def merge_archive_rows(symbol, rows):
+                # Recheck right before merging: the live feed advances during each read.
                 live = {bar.ts_ms for bar in self.feed.store.candles(
                     symbol, timeframe, as_of_ms=_exchange_now_ms(),
                     require_taker_buy_quote=False,
                 )}
-                loaded += self.feed.store.merge_candles(
-                    symbol, timeframe, [candle for candle in rows[-cap:] if candle.ts_ms not in live],
+                return self.feed.store.merge_candles(
+                    symbol, timeframe, [candle for candle in rows if candle.ts_ms not in live],
                 )
+
+            if timeframe in {"1d", "1w"}:
+                # Read sparse timeframes by date instead of reopening every date
+                # partition per symbol batch. Keep only the retained tail per symbol.
+                open_stop_ms = cutoff_ms - width + 1
+                slab_ms = 28 * TIMEFRAME_MS["1d"]
+                retained: dict[str, deque] = {}
+                for begin in range(first_open_ms, open_stop_ms, slab_ms):
+                    # Translate the exclusive open boundary to the reader's inclusive
+                    # close cutoff. Reads are disjoint and ordered by open time.
+                    end = min(begin + slab_ms, open_stop_ms) - 1 + width
+                    async for symbol, rows in archive_rows(
+                        read_closed_candles_many, read_closed_candles, timeframe,
+                        timeframe, begin, end, symbol_batch=max(1, len(symbols)),
+                    ):
+                        if rows:
+                            retained.setdefault(symbol, deque(maxlen=cap)).extend(rows)
+                for symbol, rows in retained.items():
+                    loaded += merge_archive_rows(symbol, rows)
+                    await asyncio.sleep(0)
+            else:
+                async for symbol, rows in archive_rows(
+                    read_closed_candles_many, read_closed_candles, timeframe,
+                    timeframe, first_open_ms, cutoff_ms,
+                ):
+                    loaded += merge_archive_rows(symbol, rows[-cap:])
+            logger.info("Parquet hydrate tf=%s bars=%d duration_s=%.1f", timeframe,
+                        loaded - loaded_before, time.monotonic() - started)
         return loaded
 
     async def _prime_history(self) -> None:
@@ -670,7 +699,7 @@ class EdgeHunterApp:
     async def _refresh_course_markouts(self, stamp: int) -> None:
         for row in await self.repo.pending_course_markouts(stamp):
             entry = row["entered_at_ms"]
-            start = (entry + MINUTE - 1) // MINUTE * MINUTE
+            start = entry // MINUTE * MINUTE
             end = start + 15 * MINUTE
             try:
                 bars = await asyncio.to_thread(
@@ -1874,7 +1903,8 @@ class EdgeHunterApp:
                             self.pump_dump_engine.states[symbol] = working
                     continue
                 liqs = tuple(self.feed.store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms))
-                derivs = _shallow_derivatives(self.feed.phase_derivatives(symbol, now_ms))
+                # Ordinary closes use event time; an explicit OI retry advances the snapshot above.
+                derivs = _shallow_derivatives(self.feed.phase_derivatives(symbol, snapshot.as_of_ms))
                 spot_flow = tuple(self.feed.pump_dump_spot_flow(symbol))
                 samples_t = tuple(samples)
                 working_state = SymbolPumpDumpState.from_dict(asdict(state))

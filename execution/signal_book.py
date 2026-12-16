@@ -116,7 +116,8 @@ def course_markouts(direction, entry_ms, fill, candles):
     result = {}
     for minutes in (1, 5, 15):
         target = entry_ms + minutes * MINUTE_MS
-        opened = (target - 1) // MINUTE_MS * MINUTE_MS
+        # The candle must have closed by the horizon, even for an intraminute fill.
+        opened = target // MINUTE_MS * MINUTE_MS - MINUTE_MS
         close = by_open.get(opened)
         result[f"markout_{minutes}m_bps"] = (
             sign * (close / fill - 1) * 10_000 if close is not None and math.isfinite(close) else None

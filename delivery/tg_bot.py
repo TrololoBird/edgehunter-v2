@@ -450,9 +450,17 @@ class TelegramBot:
         for update in sorted(updates, key=lambda item: int(item["update_id"])):
             message = update.get("message", {})
             text = message.get("text", "")
+            head, *_ = text.strip().split(maxsplit=1) or ("",)
+            command = head.partition("@")[0].lower()
             if (self.chat_id is not None and str(message.get("chat", {}).get("id")) == str(self.chat_id)
-                    and text.startswith(("/coin4h", "/liq"))):
-                result = await self.handle_command(text)
+                    and command.startswith("/") and command[1:] in COMMAND_TOPICS):
+                try:
+                    result = await self.handle_command(text)
+                except Exception as exc:
+                    # Persist a reply and confirm this update even if its market lookup failed.
+                    # Keep reply enqueue and offset persistence outside this handler guard.
+                    logger.warning("Telegram command %s failed (%s)", command, type(exc).__name__)
+                    result = "Не удалось обработать команду. Проверь тикер и попробуй снова."
                 thread_id = message.get("message_thread_id")
                 topic = next((name for name, configured in self.topic_ids.items()
                               if configured and configured == thread_id), "BTC: план и уровни")

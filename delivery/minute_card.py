@@ -238,7 +238,7 @@ _PUMP_DUMP_TAG_LABELS = {
     "SHORT_TRIGGER": "подтверждение слома",
     "SHORT_BUILDUP_DUMP": "набор шортов",
     "LIQUIDATION_CASCADE": "каскад ликвидаций",
-    "NEAR_OVERHEAD_RES": "сопротивление <=5% выше",
+    "NEAR_OVERHEAD_RES": "сопротивление ≤5% выше",
 }
 
 _FUNDING_WINDOW_LABELS = {
@@ -309,7 +309,7 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
     squeeze_active = "SQUEEZE_FUEL_ACTIVE" in all_tags
     if sig_type == "IGNITION":
         header = f"🚀 <b>{symbol} · Импульс 5m (IGNITION) · LONG-радар</b>"
-        action_line = "Импульс 5m: прорыв с объёмом >=5×, ростом OI и положительной дельтой"
+        action_line = "Импульс 5m: прорыв с объёмом ≥5×, ростом OI и положительной дельтой"
     elif sig_type == "EARLY_IGNITION":
         header = f"🚀 <b>{symbol} · Старт разгона · LONG-радар</b>"
         action_line = "Старт разгона: подтверждён объёмом, ростом OI и положительным CVD"
@@ -417,7 +417,7 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
         if base_lvl and high_lvl:
             lines.append(f"Тип плана: IGNITION 5m · База {_px(base_lvl)} · Пик {_px(high_lvl)}")
         if "NEAR_OVERHEAD_RES" in all_tags:
-            lines.append("⚠️ Контекст: рядом сопротивление (<=5%) старшего ТФ")
+            lines.append("⚠️ Контекст: рядом сопротивление (≤5%) старшего ТФ")
     if sig_type in {"LOCAL_IMPULSE_INVALIDATION", "PUMP_EXHAUSTION", "CLIMAX_WARNING", "CLIMAX_SHORT_WATCH", "DUMP_CONFIRMATION", "DUMP_START", "CONTINUATION_LONG"}:
         mss_txt = _px(mss_lvl) if (mss_lvl is not None and isfinite(mss_lvl) and mss_lvl > 0) else None
         local_txt = _px(local_lvl) if (local_lvl is not None and isfinite(local_lvl) and local_lvl > 0) else None

@@ -158,6 +158,10 @@ class VSTUnavailable(RuntimeError):
     """A transport failure or malformed response with no execution guarantee."""
 
 
+class _EntryWindowExpired(RuntimeError):
+    """This attempt did not reach the HTTP transport."""
+
+
 class VSTRejected(RuntimeError):
     def __init__(self, code: int) -> None:
         super().__init__(f"BingX VST API code {code}")
@@ -240,7 +244,7 @@ class BingXVSTClient:
             await self._session.close()
             self._session = None
 
-    async def request(self, method, path, params=None, *, signed=True):
+    async def request(self, method, path, params=None, *, signed=True, not_after_ms: int | None = None):
         async with self._request_lock:
             await asyncio.sleep(max(0, 0.22 - (time.monotonic() - self._last_request)))
             assert_vst_endpoint(self.base_url)
@@ -262,6 +266,8 @@ class BingXVSTClient:
             url = URL(self.base_url.rstrip("/") + path + ("?" + query if query else ""), encoded=True)
             if url.host != VST_HOST:
                 raise ValueError("Unexpected BingX VST request host")
+            if not_after_ms is not None and now_ms() >= not_after_ms:
+                raise _EntryWindowExpired
             self._last_request = time.monotonic()
             try:
                 async with self._session.request(method, url, headers=headers, allow_redirects=False) as response:
@@ -316,7 +322,7 @@ class BingXVSTClient:
         row = (data.get("order") or data) if isinstance(data, dict) else {}
         return row if order_id(row) else None
 
-    async def place_entry(self, request):
+    async def place_entry(self, request, *, not_after_ms: int | None = None):
         # Any outcome that might have reached the exchange is resolved by deterministic client ID.
         payload = dict(request)
         cid = payload.get("clientOrderId")
@@ -327,10 +333,14 @@ class BingXVSTClient:
         for attempt in range(len(TRANSIENT_RETRY_BACKOFFS_S) + 1):
             error = None
             try:
-                data = await self.request("POST", ORDER, payload)
+                request_kwargs = {} if not_after_ms is None else {"not_after_ms": not_after_ms}
+                data = await self.request("POST", ORDER, payload, **request_kwargs)
                 row = (data.get("order") or data) if isinstance(data, dict) else {}
                 if order_id(row):
                     return row, None
+            except _EntryWindowExpired:
+                # An earlier attempt may still exist. Leave the intent for reconciliation.
+                return None, None
             except (VSTUnavailable, VSTRejected) as exc:
                 error = exc
             # 101400 also covers duplicate IDs. Non-transient rejections fail immediately without retry.
@@ -483,7 +493,7 @@ def _entry_rejection(
     if mode == "limit" and beyond_tp1_progress_limit(mark, entry, tp1, sign, ratio=Decimal("0.35")):
         return "VST_TOO_CLOSE_TO_TP1"
     net_risk = risk / reference + cost
-    rr_target = tp2
+    rr_target = tp1 if counter_trend else tp2
     net_reward = sign * (rr_target - reference) / reference - cost
     if net_reward < Decimal(str(min_rr)) * net_risk:
         return "VST_GEOMETRY_REJECTED"
@@ -888,7 +898,7 @@ class BingXVSTAdapter:
         touch_ms = self.observed_entry_touch(signal_id, symbol) if self.observed_entry_touch is not None else None
         entry_attempt = (attempt_ms, float(mark), touch_ms)
         try:
-            order, reason = await self.client.place_entry(request)
+            order, reason = await self.client.place_entry(request, not_after_ms=execution["entry_expires_ms"])
         except (VSTUnavailable, VSTRejected, asyncio.CancelledError):
             await self.repo.save_vst_trade(signal_id, now_ms(), {}, entry_attempt=entry_attempt)
             raise

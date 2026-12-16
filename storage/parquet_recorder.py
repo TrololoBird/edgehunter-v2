@@ -8,7 +8,6 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -21,11 +20,6 @@ from storage.parquet_schema import CANDLE_FIELDS, CANDLES, FLOW, FLOW_FIELDS, FL
 
 logger = logging.getLogger(__name__)
 _scan_fallbacks = 0
-
-
-@lru_cache(maxsize=4096)
-def _physical_schema(path: Path, identity: tuple[int, int, int]):
-    return pl.read_parquet_schema(path)
 
 
 def _market_rows(root: Path, symbol: str | Sequence[str], timeframe: str, start_ms: int, end_ms: int, *,
@@ -51,12 +45,11 @@ def _market_rows(root: Path, symbol: str | Sequence[str], timeframe: str, start_
         if len(paths) > 1 and all(p.name == "day.parquet" or p.name.startswith("stage-") for p in paths):
             reason = "different physical schemas or missing ingested_ns"
             try:
-                schemas = []
-                for path in paths:
-                    stat = path.stat()
-                    schemas.append(_physical_schema(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns)))
-                if "ingested_ns" in schemas[0] and all(s == schemas[0] for s in schemas[1:]):
-                    frame = pl.scan_parquet(paths).filter(predicate).collect()
+                # Let the strict batch scan validate schemas instead of opening every footer twice.
+                # Old files without ingestion stamps still need the per-file normalization below.
+                scan = pl.scan_parquet(paths, missing_columns="raise", extra_columns="raise")
+                if "ingested_ns" in scan.collect_schema():
+                    frame = scan.filter(predicate).collect()
                     return [] if frame.is_empty() else [normalized(frame, schema)]
             except pl.exceptions.PolarsError as exc:
                 reason = type(exc).__name__

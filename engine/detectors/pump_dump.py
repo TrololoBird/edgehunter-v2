@@ -589,18 +589,28 @@ def compute_pump_dump_features(
     )
 
     is_perp_only = snapshot.has_spot_market is False
-    oi_to_adv = (
-        oi_usd / snapshot.adv_24h
-        if oi_usd is not None and snapshot.adv_24h is not None and snapshot.adv_24h > 0
-        else None
-    )
     adv_24h = snapshot.adv_24h
     if adv_24h is None or not math.isfinite(adv_24h) or adv_24h <= 0:
+        adv_24h = None
         ticker_adv = (derivatives or {}).get("quote_volume_24h")
         if isinstance(ticker_adv, (float, int)) and math.isfinite(ticker_adv) and ticker_adv > 0:
             adv_24h = float(ticker_adv)
-        elif len(closed_15m) >= 48:
-            adv_24h = sum(b.quote_volume for b in closed_15m[-96:] if b.quote_volume and b.quote_volume > 0)
+        elif len(closed_15m) >= 96:
+            width = TIMEFRAME_MS["15m"]
+            end = as_of_ms // width * width
+            start = end - 96 * width
+            window = closed_15m[-96:]
+            if all(b.ts_ms == start + i * width and b.quote_volume is not None
+                   and math.isfinite(b.quote_volume) and b.quote_volume >= 0
+                   for i, b in enumerate(window)):
+                total = sum(b.quote_volume for b in window if b.quote_volume is not None)
+                if math.isfinite(total) and total > 0:
+                    adv_24h = total
+    oi_to_adv = (
+        oi_usd / adv_24h
+        if oi_usd is not None and math.isfinite(oi_usd) and oi_usd > 0 and adv_24h is not None
+        else None
+    )
     return PumpDumpFeatures(
         symbol=snapshot.symbol,
         as_of_ms=as_of_ms,

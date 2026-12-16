@@ -37,7 +37,26 @@ chmod -R a+rX /opt/uv-python
 sudo -u "$USER_NAME" bash -c "cd $APP && UV_PYTHON_INSTALL_DIR=/opt/uv-python /usr/local/bin/uv venv --python 3.14 .venv && .venv/bin/python -m ensurepip && .venv/bin/python -m pip install -r requirements.txt -c constraints.txt"
 
 # 5. firewall: SSH only - the dashboard listens on 127.0.0.1 and is reached through an SSH tunnel
-ufw allow OpenSSH
+# The OpenSSH UFW profile permits 22/tcp, not a VPS's custom SSH port.
+SSH_CONFIG=$(sshd -T)
+SSH_PORTS=$(awk '$1 == "port" { print $2 }' <<< "$SSH_CONFIG")
+if [[ -n ${SSH_CONNECTION:-} ]]; then
+  read -r _ _ _ SESSION_SSH_PORT <<< "$SSH_CONNECTION"
+  SSH_PORTS="${SSH_PORTS:+$SSH_PORTS$'\n'}${SESSION_SSH_PORT:?Missing server port in SSH_CONNECTION}"
+fi
+if [[ -z $SSH_PORTS ]]; then
+  echo "Cannot determine SSH ports; leaving UFW unchanged." >&2
+  exit 1
+fi
+while IFS= read -r port; do
+  [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || {
+    echo "Invalid SSH port; leaving UFW unchanged." >&2
+    exit 1
+  }
+done < <(sort -u <<< "$SSH_PORTS")
+while IFS= read -r port; do
+  ufw allow "$port/tcp"
+done < <(sort -u <<< "$SSH_PORTS")
 ufw --force enable
 
 # 6. the service

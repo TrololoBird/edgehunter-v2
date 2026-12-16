@@ -619,12 +619,12 @@ class MarketFeed(UniverseManager, GapRecovery):
                     "funding_max_age_ms": 16 * 60_000,
                 })
         if venue.get("oi_usd") is None:
-            oi_series = self._binance_oi_qty.get(symbol)
-            if oi_series:
-                latest_ts = max(oi_series)
+            oi_series = self._binance_oi_qty.get(symbol, {})
+            latest_ts = max((ts for ts in oi_series if 0 <= stamp - ts <= 300_000), default=None)
+            if latest_ts is not None:
                 qty = oi_series[latest_ts]
                 market = self.store.latest_market(symbol)
-                px = market[1] if market is not None and market[1] is not None else None
+                px = market[1] if market is not None and 0 <= stamp - market[0] <= 15_000 else None
                 if px is None:
                     candle = self.store.latest_candle(symbol, "1m", as_of_ms=stamp, require_taker_buy_quote=False)
                     px = candle.close if candle is not None else None

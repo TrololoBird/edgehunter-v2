@@ -97,40 +97,6 @@ def rsi14_series(bars: tuple[Candle, ...]) -> list[float | None]:
     return result
 
 
-def rsi_trendline_broken(bars: tuple[Candle, ...], direction: str, *, lookback: int = 40) -> bool:
-    """Detect an internal RSI(14) trendline break opposing the bounce direction."""
-    if len(bars) < 20:
-        return False
-    rsi = rsi14_series(bars)
-    last = len(bars) - 1
-    last_rsi = rsi[last]
-    if last_rsi is None or not math.isfinite(last_rsi):
-        return False
-    min_idx = max(14, len(bars) - lookback)
-    pivots = confirmed_pivots(bars)
-    if direction == "LONG":
-        lows = [p for p in pivots if p.side < 0 and min_idx <= p.index < last and rsi[p.index] is not None]
-        if len(lows) < 2:
-            return False
-        a, b = lows[-2], lows[-1]
-        ra, rb = rsi[a.index], rsi[b.index]
-        if ra is None or rb is None or b.index <= a.index or rb <= ra:
-            return False
-        projected = rb + (rb - ra) * (last - b.index) / (b.index - a.index)
-        return last_rsi < projected
-    if direction == "SHORT":
-        highs = [p for p in pivots if p.side > 0 and min_idx <= p.index < last and rsi[p.index] is not None]
-        if len(highs) < 2:
-            return False
-        a, b = highs[-2], highs[-1]
-        ra, rb = rsi[a.index], rsi[b.index]
-        if ra is None or rb is None or b.index <= a.index or rb >= ra:
-            return False
-        projected = rb + (rb - ra) * (last - b.index) / (b.index - a.index)
-        return last_rsi > projected
-    return False
-
-
 def classical_rsi_divergence(bars: tuple[Candle, ...], direction: str, *, lookback: int = 60) -> str | None:
     """Detect classical RSI(14) convergence (LONG) or divergence (SHORT) on approach."""
     if len(bars) < 20:

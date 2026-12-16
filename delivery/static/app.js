@@ -31,6 +31,7 @@
     const clean = String(raw || '').trim().toUpperCase().replace(/[\/\-\s]/g, '').replace(/:USDT$/, '');
     if (!clean) return '';
     const base = clean.endsWith('USDT') && clean.length > 4 ? clean.slice(0, -4) : clean;
+    if (base === 'MOG') return '1000000MOGUSDT';
     if (WRAPPED_ASSETS.has(base)) return `1000${base}USDT`;
     return `${base}USDT`;
   };
@@ -171,7 +172,7 @@
   function setWsStatus(connected) {
     const el = $('ws-status');
     el.textContent = connected ? 'WS подключён' : 'WS переподключается';
-    el.className = 'status-pill warn';
+    el.className = `status-pill ${connected ? 'ok' : 'warn'}`;
   }
   function setPriceStatus() {
     const coin = state.coin;
@@ -207,8 +208,12 @@
           : sources.some(s => s.includes('session_ny')) ? 'NY'
             : sources.some(s => s.includes('session_london')) ? 'LDN' : '');
     const fvg = sources.some(s => s.toLowerCase().includes('fvg')) ? 'FVG' : '';
+    const kind = {
+      RANGE: 'База', POC: 'POC', FLIP_POC: 'Flip POC', STOP_VOLUME: 'Стоп-объём',
+      PP_TRUE: 'Истинный ПП', PP_EARLY: 'Ранний ПП',
+    }[zone.structure?.kind];
     const watch = zone.structure?.freshness === 'WEAKENED' ? '(набл.)' : '';
-    return [side, tf, fvg, watch].filter(Boolean).join(' ');
+    return [side, tf, kind, fvg, watch].filter(Boolean).join(' ');
   };
   const STATS_PARAM_KEYS = ['period', 'logic_version', 'strategy_id', 'stats_tf', 'stats_symbol', 'stats_direction', 'profile_method', 'entry_mode', 'decision_policy_id'];
   function syncUrl({ push = false } = {}) {
@@ -250,7 +255,7 @@
 
   function selectSymbol(rawSymbol, options = {}) {
     const symbol = normalizeSymbolInput(rawSymbol) || state.symbol;
-    state.reviewedSignalId = options.reviewTrade ? options.signalId : null;
+    state.reviewedSignalId = options.signalId || null;
     if (options.signalId) setChartMode('structure');
     if (options.openAnalytics || symbol !== state.symbol) {
       state.signalId = options.signalId || null;
@@ -339,6 +344,17 @@
     return chart;
   }
 
+  function candleVolumePoint(bar) {
+    return Number.isFinite(bar.volume) && bar.volume >= 0
+      ? { time: Math.floor(bar.ts_ms / 1000), value: bar.volume,
+          color: (bar.close >= bar.open ? C.green : C.red) + (bar.bar_status === 'final' ? 'a0' : '60') }
+      : null;
+  }
+
+  function sizeTerminalPanes(chart) {
+    chart.panes().forEach((pane, index) => pane.setStretchFactor([5, 1.25, 1.5][index] ?? 1));
+  }
+
   function initializeCharts() {
     if (state.charts) return;
     if (!window.LightweightCharts) {
@@ -351,7 +367,12 @@
     }, 0);
     const zonePrimitive = new CourseZonePrimitive(price, main);
     main.attachPrimitive(zonePrimitive);
-    state.charts = { price, main, zoneLines: [], zonePrimitive, levels: [] };
+    const volume = price.addSeries(LightweightCharts.HistogramSeries, {
+      title: 'Объём', priceFormat: { type: 'volume' }, priceLineVisible: false, lastValueVisible: false,
+    }, 1);
+    volume.priceScale().applyOptions({ scaleMargins: { top: 0.15, bottom: 0 } });
+    sizeTerminalPanes(price);
+    state.charts = { price, main, volume, zoneLines: [], zonePrimitive, levels: [] };
     const refreshLabels = () => scheduleChartLabels(state.charts);
     price.timeScale().subscribeVisibleLogicalRangeChange(refreshLabels);
     price.timeScale().subscribeSizeChange(refreshLabels);
@@ -495,11 +516,11 @@
       const series = ch.flowSeries[row.key] ??= ch.price.addSeries(
         row.histogram ? LightweightCharts.HistogramSeries : LightweightCharts.LineSeries,
         { color: row.color, lineWidth: 2, priceLineVisible: false,
-          lastValueVisible: false, priceFormat: { type: 'custom', formatter: fmtUsd } }, 1);
+          lastValueVisible: false, priceFormat: { type: 'custom', formatter: fmtUsd } }, 2);
       series.priceScale().applyOptions({ scaleMargins: { top: 0.16, bottom: 0.12 }, alignLabels: true, entireTextOnly: true });
       series.setData(row.points);
     }
-    ch.price.panes().forEach((pane, index) => pane.setStretchFactor(index ? 1 : 4));
+    sizeTerminalPanes(ch.price);
   }
 
   class CourseZonePrimitive {
@@ -598,28 +619,43 @@
           if (hi == null || lo == null) continue;
           const top = Math.min(hi, lo);
           const height = Math.max(1, Math.abs(hi - lo));
-          occupied.push((hi + lo) / 2);
-          context.fillStyle = color + (selected ? '33' : '1c');
-          context.fillRect(left, top, length, height);
-          context.strokeStyle = color + (selected ? 'ff' : meta.freshness === 'WEAKENED' ? '55' : 'b0');
+          const rangeBoundary = collapsedRange ? this.series.priceToCoordinate(zone.low) : null;
+          occupied.push(rangeBoundary ?? (hi + lo) / 2);
+          if (!collapsedRange) {
+            context.fillStyle = color + (selected ? '33' : '1c');
+            context.fillRect(left, top, length, height);
+          }
+          // A collapsed RANGE has one working level. Its broad base is context, not an entry band.
+          context.strokeStyle = color + (collapsedRange ? (selected ? '99' : '66')
+            : selected ? 'ff' : meta.freshness === 'WEAKENED' ? '55' : 'b0');
           context.lineWidth = 1;
-          context.setLineDash(meta.freshness === 'WEAKENED' ? [4, 4] : []);
-          context.strokeRect(left, top, length, height);
-          if (this.labelledIds?.has(zone.zone_id) && height > 0 && length > 55) {
+          context.setLineDash(collapsedRange || meta.freshness === 'WEAKENED' ? [4, 4] : []);
+          const baseEnd = collapsedRange && Number.isFinite(meta.breakout_at_ms)
+            ? this.barTimes.find(time => time >= meta.breakout_at_ms / 1000) : null;
+          const baseRight = baseEnd == null ? null : scale.timeToCoordinate(baseEnd);
+          const boxWidth = baseRight == null ? length : Math.max(1, Math.min(length, baseRight - left));
+          context.strokeRect(left, top, boxWidth, height);
+          if (rangeBoundary != null) {
+            context.fillStyle = color + (meta.freshness === 'WEAKENED' && !selected ? '88' : 'e6');
+            context.fillRect(left, rangeBoundary, length, selected ? 2 : 1);
+          }
+          if (this.labelledIds?.has(zone.zone_id) && mediaSize.width >= 76) {
             const label = formatZoneLabel(zone);
-            const preferred = zone.side === 'resistance' ? top + 8 : top + height - 8;
+            const preferred = rangeBoundary != null ? rangeBoundary + (zone.side === 'resistance' ? 8 : -8)
+              : zone.side === 'resistance' ? top + 8 : top + height - 8;
             const anchor = Math.max(9, Math.min(mediaSize.height - 9, preferred));
             const y = [anchor, anchor + 16, anchor - 16].find(row =>
               row >= 9 && row <= mediaSize.height - 9 && labelRows.every(other => Math.abs(row - other) >= 15));
-            if (y != null && Math.abs(y - preferred) <= 20 && left < mediaSize.width * 0.78) {
+            if (y != null && Math.abs(y - preferred) <= 20) {
               labelRows.push(y);
               context.font = '10px Inter, system-ui, sans-serif';
               context.textBaseline = 'middle';
-              const badgeWidth = Math.min(length - 8, context.measureText(label).width + 10);
+              const badgeWidth = Math.min(mediaSize.width - 8, context.measureText(label).width + 10);
+              const badgeLeft = Math.min(left + 3, mediaSize.width - badgeWidth - 4);
               context.fillStyle = 'rgba(11, 17, 27, 0.8)';
-              context.fillRect(left + 3, y - 7, badgeWidth, 14);
+              context.fillRect(badgeLeft, y - 7, badgeWidth, 14);
               context.fillStyle = color;
-              context.fillText(label, left + 8, y, badgeWidth - 10);
+              context.fillText(label, badgeLeft + 5, y, badgeWidth - 10);
             }
           }
           if (selected && Number.isFinite(meta.poc)) {
@@ -742,6 +778,7 @@
       }
       const bars = (data.candles || []).map(b => ({ time: Math.floor(b.ts_ms / 1000), open: b.open, high: b.high, low: b.low, close: b.close }));
       ch.main.setData(bars);
+      ch.volume.setData((data.candles || []).map(candleVolumePoint).filter(Boolean));
       ch.lastBarTime = bars.at(-1)?.time ?? -Infinity;
       ch.lastFinalTime = (data.candles || []).filter(bar => bar.bar_status === 'final').at(-1)?.ts_ms / 1000;
       if (!Number.isFinite(ch.lastFinalTime)) ch.lastFinalTime = -Infinity;
@@ -1041,9 +1078,9 @@
   };
   const formatZoneSource = (src) => {
     if (zoneSourceLabels[src]) return zoneSourceLabels[src];
-    const m = String(src || '').match(/^course_(pp_early|pp_true|flip_poc|poc|range)_(.+)$/i);
+    const m = String(src || '').match(/^course_(pp_early|pp_true|flip_poc|poc|range|stop_volume)_(.+)$/i);
     if (!m) return src;
-    const kinds = { poc: 'POC', pp_early: 'Ранний ПП', pp_true: 'Истинный ПП', range: 'Диапазон', flip_poc: 'Flip POC' };
+    const kinds = { poc: 'POC', pp_early: 'Ранний ПП', pp_true: 'Истинный ПП', range: 'Диапазон', flip_poc: 'Flip POC', stop_volume: 'Стоп-объём' };
     return `${kinds[m[1].toLowerCase()] || m[1]} ${m[2]}`;
   };
 
@@ -1154,9 +1191,17 @@
     const micro = z => !z.chartRangeEdge && z.structure?.freshness === 'WEAKENED' && (
       (distance(z) < 0.35 * atr && (!keyKinds.has(z.structure.kind) || z.high - z.low < 0.35 * atr)) || boxes.some(([low, high]) => low <= z.low && z.high <= high && z.high - z.low < high - low)
     );
+    const primaryBase = zones.filter(z => {
+      const meta = z.structure;
+      return meta?.kind === 'RANGE' && meta.timeframe === data.timeframe
+        && meta.base_low < price && price < meta.base_high;
+    }).sort((a, b) => Number(b.structure.freshness === 'FRESH') - Number(a.structure.freshness === 'FRESH')
+      || Math.abs((a.structure.base_low + a.structure.base_high) / 2 - price)
+        - Math.abs((b.structure.base_low + b.structure.base_high) / 2 - price)
+      || b.structure.breakout_at_ms - a.structure.breakout_at_ms)[0];
     const oppositeEdges = zones.flatMap(z => {
       const meta = z.structure;
-      if (meta?.kind !== 'RANGE' || !(meta.base_low < price && price < meta.base_high)
+      if (z === primaryBase || meta?.kind !== 'RANGE' || !(meta.base_low < price && price < meta.base_high)
           || !['support', 'resistance'].includes(z.side)) return [];
       const side = z.side === 'support' ? 'resistance' : 'support';
       const edge = side === 'resistance' ? meta.base_high : meta.base_low;
@@ -1173,7 +1218,7 @@
           || tier(a) - tier(b)
           || senior(b) - senior(a)
           || distance(a) - distance(b) || (b.score || 0) - (a.score || 0));
-      const selected = [];
+      const selected = primaryBase?.side === side ? [primaryBase] : [];
       for (const zone of candidates) {
         if (selected.some(other => overlaps(zone, other))) continue;
         if (!zone.chartRangeEdge && tier(zone) && candidates.some(other =>
@@ -1244,8 +1289,15 @@
     };
     if (mode === 'structure') {
       const impulse = data.impulse_phase === 'DUMP_QUALIFIED' ? 'Dump' : 'Pump';
-      const daily = data.ppoc_1d ?? data.dpoc_1d;
-      const dailyLabel = data.ppoc_1d != null ? 'pPOC 1d' : 'dPOC';
+      const daily = data.dpoc_1d ?? data.ppoc_1d;
+      const dailyLabel = data.dpoc_1d != null ? 'POC дня' : 'POC пред. дня';
+      const bases = [...shown.values()].filter(z => !z.chartRangeEdge && z.structure?.kind === 'RANGE'
+        && Number.isFinite(z.structure.volume_poc) && z.structure.volume_poc >= z.structure.base_low
+        && z.structure.volume_poc <= z.structure.base_high);
+      const base = bases.find(z => z.zone_id === linkedId)
+        ?? bases.sort((a, b) => distance(a) - distance(b))[0];
+      if (base) nativeLine(base.structure.volume_poc, `POC базы ${base.structure.timeframe}`,
+        C.amber, LightweightCharts.LineStyle.Dashed);
       const mergedPoc = daily > 0 && data.imp_poc > 0 && Math.abs(data.imp_poc / daily - 1) < 0.0015;
       for (const [price, label, color] of [
         [data.imp_vwap, `${impulse} VWAP`, C.blue],
@@ -1297,7 +1349,7 @@
       for (const wall of (walls || []).slice(0, 8)) {
         const side = wall.side === 'bid' ? 'Bid · покупка' : 'Ask · продажа';
         add(wall.price, `${wall.side === 'bid' ? 'Bid' : 'Ask'} ${fmtUsd(wall.notional_usd)}`,
-          wall.side === 'bid' ? C.green : C.red, 3, { side, source: wall.venue || source, stamp: data.as_of_ms, usd: wall.notional_usd });
+          wall.side === 'bid' ? C.green : C.red, 3, { side, source: wall.venue || 'Binance', stamp: data.as_of_ms, usd: wall.notional_usd });
       }
     }
     const prices = plan || ch.fitPlan ? nativePrices : [];
@@ -2288,6 +2340,8 @@
         if (time >= state.charts.lastBarTime && (!provisional || (current && time > state.charts.lastFinalTime))) {
           if (!provisional) state.charts.lastFinalTime = time;
           main.update({time,open:candle.open,high:candle.high,low:candle.low,close:candle.close});
+          const volumePoint = candleVolumePoint(candle);
+          if (volumePoint) state.charts.volume.update(volumePoint);
           if (time > state.charts.lastBarTime) state.charts.barTimes.push(time);
           state.charts.lastBarTime = time;
         }
@@ -2469,7 +2523,6 @@
     const btn = event.target.closest('[data-open-symbol]');
     if (btn) selectSymbol(btn.dataset.openSymbol, {
       openAnalytics: true, signalId: btn.dataset.signalId, direction: btn.dataset.signalDirection, tf: btn.dataset.signalTf,
-      reviewTrade: Boolean(btn.closest('#funnel-content, #stats-content, #pump-dump-content')),
     });
   });
   async function start() {

@@ -1859,9 +1859,14 @@ def create_app(
         if not web_authorized(websocket.headers.get("authorization", "")):
             await websocket.close(code=1008)
             return
-        symbol = websocket.query_params.get("symbol", "BTCUSDT").strip().upper()
+        raw_symbol = websocket.query_params.get("symbol", "BTCUSDT")
         timeframe = websocket.query_params.get("tf", "5m")
-        if timeframe not in TIMEFRAME_NAMES or not symbol.isalnum() or len(symbol) > 32:
+        if timeframe not in TIMEFRAME_NAMES or len(raw_symbol) > 40:
+            await websocket.close(code=1008)
+            return
+        try:
+            symbol = _normalize_symbol(raw_symbol)
+        except HTTPException:
             await websocket.close(code=1008)
             return
         if len(app.state.ws_clients) >= MAX_WS_CLIENTS:
@@ -2062,9 +2067,15 @@ async def _on_demand_coin_fallback(
         return None
     as_of_ms = _now_ms()
     width = TIMEFRAME_MS[timeframe]
+    visible = [bar for bar in candles if bar["ts_ms"] <= as_of_ms]
+    # Unbounded REST klines have no final bit. A stale response can still
+    # contain a forming tail even after its scheduled close on our clock.
     candles = [
-        {**bar, "bar_status": "final" if bar["ts_ms"] + width <= as_of_ms else "provisional"}
-        for bar in candles if bar["ts_ms"] <= as_of_ms
+        {**bar, "bar_status": (
+            "final" if index + 1 < len(visible) and bar["ts_ms"] + width <= as_of_ms
+            else "provisional"
+        )}
+        for index, bar in enumerate(visible)
     ]
     price = candles[-1]["close"] if candles else (pd_state or {}).get("last_close")
     if price is None and pd_state is None:
