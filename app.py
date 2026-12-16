@@ -884,6 +884,30 @@ class EdgeHunterApp:
     async def _archive_recovered_candles(self, symbol, timeframe, candles) -> None:
         await self.recorder.record_candles(symbol, timeframe, candles)
 
+    async def _archive_latest_candle(self, symbol, timeframe, as_of_ms, *, allow_incomplete_flow=False):
+        filters = {"require_taker_buy_quote": False} if allow_incomplete_flow else {}
+        candle = self.feed.store.latest_candle(symbol, timeframe, as_of_ms=as_of_ms, **filters)
+        if candle is None:
+            return
+        key = (symbol, timeframe)
+        last = self._queued_candle.get(key, -1)
+        if candle.ts_ms <= last:
+            return
+        if last >= 0 and candle.ts_ms - last > TIMEFRAME_MS[timeframe]:
+            rows = self.feed.store.candles(symbol, timeframe, as_of_ms=as_of_ms, **filters)
+            for missing in rows:
+                if last < missing.ts_ms < candle.ts_ms:
+                    await self.recorder.record_candle(symbol, timeframe, missing)
+                    self._queued_candle[key] = missing.ts_ms
+        await self.recorder.record_candle(symbol, timeframe, candle)
+        self._queued_candle[key] = candle.ts_ms
+
+    async def _archive_latest_flow(self, symbol):
+        latest = self.feed.store.latest_archival_flow(symbol, as_of_ms=_exchange_now_ms())
+        if latest is not None and latest.ts_ms > self._queued_flow.get(symbol, -1):
+            await self.recorder.record_flow(symbol, latest)
+            self._queued_flow[symbol] = latest.ts_ms
+
     async def _archive_market_updates(self, now_ms: int) -> None:
         if self.feed is None:
             raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
@@ -895,41 +919,12 @@ class EdgeHunterApp:
         for idx, symbol in enumerate(core, start=1):
             cur_ms = _exchange_now_ms()
             for timeframe in TIMEFRAME_MS:
-                candle = self.feed.store.latest_candle(symbol, timeframe, as_of_ms=cur_ms)
-                if candle is None:
-                    continue
-                key = (symbol, timeframe)
-                last = self._queued_candle.get(key, -1)
-                if candle.ts_ms > last:
-                    width = TIMEFRAME_MS[timeframe]
-                    if last >= 0 and candle.ts_ms - last > width:
-                        rows = self.feed.store.candles(symbol, timeframe, as_of_ms=cur_ms)
-                        for missing in rows:
-                            if last < missing.ts_ms < candle.ts_ms:
-                                await self.recorder.record_candle(symbol, timeframe, missing)
-                                self._queued_candle[key] = missing.ts_ms
-                    await self.recorder.record_candle(symbol, timeframe, candle)
-                    self._queued_candle[key] = candle.ts_ms
-            latest = self.feed.store.latest_archival_flow(symbol, as_of_ms=_exchange_now_ms())
-            if latest is not None and latest.ts_ms > self._queued_flow.get(symbol, -1):
-                await self.recorder.record_flow(symbol, latest)
-                self._queued_flow[symbol] = latest.ts_ms
+                await self._archive_latest_candle(symbol, timeframe, cur_ms)
+            await self._archive_latest_flow(symbol)
             if idx % 15 == 0:
                 await asyncio.sleep(0)
         for idx, symbol in enumerate(radar_1m, start=1):
-            candle = self.feed.store.latest_candle(symbol, "1m", as_of_ms=now_ms, require_taker_buy_quote=False)
-            if candle is not None:
-                key = (symbol, "1m")
-                last = self._queued_candle.get(key, -1)
-                if candle.ts_ms > last:
-                    if last >= 0 and candle.ts_ms - last > TIMEFRAME_MS["1m"]:
-                        rows = self.feed.store.candles(symbol, "1m", as_of_ms=now_ms, require_taker_buy_quote=False)
-                        for missing in rows:
-                            if last < missing.ts_ms < candle.ts_ms:
-                                await self.recorder.record_candle(symbol, "1m", missing)
-                                self._queued_candle[key] = missing.ts_ms
-                    await self.recorder.record_candle(symbol, "1m", candle)
-                    self._queued_candle[key] = candle.ts_ms
+            await self._archive_latest_candle(symbol, "1m", now_ms, allow_incomplete_flow=True)
             if idx % 15 == 0:
                 await asyncio.sleep(0)
 
@@ -1197,36 +1192,39 @@ class EdgeHunterApp:
                 self._major_move_acks.pop(key)
             now = _exchange_now_ms()
             for symbol in MAJOR_MOVE_THRESHOLDS:
-                latest = self.feed.store.latest_candle(symbol, "1m", as_of_ms=now,
-                                                       require_taker_buy_quote=False)
-                if latest is None or latest.ts_ms <= last_checked.get(symbol, -1) or now - latest.ts_ms > 2 * MINUTE:
-                    continue
-                bars = self.feed.store.candles(symbol, "1m", as_of_ms=now, max_items=30,
-                                               require_taker_buy_quote=False)
-                move = next((candidate for candidate in detect_major_moves(symbol, bars)
-                             if major_move_allowed(
-                                 symbol, candidate, cooldowns,
-                                 recent_rebound_ms=self._recent_macro_rebound_ms.get(symbol),
-                                 allow_sol=self.settings.tg_send_sol_major_moves,
-                             )), None)
-                if move is not None:
-                    price = f"{move.price:,.1f}".replace(",", "\u00a0")
-                    before = f"{move.start_price:,.1f}".replace(",", "\u00a0")
-                    body = f"⚡ <b>{symbol} {move.change_pct:+.1f}% за {move.minutes}м</b> · {price} (было {before})"
-                    link = terminal_link(symbol, tf=f"{move.minutes}m" if f"{move.minutes}m" in TIMEFRAME_MS else "15m", direction=move.direction)
-                    if link:
-                        body = f"{body}\n{link}"
-                    if not await self._deliver_market_event(symbol, body, topic=self.bot.zone_alert_topic()):
-                        continue
-                    key = symbol, move.direction
-                    self._major_move_acks[key] = cooldowns[key] = move.closes_at_ms
-                    await self.repo.mark_major_move_delivered(*key, move.closes_at_ms)
-                    self._major_move_acks.pop(key)
-                last_checked[symbol] = latest.ts_ms
+                await self._check_major_move(symbol, now, cooldowns, last_checked)
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=5)
             except TimeoutError:
                 pass
+
+    async def _check_major_move(self, symbol, now, cooldowns, last_checked):
+        latest = self.feed.store.latest_candle(symbol, "1m", as_of_ms=now,
+                                               require_taker_buy_quote=False)
+        if latest is None or latest.ts_ms <= last_checked.get(symbol, -1) or now - latest.ts_ms > 2 * MINUTE:
+            return
+        bars = self.feed.store.candles(symbol, "1m", as_of_ms=now, max_items=30,
+                                       require_taker_buy_quote=False)
+        move = next((candidate for candidate in detect_major_moves(symbol, bars)
+                     if major_move_allowed(
+                         symbol, candidate, cooldowns,
+                         recent_rebound_ms=self._recent_macro_rebound_ms.get(symbol),
+                         allow_sol=self.settings.tg_send_sol_major_moves,
+                     )), None)
+        if move is not None:
+            price = f"{move.price:,.1f}".replace(",", "\u00a0")
+            before = f"{move.start_price:,.1f}".replace(",", "\u00a0")
+            body = f"⚡ <b>{symbol} {move.change_pct:+.1f}% за {move.minutes}м</b> · {price} (было {before})"
+            link = terminal_link(symbol, tf=f"{move.minutes}m" if f"{move.minutes}m" in TIMEFRAME_MS else "15m", direction=move.direction)
+            if link:
+                body = f"{body}\n{link}"
+            if not await self._deliver_market_event(symbol, body, topic=self.bot.zone_alert_topic()):
+                return
+            key = symbol, move.direction
+            self._major_move_acks[key] = cooldowns[key] = move.closes_at_ms
+            await self.repo.mark_major_move_delivered(*key, move.closes_at_ms)
+            self._major_move_acks.pop(key)
+        last_checked[symbol] = latest.ts_ms
 
     def _has_macro_rebound_anchor(self, symbol: str, low_px: float, high_px: float, as_of_ms: int) -> bool:
         if self._active_support_anchor(symbol, low_px, high_px, as_of_ms):

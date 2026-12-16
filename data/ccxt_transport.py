@@ -318,24 +318,14 @@ class _BatchedLiquidations:
             return super().handle_liquidation(client, message)
         rows = []
         by_symbol = defaultdict(list)
-        for raw in raw_rows:
-            if not isinstance(raw, dict):
-                continue
-            if self.id == "okx":
-                details = raw.get("details")
-                if not isinstance(details, list):
-                    continue
-                entries = ({**raw, "details": [detail]} for detail in details if isinstance(detail, dict))
-            else:
-                entries = (raw,)
-            for entry in entries:
-                row = self.parse_ws_liquidation(entry)
-                row.update(
-                    price_kind="bankruptcy",
-                    qty_source="reported_size" if self.id == "okx" else "executed_size",
-                )
-                rows.append(row)
-                by_symbol[row.get("symbol")].append(row)
+        for entry in self._liquidation_entries(raw_rows):
+            row = self.parse_ws_liquidation(entry)
+            row.update(
+                price_kind="bankruptcy",
+                qty_source="reported_size" if self.id == "okx" else "executed_size",
+            )
+            rows.append(row)
+            by_symbol[row.get("symbol")].append(row)
         if not rows:
             return
         if self.on_liquidation_frame is not None:
@@ -343,6 +333,19 @@ class _BatchedLiquidations:
         client.resolve(rows, "liquidations")
         for symbol, batch in by_symbol.items():
             client.resolve(batch, "liquidations::" + symbol)
+
+    def _liquidation_entries(self, raw_rows):
+        for raw in raw_rows:
+            if not isinstance(raw, dict):
+                continue
+            if self.id != "okx":
+                yield raw
+                continue
+            details = raw.get("details")
+            if isinstance(details, list):
+                for detail in details:
+                    if isinstance(detail, dict):
+                        yield {**raw, "details": [detail]}
 
 
 class MultiExchangeTransport:
@@ -455,34 +458,10 @@ class MultiExchangeTransport:
     async def __aenter__(self) -> MultiExchangeTransport:
         for client in self.clients.values():
             self._attach_session(client)
-        async def load(venue: str) -> None:
-            async with asyncio.timeout(24 if venue == "binanceusdm" else 15):
-                markets = await self.rest(venue, "load_markets")
-            instruments = {}
-            for market in markets.values():
-                instrument = InstrumentId.from_market(venue, market)
-                if instrument is not None:
-                    instruments[instrument.native_id] = instrument
-                    self.by_asset[instrument.asset].append(instrument)
-            if not instruments:
-                raise RuntimeError(f"{venue}: no eligible perpetual markets")
-            self.instruments[venue] = instruments
-            logger.info("CCXT %s loaded %d perpetual markets", venue, len(instruments))
-
-        async def retry(venue: str) -> None:
-            while True:
-                await asyncio.sleep(30)
-                try:
-                    await load(venue)
-                except Exception as error:
-                    logger.warning("CCXT %s catalog retry failed: %s", venue, type(error).__name__)
-                else:
-                    self.catalog_updated.set()
-                    return
 
         venues = tuple(self.clients)
         try:
-            jobs = [load(venue) for venue in venues]
+            jobs = [self._load_initial_catalog(venue) for venue in venues]
             if self.include_spot and "binanceusdm" in self.clients:
                 jobs.append(self.binance_spot())
             results = await asyncio.gather(*jobs, return_exceptions=True)
@@ -493,13 +472,38 @@ class MultiExchangeTransport:
                     if venue == "binanceusdm":
                         raise result
                     logger.warning("CCXT %s catalog deferred: %s", venue, type(result).__name__)
-                    task = asyncio.create_task(retry(venue), name=f"ccxt-catalog-retry-{venue}")
+                    task = asyncio.create_task(self._retry_initial_catalog(venue), name=f"ccxt-catalog-retry-{venue}")
                     self._market_retries.add(task)
                     task.add_done_callback(self._market_retries.discard)
         except BaseException:
             await self.close()
             raise
         return self
+
+    async def _load_initial_catalog(self, venue: str) -> None:
+        async with asyncio.timeout(24 if venue == "binanceusdm" else 15):
+            markets = await self.rest(venue, "load_markets")
+        instruments = {}
+        for market in markets.values():
+            instrument = InstrumentId.from_market(venue, market)
+            if instrument is not None:
+                instruments[instrument.native_id] = instrument
+                self.by_asset[instrument.asset].append(instrument)
+        if not instruments:
+            raise RuntimeError(f"{venue}: no eligible perpetual markets")
+        self.instruments[venue] = instruments
+        logger.info("CCXT %s loaded %d perpetual markets", venue, len(instruments))
+
+    async def _retry_initial_catalog(self, venue: str) -> None:
+        while True:
+            await asyncio.sleep(30)
+            try:
+                await self._load_initial_catalog(venue)
+            except Exception as error:
+                logger.warning("CCXT %s catalog retry failed: %s", venue, type(error).__name__)
+            else:
+                self.catalog_updated.set()
+                return
 
     async def __aexit__(self, *_: object) -> None:
         await self.close()
@@ -588,8 +592,7 @@ class MultiExchangeTransport:
             raise
         except Exception as exc:
             if not breaker.until or probe:
-                breaker.finish(time.monotonic(), network_failure=isinstance(exc, NetworkError)
-                               or (isinstance(exc, TimeoutError) and not isinstance(exc, RestStageTimeout)))
+                breaker.finish(time.monotonic(), network_failure=self._is_rest_network_failure(exc))
             if watch_oi and isinstance(exc, RequestTimeout):
                 raise RestStageTimeout("http", exc) from exc
             raise
@@ -600,6 +603,12 @@ class MultiExchangeTransport:
         finally:
             _watch_oi_budget.reset(stage_token)
             _priority.reset(token)
+
+    @staticmethod
+    def _is_rest_network_failure(exc: Exception) -> bool:
+        return isinstance(exc, NetworkError) or (
+            isinstance(exc, TimeoutError) and not isinstance(exc, RestStageTimeout)
+        )
 
     async def binance_klines(self, symbol: str, timeframe: str, limit: int,
                              *, interactive: bool = False, start_ms: int | None = None,
@@ -709,9 +718,13 @@ class MultiExchangeTransport:
                 val = abs(float(pos.get("positionValue") or 0.0))
             except (TypeError, ValueError):
                 continue
-            if coin and math.isfinite(size) and (size > 0.0 or size < 0.0) and math.isfinite(val) and val > 0.0:
+            if coin and self._is_valid_open_position(size, val):
                 out[coin] = out.get(coin, 0.0) + (val if size > 0.0 else -val)
         return out
+
+    @staticmethod
+    def _is_valid_open_position(size: float, value: float) -> bool:
+        return math.isfinite(size) and (size > 0.0 or size < 0.0) and math.isfinite(value) and value > 0.0
 
     async def open_interest_history(self, instrument: InstrumentId, timeframe: str,
                                     limit: int, *, interactive: bool = False) -> list[dict[str, Any]]:

@@ -144,6 +144,149 @@ class LiquidationMap:
     cascade_threshold: Optional[float]
 
 
+@dataclass(slots=True)
+class _CexBasket:
+    created_ts_ms: int
+    side: str
+    price: float
+    notional: float
+
+
+def _price_crossed(side: str, liq_price: float, value: Optional[float]) -> bool:
+    return value is not None and (value <= liq_price if side == "long" else value >= liq_price)
+
+
+def _clip_radius(reference_price: Optional[float], atr_1h: Optional[float]) -> Optional[float]:
+    if reference_price is not None and (not math.isfinite(reference_price) or reference_price <= 0):
+        raise ValueError("reference_price должен быть конечным и положительным или None")
+    if atr_1h is not None and not math.isfinite(atr_1h):
+        raise ValueError("atr_1h должен быть конечным или None")
+    if reference_price is None:
+        return None
+    radius = 0.15 * reference_price
+    return min(6.0 * atr_1h, radius) if atr_1h is not None and atr_1h > 0 else radius
+
+
+def _round_magnet(magnet: Optional[LiquidationMagnet], tick_size: float) -> Optional[LiquidationMagnet]:
+    if magnet is None:
+        return None
+    return replace(magnet, price=round_to_tick(magnet.price, tick_size))
+
+
+def _confirmed_fact(position: HyperliquidPosition, as_of_ms: int) -> bool:
+    confirmed = position.confirmed_at
+    if confirmed is None or confirmed > as_of_ms or confirmed < position.source_as_of_ms:
+        return False
+    return (
+        0 <= as_of_ms - position.source_as_of_ms <= HL_MAX_POSITION_AGE_MS
+        and position.liquidation_price is not None
+        and position.notional_usd is not None
+        and math.isfinite(position.liquidation_price)
+        and math.isfinite(position.notional_usd)
+        and position.liquidation_price > 0
+        and position.notional_usd > 0
+        and position.side in {"long", "short"}
+    )
+
+
+def _fact_bin(position, liq_price, reference_price, closed_minutes):
+    crossed_now = _price_crossed(position.side, liq_price, reference_price)
+    crossed_closed = any(
+        bar.ts_ms >= position.source_as_of_ms
+        and _price_crossed(position.side, liq_price, bar.low if position.side == "long" else bar.high)
+        for bar in closed_minutes
+    )
+    return LiqBin(liq_price, position.side, position.notional_usd,
+                  ("hyperliquid_fact",), 1, hyperliquid_usd=position.notional_usd,
+                  binance_wick_crossed=crossed_now or crossed_closed)
+
+
+def _legacy_estimate_input_ok(source: CexEstimateInput) -> bool:
+    return not (
+        source.oi_delta_usd is None
+        or source.reference_price is None
+        or source.oi_delta_started_at_ms is None
+        or source.price_history is None
+        or not source.price_history
+        or source.oi_delta_started_at_ms > source.as_of_ms
+        or source.reference_price <= 0
+        or source.price_bar_ms <= 0
+        or not math.isfinite(source.oi_delta_usd)
+        or not math.isfinite(source.reference_price)
+    )
+
+
+def _estimate_prices(price, leverage, mmr):
+    return (
+        ("long", price * (1.0 - 1.0 / leverage) / max(1e-6, 1.0 - mmr)),
+        ("short", price * (1.0 + 1.0 / leverage) / (1.0 + mmr)),
+    )
+
+
+def _sweep_baskets(baskets, bar):
+    kept = []
+    burned = 0
+    burned_usd = 0.0
+    for basket in baskets:
+        extreme = bar.low if basket.side == "long" else bar.high
+        if _price_crossed(basket.side, basket.price, extreme):
+            burned += 1
+            burned_usd += basket.notional
+        else:
+            kept.append(basket)
+    return kept, burned, burned_usd
+
+
+def _add_delta_baskets(baskets, source, bar, bar_close_ms, delta_qty, leverage_grid, total_weight):
+    delta_usd = delta_qty * bar.close
+    ratio = _cumulative_long_share(source.long_short_ratios, bar, bar_close_ms)
+    long_share = max(0.25, min(0.75, ratio))
+    shares = {"long": long_share, "short": 1.0 - long_share}
+    for leverage, weight in leverage_grid:
+        if weight == 0:
+            continue
+        gross = delta_usd * weight / total_weight
+        for side, price in _estimate_prices(bar.close, leverage, source.maintenance_margin_pct):
+            share = shares[side]
+            if share > 0 and gross * share > 0:
+                baskets.append(_CexBasket(bar_close_ms, side, price, gross * share))
+
+
+def _scale_baskets(baskets, *, close, delta_qty, burned_usd, q_start):
+    burned_qty = burned_usd / close
+    remaining_reduction = max(0.0, abs(delta_qty) - burned_qty)
+    scale = max(0.0, 1.0 - remaining_reduction / q_start)
+    if scale <= 0.0:
+        baskets.clear()
+    else:
+        for basket in baskets:
+            basket.notional *= scale
+
+
+def _final_estimate_bins(baskets, source, last_15m_close, as_of_ms, reference_price):
+    trail_1m = [
+        c for c in (source.candles_1m or ())
+        if c.ts_ms >= last_15m_close and c.ts_ms + 60_000 <= as_of_ms
+    ]
+    extremes = {
+        "long": min((c.low for c in trail_1m if math.isfinite(c.low)), default=None),
+        "short": max((c.high for c in trail_1m if math.isfinite(c.high)), default=None),
+    }
+    final_ref = reference_price if reference_price is not None else source.reference_price
+    bins = []
+    burned = 0
+    for basket in baskets:
+        side, price = basket.side, basket.price
+        if _price_crossed(side, price, extremes[side]) or _price_crossed(side, price, final_ref):
+            burned += 1
+            continue
+        decay = 0.5 ** (max(0, as_of_ms - basket.created_ts_ms) / 86_400_000)
+        decayed = basket.notional * decay
+        if decayed > 0 and math.isfinite(decayed):
+            bins.append(LiqBin(price, side, decayed, ("cex_est",), 1, cex_est_usd=decayed))
+    return tuple(bins), burned
+
+
 class LiquidationMapEngine:
     """Aggregate confirmed on-chain positions and clearly labelled OI/leverage estimates."""
 
@@ -165,13 +308,7 @@ class LiquidationMapEngine:
         symbol: Optional[str] = None,
         hl_wallet_coverage: Optional[dict] = None,
     ) -> LiquidationMap:
-        if reference_price is not None and (not math.isfinite(reference_price) or reference_price <= 0):
-            raise ValueError("reference_price должен быть конечным и положительным или None")
-        if atr_1h is not None and not math.isfinite(atr_1h):
-            raise ValueError("atr_1h должен быть конечным или None")
-        window_radius = None if reference_price is None else 0.15 * reference_price
-        if window_radius is not None and atr_1h is not None and atr_1h > 0:
-            window_radius = min(6.0 * atr_1h, window_radius)
+        window_radius = _clip_radius(reference_price, atr_1h)
         fact = self._fact_layer(
             as_of_ms, reference_price, hyperliquid_positions, symbol,
             cex.candles_1m if cex is not None else None,
@@ -192,8 +329,8 @@ class LiquidationMapEngine:
         if tick_size is not None:
             if not math.isfinite(tick_size) or tick_size <= 0:
                 raise ValueError("tick_size должен быть конечным и положительным")
-            top = replace(top, price=round_to_tick(top.price, tick_size)) if top is not None else None
-            bottom = replace(bottom, price=round_to_tick(bottom.price, tick_size)) if bottom is not None else None
+            top = _round_magnet(top, tick_size)
+            bottom = _round_magnet(bottom, tick_size)
             cascade = round_to_tick(cascade, tick_size) if cascade is not None else None
         return LiquidationMap(as_of_ms, reference_price, fact, estimate, bins, top, bottom, cascade)
 
@@ -243,19 +380,7 @@ class LiquidationMapEngine:
             coin, multiplier = _hyperliquid_coin(position.coin)
             if target_coin is not None and coin != target_coin:
                 continue
-            if (
-                position.confirmed_at is None
-                or position.confirmed_at > as_of_ms
-                or not 0 <= as_of_ms - position.source_as_of_ms <= HL_MAX_POSITION_AGE_MS
-                or position.confirmed_at < position.source_as_of_ms
-                or position.liquidation_price is None
-                or position.notional_usd is None
-                or not math.isfinite(position.liquidation_price)
-                or not math.isfinite(position.notional_usd)
-                or position.liquidation_price <= 0
-                or position.notional_usd <= 0
-                or position.side not in {"long", "short"}
-            ):
+            if not _confirmed_fact(position, as_of_ms):
                 excluded += 1
                 continue
             ages.append(as_of_ms - position.source_as_of_ms)
@@ -263,18 +388,7 @@ class LiquidationMapEngine:
             liq_price = position.liquidation_price
             if target_coin is not None:
                 liq_price *= target_multiplier / multiplier
-            crossed_now = reference_price is not None and (
-                (position.side == "long" and reference_price <= liq_price)
-                or (position.side == "short" and reference_price >= liq_price)
-            )
-            crossed_closed = any(
-                bar.ts_ms >= position.source_as_of_ms
-                and (bar.low <= liq_price if position.side == "long" else bar.high >= liq_price)
-                for bar in closed_minutes
-            )
-            bins.append(LiqBin(liq_price, position.side, position.notional_usd,
-                               ("hyperliquid_fact",), 1, hyperliquid_usd=position.notional_usd,
-                               binance_wick_crossed=crossed_now or crossed_closed))
+            bins.append(_fact_bin(position, liq_price, reference_price, closed_minutes))
         return LiquidationLayer("Hyperliquid Fact", tuple(bins), True, excluded,
                                 oldest_age_ms=max(ages, default=None), newest_age_ms=min(ages, default=None))
 
@@ -299,19 +413,11 @@ class LiquidationMapEngine:
                 source, as_of_ms, reference_price, leverage_grid, total_weight,
             )
 
-        if (
-            source.oi_delta_usd is None
-            or source.reference_price is None
-            or source.oi_delta_started_at_ms is None
-            or source.price_history is None
-            or not source.price_history
-            or source.oi_delta_started_at_ms > source.as_of_ms
-            or source.reference_price <= 0
-            or source.price_bar_ms <= 0
-            or not math.isfinite(source.oi_delta_usd)
-            or not math.isfinite(source.reference_price)
-        ):
+        if not _legacy_estimate_input_ok(source):
             return None
+        return self._legacy_cex_layer(source, reference_price, leverage_grid, total_weight)
+
+    def _legacy_cex_layer(self, source, reference_price, leverage_grid, total_weight):
         if source.oi_delta_usd <= 0:
             return LiquidationLayer(
                 CEX_EST_LAYER_NAME, (), True, note="Нет активных расчётных корзин CEX (24ч)"
@@ -322,13 +428,8 @@ class LiquidationMapEngine:
             if weight == 0:
                 continue
             allocated = source.oi_delta_usd * weight / total_weight / 2
-            long_price = source.reference_price * (1 - 1 / leverage) / max(1e-6, 1 - mmr)
-            short_price = source.reference_price * (1 + 1 / leverage) / (1 + mmr)
-            for side, liq_price in (("long", long_price), ("short", short_price)):
-                crossed = reference_price is not None and (
-                    reference_price <= liq_price if side == "long" else reference_price >= liq_price
-                )
-                if crossed or self._basket_burned(source, side, liq_price):
+            for side, liq_price in _estimate_prices(source.reference_price, leverage, source.maintenance_margin_pct):
+                if _price_crossed(side, liq_price, reference_price) or self._basket_burned(source, side, liq_price):
                     burned += 1
                     continue
                 bins.append(LiqBin(liq_price, side, allocated, ("cex_est",), 1, cex_est_usd=allocated))
@@ -352,91 +453,28 @@ class LiquidationMapEngine:
             return None
         sample_ts = [item[0] for item in samples]
         sample_vals = [item[1] for item in samples]
-        mmr = source.maintenance_margin_pct
-        baskets: list[list] = []
+        baskets: list[_CexBasket] = []
         burned = 0
 
         for bar in bars_15m:
-            burned_usd = 0.0
-            # 1. Sweep open baskets hit by this 15m candle before adding new flow.
-            if baskets:
-                kept: list[list] = []
-                for basket in baskets:
-                    side, liq_px = basket[1], basket[2]
-                    hit = (side == "long" and bar.low <= liq_px) or (side == "short" and bar.high >= liq_px)
-                    if hit:
-                        burned += 1
-                        burned_usd += basket[3]
-                    else:
-                        kept.append(basket)
-                baskets = kept
-
-            # 2. Causal OI delta across the 15m boundaries.
+            # Sweep this candle before adding new flow.
+            baskets, swept, burned_usd = _sweep_baskets(baskets, bar)
+            burned += swept
             bar_close_ms = bar.ts_ms + 900_000
             q_start = _causal_oi_at(sample_ts, sample_vals, bar.ts_ms)
             q_end = _causal_oi_at(sample_ts, sample_vals, bar_close_ms)
-            if q_start is None or q_end is None:
+            if q_start is None or q_end is None or not math.isfinite(bar.close) or bar.close <= 0:
                 continue
             delta_qty = q_end - q_start
-
-            # 3. Positive OI delta opens directional leveraged baskets.
-            if not math.isfinite(bar.close) or bar.close <= 0:
-                continue
             if delta_qty > 0:
-                delta_usd = delta_qty * bar.close
-                ratio = _cumulative_long_share(source.long_short_ratios, bar, bar_close_ms)
-                long_share = max(0.25, min(0.75, ratio))
-                short_share = 1.0 - long_share
-                for leverage, weight in leverage_grid:
-                    if weight == 0:
-                        continue
-                    gross = delta_usd * weight / total_weight
-                    long_px = bar.close * (1.0 - 1.0 / leverage) / max(1e-6, 1.0 - mmr)
-                    short_px = bar.close * (1.0 + 1.0 / leverage) / (1.0 + mmr)
-                    if long_share > 0 and gross * long_share > 0:
-                        baskets.append([bar_close_ms, "long", long_px, gross * long_share])
-                    if short_share > 0 and gross * short_share > 0:
-                        baskets.append([bar_close_ms, "short", short_px, gross * short_share])
-            # 4. Remove swept exposure from the OI reduction before scaling surviving baskets.
+                _add_delta_baskets(baskets, source, bar, bar_close_ms, delta_qty, leverage_grid, total_weight)
             elif delta_qty < 0 and baskets:
-                burned_qty = burned_usd / bar.close
-                remaining_reduction = max(0.0, abs(delta_qty) - burned_qty)
-                scale = max(0.0, 1.0 - remaining_reduction / q_start)
-                if scale <= 0.0:
-                    baskets.clear()
-                else:
-                    for basket in baskets:
-                        basket[3] *= scale
+                # Remove swept exposure from the OI reduction before scaling surviving baskets.
+                _scale_baskets(baskets, close=bar.close, delta_qty=delta_qty, burned_usd=burned_usd, q_start=q_start)
 
-        # 5. Final sweep by trailing 1m candles + current reference_price, then 24h half-life decay.
         last_15m_close = bars_15m[-1].ts_ms + 900_000
-        trail_1m = [
-            c for c in (source.candles_1m or ())
-            if c.ts_ms >= last_15m_close and c.ts_ms + 60_000 <= as_of_ms
-        ]
-        min_1m_low = min((c.low for c in trail_1m if math.isfinite(c.low)), default=None)
-        max_1m_high = max((c.high for c in trail_1m if math.isfinite(c.high)), default=None)
-        final_ref = reference_price if reference_price is not None else source.reference_price
-
-        bins: list[LiqBin] = []
-        for created_ts_ms, side, liq_px, notional in baskets:
-            if side == "long":
-                if (min_1m_low is not None and min_1m_low <= liq_px) or (
-                    final_ref is not None and final_ref <= liq_px
-                ):
-                    burned += 1
-                    continue
-            else:
-                if (max_1m_high is not None and max_1m_high >= liq_px) or (
-                    final_ref is not None and final_ref >= liq_px
-                ):
-                    burned += 1
-                    continue
-            decay = 0.5 ** (max(0, as_of_ms - created_ts_ms) / 86_400_000)
-            decayed = notional * decay
-            if decayed > 0 and math.isfinite(decayed):
-                bins.append(LiqBin(liq_px, side, decayed, ("cex_est",), 1, cex_est_usd=decayed))
-
+        bins, swept = _final_estimate_bins(baskets, source, last_15m_close, as_of_ms, reference_price)
+        burned += swept
         if not bins:
             return LiquidationLayer(
                 CEX_EST_LAYER_NAME, (), True, burned_baskets=burned,
@@ -518,6 +556,21 @@ class LiquidationMapEngine:
         return None
 
 
+def _stop_magnet_candidate(row, side, stop, lower, upper, min_cex_usd, min_hl_usd):
+    if not isinstance(row, dict):
+        row = {"price": row.price, "side": row.side,
+               "hyperliquid_usd": row.hyperliquid_usd, "cex_est_usd": row.cex_est_usd}
+    price = row["price"]
+    if row["side"] != side or not lower - 1e-9 <= price <= upper + 1e-9:
+        return None
+    fact = row.get("hyperliquid_usd", 0)
+    estimate = row.get("cex_est_usd", 0)
+    material_fact = fact >= min_hl_usd
+    if material_fact or estimate >= min_cex_usd:
+        return not material_fact, abs(price - stop), price, "hyperliquid" if material_fact else "cex_est"
+    return None
+
+
 def stop_liquidation_magnet(direction, stop, atr, bins, *, min_cex_usd=10_000, min_hl_usd: float = 5_000.0):
     """Select the nearest factual cluster, then a material estimated cluster."""
     if direction not in {"LONG", "SHORT"} or not stop or not atr or stop <= 0 or atr <= 0:
@@ -527,23 +580,14 @@ def stop_liquidation_magnet(direction, stop, atr, bins, *, min_cex_usd=10_000, m
     # Only the risk side of the stop qualifies, with a float rounding tolerance.
     lower = stop - 0.5 * atr if long else stop
     upper = stop if long else stop + 0.5 * atr
-    candidates = []
-    for row in bins:
-        if not isinstance(row, dict):
-            row = {"price": row.price, "side": row.side,
-                   "hyperliquid_usd": row.hyperliquid_usd, "cex_est_usd": row.cex_est_usd}
-        price = row["price"]
-        if row["side"] != side or not lower - 1e-9 <= price <= upper + 1e-9:
-            continue
-        fact = row.get("hyperliquid_usd", 0)
-        estimate = row.get("cex_est_usd", 0)
-        material_fact = fact >= min_hl_usd
-        if material_fact or estimate >= min_cex_usd:
-            candidates.append((not material_fact, abs(price - stop), price,
-                               "hyperliquid" if material_fact else "cex_est"))
-    if not candidates:
+    candidates = (
+        candidate for row in bins
+        if (candidate := _stop_magnet_candidate(row, side, stop, lower, upper, min_cex_usd, min_hl_usd)) is not None
+    )
+    best = min(candidates, default=None)
+    if best is None:
         return None
-    _, _, price, source = min(candidates)
+    _, _, price, source = best
     return {"tag": "SL_BEFORE_LIQ_MAGNET", "price": price, "source": source,
             "distance_atr": abs(stop - price) / atr}
 

@@ -148,55 +148,59 @@ class LevelEngine:
                               corridor.is_narrow_corridor, corridor, (), tuple(structures), dict(trends), counts)
 
     @staticmethod
-    def course_chart_zones(snapshot: MarketSnapshot, structures: Sequence[Zone], timeframe: str) -> tuple[Zone, ...]:
-        minimum = TF_RANK["4h"] if timeframe == "1d" else TF_RANK.get(timeframe, 0)
-        price = snapshot.price or 0.0
-
-        def _chart_side_valid(zone: Zone, px: float | None) -> bool:
-            if px is None or not math.isfinite(px):
-                return True
-            if zone.side == "support":
-                return px >= zone.low
-            if zone.side == "resistance":
-                return px <= zone.high
+    def _chart_side_valid(zone: Zone, price: float | None) -> bool:
+        if price is None or not math.isfinite(price):
             return True
+        if zone.side == "support":
+            return price >= zone.low
+        if zone.side == "resistance":
+            return price <= zone.high
+        return True
 
-        visible = [zone for zone in structures if zone.structure is not None
-                   and TF_RANK[zone.structure.timeframe] >= minimum
-                   and on_active_side(zone, snapshot.price)
-                   and _chart_side_valid(zone, snapshot.price)]
-        key_kinds = {"RANGE", "POC", "PP_TRUE", "FLIP_POC"}
-        active_ranges = [
+    @staticmethod
+    def _chart_key_ranges(visible, price, key_kinds):
+        ranges = [
             (z.structure.base_low, z.structure.base_high)
             if z.structure.kind == "RANGE" else (z.low, z.high)
             for z in visible if z.structure.kind in key_kinds
         ]
-        active_ranges = [(low, high) for low, high in active_ranges if low <= price <= high]
+        return [(low, high) for low, high in ranges if low <= price <= high]
+
+    @staticmethod
+    def _chart_zone_rank(zone, price, vicinity, key_kinds, active_ranges):
+        distance = max(zone.low - price, price - zone.high, 0.0)
+        width = zone.high - zone.low
+        micro_watch = zone.structure.freshness == "WEAKENED" and (
+            (distance < vicinity and (zone.structure.kind not in key_kinds or width < vicinity))
+            or any(low <= zone.low <= zone.high <= high and width < high - low for low, high in active_ranges)
+        )
+        return (
+            micro_watch,
+            math.floor(distance / vicinity) if vicinity > 0 else distance,
+            zone.structure.freshness in {"WEAKENED", "USED"}, distance,
+            -(zone.confirmed_at or 0),
+        )
+
+    @staticmethod
+    def course_chart_zones(snapshot: MarketSnapshot, structures: Sequence[Zone], timeframe: str) -> tuple[Zone, ...]:
+        minimum = TF_RANK["4h"] if timeframe == "1d" else TF_RANK.get(timeframe, 0)
+        price = snapshot.price or 0.0
+        visible = [zone for zone in structures if zone.structure is not None
+                   and TF_RANK[zone.structure.timeframe] >= minimum
+                   and on_active_side(zone, snapshot.price)
+                   and LevelEngine._chart_side_valid(zone, snapshot.price)]
+        key_kinds = {"RANGE", "POC", "PP_TRUE", "FLIP_POC"}
+        active_ranges = LevelEngine._chart_key_ranges(visible, price, key_kinds)
         zones = []
         for tf in reversed(tuple(TF_RANK)):
             if TF_RANK[tf] < minimum:
                 continue
             atr = getattr(snapshot, f"atr_{tf}", None) or atr14(closed_series(snapshot, tf)) or 0.0
             vicinity = 0.35 * atr
-
-            def distance(zone):
-                return max(zone.low - price, price - zone.high, 0.0)
-
-            def micro_watch(zone):
-                return zone.structure.freshness == "WEAKENED" and (
-                    (distance(zone) < vicinity
-                     and (zone.structure.kind not in key_kinds or zone.high - zone.low < vicinity))
-                    or any(low <= zone.low <= zone.high <= high and zone.high - zone.low < high - low
-                           for low, high in active_ranges)
-                )
-
             for side in ("support", "resistance"):
                 active = [zone for zone in visible if zone.structure.timeframe == tf and zone.side == side]
-                ranked = sorted(active, key=lambda zone: (
-                    micro_watch(zone),
-                    math.floor(distance(zone) / vicinity) if vicinity > 0 else distance(zone),
-                    zone.structure.freshness in {"WEAKENED", "USED"}, distance(zone),
-                    -(zone.confirmed_at or 0),
+                ranked = sorted(active, key=lambda zone, vicinity=vicinity: LevelEngine._chart_zone_rank(
+                    zone, price, vicinity, key_kinds, active_ranges,
                 ))
                 if not ranked and tf in SENIOR_CHART_TFS:
                     ranked = list(senior_display_levels(snapshot, tf, side))
@@ -226,6 +230,13 @@ class LevelEngine:
         return value if value > 0 else None
 
     @staticmethod
+    def _corridor_side_rr(reward, risk, price, cost):
+        if reward is None or math.isnan(risk) or risk <= 0:
+            return None
+        net = reward - price * cost if cost is not None else reward
+        return net / risk
+
+    @staticmethod
     def _corridor(
         snapshot: MarketSnapshot,
         zones: Sequence[Zone],
@@ -240,13 +251,10 @@ class LevelEngine:
         below = max((z for z in zones if z.high < snapshot.price), key=lambda z: z.high, default=None)
         cost = max(0.0, cost_pct) if cost_pct is not None and math.isfinite(cost_pct) else None
         risk = atr * stop_atr + (snapshot.price * cost if cost is not None else 0.0)
-        long_reward = (above.low - snapshot.price) if above is not None else None
-        short_reward = (snapshot.price - below.high) if below is not None else None
-        if cost is not None:
-            long_reward = long_reward - snapshot.price * cost if long_reward is not None else None
-            short_reward = short_reward - snapshot.price * cost if short_reward is not None else None
-        long_rr = long_reward / risk if long_reward is not None and risk > 0 else None
-        short_rr = short_reward / risk if short_reward is not None and risk > 0 else None
+        long_reward = above.low - snapshot.price if above is not None else None
+        short_reward = snapshot.price - below.high if below is not None else None
+        long_rr = LevelEngine._corridor_side_rr(long_reward, risk, snapshot.price, cost)
+        short_rr = LevelEngine._corridor_side_rr(short_reward, risk, snapshot.price, cost)
         long_ok = long_rr is not None and long_rr >= min_rr
         short_ok = short_rr is not None and short_rr >= min_rr
         narrow = not long_ok and not short_ok

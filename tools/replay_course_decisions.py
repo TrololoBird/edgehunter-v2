@@ -10,12 +10,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from random import Random
 from statistics import mean
+from typing import override
 
 import meteorjson
 
 from core.types import OUTCOME_POLICY_ID
 from engine.course_structure import course_levels
-from execution.signal_book import SignalBook, signal_replay_window
+from execution.signal_book import SignalBook, SignalJournal, signal_replay_window
 from snapshot.history_provider import CandleHistoryProvider
 from storage.course_decision_archive import decision_data, encode, iter_packets, restore_inputs
 from strategies.course import (MAX_STOP_ATR_BY_TF, TARGET_NET_R, TP2_MAX_ATR,
@@ -27,7 +28,7 @@ CONTROL_TO = int(datetime(2027, 2, 8, tzinfo=UTC).timestamp() * 1000)
 VARIANTS = ("baseline", "range_half", "no_score")
 
 
-class ReplayJournal:
+class ReplayJournal(SignalJournal):
     """In-memory implementation of the journal operations used by SignalBook."""
 
     def __init__(self, row):
@@ -35,20 +36,32 @@ class ReplayJournal:
         self.outcomes = {}
         self.events = []
 
-    async def update_signal_state(self, signal_id, state, **changes):
+    def _require_signal(self, signal_id):
+        if signal_id != self.row["signal_id"]:
+            raise ValueError(f"Replay write for a different signal: {signal_id}")
+
+    @override
+    async def update_signal_state(self, signal_id, new_state, **changes):
+        self._require_signal(signal_id)
         details = changes.pop("event_details", None)
-        self.row.update(state=state, **changes)
+        self.row.update(state=new_state, **changes)
         if details:
             self.row.update(details)
 
+    @override
     async def record_first_touch(self, signal_id, stamp, **kwargs):
+        self._require_signal(signal_id)
         self.row["first_touch_ms"] = stamp
 
+    @override
     async def record_trade_events(self, signal_id, events):
+        self._require_signal(signal_id)
         self.events.extend(events)
 
-    async def record_ab_outcomes(self, *, track_a=None, track_b=None, track_c=None,
+    @override
+    async def record_ab_outcomes(self, *, signal_id, track_a=None, track_b=None, track_c=None,
                                  close_signal=False, events=(), **kwargs):
+        self._require_signal(signal_id)
         self.events.extend(events)
         for track, outcome in zip(("a", "b", "c"), (track_a, track_b, track_c), strict=True):
             if outcome is not None:
