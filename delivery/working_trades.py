@@ -39,7 +39,7 @@ SIGNALS = f"""
            s.tg_published_at_ms,(s.tg_root_msg_id IS NOT NULL) AS published
     ,{LIFECYCLE_FIELDS.replace("s.admitted_at_ms,", "", 1)}
     FROM signals s
-"""
+"""  # nosec B608 # Fixed clauses and evidence labels; request values are bound.
 
 
 def cohort_filter(*, since_ms=None, strategy_id=None, tf=None, symbol=None,
@@ -67,7 +67,7 @@ def outcome_cohort(where, params, policy):
             SELECT o.* FROM trades_outcomes o JOIN selected_signals USING(signal_id)
             WHERE o.outcome_policy_id=?
         )
-    """, params
+    """, params  # nosec B608 # Fixed clauses and evidence labels; request values are bound.
 
 
 async def lifecycle_summary(pool, where, params):
@@ -109,7 +109,7 @@ async def lifecycle_summary(pool, where, params):
         WHERE {where}
         GROUP BY s.logic_version,s.strategy_id,tf,profile_method,entry_mode
         ORDER BY s.logic_version DESC,s.strategy_id,tf,profile_method,entry_mode
-    """, params)
+    """, params)  # nosec B608 # Fixed clauses and evidence labels; request values are bound.
     counts = {name: sum(row[name] for row in rows) for name in LIFECYCLE_COUNTS}
     timely = {name: counts[name] for name in TIMELINESS_COUNTS}
     compared = timely["proven_before_touch"] + timely["proven_late"]

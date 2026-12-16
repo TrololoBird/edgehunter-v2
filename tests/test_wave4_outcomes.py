@@ -86,8 +86,13 @@ def test_stats_exposes_markouts_and_filters_policy_cohorts(tmp_path, repo):
         assert await repo.admit_signal(zone, plan, stamp, lambda: {"data_complete": True}) is None
         await repo.update_signal_state(plan.signal_id, "IN_TRADE", entered_at_ms=stamp + 1, entry_fill_px=100,
                                        event_details={"fill_evidence": "trade_through_2ticks", "entry_at_open": False})
-        bars = [Candle(stamp + i * 60_000, 100, 102, 99, 100 + px, 1) for i, px in [(1, .3), (5, .5), (15, .1)]]
-        await repo.store_course_markouts(plan.signal_id, course_markouts("LONG", stamp + 1, 100, bars))
+        # Entry is 1ms inside its minute. At +1m/+5m/+15m, the latest closed bars
+        # opened 0/4/14 minutes after stamp, not 1/5/15.
+        bars = [Candle(stamp + i * 60_000, 100, 102, 99, 100 + px, 1) for i, px in [(0, .3), (4, .5), (14, .1)]]
+        markouts = course_markouts("LONG", stamp + 1, 100, bars)
+        later = [Candle(stamp + i * 60_000, 100, 102, 99, 101, 1) for i in (1, 5, 15)]
+        assert course_markouts("LONG", stamp + 1, 100, bars + later) == markouts
+        await repo.store_course_markouts(plan.signal_id, markouts)
         outcome = {"exit_ts_ms": stamp + 960_000, "exit_price": 101, "exit_reason": "TIME_STOP",
                    "outcome_policy_id": "signal_book_w4", "pnl_r_net": .5, "funding_carry_r": -.05,
                    "pnl_r_net_with_carry": .45}

@@ -318,7 +318,7 @@ class VstRepository:
                 assignments = ", ".join(field + "=?" for field in updates)
                 db.execute(
                     f"UPDATE working_trades SET updated_at_ms=?{', ' + assignments if assignments else ''} "
-                    "WHERE signal_id=? AND source='bingx_vst'", (stamp, *updates.values(), signal_id),
+                    "WHERE signal_id=? AND source='bingx_vst'", (stamp, *updates.values(), signal_id),  # nosec B608 # Assignment columns are allowlisted; all values are bound.
                 )
                 if entry_attempt is not None:
                     attempt_ms, mark_price, touch_ms = entry_attempt
@@ -410,7 +410,7 @@ class VstRepository:
                                         THEN fill_price ELSE COALESCE(?,fill_price) END,
                         filled_qty=CASE WHEN ? IS NULL THEN filled_qty
                                         ELSE MAX(COALESCE(filled_qty,0),?) END
-                    WHERE signal_id=? AND state IN ('SUBMITTING','OPEN')""",
+                    WHERE signal_id=? AND state IN ('SUBMITTING','OPEN')""",  # nosec B608 # Assignment columns are allowlisted; all values are bound.
                 (order_id, state, json.dumps(response, ensure_ascii=False),
                  quantity, quantity, price, quantity, quantity, signal_id),
             )

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from storage.microstructure_events import SCHEMA as MICROSTRUCTURE_SCHEMA
-from storage.microstructure_events import extend_phase_schema
+from storage.microstructure_events import extend_phase_schema, quote_sql_identifier
 from storage.microstructure_events import migrate as migrate_microstructure
 from core.types import OUTCOME_POLICY_ID
 from storage import trade_journal
@@ -881,9 +881,9 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                 PRIMARY KEY (signal_id, horizon)
             )
         """)
-        cols = ", ".join(row["name"] for row in info)
+        cols = ", ".join(quote_sql_identifier(row["name"]) for row in info)
         connection.execute(
-            f"INSERT INTO pump_dump_outcomes_v14 ({cols}) SELECT {cols} FROM pump_dump_outcomes",
+            f"INSERT INTO pump_dump_outcomes_v14 ({cols}) SELECT {cols} FROM pump_dump_outcomes",  # nosec B608 # Column identifiers come from SQLite and are double-quoted.
         )
         connection.execute("DROP TABLE pump_dump_outcomes")
         connection.execute("ALTER TABLE pump_dump_outcomes_v14 RENAME TO pump_dump_outcomes")
@@ -944,8 +944,8 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             )
         """)
         cols = [r["name"] for r in connection.execute("PRAGMA table_info(trades_outcomes)")]
-        col_list = ", ".join(cols)
-        connection.execute(f"INSERT INTO trades_outcomes_v11 ({col_list}) SELECT {col_list} FROM trades_outcomes")
+        col_list = ", ".join(map(quote_sql_identifier, cols))
+        connection.execute(f"INSERT INTO trades_outcomes_v11 ({col_list}) SELECT {col_list} FROM trades_outcomes")  # nosec B608 # Column identifiers come from SQLite and are double-quoted.
         connection.execute("DROP TABLE trades_outcomes")
         connection.execute("ALTER TABLE trades_outcomes_v11 RENAME TO trades_outcomes")
         connection.execute("""
@@ -1166,9 +1166,18 @@ CREATE TABLE IF NOT EXISTS macro_rebound_outcomes (
 
 
     def _get_one_sync(self, table: str, key: str, value: str) -> Optional[dict[str, Any]]:
-        # Table and key are selected only by the repository's fixed public methods.
+        # Keep the SQL identifiers fixed even if a future caller accepts request data.
+        queries = {
+            ("zones", "zone_id"): "SELECT * FROM zones WHERE zone_id=?",
+            ("signals", "signal_id"): "SELECT * FROM signals WHERE signal_id=?",
+            ("outcomes_ab", "signal_id"): "SELECT * FROM outcomes_ab WHERE signal_id=?",
+            ("vst_demo_orders", "signal_id"): "SELECT * FROM vst_demo_orders WHERE signal_id=?",
+        }
+        query = queries.get((table, key))
+        if query is None:
+            raise ValueError("Unsupported repository lookup")
         with self._read_connection() as connection:
-            row = connection.execute(f"SELECT * FROM {table} WHERE {key}=?", (value,)).fetchone()
+            row = connection.execute(query, (value,)).fetchone()
             return dict(row) if row is not None else None
 
 

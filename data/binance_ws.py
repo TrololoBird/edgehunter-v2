@@ -1,15 +1,16 @@
-"""Unified direct picows + orjson Binance WebSocket client with 23h Blue-Green rotation."""
+"""Unified direct picows + meteorjson Binance WebSocket client with 23h Blue-Green rotation."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import random
 import time
 from typing import Callable, Sequence
 
-import orjson
+import meteorjson
 import picows
+
+from core.retry_delay import jitter_uniform
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,7 @@ class _WSListener(picows.WSListener):
         ack = asyncio.get_running_loop().create_future()
         self._acknowledgements[request_id] = ack
         try:
-            transport.send(picows.WSMsgType.TEXT, orjson.dumps({
+            transport.send(picows.WSMsgType.TEXT, meteorjson.dumps({
                 "method": method, "params": list(params), "id": request_id,
             }))
             async with asyncio.timeout(30):
@@ -92,8 +93,8 @@ class _WSListener(picows.WSListener):
         else:
             raw = payload
         try:
-            msg = orjson.loads(raw)
-        except orjson.JSONDecodeError:
+            msg = meteorjson.loads(raw)
+        except meteorjson.JSONDecodeError:
             self._on_error("decode")
             return
         finally:
@@ -256,7 +257,7 @@ async def _run_socket(
                 if asyncio.get_running_loop().time() - started >= 60:
                     delay = 1.0
                 try:
-                    await asyncio.wait_for(stream._stop.wait(), timeout=delay + random.uniform(0, delay / 4))
+                    await asyncio.wait_for(stream._stop.wait(), timeout=delay + jitter_uniform(0, delay / 4))
                 except TimeoutError:
                     delay = min(30.0, delay * 2)
     finally:

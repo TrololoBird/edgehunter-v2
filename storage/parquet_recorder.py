@@ -309,7 +309,8 @@ class ParquetRecorder:
 
     async def _enqueue(self, item: ParquetRecord | asyncio.Future[bool] | None) -> None:
         worker = self._worker
-        assert worker is not None
+        if worker is None:
+            raise RuntimeError('Parquet writer is not initialized')
         if worker.done():
             await worker
             raise RuntimeError("Parquet writer stopped")

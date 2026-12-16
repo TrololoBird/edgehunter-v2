@@ -1168,7 +1168,8 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             return bar_reason
         if freshness == "WEAKENED" and mode == "limit":
             return "COURSE_WATCH_CONFIRMATION"
-        assert plan.entry is not None
+        if plan.entry is None:
+            raise RuntimeError('Course plan passed admission without an entry price')
         distance = abs(price - plan.entry)
         metrics["entry_dist_atr"] = distance / atr
         if mode == "limit":

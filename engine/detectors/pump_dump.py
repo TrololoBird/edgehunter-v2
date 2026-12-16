@@ -1058,7 +1058,8 @@ class PumpDumpEngine:
                      direction: str, stop: float, tp1: float, tp2: float, min_risk: float,
                      max_risk: float, rules: tuple[str, ...]) -> PumpDumpSignal | None:
         bar = feat.last_closed_15m
-        assert bar is not None
+        if bar is None:
+            raise RuntimeError('Pump/Dump plan is missing its trigger candle')
         entry = bar.close
         side = 1 if direction == "LONG" else -1
         risk = side * (entry - stop)

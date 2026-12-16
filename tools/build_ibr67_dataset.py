@@ -204,8 +204,8 @@ def _load_local_liquidations(symbol: str, start_ms: int, end_ms: int) -> list[di
                     "price": float(row["price"]),
                     "notional_usd": float(row["notional_usd"]),
                 })
-        except Exception:
-            continue
+        except Exception as exc:
+            raise ValueError(f"Cannot build a complete liquidation dataset from {f}") from exc
     return sorted(out, key=lambda x: x["ts_ms"])
 
 
@@ -231,7 +231,8 @@ async def _find_chop_case(session: aiohttp.ClientSession, now_ms: int) -> CaseSp
                 score = rng - net
                 if best is None or score > best[0]:
                     best = (score, sym, times[i], times[i + WINDOW_HOURS - 1])
-    assert best is not None
+    if best is None:
+        raise ValueError("No Binance window met the wide-chop case criteria")
     _, sym, w_start, w_end = best
     return CaseSpec(
         "CASE_07", sym, sym, "binance", "wide_chop_fakeouts",

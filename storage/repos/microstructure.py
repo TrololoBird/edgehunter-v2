@@ -569,7 +569,8 @@ class MicrostructureRepository:
         if failure_tag in {"CENSORED_DATA_GAP", "CENSORED_ENTRY_UNAVAILABLE"}:
             # Existing macro columns are NOT NULL. The API hides these placeholders by status.
             mfe_pct = mae_pct = ret_close_pct = 0.0
-        assert mfe_pct is not None and mae_pct is not None and ret_close_pct is not None
+        if mfe_pct is None or mae_pct is None or ret_close_pct is None:
+            raise RuntimeError('Measured macro outcome is missing a required return')
         with self._connection() as connection:
             connection.execute(
                 """INSERT OR IGNORE INTO macro_rebound_outcomes (

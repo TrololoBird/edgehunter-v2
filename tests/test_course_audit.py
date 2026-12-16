@@ -1,6 +1,6 @@
 import asyncio
 
-import orjson
+import meteorjson
 from dataclasses import replace
 
 from core.types import Candle, MarketSnapshot
@@ -40,9 +40,9 @@ def test_course_replay_preserves_observed_inputs_after_corrected_bar(tmp_path):
         assert stored.candles_15m == candles
         assert stored.candles_15m != corrected.candles_15m
         _, levels, trends, replay = evaluate_packet(tmp_path, packet)
-        assert orjson.loads(encode(levels)) == packet["structures"]
+        assert meteorjson.loads(encode(levels)) == packet["structures"]
         assert trends == packet["trends"]
-        assert orjson.loads(encode([decision_data(d) for d in replay])) == packet["decisions"]
+        assert meteorjson.loads(encode([decision_data(d) for d in replay])) == packet["decisions"]
 
     asyncio.run(exercise())
 

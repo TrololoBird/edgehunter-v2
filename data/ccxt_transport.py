@@ -6,7 +6,6 @@ import aiohttp
 import asyncio
 import logging
 import math
-import random
 import re
 import time
 from collections import Counter, defaultdict, deque
@@ -18,6 +17,7 @@ from typing import Any
 import ccxt.pro as pro
 from ccxt.base.errors import BadRequest, BadResponse, NetworkError, NotSupported, RequestTimeout
 
+from core.retry_delay import jitter_uniform
 from core.instruments import AssetId, InstrumentId
 
 BINANCE_VENUE = "binanceusdm"
@@ -88,7 +88,7 @@ class RestBreaker:
         if network_failure:
             self.failures += 1
             if self.failures >= 3:
-                backoff_s = min(120, 30 * (1 + max(0, self.failures - 3))) * random.uniform(0.85, 1.15)
+                backoff_s = min(120, 30 * (1 + max(0, self.failures - 3))) * jitter_uniform(0.85, 1.15)
                 self.until = now + backoff_s
                 if not was_open:
                     self.openings += 1
@@ -151,7 +151,7 @@ class VenueBudget:
                 self.backoff = 1.0
             return
         self.http_429 += status == 429
-        delay = self.backoff * random.uniform(0.85, 1.15)
+        delay = self.backoff * jitter_uniform(0.85, 1.15)
         retry = headers.get("retry-after")
         if retry:
             try:
@@ -791,8 +791,9 @@ class MultiExchangeTransport:
                 if max_lev is not None and (not math.isfinite(max_lev) or max_lev <= 1.0):
                     max_lev = None
                 return max_lev, _DEFAULT_MMR
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Leverage metadata fallback failed for %s (%s)",
+                               bn_inst.symbol, type(exc).__name__)
         return None, _DEFAULT_MMR
 
     async def funding_rate_history(

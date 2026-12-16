@@ -65,7 +65,9 @@ def test_broken_toml_fails_and_missing_file_uses_defaults(tmp_path):
 def test_runtime_exact_requirements_match_constraints():
     from pathlib import Path
     import re
-    from importlib.metadata import version
+    import json
+    from importlib.metadata import distribution, version
+    from urllib.parse import urldefrag
 
     root = Path(__file__).resolve().parents[1]
 
@@ -81,4 +83,19 @@ def test_runtime_exact_requirements_match_constraints():
     requirements = exact(root / "requirements.txt")
     constraints = exact(root / "constraints.txt")
     assert not {name for name in requirements.keys() & constraints if requirements[name] != constraints[name]}
-    assert requirements["ccxt"] == constraints["ccxt"] == version("ccxt")
+    assert constraints["ccxt"] == version("ccxt")
+    assert requirements["meteorjson"] == version("meteorjson")
+    source_pins = [
+        line.split(" @ ", 1)[1] for line in (root / "requirements.txt").read_text().splitlines()
+        if line.startswith("ccxt @ ")
+    ]
+    assert len(source_pins) == 1
+    url, fragment = urldefrag(source_pins[0])
+    assert re.fullmatch(r"https://github\.com/ccxt/ccxt/archive/[0-9a-f]{40}\.tar\.gz", url)
+    assert re.fullmatch(r"sha256=[0-9a-f]{64}", fragment)
+    provenance = json.loads(distribution("ccxt").read_text("direct_url.json"))
+    assert provenance["url"] == url
+    # pip records the archive hash; uv may leave archive_info empty.
+    installed_hash = provenance["archive_info"].get("hashes", {}).get("sha256")
+    if installed_hash is not None:
+        assert installed_hash == fragment.split("=", 1)[1]

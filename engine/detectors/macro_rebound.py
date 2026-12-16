@@ -558,7 +558,8 @@ class MacroReboundEngine:
                 if st.flush_high_ts_ms is not None:
                     st.breakdown_5m_open = _breakdown_5m_open(inp.bars_1m, st.flush_high_ts_ms, inp.bar_close_ms)
 
-        assert st.flush_high is not None and st.flush_low is not None and st.flush_low_ts_ms is not None
+        if st.flush_high is None or st.flush_low is None or st.flush_low_ts_ms is None:
+            raise RuntimeError('Armed macro rebound is missing flush coordinates')
         if inp.bar_close_ms - st.flush_low_ts_ms > cfg.arm_ttl_ms:
             logger.info(
                 "MacroRebound %s FLUSH_ARMED expired: flush_high=%.2f flush_low=%.2f",
