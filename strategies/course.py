@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from decimal import Decimal
+from functools import partial
 
 from core.math_utils import round_to_tick
 from core.types import MarketSnapshot, SignalPlan, Zone, course_exit_policy
@@ -381,9 +383,18 @@ def _fallback_tp1(entry, sign, risk, reward, upper, tick, rounding, viable):
     return fallback if viable(fallback) else entry
 
 
-def select_course_tp1(meta, intermediate, entry, stop, tp2, risk, reward, sign, cost, tick, rounding, *,
+@dataclass(frozen=True, slots=True)
+class TP1QuoteModel:
+    sign: int
+    cost: float
+    tick: float
+    rounding: str
+
+
+def select_course_tp1(meta, intermediate, entry, stop, tp2, risk, reward, quote: TP1QuoteModel, *,
                       counter_trend: bool = False, telemetry: dict | None = None, atr: float = 0,
                       magnet: LiquidationMagnet | None = None, turnover: float = 0):
+    sign, cost, tick, rounding = quote.sign, quote.cost, quote.tick, quote.rounding
     hvns = [item for item in intermediate if item[2] == "hvn_profile"]
     upper = reward if counter_trend else min(1.85 * risk, reward - max(tick, .15 * atr))
     tolerance = tick * 1e-8
@@ -918,9 +929,6 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             return None, "COURSE_COST_UNAVAILABLE"
         target_magnet = top_magnet if sign > 0 else bottom_magnet
 
-        def choose_tp1(*args, **kwargs):
-            return select_course_tp1(*args, **kwargs, atr=atr, magnet=target_magnet, turnover=turnover)
-
         intermediate, target = _targets(
             zone, levels, entry, sign, bars, atr, stop=stop, cost=cost, tick=tick, counter_trend=counter_trend, profile=profile,
         )
@@ -937,9 +945,12 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             return None, "COURSE_TP2_TOO_FAR"
         reward = sign * (tp2 - entry)
         tp1_diagnostics = {}
+        choose_tp1 = partial(
+            select_course_tp1, meta, intermediate, quote=TP1QuoteModel(sign, cost, tick, rounding),
+            atr=atr, magnet=target_magnet, turnover=turnover, counter_trend=counter_trend,
+        )
         tp1, tf1, kind1 = choose_tp1(
-            meta, intermediate, entry, stop, tp2, risk, reward, sign, cost, tick, rounding,
-            counter_trend=counter_trend, telemetry=tp1_diagnostics,
+            entry, stop, tp2, risk, reward, telemetry=tp1_diagnostics,
         )
         metrics.update(tp1_diagnostics)
         valid_tp1 = _ordered_targets(entry, tp1, tp2, sign, counter_trend)
@@ -968,8 +979,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                     or bob_risk > min(max_stop_atr * atr, MAX_STOP_PCT[tf] * entry)):
                 return None, "COURSE_UNDER_STRONG_BASE"
             bob_tp1, bob_tf1, bob_kind1 = choose_tp1(
-                meta, intermediate, entry, bob_stop, tp2, bob_risk, reward, sign, cost, tick, rounding,
-                counter_trend=counter_trend,
+                entry, bob_stop, tp2, bob_risk, reward,
             )
             bob_valid_tp1 = _ordered_targets(entry, bob_tp1, tp2, sign, counter_trend)
             if not bob_valid_tp1:
@@ -996,8 +1006,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                     or enc_risk > min(max_stop_atr * atr, MAX_STOP_PCT[tf] * entry)):
                 return None, "COURSE_SL_INSIDE_HTF_ZONE"
             enc_tp1, enc_tf1, enc_kind1 = choose_tp1(
-                meta, intermediate, entry, enc_stop, tp2, enc_risk, reward, sign, cost, tick, rounding,
-                counter_trend=counter_trend,
+                entry, enc_stop, tp2, enc_risk, reward,
             )
             if not _ordered_targets(entry, enc_tp1, tp2, sign, counter_trend):
                 return None, "COURSE_SL_INSIDE_HTF_ZONE"
@@ -1023,8 +1032,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                     and abs(tp2 - ref_entry) / ref_entry <= TP2_MAX_FRACTION[tf]
                     and abs(tp2 - ref_entry) <= TP2_MAX_ATR[tf] * atr):
                 ref_tp1, ref_tf1, ref_kind1 = choose_tp1(
-                    meta, intermediate, ref_entry, ref_stop, tp2, ref_risk, ref_reward, sign, cost, tick, rounding,
-                    counter_trend=counter_trend,
+                    ref_entry, ref_stop, tp2, ref_risk, ref_reward,
                 )
                 ref_valid_tp1 = _ordered_targets(ref_entry, ref_tp1, tp2, sign, counter_trend)
                 ref_rr_target = ref_tp1 if counter_trend else tp2
@@ -1056,8 +1064,7 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             metrics.update(rr_gross=sign * (tp2 - entry) / risk, rr_net=rr)
         # Recalculate TP1 after applying the final stop and HTF barrier.
         final_tp1, final_tf, final_kind = choose_tp1(
-            meta, intermediate, entry, stop, tp2, risk, sign * (tp2 - entry), sign, cost, tick, rounding,
-            counter_trend=counter_trend, telemetry=tp1_diagnostics,
+            entry, stop, tp2, risk, sign * (tp2 - entry), telemetry=tp1_diagnostics,
         )
         if (sign * (final_tp1 - entry) < risk - tick * 1e-8
                 or not _ordered_targets(entry, final_tp1, tp2, sign, counter_trend)

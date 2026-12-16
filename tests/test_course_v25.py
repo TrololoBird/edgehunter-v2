@@ -43,12 +43,12 @@ def test_limit_decision_refreshes_flow_without_requiring_a_new_closed_bar():
 
 def test_tp1_uses_buffered_liquidation_magnet_before_hvn():
     from engine.liq_map import LiquidationMagnet
-    from strategies.course import select_course_tp1
+    from strategies.course import TP1QuoteModel, select_course_tp1
     from test_course_v24 import sample
 
     _, zone = sample("1h", "PP_TRUE", "SHORT")
     magnet = LiquidationMagnet(98.2, 25_000, "long", ())
-    common = (zone.structure, [(98.25, "1h", "hvn_profile")], 100, 101, 97, 1, 3, -1, .001, .01, "ceil")
+    common = (zone.structure, [(98.25, "1h", "hvn_profile")], 100, 101, 97, 1, 3, TP1QuoteModel(-1, .001, .01, "ceil"))
     assert select_course_tp1(*common, atr=2, magnet=magnet, turnover=250_000) == (98.3, "1h", "liq_magnet")
     assert select_course_tp1(*common, atr=2, magnet=magnet, turnover=1_000_000) == (98.25, "1h", "hvn_profile")
 
