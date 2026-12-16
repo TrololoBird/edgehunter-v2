@@ -55,7 +55,7 @@ STRATEGIES = {
 COURSE_ADMITTED_KINDS = ("POC", "FLIP_POC", "PP_EARLY", "PP_TRUE", "RANGE", "STOP_VOLUME")
 
 
-def min_target_net_r(*, counter_trend: bool = False, setup_kind: str | None = None, target_kind: str | None = None) -> float:
+def min_target_net_r(*, counter_trend: bool = False, setup_kind: str | None = None) -> float:
     if counter_trend:
         return TARGET_NET_R_COUNTER_TREND
     if setup_kind == "RANGE":
@@ -251,7 +251,7 @@ def _profile_target(profile, timeframe, sign, entry, viable):
     senior = CONTEXT_TFS[timeframe][0]
     for tf in (senior, timeframe):
         target = next(((p, tf, "hvn_profile") for p in profile(tf)
-                       if sign * (p - entry) > 0 and viable(p, "hvn_profile")), None)
+                       if sign * (p - entry) > 0 and viable(p)), None)
         if target is not None:
             return target
     return None
@@ -263,9 +263,9 @@ def _targets(zone, levels, entry, sign, bars, atr, *, stop, cost, tick, counter_
 
     max_atr_dist = (TP2_MAX_ATR.get(meta.timeframe, 10.0) * atr) if (atr is not None and atr > 0) else None
 
-    def viable(price, target_kind="zone"):
+    def viable(price):
         rounded = round_to_tick(price, tick, "floor" if sign > 0 else "ceil")
-        required_r = min_target_net_r(counter_trend=counter_trend, setup_kind=meta.kind, target_kind=target_kind)
+        required_r = min_target_net_r(counter_trend=counter_trend, setup_kind=meta.kind)
         if rounded <= 0 or abs(rounded - entry) / entry > TP2_MAX_FRACTION[meta.timeframe]:
             return False
         if max_atr_dist is not None and abs(rounded - entry) > max_atr_dist:
@@ -277,11 +277,11 @@ def _targets(zone, levels, entry, sign, bars, atr, *, stop, cost, tick, counter_
 
     same_pool = [c[:3] for c in same_tf_main if c[3]] or [c[:3] for c in same_tf_main]
     htf_pool = [c[:3] for c in htf_main if c[3]] or [c[:3] for c in htf_main]
-    target = min((c for c in same_pool if viable(c[0], c[2])), key=distance, default=None)
+    target = min((c for c in same_pool if viable(c[0])), key=distance, default=None)
     if target is None:
-        target = min((c for c in htf_pool if viable(c[0], c[2])), key=distance, default=None)
+        target = min((c for c in htf_pool if viable(c[0])), key=distance, default=None)
     if target is None:
-        target = _fallback_target(zone, bars, entry, sign, atr, viable=lambda p: viable(p, "fallback"))
+        target = _fallback_target(zone, bars, entry, sign, atr, viable=viable)
     if profile is not None:
         if target is None:
             target = _profile_target(profile, meta.timeframe, sign, entry, viable)
@@ -849,8 +849,8 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         if target is None:
             return None, "NO_VIABLE_TARGET"
         target_price, target_tf, target_kind = target
-        required_rr = min_target_net_r(counter_trend=counter_trend, setup_kind=meta.kind, target_kind=target_kind)
-        metrics.update(target_price=target_price, target_source_tf=target_tf, target_kind=target_kind)
+        required_rr = min_target_net_r(counter_trend=counter_trend, setup_kind=meta.kind)
+        metrics.update(target_price=target_price, target_source_tf=target_tf)
         tp2 = round_to_tick(target_price, tick, rounding)
         if tp2 <= 0:
             return None, "COURSE_INVALID_GEOMETRY"

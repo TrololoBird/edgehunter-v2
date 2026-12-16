@@ -509,12 +509,9 @@ def make_entry(row, contract, dual_side, mark, margin, leverage, *, risk_usdt: f
     setup = json.loads(row["setup_json"] or "{}")
     mode = setup.get("entry_mode", "limit")
     counter_trend = bool(setup.get("counter_trend"))
-    tp2_source = ((setup.get("context_snapshot") or {}).get("geometry") or {}).get("tp2_source")
-    target_kind = tp2_source.get("kind") if isinstance(tp2_source, dict) else None
     required_rr = min_target_net_r(
         counter_trend=counter_trend,
         setup_kind=setup.get("setup_kind"),
-        target_kind=target_kind,
     )
     rounding = ROUND_FLOOR if long else ROUND_CEILING
     entry, stop, tp1, tp2 = (quantize(Decimal(str(row[field])) * scale, contract.price_step, rounding)

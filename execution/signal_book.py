@@ -7,7 +7,7 @@ import logging
 import math
 from copy import replace
 from dataclasses import dataclass, field
-from typing import Any, Optional, Sequence
+from typing import Any, Iterable, Optional, Protocol, Sequence
 
 from core.types import BE_EXIT_REASONS, OUTCOME_POLICY_ID, Candle, SignalPlan, course_exit_policy
 from snapshot.store import TIMEFRAME_MS
@@ -42,12 +42,6 @@ _PLAN_SETUP_FIELDS = {
     "setup_kind", "structure_tf", "trigger_tf", "entry_mode", "invalidation_low", "invalidation_high",
     "structure_atr", "counter_trend",
 }
-
-
-def _target_kind(row: dict[str, Any]) -> str | None:
-    setup = _setup(row)
-    tp2_source = ((setup.get("context_snapshot") or {}).get("geometry") or {}).get("tp2_source")
-    return tp2_source.get("kind") if isinstance(tp2_source, dict) else None
 
 
 def _plan_setup(row: dict[str, Any]) -> dict[str, Any]:
@@ -223,10 +217,31 @@ def touch_only_fill(direction: str, entry: float, candle: Candle) -> bool:
 
 
 
+class SignalJournal(Protocol):
+    """The writes the model needs from SQLite and offline replay alike."""
+
+    async def update_signal_state(
+        self, signal_id: str, new_state: str, *, triggered_at_ms: int | None = None,
+        entered_at_ms: int | None = None, closed_at_ms: int | None = None,
+        entry_fill_px: float | None = None, reject_reason: str | None = None,
+        event_details: dict[str, Any] | None = None,
+    ) -> None: ...
+
+    async def record_first_touch(self, signal_id: str, stamp: int, *, exchange: str, source: str) -> None: ...
+
+    async def record_trade_events(self, signal_id: str, events: Iterable[dict[str, Any]]) -> None: ...
+
+    async def record_ab_outcomes(
+        self, *, signal_id: str, track_a: dict[str, Any] | None, track_b: dict[str, Any] | None,
+        track_c: dict[str, Any] | None = None, close_signal: bool = False,
+        events: Iterable[dict[str, Any]] = (), data_watermark_ms: int | None = None,
+    ) -> None: ...
+
+
 class SignalBook:
     """Track A (partial + cost-adjusted BE) and B (hold) on the same closed bars."""
 
-    def __init__(self, repository: Optional[Any] = None) -> None:
+    def __init__(self, repository: SignalJournal | None = None) -> None:
         self.repository = repository
         self._trades: dict[str, _Trade] = {}
 
@@ -316,7 +331,6 @@ class SignalBook:
                         required_rr = min_target_net_r(
                             counter_trend=plan.tp1_full,
                             setup_kind=plan.setup_kind,
-                            target_kind=_target_kind(row),
                         )
                         if risk <= 0 or reward / risk < required_rr:
                             reason = "MISSED_OPEN_RR_BELOW_3"

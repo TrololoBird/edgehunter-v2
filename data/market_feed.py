@@ -463,33 +463,49 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     def incomplete_signal_data(self, symbol: str, stamp: int, *, allow_hot: bool = False) -> tuple[str, ...]:
         if allow_hot and self.hot_symbols.get(symbol, 0) > time.monotonic() and symbol not in self.symbols:
-            missing = []
-            if not 0 <= stamp - self._ticker_updates.get(symbol, 0) <= 60_000:
-                missing.append("last_price")
-            if not self.store.has_continuous_candles(symbol, "1m", as_of_ms=stamp, min_bars=2):
-                bars_1m = self.store.candles(symbol, "1m", as_of_ms=stamp, max_items=2, require_taker_buy_quote=False)
-                if (len(bars_1m) != 2 or bars_1m[-1].ts_ms - bars_1m[0].ts_ms != 60_000
-                        or not 0 <= stamp - (bars_1m[-1].ts_ms + 60_000) <= 63_000):
-                    missing.append("1m")
-            bars_15m = self.store.candles(symbol, "15m", as_of_ms=stamp, max_items=14, require_taker_buy_quote=False)
-            w15 = TIMEFRAME_MS["15m"]
-            if (len(bars_15m) < 14
-                    or any(bars_15m[i].ts_ms - bars_15m[i - 1].ts_ms != w15 for i in range(1, len(bars_15m)))
-                    or not 0 <= stamp - (bars_15m[-1].ts_ms + w15) <= w15 + 3_000):
-                missing.append("15m")
-            oi_hist = self._binance_oi_qty.get(symbol, {})
-            anchor = stamp // 300_000 * 300_000
-            if (not any(0 <= stamp - t <= 180_000 for t in oi_hist)
-                    or not any(0 <= (anchor - 300_000) - t <= 300_000 for t in oi_hist)):
-                missing.append("binance_oi")
-            return tuple(missing)
+            return self._incomplete_hot_signal_data(symbol, stamp)
         if symbol not in self.symbols:
             return ("outside_core",)
+        return self._incomplete_core_signal_data(symbol, stamp)
+
+    def _incomplete_hot_signal_data(self, symbol: str, stamp: int) -> tuple[str, ...]:
+        missing = []
+        if not 0 <= stamp - self._ticker_updates.get(symbol, 0) <= 60_000:
+            missing.append("last_price")
+        if not self._has_hot_minute_window(symbol, stamp):
+            missing.append("1m")
+        bars_15m = self.store.candles(symbol, "15m", as_of_ms=stamp, max_items=14, require_taker_buy_quote=False)
+        w15 = TIMEFRAME_MS["15m"]
+        if (len(bars_15m) < 14
+                or any(bars_15m[i].ts_ms - bars_15m[i - 1].ts_ms != w15 for i in range(1, len(bars_15m)))
+                or not 0 <= stamp - (bars_15m[-1].ts_ms + w15) <= w15 + 3_000):
+            missing.append("15m")
+        oi_hist = self._binance_oi_qty.get(symbol, {})
+        anchor = stamp // 300_000 * 300_000
+        if (not any(0 <= stamp - t <= 180_000 for t in oi_hist)
+                or not any(0 <= (anchor - 300_000) - t <= 300_000 for t in oi_hist)):
+            missing.append("binance_oi")
+        return tuple(missing)
+
+    def _has_hot_minute_window(self, symbol: str, stamp: int) -> bool:
+        if self.store.has_continuous_candles(symbol, "1m", as_of_ms=stamp, min_bars=2):
+            return True
+        bars = self.store.candles(symbol, "1m", as_of_ms=stamp, max_items=2, require_taker_buy_quote=False)
+        return (len(bars) == 2 and bars[-1].ts_ms - bars[0].ts_ms == 60_000
+                and 0 <= stamp - (bars[-1].ts_ms + 60_000) <= 63_000)
+
+    def _incomplete_core_signal_data(self, symbol: str, stamp: int) -> tuple[str, ...]:
         missing = []
         if symbol in self._core_warming and time.monotonic() < self._core_rotation_deadline.get(symbol, math.inf):
             missing.append("history_warmup")
         if not 0 <= stamp - self._ticker_updates.get(symbol, 0) <= 60_000:
             missing.append("last_price")
+        missing.extend(self._incomplete_core_candles(symbol, stamp))
+        missing.extend(self._incomplete_core_context(symbol, stamp))
+        return tuple(missing)
+
+    def _incomplete_core_candles(self, symbol: str, stamp: int) -> list[str]:
+        missing = []
         for tf, width in TIMEFRAME_MS.items():
             if tf in ("1m", "5m", "15m", "1h", "4h"):
                 if not self.store.has_continuous_candles(symbol, tf, as_of_ms=stamp, min_bars=14):
@@ -498,6 +514,10 @@ class MarketFeed(UniverseManager, GapRecovery):
                 candle = self.store.latest_candle(symbol, tf, as_of_ms=stamp, require_taker_buy_quote=False)
                 if candle is None or not 0 <= stamp - candle.ts_ms - width < width + 3_000:
                     missing.append(tf)
+        return missing
+
+    def _incomplete_core_context(self, symbol: str, stamp: int) -> tuple[str, ...]:
+        missing = []
         book = self.store.latest_book(symbol, as_of_ms=stamp, max_age_ms=30_000)
         if (book is None or not primary_book_checklist(book.bids, book.asks)[0]
                 or time.monotonic() - self._last_book.get((BINANCE, symbol), 0) > 30):
@@ -620,17 +640,8 @@ class MarketFeed(UniverseManager, GapRecovery):
                     "funding_max_age_ms": 16 * 60_000,
                 })
         if venue.get("oi_usd") is None:
-            oi_series = self._binance_oi_qty.get(symbol, {})
-            latest_ts = max((ts for ts in oi_series if 0 <= stamp - ts <= 300_000), default=None)
-            if latest_ts is not None:
-                qty = oi_series[latest_ts]
-                market = self.store.latest_market(symbol)
-                px = market[1] if market is not None and 0 <= stamp - market[0] <= 15_000 else None
-                if px is None:
-                    candle = self.store.latest_candle(symbol, "1m", as_of_ms=stamp, require_taker_buy_quote=False)
-                    px = candle.close if candle is not None else None
-                if px is not None and px > 0 and qty > 0:
-                    venue["oi_usd"] = float(qty) * float(px)
+            if (estimated := self._recent_binance_oi_usd(symbol, stamp)) is not None:
+                venue["oi_usd"] = estimated
         extra: dict[str, float] = {}
         mi = self._mark_index.get(symbol)
         if mi is not None and 0 <= stamp - mi[0] <= 60_000 and mi[1] > 0 and mi[2] > 0:
@@ -640,6 +651,19 @@ class MarketFeed(UniverseManager, GapRecovery):
             venues[BINANCE] = venue
         result = {**data, **extra, "venues": venues}
         return {**result, **funding_provenance(result, as_of_ms=stamp)}
+
+    def _recent_binance_oi_usd(self, symbol: str, stamp: int) -> float | None:
+        oi_series = self._binance_oi_qty.get(symbol, {})
+        latest_ts = max((ts for ts in oi_series if 0 <= stamp - ts <= 300_000), default=None)
+        if latest_ts is None:
+            return None
+        qty = oi_series[latest_ts]
+        market = self.store.latest_market(symbol)
+        px = market[1] if market is not None and 0 <= stamp - market[0] <= 15_000 else None
+        if px is None:
+            candle = self.store.latest_candle(symbol, "1m", as_of_ms=stamp, require_taker_buy_quote=False)
+            px = candle.close if candle is not None else None
+        return float(qty) * float(px) if px is not None and px > 0 and qty > 0 else None
 
     async def warm_hot_history(self, symbol: str) -> None:
         _, volume, _ = self._minute_ticker_24h.get(symbol, (0, None, None))
@@ -1105,18 +1129,21 @@ class MarketFeed(UniverseManager, GapRecovery):
         end_ms = now_ms()
         for symbol in symbols:
             self._seed_futures_cvd_from_closed_1m(symbol, as_of_ms=end_ms)
-            if symbol not in self._minute_baselines:
-                bars = self.store.candles(symbol, "1m", as_of_ms=end_ms, max_items=60,
-                                          require_taker_buy_quote=True)
-                if bars:
-                    history = deque(bars[-60:], maxlen=60)
-                    baseline = MinuteBaseline.from_bars(tuple(history))
-                    if baseline is not None:
-                        self._minute_history[symbol] = history
-                        self._minute_baselines[symbol] = baseline
+            self._prime_minute_baseline(symbol, end_ms)
         self._core_warming.difference_update(symbols)
         for symbol in symbols:
             self._core_rotation_deadline.pop(symbol, None)
+
+    def _prime_minute_baseline(self, symbol: str, end_ms: int) -> None:
+        if symbol in self._minute_baselines:
+            return
+        bars = self.store.candles(symbol, "1m", as_of_ms=end_ms, max_items=60, require_taker_buy_quote=True)
+        if bars:
+            history = deque(bars[-60:], maxlen=60)
+            baseline = MinuteBaseline.from_bars(tuple(history))
+            if baseline is not None:
+                self._minute_history[symbol] = history
+                self._minute_baselines[symbol] = baseline
 
     async def _prime_candle_history(self, symbol: str, tf: str, stamp: int, limit: int) -> None:
         req_limit = self._prime_history_limit(symbol, tf, stamp, limit)
@@ -1238,6 +1265,16 @@ class MarketFeed(UniverseManager, GapRecovery):
             return_exceptions=True,
         )
         book_res, ticker_res, oi_res, _ctx_res = extras
+        self._install_on_demand_quote(symbol, book_res, ticker_res)
+        if isinstance(oi_res, Exception):
+            logger.debug("On-demand OI %s skipped: %s", symbol, oi_res)
+        self._seed_futures_cvd_from_closed_1m(symbol, as_of_ms=now_ms())
+        if has_spot and spot_code and symbol not in self.symbols:
+            await self._seed_spot_cvd_from_1m(symbol, spot_code, as_of_ms=now_ms())
+        self._on_demand_at[symbol] = now_ms()
+        return self.store.build_snapshot(symbol, as_of_ms=now_ms())
+
+    def _install_on_demand_quote(self, symbol: str, book_res, ticker_res) -> None:
         if isinstance(book_res, dict) and book_res.get("bids") and book_res.get("asks"):
             bids = tuple(map(tuple, book_res["bids"][:20]))
             asks = tuple(map(tuple, book_res["asks"][:20]))
@@ -1247,13 +1284,6 @@ class MarketFeed(UniverseManager, GapRecovery):
             old = self.store.latest_market(symbol) or (0, None, None, None, None)
             self.store.set_market_values(symbol, ts_ms=now_ms(), price=price,
                                          funding_rate=old[2], ls_global=old[3], top_ratio=old[4])
-        if isinstance(oi_res, Exception):
-            logger.debug("On-demand OI %s skipped: %s", symbol, oi_res)
-        self._seed_futures_cvd_from_closed_1m(symbol, as_of_ms=now_ms())
-        if has_spot and spot_code and symbol not in self.symbols:
-            await self._seed_spot_cvd_from_1m(symbol, spot_code, as_of_ms=now_ms())
-        self._on_demand_at[symbol] = now_ms()
-        return self.store.build_snapshot(symbol, as_of_ms=now_ms())
 
     async def _load_secondary_ohlcv(self, symbol: str, *, limit: int = 300) -> MarketSnapshot | None:
         instrument = self.transport.instruments[BINANCE][symbol]
@@ -1870,32 +1900,39 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     def _on_closed_candle(self, row: dict) -> None:
         symbol, timeframe = row["s"], row["i"]
-        if (symbol in self.symbols or symbol in self.hot_symbols) and timeframe in TIMEFRAME_MS:
-            ts = int(row["t"])
-            candle = Candle(ts, *(float(row[k]) for k in ("o", "h", "l", "c", "v", "q", "Q")))
-            inserted = self.store.append_candle(symbol, timeframe, candle)
-            key = symbol, timeframe
-            live = self._live_candles.get(key)
-            if live is not None and live.ts_ms <= ts:
-                self._live_candles.pop(key, None)
-            direct = self._direct_live_candles.get(key)
-            if direct is not None and direct[0].ts_ms <= ts:
-                self._direct_live_candles.pop(key, None)
-            if timeframe == "1m" and inserted:
-                rolled = self.store.rollup_from_1m(symbol, candle)
-                close_ms = ts + MINUTE_MS
-                for tf in rolled:
-                    r_live = self._live_candles.get((symbol, tf))
-                    if r_live is not None and r_live.ts_ms <= ts:
-                        self._live_candles.pop((symbol, tf), None)
-                    if tf == "15m":
-                        self.enqueue_phase_close((symbol, close_ms))
-                    elif tf == "5m":
-                        self.enqueue_phase_close((symbol, close_ms, "5m"))
-                if rolled:
-                    self._put_event("structure_closes", self.structure_closes, symbol)
-            elif inserted and timeframe != "1m":
-                self._publish_structure_close(symbol, timeframe, ts + TIMEFRAME_MS[timeframe])
+        if (symbol not in self.symbols and symbol not in self.hot_symbols) or timeframe not in TIMEFRAME_MS:
+            return
+        ts = int(row["t"])
+        candle = Candle(ts, *(float(row[k]) for k in ("o", "h", "l", "c", "v", "q", "Q")))
+        inserted = self.store.append_candle(symbol, timeframe, candle)
+        key = symbol, timeframe
+        live = self._live_candles.get(key)
+        if live is not None and live.ts_ms <= ts:
+            self._live_candles.pop(key, None)
+        direct = self._direct_live_candles.get(key)
+        if direct is not None and direct[0].ts_ms <= ts:
+            self._direct_live_candles.pop(key, None)
+        if not inserted:
+            return
+        if timeframe == "1m":
+            self._publish_minute_rollups(symbol, candle)
+        else:
+            self._publish_structure_close(symbol, timeframe, ts + TIMEFRAME_MS[timeframe])
+
+    def _publish_minute_rollups(self, symbol: str, candle: Candle) -> None:
+        rolled = self.store.rollup_from_1m(symbol, candle)
+        ts = candle.ts_ms
+        close_ms = ts + MINUTE_MS
+        for tf in rolled:
+            r_live = self._live_candles.get((symbol, tf))
+            if r_live is not None and r_live.ts_ms <= ts:
+                self._live_candles.pop((symbol, tf), None)
+            if tf == "15m":
+                self.enqueue_phase_close((symbol, close_ms))
+            elif tf == "5m":
+                self.enqueue_phase_close((symbol, close_ms, "5m"))
+        if rolled:
+            self._put_event("structure_closes", self.structure_closes, symbol)
 
     async def _hot_refresh_loop(self) -> None:
         last_refresh = 0.0
@@ -2301,36 +2338,40 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._latest_ws_delay = max(0, now_ms() - stamp)
         if venue == BINANCE:
             self.last_binance_trade_ms = max(self.last_binance_trade_ms or 0, stamp)
-        totals = self._spot_cvd if venue == "binance-spot" else self._futures_cvd
         if venue == BINANCE:
-            cutoff = self._cvd_seed_cutoffs.get(symbol)
-            if cutoff is not None and stamp < cutoff:
-                return
-            if cutoff is None:
-                pending = self._unseeded_trade_minutes.setdefault(symbol, {})
-                minute = stamp // 60_000 * 60_000
-                pending[minute] = pending.get(minute, 0.0) + signed
-                if len(pending) > 120:
-                    del pending[min(pending)]
-                return
-        if venue == "binance-spot":
-            cutoff = self._spot_seed_cutoffs.get(symbol)
-            if cutoff is not None and stamp < cutoff:
-                return
-            if cutoff is None:
-                pending = self._unseeded_spot_minutes.setdefault(symbol, {})
-                minute = stamp // 60_000 * 60_000
-                delta, quote = pending.get(minute, (0., 0.))
-                pending[minute] = delta + signed, quote + value
-                if len(pending) > 120:
-                    del pending[min(pending)]
-                return
-        totals[symbol] = totals.get(symbol, 0.0) + signed
-        if venue == "binance-spot":
-            self._spot_turnover[symbol] = self._spot_turnover.get(symbol, 0.0) + value
-            self._spot_cvd_trade_ts[symbol] = max(self._spot_cvd_trade_ts.get(symbol, 0), stamp)
-        elif venue == BINANCE:
-            self._futures_cvd_trade_ts[symbol] = max(self._futures_cvd_trade_ts.get(symbol, 0), stamp)
+            self._apply_binance_futures_cvd(symbol, stamp, signed)
+        else:
+            self._apply_binance_spot_cvd(symbol, stamp, signed, value)
+
+    def _apply_binance_futures_cvd(self, symbol: str, stamp: int, signed: float) -> None:
+        cutoff = self._cvd_seed_cutoffs.get(symbol)
+        if cutoff is not None and stamp < cutoff:
+            return
+        if cutoff is None:
+            pending = self._unseeded_trade_minutes.setdefault(symbol, {})
+            minute = stamp // 60_000 * 60_000
+            pending[minute] = pending.get(minute, 0.0) + signed
+            if len(pending) > 120:
+                del pending[min(pending)]
+            return
+        self._futures_cvd[symbol] = self._futures_cvd.get(symbol, 0.0) + signed
+        self._futures_cvd_trade_ts[symbol] = max(self._futures_cvd_trade_ts.get(symbol, 0), stamp)
+
+    def _apply_binance_spot_cvd(self, symbol: str, stamp: int, signed: float, value: float) -> None:
+        cutoff = self._spot_seed_cutoffs.get(symbol)
+        if cutoff is not None and stamp < cutoff:
+            return
+        if cutoff is None:
+            pending = self._unseeded_spot_minutes.setdefault(symbol, {})
+            minute = stamp // 60_000 * 60_000
+            delta, quote = pending.get(minute, (0., 0.))
+            pending[minute] = delta + signed, quote + value
+            if len(pending) > 120:
+                del pending[min(pending)]
+            return
+        self._spot_cvd[symbol] = self._spot_cvd.get(symbol, 0.0) + signed
+        self._spot_turnover[symbol] = self._spot_turnover.get(symbol, 0.0) + value
+        self._spot_cvd_trade_ts[symbol] = max(self._spot_cvd_trade_ts.get(symbol, 0), stamp)
 
     def _trades(self, venue, rows, names):
         for row in rows:
@@ -2619,15 +2660,6 @@ class MarketFeed(UniverseManager, GapRecovery):
     async def _recover_trade_cvd(self) -> None:
         limit = asyncio.Semaphore(4)
 
-        async def reseed_spot(symbol: str, code: str, stamp: int, cutoff: int) -> None:
-            async with limit:
-                await self._seed_spot_cvd_from_1m(symbol, code, as_of_ms=stamp)
-            key = ("binance-spot", symbol)
-            if self._cvd_reseed_after.get(key) == cutoff:
-                # Failed requests go to the back so one failing symbol cannot starve the rest.
-                self._cvd_reseed_after.pop(key)
-                self._cvd_reseed_after[key] = cutoff
-
         while not self._stop.is_set():
             stamp = now_ms()
             spot_jobs = []
@@ -2638,10 +2670,19 @@ class MarketFeed(UniverseManager, GapRecovery):
                     if venue == BINANCE:
                         self._seed_futures_cvd_from_closed_1m(symbol, as_of_ms=stamp)
                     elif len(spot_jobs) < 12 and (code := self.spot_market_symbols.get(symbol)):
-                        spot_jobs.append(reseed_spot(symbol, code, stamp, cutoff))
+                        spot_jobs.append(self._recover_spot_trade_cvd(symbol, code, stamp, cutoff, limit))
             if spot_jobs:
                 await asyncio.gather(*spot_jobs)
             await asyncio.sleep(2.0)
+
+    async def _recover_spot_trade_cvd(self, symbol: str, code: str, stamp: int, cutoff: int, limit: asyncio.Semaphore) -> None:
+        async with limit:
+            await self._seed_spot_cvd_from_1m(symbol, code, as_of_ms=stamp)
+        key = ("binance-spot", symbol)
+        if self._cvd_reseed_after.get(key) == cutoff:
+            # Failed requests go to the back so one failing symbol cannot starve the rest.
+            self._cvd_reseed_after.pop(key)
+            self._cvd_reseed_after[key] = cutoff
 
     async def _supervise_flow(self) -> None:
         while not self._stop.is_set():
