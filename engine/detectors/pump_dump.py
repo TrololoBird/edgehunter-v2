@@ -516,6 +516,27 @@ def _feature_price(snapshot, last_5m, last_15m):
     return price_last
 
 
+def _depth_sum(levels, limit):
+    return sum(q for _, q in levels[:limit] if math.isfinite(q) and q > 0)
+
+
+def _depth_imbalance(bids, asks):
+    total = bids + asks
+    return (bids - asks) / total if total > 0 else None
+
+
+def _track_bid_depth(history, current):
+    if history is None:
+        return None
+    history.append(current)
+    if len(history) > 20:
+        del history[:-20]
+    if len(history) < 5:
+        return None
+    median_depth = float(np.median(history))
+    return current / median_depth if median_depth > 0 else None
+
+
 def _feature_book(snapshot, bid_depth_history):
     bid1 = float(snapshot.bids[0][0]) if snapshot.bids else None
     ask1 = float(snapshot.asks[0][0]) if snapshot.asks else None
@@ -524,25 +545,16 @@ def _feature_book(snapshot, bid_depth_history):
         if bid1 is not None and ask1 is not None and 0 < bid1 <= ask1
         else None
     )
+    if not snapshot.bids or not snapshot.asks:
+        return bid1, ask1, spread_bps, None, None, None
 
-    obi_top5 = obi_20 = lvi_bid = None
-    if snapshot.bids and snapshot.asks:
-        b5 = sum(q for _, q in snapshot.bids[:5] if math.isfinite(q) and q > 0)
-        a5 = sum(q for _, q in snapshot.asks[:5] if math.isfinite(q) and q > 0)
-        if b5 + a5 > 0:
-            obi_top5 = (b5 - a5) / (b5 + a5)
-        b20 = sum(q for _, q in snapshot.bids[:20] if math.isfinite(q) and q > 0)
-        a20 = sum(q for _, q in snapshot.asks[:20] if math.isfinite(q) and q > 0)
-        if b20 + a20 > 0:
-            obi_20 = (b20 - a20) / (b20 + a20)
-        if bid_depth_history is not None:
-            bid_depth_history.append(b20)
-            if len(bid_depth_history) > 20:
-                del bid_depth_history[:-20]
-            if len(bid_depth_history) >= 5:
-                med_b = float(np.median(bid_depth_history))
-                if med_b > 0:
-                    lvi_bid = b20 / med_b
+    b5 = _depth_sum(snapshot.bids, 5)
+    a5 = _depth_sum(snapshot.asks, 5)
+    obi_top5 = _depth_imbalance(b5, a5)
+    b20 = _depth_sum(snapshot.bids, 20)
+    a20 = _depth_sum(snapshot.asks, 20)
+    obi_20 = _depth_imbalance(b20, a20)
+    lvi_bid = _track_bid_depth(bid_depth_history, b20)
     return bid1, ask1, spread_bps, obi_top5, obi_20, lvi_bid
 
 
@@ -567,25 +579,29 @@ def _feature_oi(oi_samples, oi_as_of_ms, as_of_ms, price_last, derivatives):
     return oi_coin, oi_15m, oi_1h, oi_4h, oi_30m, oi_usd
 
 
+def _closed_quote_turnover_24h(closed_15m, as_of_ms):
+    if len(closed_15m) < 96:
+        return None
+    width = TIMEFRAME_MS["15m"]
+    end = as_of_ms // width * width
+    start = end - 96 * width
+    window = closed_15m[-96:]
+    if not all(bar.ts_ms == start + i * width and bar.quote_volume is not None
+               and math.isfinite(bar.quote_volume) and bar.quote_volume >= 0
+               for i, bar in enumerate(window)):
+        return None
+    total = sum(bar.quote_volume for bar in window if bar.quote_volume is not None)
+    return total if math.isfinite(total) and total > 0 else None
+
+
 def _feature_turnover(snapshot, derivatives, closed_15m, as_of_ms):
     adv_24h = snapshot.adv_24h
-    if adv_24h is None or not math.isfinite(adv_24h) or adv_24h <= 0:
-        adv_24h = None
-        ticker_adv = (derivatives or {}).get("quote_volume_24h")
-        if isinstance(ticker_adv, (float, int)) and math.isfinite(ticker_adv) and ticker_adv > 0:
-            adv_24h = float(ticker_adv)
-        elif len(closed_15m) >= 96:
-            width = TIMEFRAME_MS["15m"]
-            end = as_of_ms // width * width
-            start = end - 96 * width
-            window = closed_15m[-96:]
-            if all(b.ts_ms == start + i * width and b.quote_volume is not None
-                   and math.isfinite(b.quote_volume) and b.quote_volume >= 0
-                   for i, b in enumerate(window)):
-                total = sum(b.quote_volume for b in window if b.quote_volume is not None)
-                if math.isfinite(total) and total > 0:
-                    adv_24h = total
-    return adv_24h
+    if adv_24h is not None and math.isfinite(adv_24h) and adv_24h > 0:
+        return adv_24h
+    ticker_adv = (derivatives or {}).get("quote_volume_24h")
+    if isinstance(ticker_adv, (float, int)) and math.isfinite(ticker_adv) and ticker_adv > 0:
+        return float(ticker_adv)
+    return _closed_quote_turnover_24h(closed_15m, as_of_ms)
 
 
 def compute_pump_dump_features(
@@ -1176,6 +1192,16 @@ class PumpDumpEngine:
             )
         return None
 
+    def _can_seed_early_ignition(self, st, feat, move_pct):
+        return (
+            5.0 <= move_pct < 25.0 and feat.rvol_15m >= 3.0
+            and ((feat.oi_chg_15m or 0.0) > 1.5 or (feat.oi_chg_1h or 0.0) > 5.0)
+            and (feat.perp_norm_delta_15m or 0.0) > 0
+            and (feat.spot_cvd_status == "unavailable" if feat.spot_norm_delta_15m is None
+                 else feat.spot_norm_delta_15m > 0)
+            and self._cooldown_ok(st, "EARLY_IGNITION", feat.as_of_ms, 7_200_000)
+        )
+
     def _start_pump_observation(self, st, feat):
         window = feat.closed_15m[-96:]
         trough = min(range(len(window)), key=lambda i: window[i].low)
@@ -1186,14 +1212,7 @@ class PumpDumpEngine:
         if low <= 0 or vwap is None or feat.price_last <= vwap:
             return None
         move_pct = (feat.price_last / low - 1.0) * 100.0
-        early = (
-            5.0 <= move_pct < 25.0 and feat.rvol_15m >= 3.0
-            and ((feat.oi_chg_15m or 0.0) > 1.5 or (feat.oi_chg_1h or 0.0) > 5.0)
-            and (feat.perp_norm_delta_15m or 0.0) > 0
-            and (feat.spot_cvd_status == "unavailable" if feat.spot_norm_delta_15m is None
-                 else feat.spot_norm_delta_15m > 0)
-            and self._cooldown_ok(st, "EARLY_IGNITION", feat.as_of_ms, 7_200_000)
-        )
+        early = self._can_seed_early_ignition(st, feat, move_pct)
         # An already extended move also seeded the legacy exhaustion episode.
         mature = (
             move_pct >= (18.0 if (feat.adv_24h or 0.0) >= 200_000_000 else 25.0)

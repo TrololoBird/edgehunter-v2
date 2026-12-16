@@ -94,7 +94,7 @@ def parse_flows(html: str) -> dict:
     parser.feed(html)
     best = {}
     for rows in parser.tables:
-        totals = dict(flow for row in rows if (flow := _reported_flow(row)) is not None)
+        totals = {flow[0]: flow[1] for row in rows if (flow := _reported_flow(row)) is not None}
         if len(totals) > len(best):
             best = totals
     return best
