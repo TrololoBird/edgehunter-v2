@@ -35,7 +35,9 @@ jobs:
             constraints.txt
       - name: Install constrained dependencies
         run: |
-          python -m pip install --only-binary :all: -c constraints.txt -r requirements-dev.txt
+          python -m venv .venv
+          .venv/bin/python -m pip install --only-binary :all: -c constraints.txt -r requirements-dev.txt
+          printf '%s/.venv/bin\n' "$GITHUB_WORKSPACE" >> "$GITHUB_PATH"
       - name: Verify dependencies
         run: python -m pip check
       - name: Reject stale orjson in the resolved environment
@@ -56,28 +58,85 @@ jobs:
               raise SystemExit("CCXT or JSON codec smoke failed")
           PY
       - name: Check Python syntax
-        run: python -m compileall -q .
+        run: python -m compileall -q -x '(^|/)\.venv(/|$)' .
       - name: Lint
         run: python -m ruff check .
+      - name: Type-check the configured core package
+        run: python -m pyright --pythonpath "$(command -v python)"
       - name: Run existing suite
         run: python -m pytest -q
       - name: Verify deployment imports without starting services
         run: EDGEHUNTER_PYTHON=python sh deploy/precheck.sh
 
   assets:
-    name: Frontend and shell syntax
+    name: Repository files and workflows
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
           package-manager-cache: false
-      - run: node --check delivery/static/app.js
-      - run: bash -n scripts/check_all.sh && sh -n deploy/precheck.sh
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Validate every tracked JavaScript, shell, JSON and TOML file
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import tomllib
+          from collections import Counter
+
+          tracked = subprocess.check_output(
+              ["git", "ls-files", "-z", "--", "*.js", "*.mjs", "*.cjs", "*.sh", "*.json", "*.toml"]
+          ).split(b"\0")
+          counts = Counter()
+          for raw in filter(None, tracked):
+              path = pathlib.Path(os.fsdecode(raw))
+              suffix = path.suffix
+              if suffix in {".js", ".mjs", ".cjs"}:
+                  subprocess.run(["node", "--check", "--", str(path)], check=True)
+                  counts["JavaScript"] += 1
+              elif suffix == ".sh":
+                  with path.open("rb") as script:
+                      shebang = script.readline().strip()
+                  shell = "sh" if shebang in {b"#!/bin/sh", b"#!/usr/bin/env sh"} else "bash"
+                  subprocess.run([shell, "-n", "--", str(path)], check=True)
+                  counts["shell"] += 1
+              else:
+                  try:
+                      if suffix == ".json":
+                          json.loads(path.read_text(encoding="utf-8"))
+                      else:
+                          with path.open("rb") as config:
+                              tomllib.load(config)
+                  except ValueError as exc:
+                      raise SystemExit(f"{path}: {exc}") from exc
+                  counts[suffix[1:].upper()] += 1
+          print("Validated:", dict(sorted(counts.items())))
+          PY
+      - name: Validate GitHub Actions workflows
+        run: |
+          workdir=$(mktemp -d)
+          trap 'rm -rf -- "$workdir"' EXIT
+          curl --fail --silent --show-error --location --max-time 60 \
+            --output "$workdir/actionlint.tar.gz" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          printf '%s  %s\n' 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 "$workdir/actionlint.tar.gz" | sha256sum --check -
+          tar -xzf "$workdir/actionlint.tar.gz" -C "$workdir" actionlint
+          "$workdir/actionlint" -shellcheck= -pyflakes=
+      - name: Check pull request patch for whitespace errors
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git diff --check "$BASE_SHA" HEAD
 
   required:
     name: EdgeHunter CI gate
@@ -91,5 +150,5 @@ jobs:
     steps:
       - name: Require success from every prerequisite
         run: |
-          printf 'Python matrix: %s; frontend and shell: %s\n' "$PYTHON_RESULT" "$ASSETS_RESULT"
+          printf 'Python matrix: %s; repository files and workflows: %s\n' "$PYTHON_RESULT" "$ASSETS_RESULT"
           test "$PYTHON_RESULT" = success && test "$ASSETS_RESULT" = success
