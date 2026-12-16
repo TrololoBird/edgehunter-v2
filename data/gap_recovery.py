@@ -182,7 +182,8 @@ class GapRecovery:
                 key = (symbol, "1m")
                 queue, queue_key = self._minute_gaps, symbol
             else:
-                assert macro_key is not None
+                if macro_key is None:
+                    raise RuntimeError('Gap scheduler selected no recovery key')
                 key = macro_key
                 queue, queue_key = self._macro_gaps, macro_key
             name, timeframe = key

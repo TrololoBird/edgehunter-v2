@@ -222,7 +222,8 @@ class JournalRepository:
             trade_journal.write_events(connection, signal_id, trade_journal.MODEL,
                                        (e for e in events if e["kind"] != "TRACK_CLOSED"))
             if close_signal:
-                assert track_a is not None and track_b is not None
+                if track_a is None or track_b is None:
+                    raise RuntimeError('Closing a model trade requires both A and B outcomes')
                 exits = [track_a["exit_ts_ms"], track_b["exit_ts_ms"]]
                 if track_c is not None:
                     exits.append(track_c["exit_ts_ms"])

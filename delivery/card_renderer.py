@@ -116,7 +116,8 @@ class CardRenderer:
                 self._canvas = FigureCanvasAgg(self._figure)
             fig = self._figure
             canvas = self._canvas
-            assert canvas is not None
+            if canvas is None:
+                raise RuntimeError('Chart canvas is not initialized')
             fig.set_size_inches(width / 100, height / 100, forward=False)
             fig.clear()
             output = io.BytesIO()

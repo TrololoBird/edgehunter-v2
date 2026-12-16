@@ -231,7 +231,8 @@ async def _find_chop_case(session: aiohttp.ClientSession, now_ms: int) -> CaseSp
                 score = rng - net
                 if best is None or score > best[0]:
                     best = (score, sym, times[i], times[i + WINDOW_HOURS - 1])
-    assert best is not None
+    if best is None:
+        raise ValueError("No Binance window met the wide-chop case criteria")
     _, sym, w_start, w_end = best
     return CaseSpec(
         "CASE_07", sym, sym, "binance", "wide_chop_fakeouts",
