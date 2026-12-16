@@ -404,7 +404,7 @@ class SignalsRepository:
                     trade_journal.sync_model(connection, signal_id)
         await self._run_write(write)
 
-    async def unpublished_pending_signals(self, since_ms: int, include_scalp: bool = True, *,
+    async def unpublished_pending_signals(self, since_ms: int, *,
                                           eligible_symbols: tuple[str, ...] | None = None,
                                           exclude_signal_ids: tuple[str, ...] = ()) -> list[dict[str, Any]]:
         def read():

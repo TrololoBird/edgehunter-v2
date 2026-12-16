@@ -82,23 +82,7 @@ class CoinStates:
                 self._book_levels.pop(snapshot.symbol, None)
             return ()
 
-        # Resume only if the ring still contains the last consumed update.
-        # With a gap, rebuild the timing from the snapshots that are available.
-        cursor = next((i for i, book in enumerate(books) if book is previous), None)
-        if cursor is None:
-            previous_book, first_seen = None, {}
-        else:
-            previous_book = previous
-            books = books[cursor + 1:]
-        for book in books:
-            if previous_book is not None and book.ts_ms - previous_book.ts_ms > BOOK_MAX_AGE_MS:
-                first_seen = {}
-            first_seen = {
-                (side, price): first_seen.get((side, price), book.ts_ms)
-                for side, levels in (("bid", book.bids), ("ask", book.asks))
-                for price, amount in levels[:20] if price > 0 and amount > 0
-            }
-            previous_book = book
+        first_seen = _update_book_timestamps(books, previous, first_seen)
         if previous is None or latest.ts_ms >= previous.ts_ms:
             self._book_levels[snapshot.symbol] = latest, first_seen
         return _walls(snapshot, latest, first_seen)
@@ -145,6 +129,27 @@ class CoinStates:
         return None
 
 
+def _update_book_timestamps(books, previous, first_seen):
+    # Resume only if the ring still contains the last consumed update.
+    # With a gap, rebuild the timing from the snapshots that are available.
+    cursor = next((i for i, book in enumerate(books) if book is previous), None)
+    if cursor is None:
+        previous_book, first_seen = None, {}
+    else:
+        previous_book = previous
+        books = books[cursor + 1:]
+    for book in books:
+        if previous_book is not None and book.ts_ms - previous_book.ts_ms > BOOK_MAX_AGE_MS:
+            first_seen = {}
+        first_seen = {
+            (side, price): first_seen.get((side, price), book.ts_ms)
+            for side, levels in (("bid", book.bids), ("ask", book.asks))
+            for price, amount in levels[:20] if price > 0 and amount > 0
+        }
+        previous_book = book
+    return first_seen
+
+
 def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=None, zones=(), coin_states=None, data_gaps=None, hl_wallet_coverage=None):
     tier_fn = getattr(feed, "leverage_tier", None)
     if callable(tier_fn):
@@ -160,18 +165,7 @@ def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=N
         as_of_ms=snapshot.as_of_ms, reference_price=snapshot.price, hyperliquid_positions=positions,
         cex=cex, hl_wallet_coverage=hl_wallet_coverage, tick_size=snapshot.tick_size, atr_1h=snapshot.atr_1h, symbol=snapshot.symbol,
     )
-    empty = None
-    if not liq.bins:
-        if cex is None:
-            empty = "Нет пары точек OI на закрытых границах 15m или минутной истории"
-        elif liq.cex_est is not None and not liq.cex_est.available:
-            empty = liq.cex_est.note
-        elif liq.cex_est is not None and liq.cex_est.excluded_out_of_range > 0:
-            empty = "Нет актуальных расчётных корзин в рабочем диапазоне"
-        else:
-            empty = "Нет активных расчётных корзин CEX (24ч)"
-        if positions is None:
-            empty += " · данные Hyperliquid недоступны"
+    empty = _empty_liquidation_note(liq, cex, positions)
     check = getattr(feed, "incomplete_signal_data", None)
     activity = getattr(feed, "spot_activity", None)
     status = getattr(feed, "universe_status", lambda _symbol: {})(snapshot.symbol)
@@ -195,6 +189,36 @@ def build_coin_state(snapshot, *, feed, samples, positions, phase=None, trends=N
     )
 
 
+def _empty_liquidation_note(liq, cex, positions):
+    if liq.bins:
+        return None
+    if cex is None:
+        note = "Нет пары точек OI на закрытых границах 15m или минутной истории"
+    elif liq.cex_est is not None and not liq.cex_est.available:
+        note = liq.cex_est.note
+    elif liq.cex_est is not None and liq.cex_est.excluded_out_of_range > 0:
+        note = "Нет актуальных расчётных корзин в рабочем диапазоне"
+    else:
+        note = "Нет активных расчётных корзин CEX (24ч)"
+    if positions is None:
+        note += " · данные Hyperliquid недоступны"
+    return note
+
+
+def _absorption(snapshot, zones):
+    bars = closed_series(snapshot, "1m", lookback=21)
+    if len(bars) != 21:
+        return None
+    bar = bars[-1]
+    volume = bar.quote_volume
+    baseline = [item.quote_volume for item in bars[:-1]
+                if item.quote_volume is not None and 0 < item.quote_volume < float("inf")]
+    if (volume is not None and isfinite(volume) and volume > 0 and len(baseline) >= 5 and bar.high > bar.low
+            and any(zone.is_active and bar.low <= zone.high and bar.high >= zone.low for zone in zones)):
+        return volume / median(baseline) * (1 - min(1.0, abs(bar.close - bar.open) / (bar.high - bar.low)))
+    return None
+
+
 def _context_tags(snapshot, feed, zones, walls):
     symbol, stamp = snapshot.symbol, snapshot.as_of_ms
     premium = getattr(feed, "premium_index_history", lambda _: ())(symbol)
@@ -216,15 +240,7 @@ def _context_tags(snapshot, feed, zones, walls):
     cvd_lead = "NO_SPOT" if snapshot.has_spot_market is False else None
     if cvd_lead is None and spot not in (None, 0) and perp not in (None, 0):
         cvd_lead = "SPOT_PERP_ALIGNED" if (spot > 0) == (perp > 0) else "SPOT_PERP_DIVERGENT"
-    absorption = None
-    bars = closed_series(snapshot, "1m", lookback=21)
-    if len(bars) == 21:
-        bar = bars[-1]
-        volume = bar.quote_volume
-        baseline = [item.quote_volume for item in bars[:-1] if item.quote_volume is not None and 0 < item.quote_volume < float("inf")]
-        if (volume is not None and isfinite(volume) and volume > 0 and len(baseline) >= 5 and bar.high > bar.low
-                and any(zone.is_active and bar.low <= zone.high and bar.high >= zone.low for zone in zones)):
-            absorption = volume / median(baseline) * (1 - min(1.0, abs(bar.close - bar.open) / (bar.high - bar.low)))
+    absorption = _absorption(snapshot, zones)
     pf = getattr(feed, "predicted_fundings", lambda _: {})(symbol) or {}
     hlp_pos = getattr(feed, "hlp_position_usd", lambda _: None)(symbol)
     return {

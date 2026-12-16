@@ -94,13 +94,7 @@ class AnomalyDetector:
         *, price_threshold_ceiling: float | None = None,
     ) -> tuple[DetectedAnomaly, ...]:
         snapshot = frame.snapshot
-        active_zones = tuple(
-            zone for zone in (zones if zones is not None else (snapshot.zones or ()))
-            if zone.is_active
-            and zone.extreme_ts is not None
-            and zone.confirmed_at is not None
-            and zone.extreme_ts <= zone.confirmed_at <= snapshot.as_of_ms
-        )
+        active_zones = self._eligible_zones(snapshot, zones)
         zone_map_available = zones is not None or snapshot.zones is not None
         threshold = self.threshold(snapshot)
         metrics = (
@@ -115,24 +109,37 @@ class AnomalyDetector:
             cutoff = min(threshold, price_threshold_ceiling) if kind == "price_z" and price_threshold_ceiling is not None else threshold
             if z_score is None or abs(z_score) < cutoff:
                 continue
-            nearest, distance, in_zone = self._nearest_zone(snapshot.price, snapshot.atr_15m, active_zones)
-            results.append(DetectedAnomaly(
-                event_id=f"{snapshot.symbol}:{snapshot.as_of_ms}:{kind}",
-                symbol=snapshot.symbol,
-                ts_ms=snapshot.as_of_ms,
-                kind=kind,
-                z_score=z_score,
-                value_usd=None,
-                threshold=cutoff,
-                in_zone=in_zone,
-                nearest_zone_id=nearest.zone_id if nearest else None,
-                zone_distance_atr=distance,
-                zone_map_available=zone_map_available,
-                nearest_zone_label=" · ".join(nearest.sources) if nearest else None,
-                context={"zone_side": nearest.side, "zone_low": nearest.low, "zone_high": nearest.high}
-                if nearest else None,
-            ))
+            results.append(self._build_detection(snapshot, kind, z_score, cutoff, active_zones, zone_map_available))
         return tuple(results)
+
+    def _build_detection(self, snapshot, kind, z_score, cutoff, active_zones, zone_map_available):
+        nearest, distance, in_zone = self._nearest_zone(snapshot.price, snapshot.atr_15m, active_zones)
+        return DetectedAnomaly(
+            event_id=f"{snapshot.symbol}:{snapshot.as_of_ms}:{kind}",
+            symbol=snapshot.symbol,
+            ts_ms=snapshot.as_of_ms,
+            kind=kind,
+            z_score=z_score,
+            value_usd=None,
+            threshold=cutoff,
+            in_zone=in_zone,
+            nearest_zone_id=nearest.zone_id if nearest else None,
+            zone_distance_atr=distance,
+            zone_map_available=zone_map_available,
+            nearest_zone_label=" · ".join(nearest.sources) if nearest else None,
+            context={"zone_side": nearest.side, "zone_low": nearest.low, "zone_high": nearest.high}
+            if nearest else None,
+        )
+
+    @staticmethod
+    def _eligible_zones(snapshot, zones):
+        return tuple(
+            zone for zone in (zones if zones is not None else (snapshot.zones or ()))
+            if zone.is_active
+            and zone.extreme_ts is not None
+            and zone.confirmed_at is not None
+            and zone.extreme_ts <= zone.confirmed_at <= snapshot.as_of_ms
+        )
 
     def _nearest_zone(
         self,

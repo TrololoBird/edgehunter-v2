@@ -21,22 +21,32 @@ from data.feed_values import (
 
 
 logger = logging.getLogger(__name__)
+_HOT_DEMOTION_LOG = "HOT_TRANSITION symbol=%s action=demote reason=%s"
 
 
 class UniverseManager:
-    async def discover_symbols(self, *, protected_symbols: Iterable[str] = ()) -> None:
-        rows, books, spot = await asyncio.gather(
-            self.transport.rest(BINANCE, "fetch_tickers", weight=40, interactive=True),
-            self.transport.rest(BINANCE, "fapiPublicGetTickerBookTicker", weight=5, interactive=True),
-            self.transport.binance_spot(),
+    @staticmethod
+    def _tradable_core_contract(name, market, stamp):
+        info = market["info"]
+        return not (
+            not name.endswith("USDT") or market.get("active") is not True
+            or info.get("status") != "TRADING" or info.get("contractType") != "PERPETUAL"
+            or name.removesuffix("USDT") in NON_STRUCTURAL_BASES
+            or number(info.get("deliveryDate")) is not None
+            and float(info["deliveryDate"]) <= stamp + 4 * 3600_000
         )
+
+    @staticmethod
+    def _eligible_core_quote(volume, move, bid, ask):
+        return (volume >= MIN_RADAR_TURNOVER and move is not None and abs(move) < 40
+                and bid is not None and ask is not None and 0 < bid < ask
+                and (ask - bid) / ((ask + bid) / 2) <= MAX_CORE_SPREAD_FRACTION)
+
+    def _collect_universe(self, rows, books, spot, stamp, protected, incumbent):
         instruments = self.transport.instruments[BINANCE]
         client = self.transport.clients[BINANCE]
         book_by_symbol = {row["symbol"]: row for row in books}
-        stamp = now_ms()
         catalog = {}
-        protected = set(protected_symbols) | self.trade_touches.active_symbols
-        incumbent = set(self.symbols)
         turnover_rank = []
         eligible = set()
         soft_failures = set()
@@ -44,12 +54,7 @@ class UniverseManager:
         spot_markets = {}
         for name, inst in instruments.items():
             market = client.market(inst.symbol)
-            info = market["info"]
-            if (not name.endswith("USDT") or market.get("active") is not True
-                    or info.get("status") != "TRADING" or info.get("contractType") != "PERPETUAL"
-                    or name.removesuffix("USDT") in NON_STRUCTURAL_BASES
-                    or number(info.get("deliveryDate")) is not None
-                    and float(info["deliveryDate"]) <= stamp + 4 * 3600_000):
+            if not self._tradable_core_contract(name, market, stamp):
                 continue
             ticker = rows.get(inst.symbol, {})
             volume = number(ticker.get("quoteVolume")) or 0.0
@@ -67,12 +72,30 @@ class UniverseManager:
             if name not in catalog:
                 continue
             turnover_rank.append(name)
-            if (volume >= MIN_RADAR_TURNOVER and move is not None and abs(move) < 40
-                    and bid is not None and ask is not None and 0 < bid < ask
-                    and (ask - bid) / ((ask + bid) / 2) <= MAX_CORE_SPREAD_FRACTION):
+            if self._eligible_core_quote(volume, move, bid, ask):
                 eligible.add(name)
             elif name in incumbent:
                 soft_failures.add(name)
+        return catalog, turnover_rank, eligible, soft_failures, volumes, spot_markets
+
+    async def discover_symbols(self, *, protected_symbols: Iterable[str] = ()) -> None:
+        rows, books, spot = await asyncio.gather(
+            self.transport.rest(BINANCE, "fetch_tickers", weight=40, interactive=True),
+            self.transport.rest(BINANCE, "fapiPublicGetTickerBookTicker", weight=5, interactive=True),
+            self.transport.binance_spot(),
+        )
+        stamp = now_ms()
+        protected = set(protected_symbols) | self.trade_touches.active_symbols
+        incumbent = set(self.symbols)
+        catalog, turnover_rank, eligible, soft_failures, volumes, spot_markets = (
+            self._collect_universe(rows, books, spot, stamp, protected, incumbent)
+        )
+        core, radar_reserve = self._select_core(
+            turnover_rank, eligible, soft_failures, volumes, spot_markets, protected.intersection(catalog), incumbent,
+        )
+        self._apply_core_universe(core, catalog, spot_markets, volumes, protected, incumbent, radar_reserve)
+
+    def _select_core(self, turnover_rank, eligible, soft_failures, volumes, spot_markets, protected_core, incumbent):
         turnover_rank.sort(key=lambda name: (-volumes[name], name))
         # Give incumbents ten extra rank places and one transient failed eligibility check.
         retained = {
@@ -80,7 +103,6 @@ class UniverseManager:
             if name in incumbent and (name in eligible or name not in self._core_soft_failures)
         }
         self._core_soft_failures = soft_failures
-        protected_core = protected.intersection(catalog)
         ranked = sorted(protected_core, key=lambda name: (name not in incumbent, -volumes[name], name))
         ranked.extend(name for name in turnover_rank if name in retained and name not in protected_core)
         ranked.extend(name for name in turnover_rank if name in eligible and name not in retained
@@ -99,7 +121,9 @@ class UniverseManager:
                 used_spot.add(code)
             core_list.append(name)
             radar_reserve += volumes[name] < MIN_CORE_TURNOVER
-        core = tuple(core_list)
+        return tuple(core_list), radar_reserve
+
+    def _apply_core_universe(self, core, catalog, spot_markets, volumes, protected, incumbent, radar_reserve):
         if not core:
             raise RuntimeError("Binance COURSE_CORE is empty")
         new_spot = {name: spot_markets[name] for name in core if name in spot_markets}
@@ -117,24 +141,30 @@ class UniverseManager:
             if volumes[name] >= MIN_RADAR_TURNOVER or name in core or name in protected
         }
         catalog = self.minute_symbols
-        for candidates in (self._radar_scheduled, self._radar_promotions):
-            for name in tuple(candidates):
-                if name not in catalog or name in core:
-                    del candidates[name]
+        self._prune_radar_candidates(catalog, core)
         self._all_spot_markets = spot_markets
         self.spot_market_symbols = new_spot
         self.spot_symbols = tuple(new_spot)
         for name in core:
             self._metadata(name, self._minute_ticker_24h[name][1])
+        self._retire_old_hot_symbols(catalog, core)
+        logger.info("Universe COURSE_CORE=%d PUMP_DUMP_RADAR=%d HOT_TRACKED=%d CORE_RADAR_RESERVE=%d",
+                    len(core), len(catalog), len(self.hot_symbols), radar_reserve)
+
+    def _prune_radar_candidates(self, catalog, core):
+        for candidates in (self._radar_scheduled, self._radar_promotions):
+            for name in tuple(candidates):
+                if name not in catalog or name in core:
+                    del candidates[name]
+
+    def _retire_old_hot_symbols(self, catalog, core):
         for name in tuple(self.hot_symbols):
             if name not in catalog or name in core:
                 self.pinned_symbols.pop(name, None)
                 self.radar_symbols.pop(name, None)
                 self.hot_symbols.pop(name, None)
-                logger.info("HOT_TRANSITION symbol=%s action=demote reason=%s", name,
+                logger.info(_HOT_DEMOTION_LOG, name,
                             "core_promotion" if name in core else "outside_radar")
-        logger.info("Universe COURSE_CORE=%d PUMP_DUMP_RADAR=%d HOT_TRACKED=%d CORE_RADAR_RESERVE=%d",
-                    len(core), len(catalog), len(self.hot_symbols), radar_reserve)
 
     def _metadata(self, symbol: str, volume: float | None = None, *, has_spot: bool | None = None) -> None:
         instrument = self.transport.instruments[BINANCE][symbol]
@@ -212,13 +242,8 @@ class UniverseManager:
                 merged[sym] = exp_m
         self.hot_symbols = merged
 
-    def prune_hot(self) -> list[str]:
-        stamp_m = time.monotonic()
-        stamp_w = now_ms()
-        demoted: list[str] = []
-        for symbol, stamp in tuple(self._pin_no_slot_symbols.items()):
-            if stamp_w - stamp >= CORE_ROTATION_SECONDS * 1000:
-                del self._pin_no_slot_symbols[symbol]
+    def _prune_pins(self, stamp_w):
+        demoted = []
         for symbol, info in tuple(self.pinned_symbols.items()):
             idle_limit = 60 * 60_000 if info["confirmed"] else 20 * 60_000
             abs_deadline = info["opened_ms"] + 120 * 60_000
@@ -228,7 +253,16 @@ class UniverseManager:
                 del self.pinned_symbols[symbol]
                 demoted.append(symbol)
                 reason = "pin_abs_timeout" if abs_deadline <= idle_deadline else "pin_idle_timeout"
-                logger.info("HOT_TRANSITION symbol=%s action=demote reason=%s", symbol, reason)
+                logger.info(_HOT_DEMOTION_LOG, symbol, reason)
+        return demoted
+
+    def prune_hot(self) -> list[str]:
+        stamp_m = time.monotonic()
+        stamp_w = now_ms()
+        for symbol, stamp in tuple(self._pin_no_slot_symbols.items()):
+            if stamp_w - stamp >= CORE_ROTATION_SECONDS * 1000:
+                del self._pin_no_slot_symbols[symbol]
+        demoted = self._prune_pins(stamp_w)
         for candidates in (self._radar_scheduled, self._radar_promotions):
             for symbol, (_, expiry) in tuple(candidates.items()):
                 if expiry <= stamp_m:
@@ -249,7 +283,7 @@ class UniverseManager:
         removed = (self.pinned_symbols.pop(symbol, None) is not None) or (self.radar_symbols.pop(symbol, None) is not None)
         if removed:
             self._sync_hot_symbols()
-            logger.info("HOT_TRANSITION symbol=%s action=demote reason=%s", symbol, reason)
+            logger.info(_HOT_DEMOTION_LOG, symbol, reason)
         return removed
 
     def unpin_symbol(self, symbol: str, *, reason: str = "terminal") -> bool:
@@ -353,6 +387,17 @@ class UniverseManager:
             return self.pin_symbol(symbol, reason=reason, confirmed=reason.startswith("phase:EXPANSION")) in {"PINNED", "UPDATED"}
         return self.promote_radar_candidate(symbol, score=score, ttl_sec=ttl_sec)
 
+    def _symbol_contour(self, symbol: str | None) -> str | None:
+        if symbol in self.symbols:
+            return "COURSE_CORE"
+        if symbol in self.pinned_symbols:
+            return "PINNED"
+        if symbol in self.radar_symbols:
+            return "RADAR"
+        if symbol in self.minute_symbols:
+            return "PUMP_DUMP_RADAR"
+        return None
+
     def universe_status(self, symbol: str | None = None) -> dict:
         stamp = time.monotonic()
         hot = tuple(sorted(name for name, expiry in self.hot_symbols.items() if expiry > stamp))
@@ -366,9 +411,7 @@ class UniverseManager:
             "radar_count": len(radar), "radar_capacity": RADAR_CAPACITY, "radar": radar,
             "pin_no_slot_count": self.pin_no_slot_count,
             "pin_no_slot_symbols": dict(self._pin_no_slot_symbols),
-            "symbol_contour": ("COURSE_CORE" if symbol in self.symbols else "PINNED" if symbol in self.pinned_symbols
-                               else "RADAR" if symbol in self.radar_symbols
-                               else "PUMP_DUMP_RADAR" if symbol in self.minute_symbols else None),
+            "symbol_contour": self._symbol_contour(symbol),
         }
 
     async def _rotate_universe(self, rotate_at, current, interval_s):
