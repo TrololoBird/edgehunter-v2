@@ -862,6 +862,7 @@
     }
     const activeScenario = selectedContext(data);
     drawTimeframeContext(data);
+    drawChartStructureSummary(data);
     drawZoneList(data);
     const isStale = data.freshness_status === 'STALE' || data.stale === true;
     const isEvicted = data.tracking_status === 'EVICTED';
@@ -1009,10 +1010,78 @@
     refreshCountdown();
   }
 
+  // Chart-only structure, calculated from the exact final candles in the
+  // loaded series. Do not feed these labels back into Course or admission.
+  function chartStructureSummary(data) {
+    const duration = widths[data.timeframe] * 1000;
+    const at = data.as_of_ms;
+    if (!duration || !Number.isFinite(at) || !Array.isArray(data.candles)) return {direction: 'unavailable'};
+    const closed = data.candles.filter(bar => bar.bar_status === 'final' &&
+      Number.isFinite(bar.ts_ms) && bar.ts_ms + duration <= at).slice(-180);
+    if (!closed.length || closed.at(-1).ts_ms + 2 * duration <= at) return {direction: 'unavailable'};
+    let start = closed.length - 1;
+    while (start > 0 && closed[start].ts_ms - closed[start - 1].ts_ms === duration) start--;
+    const bars = closed.slice(start);
+    if (bars.length < 6 || bars.some(bar => ![bar.open, bar.high, bar.low, bar.close].every(Number.isFinite))) {
+      return {direction: 'unavailable'};
+    }
+    const highs = [], lows = [];
+    for (let i = 3; i + 2 < bars.length; i++) {
+      const bar = bars[i];
+      const others = [...bars.slice(i - 3, i), ...bars.slice(i + 1, i + 3)];
+      const high = others.every(x => bar.high > x.high);
+      const low = others.every(x => bar.low < x.low);
+      // OHLC does not resolve the order of the two extremes of an outside bar.
+      if (high && !low) highs.push(bar);
+      if (low && !high) lows.push(bar);
+    }
+    if (highs.length < 2 || lows.length < 2) return {direction: 'unavailable'};
+    const hi = highs.at(-1), lo = lows.at(-1);
+    const hiStep = hi.high - highs.at(-2).high, loStep = lo.low - lows.at(-2).low;
+    const direction = hiStep > 0 && loStep > 0 ? 'up' :
+      hiStep < 0 && loStep < 0 ? 'down' : hiStep * loStep < 0 ? 'mixed' : 'unresolved';
+
+    let atr = null;
+    if (bars.length >= 15) {
+      const ranges = bars.slice(1).map((bar, i) => Math.max(bar.high - bar.low,
+        Math.abs(bar.high - bars[i].close), Math.abs(bar.low - bars[i].close)));
+      atr = ranges.slice(0, 14).reduce((sum, value) => sum + value, 0) / 14;
+      for (const value of ranges.slice(14)) atr += (value - atr) / 14;
+    }
+    const amplitudeAtr = atr > 0 && (direction === 'up' || direction === 'down')
+      ? Math.min(Math.abs(hiStep), Math.abs(loStep)) / atr : null;
+    const tip = bars.at(-1);
+    const downside = direction !== 'down' && tip.close < lo.low;
+    const upside = direction !== 'up' && tip.close > hi.high;
+    const breakSide = downside ? 'down' : upside ? 'up' : null;
+    const fullBody = bar => downside ? Math.max(bar.open, bar.close) < lo.low :
+      upside && Math.min(bar.open, bar.close) > hi.high;
+    let fullBodies = 0;
+    for (let i = bars.length - 1; breakSide && i >= 0 && fullBody(bars[i]); i--) fullBodies++;
+    return {direction, hiStep, loStep, amplitudeAtr, breakSide, fullBodies};
+  }
+
+  function drawChartStructureSummary(data) {
+    const summary = $('chart-structure-summary');
+    const result = chartStructureSummary(data);
+    const labels = {
+      up: ['↑ Вверх', 'green'], down: ['↓ Вниз', 'red'], mixed: ['Смешанная структура', 'amber-text'],
+      unresolved: ['Направление не установлено', 'muted'], unavailable: ['Недостаточно данных', 'muted'],
+    };
+    const [label, color] = labels[result.direction];
+    const amplitude = result.amplitudeAtr == null ? '' :
+      `<span title="Меньший из двух сдвигов свингов в единицах ATR(14); не меняет направление">Амплитуда <b>${fmt(result.amplitudeAtr, 2)} ATR</b></span>`;
+    const crossing = result.breakSide == null ? '' :
+      `<span title="Положение закрытых свечей относительно крайнего свинга, не отметка о готовом переприоре">За свингом <b class="amber-text">${result.breakSide === 'down' ? '↓' : '↑'} · тел: ${result.fullBodies}</b></span>`;
+    const tf = widths[data.timeframe] ? ' · ' + data.timeframe.toUpperCase() : '';
+    updateHtml(summary, `<span>Структура${tf} <b class="${color}">${label}</b></span>${amplitude}${crossing}`);
+  }
+
   function drawTimeframeContext(data) {
     const daily = data.live_candle_1d;
     const contour = data.universe?.symbol_contour;
     $('timeframe-context').innerHTML = [
+      '<span title="Отдельная оценка действующей торговой модели">Модель Course:</span>',
       contour ? `<span class="market-contour ${contour === 'COURSE_CORE' ? 'green' : 'blue'}">${esc(contour)}</span>` : '',
       ...['15m', '1h', '4h', '1d'].map(tf => {
         const trend = data.structure_trends?.[tf];

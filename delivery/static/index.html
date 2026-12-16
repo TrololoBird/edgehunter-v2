@@ -7,7 +7,7 @@
   <title>EdgeHunter v2.0</title>
   <link rel="stylesheet" href="/static/style.css?v=20261213-1">
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script defer src="/static/app.js?v=20261216-3"></script>
+  <script defer src="/static/app.js?v=20261216-4"></script>
 </head>
 <body>
   <header class="topbar">
@@ -53,6 +53,7 @@
         </div>
         <div class="terminal-grid">
           <div class="terminal-chart">
+            <div id="chart-structure-summary" class="timeframe-context" aria-label="Структура выбранного таймфрейма"></div>
             <div class="chart-shell">
               <div id="price-chart" class="price-chart" aria-label="Свечной график"></div>
               <div id="chart-levels" class="chart-levels"></div>
@@ -85,7 +86,7 @@
             </details>
             <details><summary>Рыночный контекст</summary>
               <div id="coin-telemetry" class="telemetry-bar"></div>
-              <div id="timeframe-context" class="timeframe-context" aria-label="Course HTF"></div>
+              <div id="timeframe-context" class="timeframe-context" aria-label="Направление по торговой модели Course"></div>
               <div id="macro-line" class="macro-line">Макро: загрузка…</div>
             </details>
             <details><summary>Профиль ликвидаций</summary><div id="liq-snapshot" class="snapshot-time"></div>
