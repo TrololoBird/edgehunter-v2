@@ -149,69 +149,74 @@ def terminal_link(symbol: str, *, tf: str = "15m", direction: str | None = None,
     return f'<a href="{escape(origin + "/?" + query, quote=True)}">{escape(label)}</a>'
 
 
-def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_oi=True,
-                        market_price=None, as_of_ms=None):
-    oi = ctx.get("oi_chg_15m")
-    parts = []
-    phase = PHASES.get(ctx.get("phase"))
-    if phase:
-        parts.append(f"Фаза {phase}")
-    if show_oi:
-        parts.append(f"ΔOI 15m {_percent(oi, signed=True)}")
+def _magnet_label(price, reference) -> str | None:
+    if price is None or not isfinite(price) or price <= 0:
+        return None
+    if reference is None or not isfinite(reference) or reference <= 0:
+        return _price(price)
+    distance = (price - reference) / reference * 100.0
+    if abs(distance) > 5.0:
+        return None
+    return f"{_price(price)} ({distance:+.1f}%)"
+
+
+def _context_magnets(ctx, market_price) -> str | None:
     ref_price = market_price if (market_price is not None and isfinite(market_price) and market_price > 0) else ctx.get("price")
     magnet_levels = tuple(ctx.get(key) or {} for key in ("bottom_magnet", "top_magnet"))
     nearby_magnets = []
     has_hl = False
     for level in magnet_levels:
-        px = level.get("price")
-        if px is None or not isfinite(px) or px <= 0:
-            continue
-        if ref_price is not None and isfinite(ref_price) and ref_price > 0:
-            dist_pct = (px - ref_price) / ref_price * 100.0
-            if abs(dist_pct) > 5.0:
-                continue
-            nearby_magnets.append(f"{_price(px)} ({dist_pct:+.1f}%)")
-        else:
-            nearby_magnets.append(_price(px))
-        if "hyperliquid_fact" in (level.get("layers") or ()):
-            has_hl = True
+        if label := _magnet_label(level.get("price"), ref_price):
+            nearby_magnets.append(label)
+            if "hyperliquid_fact" in (level.get("layers") or ()):
+                has_hl = True
     if nearby_magnets:
         magnet_source = "Hyperliquid" if has_hl else "оценка"
-        parts.append(f"Магниты ({magnet_source}): {' / '.join(nearby_magnets)}")
+        return f"Магниты ({magnet_source}): {' / '.join(nearby_magnets)}"
+    return None
+
+
+def _context_event_names(ctx, key) -> str:
+    names = {"RECLAIMED": "SFP", "DISPLACED": "Пробой", "BREAKOUT": "Пробой 1m",
+             "FOLLOW_THROUGH": "Импульс", "CONTINUATION": "Продолжение",
+             "CREEPING_PUMP": "Плавный рост", "CREEPING_DUMP": "Плавное снижение"}
+    distinct = dict.fromkeys(names.get(item["kind"], item["kind"])
+                             for item in ctx.get(key, ()) if item.get("kind") not in (None, "WATCH"))
+    return ", ".join(escape(label) for label in list(distinct)[:3])
+
+
+def _anomaly_label(item, ref_ts) -> str | None:
+    kind = item.get("kind")
+    z = item.get("z_score")
+    ts_ms = item.get("ts_ms")
+    age_m = max(0, round((ref_ts - ts_ms) / 60_000)) if isinstance(ts_ms, (int, float)) else None
+    age_txt = f" ({age_m}м назад)" if age_m is not None and age_m >= 1 else ""
+    if not isinstance(z, (int, float)):
+        return None
+    if kind == "price_z":
+        base_lbl = "После резкого пролива" if z < 0 else "Резкий импульс цены"
+    elif kind == "oi_qty_5m_z":
+        base_lbl = f"Всплеск OI {z:+.1f}σ" if z > 0 else f"Сброс OI {z:+.1f}σ"
+    else:
+        return None
+    return f"{base_lbl}{age_txt}"
+
+
+def _context_events(ctx, include_events, anomalies, as_of_ms) -> str:
     event_line = ""
     if include_events:
-        names = {"RECLAIMED": "SFP", "DISPLACED": "Пробой", "BREAKOUT": "Пробой 1m",
-                 "FOLLOW_THROUGH": "Импульс", "CONTINUATION": "Продолжение",
-                 "CREEPING_PUMP": "Плавный рост", "CREEPING_DUMP": "Плавное снижение"}
-
-        def events(key):
-            distinct = dict.fromkeys(names.get(item["kind"], item["kind"])
-                                     for item in ctx.get(key, ()) if item.get("kind") not in (None, "WATCH"))
-            return ", ".join(escape(label) for label in list(distinct)[:3])
-
-        impulses = events("minute_impulses")
-        breakouts = events("breakout_watch")
+        impulses = _context_event_names(ctx, "minute_impulses")
+        breakouts = _context_event_names(ctx, "breakout_watch")
         event_line = f"\nПробои: {breakouts or '—'} · Импульсы: {impulses or '—'}"
     if anomalies:
         ref_ts = as_of_ms if as_of_ms is not None else time.time_ns() // 1_000_000
-        labels = []
-        for item in anomalies:
-            kind = item.get("kind")
-            z = item.get("z_score")
-            ts_ms = item.get("ts_ms")
-            age_m = max(0, round((ref_ts - ts_ms) / 60_000)) if isinstance(ts_ms, (int, float)) else None
-            age_txt = f" ({age_m}м назад)" if age_m is not None and age_m >= 1 else ""
-            if kind == "price_z" and isinstance(z, (int, float)):
-                base_lbl = "После резкого пролива" if z < 0 else "Резкий импульс цены"
-                labels.append(f"{base_lbl}{age_txt}")
-            elif kind == "oi_qty_5m_z" and isinstance(z, (int, float)):
-                base_lbl = f"Всплеск OI {z:+.1f}σ" if z > 0 else f"Сброс OI {z:+.1f}σ"
-                labels.append(f"{base_lbl}{age_txt}")
+        labels = [label for item in anomalies if (label := _anomaly_label(item, ref_ts)) is not None]
         if labels:
             event_line += f"\nФон 30м: {' · '.join(dict.fromkeys(labels))}"
-    spot_cvd = ctx.get("spot_cvd_15m")
-    perp_cvd = ctx.get("futures_cvd_15m")
-    has_cvd = (spot_cvd is not None and isfinite(spot_cvd)) or (perp_cvd is not None and isfinite(perp_cvd))
+    return event_line
+
+
+def _context_regimes(ctx) -> list[str]:
     tags = ctx.get("context_tags") or {}
     regime_parts = []
     f24 = tags.get("funding_cum_24h")
@@ -236,6 +241,25 @@ def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_o
         regime_parts.append(b_txt)
     elif b_tag:
         regime_parts.append(b_tag)
+    return regime_parts
+
+
+def with_market_context(body, ctx, *, include_events=False, anomalies=(), show_oi=True,
+                        market_price=None, as_of_ms=None):
+    oi = ctx.get("oi_chg_15m")
+    parts = []
+    phase = PHASES.get(ctx.get("phase"))
+    if phase:
+        parts.append(f"Фаза {phase}")
+    if show_oi:
+        parts.append(f"ΔOI 15m {_percent(oi, signed=True)}")
+    if magnets := _context_magnets(ctx, market_price):
+        parts.append(magnets)
+    event_line = _context_events(ctx, include_events, anomalies, as_of_ms)
+    spot_cvd = ctx.get("spot_cvd_15m")
+    perp_cvd = ctx.get("futures_cvd_15m")
+    has_cvd = (spot_cvd is not None and isfinite(spot_cvd)) or (perp_cvd is not None and isfinite(perp_cvd))
+    regime_parts = _context_regimes(ctx)
     body_lines = []
     link_lines = []
     for line in str(body).splitlines():
@@ -461,6 +485,37 @@ def render_course_card(
     return TelegramBot.trim_caption(caption, limit=750)
 
 
+def _cancel_reason_details(event) -> str | None:
+    details = event.get("details_json") or {}
+    if isinstance(details, str):
+        try:
+            details = json.loads(details)
+        except ValueError:
+            details = {}
+    if isinstance(details, dict) and (code := details.get("cancel_reason")):
+        reasons = {
+            "tp1_35pct_away": "Цена прошла >35% пути к TP1 до входа",
+            "expired": "Истёк срок действия плана", "plan_expired": "Истёк срок действия плана",
+            "2t_cancel": "Отмена по правилу 2T Cancel", "double_trap_cancel": "Отмена по правилу 2T Cancel",
+            "manual": "Ордер отменён вручную", "exchange_cancelled": "Ордер отменён биржей",
+        }
+        return reasons.get(code, str(code))
+    return None
+
+
+def _translate_trade_event_reason(event) -> str | None:
+    if (reason := event.get("reason")) and not (event["kind"] == "ORDER_CANCELLED" and reason == "VST_ENTRY_CANCELLED"):
+        translated = VST_REASONS.get(reason, REJECT_REASONS_RU.get(reason))
+        if translated is None:
+            api_prefix = "BingX VST API code "
+            if reason.startswith(api_prefix):
+                translated = f"Демо-биржа отклонила запрос (код {reason.removeprefix(api_prefix)})"
+            else:
+                translated = "Ошибка сверки с демо-биржей" if reason.startswith("VST_") else reason
+        return translated
+    return None
+
+
 def render_trade_event_reply(event, *, sibling=None):
     source = "BingX VST · демо" if event["source"] == "bingx_vst" else "Модель · 1m Binance"
     labels = {
@@ -498,27 +553,8 @@ def render_trade_event_reply(event, *, sibling=None):
     if event.get("price") is not None:
         text += f" · {_price(event['price'])}"
     if event["kind"] == "ORDER_CANCELLED":
-        details = event.get("details_json") or {}
-        if isinstance(details, str):
-            try:
-                details = json.loads(details)
-            except ValueError:
-                details = {}
-        if isinstance(details, dict) and (code := details.get("cancel_reason")):
-            reasons = {
-                "tp1_35pct_away": "Цена прошла >35% пути к TP1 до входа",
-                "expired": "Истёк срок действия плана", "plan_expired": "Истёк срок действия плана",
-                "2t_cancel": "Отмена по правилу 2T Cancel", "double_trap_cancel": "Отмена по правилу 2T Cancel",
-                "manual": "Ордер отменён вручную", "exchange_cancelled": "Ордер отменён биржей",
-            }
-            return text + "\n" + escape(reasons.get(code, str(code)))
-    if (reason := event.get("reason")) and not (event["kind"] == "ORDER_CANCELLED" and reason == "VST_ENTRY_CANCELLED"):
-        translated = VST_REASONS.get(reason, REJECT_REASONS_RU.get(reason))
-        if translated is None:
-            api_prefix = "BingX VST API code "
-            if reason.startswith(api_prefix):
-                translated = f"Демо-биржа отклонила запрос (код {reason.removeprefix(api_prefix)})"
-            else:
-                translated = "Ошибка сверки с демо-биржей" if reason.startswith("VST_") else reason
-        text += f"\n{escape(translated)}"
+        if cancellation := _cancel_reason_details(event):
+            return text + "\n" + escape(cancellation)
+    if (reason := _translate_trade_event_reason(event)) is not None:
+        text += f"\n{escape(reason)}"
     return text

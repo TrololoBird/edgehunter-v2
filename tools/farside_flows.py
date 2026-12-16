@@ -71,27 +71,32 @@ class _Tables(HTMLParser):
             self._row = None
 
 
+def _reported_flow(row):
+    if len(row) < 3:
+        return None
+    try:
+        stamp = datetime.strptime(row[0].strip(), '%d %b %Y')
+    except ValueError:
+        return None  # Headers and summary rows have no date.
+    cells = [num(cell) for cell in row[1:-1]]
+    total = num(row[-1])
+    recent = (datetime.now(timezone.utc) - stamp.replace(tzinfo=timezone.utc)).days < 7
+    if total is None or not any(cell is not None for cell in cells):
+        return None
+    if recent and any(cell is None for cell in cells):
+        return None  # Issuer data for a recent day can still be partial.
+    return stamp.strftime('%Y-%m-%d'), total
+
+
 def parse_flows(html: str) -> dict:
-    """{'YYYY-MM-DD': total net flow USD m} from Farside's HTML table; a day with no total yet is left out."""
-    p = _Tables()
-    p.feed(html)
+    """Read totals from the table with the most dated, complete flow rows."""
+    parser = _Tables()
+    parser.feed(html)
     best = {}
-    for rows in p.tables:                                 # the header holds fund logos, not text: the LAST column is the total
-        out = {}
-        for r in rows:
-            if len(r) < 3:
-                continue
-            try:
-                d = datetime.strptime(r[0].strip(), '%d %b %Y').strftime('%Y-%m-%d')
-            except ValueError:
-                continue                                  # header, Total / Average / Maximum / Minimum rows
-            cells = [num(c) for c in r[1:-1]]
-            tot = num(r[-1])
-            recent = (datetime.now(timezone.utc) - datetime.strptime(d, '%Y-%m-%d').replace(tzinfo=timezone.utc)).days < 7
-            if tot is not None and any(c is not None for c in cells) and not (recent and any(c is None for c in cells)):
-                out[d] = tot                              # a recent day with a missing issuer cell is still partial: skipped
-        if len(out) > len(best):
-            best = out
+    for rows in parser.tables:
+        totals = {flow[0]: flow[1] for row in rows if (flow := _reported_flow(row)) is not None}
+        if len(totals) > len(best):
+            best = totals
     return best
 
 
