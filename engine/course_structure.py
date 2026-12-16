@@ -696,7 +696,8 @@ def _reversal_kind(pivots, index, endpoint, sign, true_reversal, senior_trend, c
     senior = senior_trend(closed_at) if senior_trend else 0
     if broad_trend == sign and senior == sign:
         return "POC"
-    return "PP_TRUE" if true_reversal and broad_trend == -sign else "PP_EARLY"
+    # The local four-pivot setup is sufficient; older context may be absent.
+    return "PP_TRUE" if true_reversal else "PP_EARLY"
 
 
 def _reversal_zone(symbol, tf, bars, pivots, index, candidate, senior_trend, width):

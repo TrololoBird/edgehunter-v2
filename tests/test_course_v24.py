@@ -194,3 +194,36 @@ def test_weakened_pp_requires_new_confirmed_mtf_break(side, evidence, admit):
         assert decision.final_reason == "COURSE_WATCH_CONFIRMATION"
         assert decision.plan is None
         assert watch != "confirmed"
+
+
+@pytest.mark.parametrize(("sign", "early"), [(1, False), (-1, False), (1, True), (-1, True)])
+def test_course_reversal_kind_preserves_confirmed_pivot_progression(sign, early):
+    from engine.course_structure import course_levels
+
+    width = TIMEFRAME_MS["1h"]
+    # The last high is higher for a true bearish reversal and lower for an early one.
+    # Mirroring the prices exercises the bullish case with the same candle timings.
+    anchors = [(0, 100.), (10, 97.8), (15, 100.075), (20, 99.175)]
+    anchors.extend([(25, 99.775), (26, 99.65), (27, 99.42)] if early
+                   else [(25, 102.575), (26, 101.9), (27, 100.53)])
+    anchors.extend([(28, 98.87), (29, 98.57), (30, 98.19)])
+    bars = []
+    for (start, first), (stop, last) in zip(anchors, anchors[1:]):
+        for index in range(start, stop):
+            price = 100 + sign * (first + (last - first) * (index - start) / (stop - start) - 100)
+            bars.append(Candle(
+                index * width, price - sign * .02, price + .2, price - .2, price + sign * .02, 100., 10_000.,
+            ))
+    direction = "SHORT" if sign > 0 else "LONG"
+    for cutoff in (27, 28, 29, 30):
+        # Even if supplied the full history, Course must not see the second body before it closes.
+        snapshot = MarketSnapshot("TESTUSDT", cutoff * width, price=bars[cutoff - 1].close, candles_1h=tuple(bars))
+        zones, _ = course_levels(snapshot)
+        found = [z.structure for z in zones if z.structure.started_at_ms == 20 * width
+                 and z.structure.direction == direction]
+        if cutoff < 30:
+            assert not found
+        else:
+            assert [(level.kind, level.breakout_at_ms) for level in found] == [
+                ("PP_EARLY" if early else "PP_TRUE", 30 * width),
+            ]
