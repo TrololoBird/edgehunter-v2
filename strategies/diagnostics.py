@@ -158,7 +158,7 @@ def _reason_ru(code: str) -> str:
 _REJECTION_LOG_TTL_MS = 30 * 60_000
 _rejection_log_state: OrderedDict[tuple[str, str], int] = OrderedDict()
 
-def record_course_rejection(snapshot, zone, strategy, reason, metrics):
+def record_course_rejection(snapshot, zone, strategy, reason, metrics, *, decision_fields=None):
     """Write a bounded per-candidate trail without adding load to the signal database."""
     import json
     import logging
@@ -192,6 +192,9 @@ def record_course_rejection(snapshot, zone, strategy, reason, metrics):
         "side": zone.structure.direction, "strategy_id": strategy, "zone_id": zone.zone_id,
         "entry_dist_atr": metrics.get("entry_dist_atr"), "rr_gross": metrics.get("rr_gross"),
         "reject_reason": reason,
+        **({name: decision_fields.get(name) for name in (
+            "geometry_result", "live_veto_codes", "evaluation_status", "admission_status", "admission_reason",
+        )} if decision_fields is not None else {}),
         **{name: metrics.get(name) for name in (
             "z_30m", "price_z_age_s", "adverse_price_z", "adverse_oi_cvd", "adverse_btc",
             "btc_dp15", "btc_dp30", "session_tag", "decision_price",
