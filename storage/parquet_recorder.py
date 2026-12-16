@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
@@ -401,12 +402,13 @@ class ParquetRecorder:
             return None, True
 
     async def _maybe_compact(self):
-        if not self.compact_interval_s > 0 or self._closing.is_set():
+        interval = self.compact_interval_s
+        if interval <= 0 or math.isnan(interval) or self._closing.is_set():
             return
         utc_day = time.strftime("%Y-%m-%d", time.gmtime())
         now_mono = time.monotonic()
         if not (utc_day != self._last_utc_day
-                or now_mono - self._last_compact_monotonic >= self.compact_interval_s):
+                or now_mono - self._last_compact_monotonic >= interval):
             return
         try:
             await self.compact_partitions(include_open_days=True)

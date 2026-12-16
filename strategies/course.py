@@ -235,11 +235,16 @@ def _structural_target_pools(meta, levels, entry, sign):
             htf_main.append((price, t.timeframe, "zone", is_fresh))
         elif gap == -1:
             intermediate.append((price, t.timeframe, "zone"))
-    if meta.kind == "RANGE":
-        bound = meta.base_high if sign > 0 else meta.base_low
-        if sign * (bound - entry) > 0:
-            same_tf_main.append((bound, meta.timeframe, "range", True))
+    _append_range_target(meta, entry, sign, same_tf_main)
     return intermediate, same_tf_main, htf_main
+
+
+def _append_range_target(meta, entry, sign, targets):
+    if meta.kind != "RANGE":
+        return
+    bound = meta.base_high if sign > 0 else meta.base_low
+    if sign * (bound - entry) > 0:
+        targets.append((bound, meta.timeframe, "range", True))
 
 
 def _profile_target(profile, timeframe, sign, entry, viable):
