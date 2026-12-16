@@ -1166,9 +1166,18 @@ CREATE TABLE IF NOT EXISTS macro_rebound_outcomes (
 
 
     def _get_one_sync(self, table: str, key: str, value: str) -> Optional[dict[str, Any]]:
-        # Table and key are selected only by the repository's fixed public methods.
+        # Keep the SQL identifiers fixed even if a future caller accepts request data.
+        queries = {
+            ("zones", "zone_id"): "SELECT * FROM zones WHERE zone_id=?",
+            ("signals", "signal_id"): "SELECT * FROM signals WHERE signal_id=?",
+            ("outcomes_ab", "signal_id"): "SELECT * FROM outcomes_ab WHERE signal_id=?",
+            ("vst_demo_orders", "signal_id"): "SELECT * FROM vst_demo_orders WHERE signal_id=?",
+        }
+        query = queries.get((table, key))
+        if query is None:
+            raise ValueError("Unsupported repository lookup")
         with self._read_connection() as connection:
-            row = connection.execute(f"SELECT * FROM {table} WHERE {key}=?", (value,)).fetchone()
+            row = connection.execute(query, (value,)).fetchone()
             return dict(row) if row is not None else None
 
 
