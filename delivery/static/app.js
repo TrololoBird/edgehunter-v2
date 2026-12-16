@@ -1012,19 +1012,22 @@
 
   // Chart-only structure, calculated from the exact final candles in the
   // loaded series. Do not feed these labels back into Course or admission.
-  function chartStructureSummary(data) {
+  function chartClosedStructureBars(data) {
     const duration = widths[data.timeframe] * 1000;
     const at = data.as_of_ms;
-    if (!duration || !Number.isFinite(at) || !Array.isArray(data.candles)) return {direction: 'unavailable'};
+    if (!duration || !Number.isFinite(at) || !Array.isArray(data.candles)) return [];
     const closed = data.candles.filter(bar => bar.bar_status === 'final' &&
       Number.isFinite(bar.ts_ms) && bar.ts_ms + duration <= at).slice(-180);
-    if (!closed.length || closed.at(-1).ts_ms + 2 * duration <= at) return {direction: 'unavailable'};
+    if (!closed.length || closed.at(-1).ts_ms + 2 * duration <= at) return [];
     let start = closed.length - 1;
+    // Never treat candles on opposite sides of a gap as adjacent pivot evidence.
     while (start > 0 && closed[start].ts_ms - closed[start - 1].ts_ms === duration) start--;
     const bars = closed.slice(start);
-    if (bars.length < 6 || bars.some(bar => ![bar.open, bar.high, bar.low, bar.close].every(Number.isFinite))) {
-      return {direction: 'unavailable'};
-    }
+    const invalid = bars.some(bar => ![bar.open, bar.high, bar.low, bar.close].every(Number.isFinite));
+    return bars.length >= 6 && !invalid ? bars : [];
+  }
+
+  function chartStructurePivots(bars) {
     const highs = [], lows = [];
     for (let i = 3; i + 2 < bars.length; i++) {
       const bar = bars[i];
@@ -1035,30 +1038,53 @@
       if (high && !low) highs.push(bar);
       if (low && !high) lows.push(bar);
     }
+    return {highs, lows};
+  }
+
+  function chartStructureDirection(hiStep, loStep) {
+    if (hiStep > 0 && loStep > 0) return 'up';
+    if (hiStep < 0 && loStep < 0) return 'down';
+    if (hiStep * loStep < 0) return 'mixed';
+    return 'unresolved';
+  }
+
+  function chartStructureAtr(bars) {
+    if (bars.length < 15) return null;
+    const ranges = bars.slice(1).map((bar, i) => Math.max(bar.high - bar.low,
+      Math.abs(bar.high - bars[i].close), Math.abs(bar.low - bars[i].close)));
+    let atr = ranges.slice(0, 14).reduce((sum, value) => sum + value, 0) / 14;
+    for (const value of ranges.slice(14)) atr += (value - atr) / 14;
+    return atr;
+  }
+
+  function chartStructureCrossing(bars, direction, high, low) {
+    const close = bars.at(-1).close;
+    let breakSide, fullBody;
+    if (direction !== 'down' && close < low) {
+      breakSide = 'down';
+      fullBody = bar => Math.max(bar.open, bar.close) < low;
+    } else if (direction !== 'up' && close > high) {
+      breakSide = 'up';
+      fullBody = bar => Math.min(bar.open, bar.close) > high;
+    } else {
+      return {breakSide: null, fullBodies: 0};
+    }
+    let fullBodies = 0;
+    for (let i = bars.length - 1; i >= 0 && fullBody(bars[i]); i--) fullBodies++;
+    return {breakSide, fullBodies};
+  }
+
+  function chartStructureSummary(data) {
+    const bars = chartClosedStructureBars(data);
+    const {highs, lows} = chartStructurePivots(bars);
     if (highs.length < 2 || lows.length < 2) return {direction: 'unavailable'};
     const hi = highs.at(-1), lo = lows.at(-1);
     const hiStep = hi.high - highs.at(-2).high, loStep = lo.low - lows.at(-2).low;
-    const direction = hiStep > 0 && loStep > 0 ? 'up' :
-      hiStep < 0 && loStep < 0 ? 'down' : hiStep * loStep < 0 ? 'mixed' : 'unresolved';
-
-    let atr = null;
-    if (bars.length >= 15) {
-      const ranges = bars.slice(1).map((bar, i) => Math.max(bar.high - bar.low,
-        Math.abs(bar.high - bars[i].close), Math.abs(bar.low - bars[i].close)));
-      atr = ranges.slice(0, 14).reduce((sum, value) => sum + value, 0) / 14;
-      for (const value of ranges.slice(14)) atr += (value - atr) / 14;
-    }
+    const direction = chartStructureDirection(hiStep, loStep);
+    const atr = chartStructureAtr(bars);
     const amplitudeAtr = atr > 0 && (direction === 'up' || direction === 'down')
       ? Math.min(Math.abs(hiStep), Math.abs(loStep)) / atr : null;
-    const tip = bars.at(-1);
-    const downside = direction !== 'down' && tip.close < lo.low;
-    const upside = direction !== 'up' && tip.close > hi.high;
-    const breakSide = downside ? 'down' : upside ? 'up' : null;
-    const fullBody = bar => downside ? Math.max(bar.open, bar.close) < lo.low :
-      upside && Math.min(bar.open, bar.close) > hi.high;
-    let fullBodies = 0;
-    for (let i = bars.length - 1; breakSide && i >= 0 && fullBody(bars[i]); i--) fullBodies++;
-    return {direction, hiStep, loStep, amplitudeAtr, breakSide, fullBodies};
+    return {direction, hiStep, loStep, amplitudeAtr, ...chartStructureCrossing(bars, direction, hi.high, lo.low)};
   }
 
   function drawChartStructureSummary(data) {
@@ -1071,8 +1097,9 @@
     const [label, color] = labels[result.direction];
     const amplitude = result.amplitudeAtr == null ? '' :
       `<span title="Меньший из двух сдвигов свингов в единицах ATR(14); не меняет направление">Амплитуда <b>${fmt(result.amplitudeAtr, 2)} ATR</b></span>`;
+    const arrow = result.breakSide === 'down' ? '↓' : '↑';
     const crossing = result.breakSide == null ? '' :
-      `<span title="Положение закрытых свечей относительно крайнего свинга, не отметка о готовом переприоре">За свингом <b class="amber-text">${result.breakSide === 'down' ? '↓' : '↑'} · тел: ${result.fullBodies}</b></span>`;
+      `<span title="Положение закрытых свечей относительно крайнего свинга, не отметка о готовом переприоре">За свингом <b class="amber-text">${arrow} · тел: ${result.fullBodies}</b></span>`;
     const tf = widths[data.timeframe] ? ' · ' + data.timeframe.toUpperCase() : '';
     updateHtml(summary, `<span>Структура${tf} <b class="${color}">${label}</b></span>${amplitude}${crossing}`);
   }
