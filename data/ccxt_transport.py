@@ -690,7 +690,7 @@ class MultiExchangeTransport:
                 val = abs(float(pos.get("positionValue") or 0.0))
             except (TypeError, ValueError):
                 continue
-            if coin and size != 0.0 and math.isfinite(val) and val > 0.0:
+            if coin and math.isfinite(size) and (size > 0.0 or size < 0.0) and math.isfinite(val) and val > 0.0:
                 out[coin] = out.get(coin, 0.0) + (val if size > 0.0 else -val)
         return out
 

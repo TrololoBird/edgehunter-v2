@@ -475,10 +475,7 @@ class EdgeHunterApp:
                 await asyncio.wait(pending_set, timeout=0.5)
         for task in self._tasks:
             if task.done() and not task.cancelled():
-                try:
-                    error = task.exception()
-                except asyncio.CancelledError:
-                    error = None
+                error = task.exception()
                 if error is not None:
                     self._record_error(f"task:{task.get_name()}", error)
         self._tasks.clear()

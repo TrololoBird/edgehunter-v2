@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -280,6 +281,6 @@ def _positive_float(value: object, default: float, *, allow_zero: bool) -> float
         result = float(value)
     except (ValueError, TypeError, OverflowError) as exc:
         raise ValueError(f"Ожидалось число, получено {value!r}") from exc
-    if not (result >= 0 if allow_zero else result > 0) or result == float("inf") or result != result:
+    if not math.isfinite(result) or not (result >= 0 if allow_zero else result > 0):
         raise ValueError(f"Значение должно быть конечным и {'неотрицательным' if allow_zero else 'положительным'}")
     return result

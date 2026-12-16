@@ -36,6 +36,9 @@
     return `${base}USDT`;
   };
   const api = (name, options) => fetchJson(`/api/${name}`, options);
+  function runUi(action) {
+    Promise.resolve().then(action).catch(error => console.error('EdgeHunter UI:', error));
+  }
   function updateHtml(node, html) {
     if (node.renderedHtml === html) return false;
     node.innerHTML = html;
@@ -1828,7 +1831,15 @@
       const openDetails = new Map([...stages.querySelectorAll('details[open]')].map(item => [item.dataset.tradeId, item]));
       const nextStages = Object.entries(data.stages || {}).map(([stage, rows]) => {
         const section = document.createElement('article'); section.className = 'stage';
-        section.innerHTML = `<h2>${esc(stage)} <span class="badge">${fmt(totals[stage] || 0, 0)}</span></h2>${rows.length ? rows.slice(0, 20).map(x => `<div class="signal-card"><strong>${planLink({ symbol: x.symbol, signal_id: x.signal_id, direction: x.direction, tf: x.setup?.structure_tf })} · ${esc([setupLabel(x.setup?.setup_kind, x.strategy_id), x.setup?.structure_tf].filter(Boolean).join(' · '))} <span class="${x.direction === 'LONG' ? 'green' : 'red'}">${esc(x.direction || '')}</span></strong>${v18BadgesHtml(x.v18_flags, x.risk_usdt, x.vst)}<span class="price-range">${fmtPrice(x.entry_fill_px ?? x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP1 ${fmtPrice(x.tp1_price)} / TP2 ${fmtPrice(x.tp2_price)} (${fmt(x.fill_rr_net ?? x.rr_net, 2)}R)</span><span class="muted">${esc(x.reject_reason_ru || new Date(x.formed_at_ms).toLocaleTimeString('ru-RU'))}</span>${timelineLink(x.signal_id)}</div>`).join('') : '<div class="empty">Нет сигналов в выборке</div>'}${(totals[stage] || 0) > Math.min(20,rows.length) ? `<small class="muted">Показано ${Math.min(20,rows.length)} из ${totals[stage]}</small>` : ''}`;
+        section.innerHTML = `<h2>${esc(stage)} <span class="badge">${fmt(totals[stage] || 0, 0)}</span></h2>${rows.length ? rows.slice(0, 20).map(x => `<div class="signal-card"><strong>${planLink({ symbol: x.symbol, signal_id: x.signal_id, direction: x.direction, tf: x.setup?.structure_tf })} · ${esc([setupLabel(x.setup?.setup_kind, x.strategy_id), x.setup?.structure_tf].filter(Boolean).join(' · '))} <span class="${x.direction === 'LONG' ? 'green' : 'red'}">${esc(x.direction || '')}</span></strong>${v18BadgesHtml(x.v18_flags, x.risk_usdt, x.vst)}<span class="price-range">${fmtPrice(x.entry_fill_px ?? x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP1 ${fmtPrice(x.tp1_price)} / TP2 ${fmtPrice(x.tp2_price)} (${fmt(x.fill_rr_net ?? x.rr_net, 2)}R)</span><span class="muted">${esc(x.reject_reason_ru || new Date(x.formed_at_ms).toLocaleTimeString('ru-RU'))}</span>${timelineLink(x.signal_id)}</div>`).join('') : '<div class="empty">Нет сигналов в выборке</div>'}`;
+        const shown = Math.min(20, rows.length);
+        const total = totals[stage];
+        if (Number.isSafeInteger(total) && total > shown) {
+          const capped = document.createElement('small');
+          capped.className = 'muted';
+          capped.textContent = `Показано ${shown} из ${total}`;
+          section.append(capped);
+        }
         return section;
       });
       const html = nextStages.map(section => section.outerHTML).join('');
@@ -2490,22 +2501,23 @@
     link.click();
   });
   setInterval(refreshCountdown, 1000);
-  document.querySelectorAll('.tabs button').forEach(button=>button.addEventListener('click',()=>activateTab(button.dataset.tab)));
-  $('load-symbol').addEventListener('click', () => selectSymbol($('symbol-input').value, { openAnalytics: true }));
+  document.querySelectorAll('.tabs button').forEach(button=>button.addEventListener('click',()=>runUi(() => activateTab(button.dataset.tab))));
+  $('load-symbol').addEventListener('click', () => runUi(() => selectSymbol($('symbol-input').value, { openAnalytics: true })));
   $('symbol-input').addEventListener('keydown', event => {
     if (event.key === 'Enter') {
       event.preventDefault();
-      selectSymbol(event.target.value, { openAnalytics: true });
+      runUi(() => selectSymbol(event.target.value, { openAnalytics: true }));
     }
   });
   $('symbol-list').addEventListener('change', event => {
-    if (event.target.value) selectSymbol(event.target.value, { openAnalytics: true });
+    const symbol = event.target.value;
+    if (symbol) runUi(() => selectSymbol(symbol, { openAnalytics: true }));
   });
   $('timeframe').addEventListener('change', event => {
     state.tf = event.target.value;
     state.signalId = null;
     syncUrl({ push: true });
-    loadCoin();
+    runUi(() => loadCoin());
   });
   document.querySelectorAll('[data-direction]').forEach(button => button.addEventListener('click', () => {
     state.signalId = null;
@@ -2513,7 +2525,7 @@
     state.direction = button.dataset.direction;
     syncChartControls();
     syncUrl({ push: true });
-    loadCoin();
+    runUi(() => loadCoin());
   }));
   $('show-magnets').addEventListener('change', event => {
     state.structureMagnets = event.target.checked;
@@ -2617,26 +2629,28 @@
       return;
     }
     const btn = event.target.closest('[data-open-symbol]');
-    if (btn) selectSymbol(btn.dataset.openSymbol, {
+    if (btn) runUi(() => selectSymbol(btn.dataset.openSymbol, {
       openAnalytics: true, signalId: btn.dataset.signalId, direction: btn.dataset.signalDirection, tf: btn.dataset.signalTf,
-    });
+    }));
   });
   async function start() {
-    window.addEventListener('popstate', restoreUrl);
+    window.addEventListener('popstate', () => runUi(restoreUrl));
     const view = restoreUrl();
     await Promise.allSettled([view, loadMacro(), ...(state.tab === 'system' ? [] : [loadHealth()]),
       ...(state.tab === 'scanner' ? [] : [loadScalp()])]);
   }
-  start();
+  runUi(start);
   setInterval(loadMacro, 60000);
   setInterval(() => { setPriceStatus(); refreshCountdown(); }, 1000);
   setInterval(()=>{
     if (state.tab === 'terminal' && !document.hidden && !coinPending) {
-      loadCoin({ silent: true, preserveViewport: true });
+      runUi(() => loadCoin({ silent: true, preserveViewport: true }));
     }
-    if(state.tab==='bots') Promise.allSettled([loadPumpDump()]);
-    if(state.tab==='scanner') Promise.allSettled([loadScalp(), loadFunnel(), loadAnomalies()]);
-    loadHealth().catch(()=>{});
+    if (state.tab === 'bots') runUi(loadPumpDump);
+    if (state.tab === 'scanner') {
+      for (const update of [loadScalp, loadFunnel, loadAnomalies]) runUi(update);
+    }
+    runUi(loadHealth);
     refreshCountdown();
   },30000);
 })();

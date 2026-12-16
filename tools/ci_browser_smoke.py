@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "delivery" / "static"
 ARTIFACTS = ROOT / "artifacts" / "chart"
 FIXTURES = ROOT / "tests" / "fixtures" / "chart_public_bars.json"
+CHART_SUMMARY = "#chart-structure-summary"
 STATIC_FILES = {
     "/": "index.html",
     "/static/style.css": "style.css",
@@ -58,6 +59,11 @@ def run() -> None:
                     requests.append(key)
                     self.send_body(200, json.dumps(cases[key]).encode(), "application/json")
                     return
+            if url.path == "/api/funnel":
+                funnel = {"stages": {"PENDING": [], "FORMING": []},
+                          "stage_counts": {"PENDING": 24, "FORMING": "26"}}
+                self.send_body(200, json.dumps(funnel).encode(), "application/json")
+                return
             # Auxiliary API and WebSocket connections are deliberately not live.
             self.send_body(404, b'{"detail":"Not covered by offline chart smoke"}', "application/json")
 
@@ -90,7 +96,7 @@ def browser_checks(origin, cases, requests, errors) -> None:
         try:
             print("Render recorded desktop view")
             desktop.goto(f"{origin}/?symbol=SOLUSDT&tf=1h", wait_until="domcontentloaded")
-            summary = desktop.locator("#chart-structure-summary")
+            summary = desktop.locator(CHART_SUMMARY)
             expect(summary).to_contain_text("Структура · 1H")
             expect(summary).to_contain_text("Вниз")
             expect(desktop.locator("#price-chart canvas").first).to_be_visible()
@@ -105,14 +111,22 @@ def browser_checks(origin, cases, requests, errors) -> None:
             expect(summary).to_contain_text("тел: 0")
             print("Render recorded mobile view")
             mobile.goto(f"{origin}/?symbol=ETHUSDT&tf=1d", wait_until="domcontentloaded")
-            expect(mobile.locator("#chart-structure-summary")).to_contain_text("Вниз")
+            expect(mobile.locator(CHART_SUMMARY)).to_contain_text("Вниз")
             expect(mobile.locator("#price-chart canvas").first).to_be_visible()
-            if not mobile.locator("#chart-structure-summary").evaluate("el => el.scrollWidth <= el.clientWidth + 1"):
+            if not mobile.locator(CHART_SUMMARY).evaluate("el => el.scrollWidth <= el.clientWidth + 1"):
                 raise AssertionError("chart structure text overflows at 390px")
             mobile.screenshot(path=ARTIFACTS / "eth-mobile.png")
+
+            print("Check numeric-only scanner funnel footer")
+            desktop.goto(f"{origin}/?tab=scanner", wait_until="domcontentloaded")
+            desktop.get_by_text("Воронка", exact=True).click()
+            stages = desktop.locator("#funnel-content")
+            expect(stages.get_by_text("Показано 0 из 24", exact=True)).to_be_visible()
+            # A protocol-invalid string count must not be inserted into the footer.
+            expect(stages.get_by_text("Показано 0 из 26", exact=True)).to_have_count(0)
             if set(requests) != set(cases) or errors:
                 raise AssertionError(f"Expected four recorded views; requests={requests}; browser errors={errors}")
-            print("BROWSER_CHART_OK: SOL 1h/4h, BTC/ETH 1d; candles, label, mobile, no JS exceptions")
+            print("BROWSER_CHART_OK: SOL 1h/4h, BTC/ETH 1d; candles, label, mobile, scanner footer, no JS exceptions")
         except Exception:
             try:
                 desktop.screenshot(path=ARTIFACTS / "failure-desktop.png", timeout=3000)
