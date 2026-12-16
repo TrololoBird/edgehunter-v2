@@ -212,6 +212,26 @@ def _efficiency_ratio(window: Sequence[Candle]) -> float:
     return abs(window[-1].close - window[0].open) / path if path > 0 else 0.0
 
 
+def _creeping_direction(windows, efficiency, extremes, cusum, bar, ret_5m, threshold, di15, relative):
+    w15, w30 = windows
+    er15, er30 = efficiency
+    hi60, lo60 = extremes
+    s_pos_fast, s_neg_fast, s_pos_slow, s_neg_slow = cusum
+    choices = []
+    for direction, sign, extreme, fast, slow in (
+        ("SHORT", -1, hi60, s_neg_fast, s_neg_slow),
+        ("LONG", 1, lo60, s_pos_fast, s_pos_slow),
+    ):
+        ratio15 = sum(sign * (b.close - b.open) > 0 for b in w15) / len(w15)
+        ratio30 = sum(sign * (b.close - b.open) > 0 for b in w30) / len(w30)
+        impulse = (fast >= 7.5 and er15 >= .42 and ratio15 >= .65
+                   or slow >= 9.5 and er30 >= .35 and ratio30 >= .60)
+        if (impulse and sign * ret_5m > 0 and extreme > 0 and sign * (bar.close / extreme - 1) >= threshold
+                and sign * di15 >= .06 and (relative is None or sign * relative >= .02)):
+            choices.append((max(fast, slow), direction))
+    return max(choices)[1] if choices else None
+
+
 def detect_creeping_impulse(
     symbol: str,
     history: Sequence[Candle],
@@ -251,21 +271,13 @@ def detect_creeping_impulse(
 
     threshold = max(0.015, 10 * sigma)
     relative = prior_return - btc_return_15m if btc_return_15m is not None else None
-    choices = []
-    for direction, sign, extreme, fast, slow in (
-        ("SHORT", -1, hi60, s_neg_fast, s_neg_slow),
-        ("LONG", 1, lo60, s_pos_fast, s_pos_slow),
-    ):
-        ratio15 = sum(sign * (b.close - b.open) > 0 for b in w15) / len(w15)
-        ratio30 = sum(sign * (b.close - b.open) > 0 for b in w30) / len(w30)
-        impulse = (fast >= 7.5 and er15 >= .42 and ratio15 >= .65
-                   or slow >= 9.5 and er30 >= .35 and ratio30 >= .60)
-        if (impulse and sign * ret_5m > 0 and extreme > 0 and sign * (bar.close / extreme - 1) >= threshold
-                and sign * di15 >= .06 and (relative is None or sign * relative >= .02)):
-            choices.append((max(fast, slow), direction))
-    if not choices:
+    direction = _creeping_direction(
+        (w15, w30), (er15, er30), (hi60, lo60),
+        (s_pos_fast, s_neg_fast, s_pos_slow, s_neg_slow),
+        bar, ret_5m, threshold, di15, relative,
+    )
+    if direction is None:
         return None
-    _, direction = max(choices)
     kind = "CREEPING_DUMP" if direction == "SHORT" else "CREEPING_PUMP"
     return MinuteImpulse(symbol, stamp, direction, kind, bar.close, q15, rvol15, di15, False)
 

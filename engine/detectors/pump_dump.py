@@ -782,7 +782,6 @@ class PumpDumpEngine:
         derivatives: Optional[dict[str, Any]] = None,
         oi_samples: Sequence[tuple[int, float]] = (),
         oi_as_of_ms: Optional[int] = None,
-        breakout_price: Optional[float] = None,
     ) -> Optional[PumpDumpSignal]:
         feat = compute_pump_dump_features(
             snapshot, spot_flow, liquidations,
@@ -800,12 +799,10 @@ class PumpDumpEngine:
         derivatives: Optional[dict[str, Any]] = None,
         oi_samples: Sequence[tuple[int, float]] = (),
         oi_as_of_ms: Optional[int] = None,
-        breakout_price: Optional[float] = None,
     ) -> Optional[PumpDumpSignal]:
         return self.evaluate_5m_state(
             self.get_state(snapshot.symbol), snapshot, spot_flow, liquidations,
             derivatives=derivatives, oi_samples=oi_samples, oi_as_of_ms=oi_as_of_ms,
-            breakout_price=breakout_price,
         )
 
     def _qualify_pump(self, st: SymbolPumpDumpState, feat: PumpDumpFeatures) -> bool:
