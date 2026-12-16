@@ -502,18 +502,8 @@ class MacroReboundEngine:
             },
         )]
 
-    def step_symbol(self, inp: MacroReboundInput) -> list[MacroReboundEvent]:
+    def _detect_flush(self, inp):
         symbol = inp.symbol
-        if symbol not in self.config.dp_15m_thresholds or not inp.bars_1m:
-            return self.flush_pending(inp.bar_close_ms)
-        bar = inp.bars_1m[-1]
-        if bar.ts_ms + MINUTE_MS != inp.bar_close_ms:
-            return self.flush_pending(inp.bar_close_ms)
-        st = self.get_state(symbol)
-        if bar.ts_ms <= st.last_bar_ts_ms:
-            return self.flush_pending(inp.bar_close_ms)
-        st.last_bar_ts_ms = bar.ts_ms
-
         cfg = self.config
         dp15 = _contiguous_move_pct(inp.bars_1m, 15)
         dp30 = _contiguous_move_pct(inp.bars_1m, 30)
@@ -524,58 +514,42 @@ class MacroReboundEngine:
             or (pz30 is not None and pz30 <= cfg.price_z_30m_threshold)
         )
 
-        if st.phase == "COOLDOWN":
-            if inp.bar_close_ms >= st.cooldown_until_ms:
-                st.phase = "IDLE"
-            elif (flush_hit and st.last_flush_low is not None
-                  and bar.low <= st.last_flush_low * (1.0 - cfg.early_reset_break_pct / 100.0)):
-                st.phase = "IDLE"
-            else:
-                self._live_metrics[symbol] = self._snapshot_metrics(symbol, inp, st)
-                return self.flush_pending(inp.bar_close_ms)
+        return dp15, dp30, pz30, flush_hit
 
-        armed_now = False
-        if st.phase == "IDLE":
-            if flush_hit:
-                self._arm_flush(st, inp.bars_1m, inp.flows, inp.oi_samples, dp15, dp30, pz30)
-                armed_now = True
-            else:
-                self._live_metrics[symbol] = self._snapshot_metrics(symbol, inp, st)
-                return self.flush_pending(inp.bar_close_ms)
+    def _clear_cooldown(self, st, inp, bar, flush_hit):
+        if st.phase != "COOLDOWN":
+            return True
+        cfg = self.config
+        if inp.bar_close_ms >= st.cooldown_until_ms:
+            st.phase = "IDLE"
+            return True
+        if flush_hit and st.last_flush_low is not None and bar.low <= st.last_flush_low * (
+            1.0 - cfg.early_reset_break_pct / 100.0
+        ):
+            st.phase = "IDLE"
+            return True
+        return False
 
-        # In FLUSH_ARMED:
-        if not armed_now:
-            pv, v = vwap_contribution(bar)
-            st.episode_pv += pv
-            st.episode_v += v
-            if st.flush_low is None or bar.low < st.flush_low:
-                st.flush_low = bar.low
-                st.flush_low_ts_ms = inp.bar_close_ms
-                st.oi_at_low, st.oi_at_low_ts_ms = _latest_oi_at(inp.oi_samples, inp.bar_close_ms)
-                spot_low, perp_low = _latest_cvd_at(inp.flows, inp.bar_close_ms)
-                st.cvd_spot_at_low = spot_low
-                st.cvd_perp_at_low = perp_low
-                if st.flush_high_ts_ms is not None:
-                    st.breakdown_5m_open = _breakdown_5m_open(inp.bars_1m, st.flush_high_ts_ms, inp.bar_close_ms)
+    def _update_armed(self, st, inp, bar):
+        pv, v = vwap_contribution(bar)
+        st.episode_pv += pv
+        st.episode_v += v
+        if not (st.flush_low is None or bar.low < st.flush_low):
+            return
+        st.flush_low = bar.low
+        st.flush_low_ts_ms = inp.bar_close_ms
+        st.oi_at_low, st.oi_at_low_ts_ms = _latest_oi_at(inp.oi_samples, inp.bar_close_ms)
+        st.cvd_spot_at_low, st.cvd_perp_at_low = _latest_cvd_at(inp.flows, inp.bar_close_ms)
+        if st.flush_high_ts_ms is not None:
+            st.breakdown_5m_open = _breakdown_5m_open(inp.bars_1m, st.flush_high_ts_ms, inp.bar_close_ms)
 
-        if st.flush_high is None or st.flush_low is None or st.flush_low_ts_ms is None:
-            raise RuntimeError('Armed macro rebound is missing flush coordinates')
-        if inp.bar_close_ms - st.flush_low_ts_ms > cfg.arm_ttl_ms:
-            logger.info(
-                "MacroRebound %s FLUSH_ARMED expired: flush_high=%.2f flush_low=%.2f",
-                symbol, st.flush_high, st.flush_low,
-            )
-            self._reset_armed(st)
-            self._live_metrics[symbol] = self._snapshot_metrics(symbol, inp, st)
-            return self.flush_pending(inp.bar_close_ms)
+    def _record_and_flush(self, inp, st):
+        self._live_metrics[inp.symbol] = self._snapshot_metrics(inp.symbol, inp, st)
+        return self.flush_pending(inp.bar_close_ms)
 
-        self._live_metrics[symbol] = self._snapshot_metrics(symbol, inp, st)
-
-        # Check 3 gates on the closed 1m candle
-        flush_range = st.flush_high - st.flush_low
-        if flush_range <= 0 or st.flush_low <= 0:
-            return self.flush_pending(inp.bar_close_ms)
-
+    def _armed_gates(self, inp, st, bar, flush_range):
+        cfg = self.config
+        symbol = inp.symbol
         elapsed_ms = inp.bar_close_ms - st.flush_low_ts_ms
         reclaim_ratio = (bar.close - st.flush_low) / flush_range
         bounce_pct = (bar.close / st.flush_low - 1.0) * 100.0
@@ -599,15 +573,10 @@ class MacroReboundEngine:
             and not inp.crossed_book
             and not inp.data_gaps
         )
-        if not (gate_a and gate_c):
-            if reclaim_ratio >= cfg.reclaim_min:
-                logger.info(
-                    "MacroRebound %s skipped at reclaim=%.2f bounce=%.2f%%: gate_a=%s gate_c=%s spread=%s thin=%s gaps=%s",
-                    symbol, reclaim_ratio, bounce_pct, gate_a, gate_c,
-                    inp.spread_bps, inp.thin_book_risk, inp.data_gaps,
-                )
-            return self.flush_pending(inp.bar_close_ms)
+        return gate_a, gate_c, reclaim_ratio, bounce_pct
 
+    def _lead_payload(self, inp, st, bar, reclaim_ratio, bounce_pct):
+        symbol = inp.symbol
         spot_now, perp_now = _latest_cvd_at(inp.flows, inp.bar_close_ms)
         delta_cvd_spot = (
             spot_now - st.cvd_spot_at_low
@@ -632,29 +601,9 @@ class MacroReboundEngine:
             else None
         )
 
-        # Tags
-        tags: list[str] = []
-        if inp.structural_anchor:
-            tags.append("STRUCTURAL_ANCHOR")
-        if (st.oi_before_flush is not None and st.oi_at_low is not None and oi_now is not None
-                and oi_flush_chg_pct is not None and oi_flush_chg_pct <= cfg.oi_flush_pct[symbol]
-                and st.oi_before_flush > st.oi_at_low
-                and (oi_now - st.oi_at_low) >= 0.8 * (st.oi_before_flush - st.oi_at_low)):
-            tags.append("OI_ROUND_TRIP_80")
-        if delta_cvd_spot is not None and delta_cvd_spot > 0 and (
-            delta_cvd_perp is None or delta_cvd_spot >= max(0.0, delta_cvd_perp)
-        ):
-            tags.append("SPOT_LED_DEMAND")
-        if oi_flush_chg_pct is not None and oi_flush_chg_pct <= cfg.oi_flush_pct[symbol]:
-            tags.append("DELEVERAGED_BOUNCE")
-
-        flush_start = st.flush_high_ts_ms or (st.flush_low_ts_ms - 30 * MINUTE_MS)
-        long_liquidations: dict[str, float] = {}
-        for pt in inp.liquidations:
-            if pt.venue and pt.side == "long" and flush_start <= pt.ts_ms <= st.flush_low_ts_ms:
-                long_liquidations[pt.venue] = long_liquidations.get(pt.venue, 0.0) + pt.notional_usd
-
-        lead_payload = {
+        tags = self._lead_tags(inp, st, oi_now, oi_flush_chg_pct, delta_cvd_spot, delta_cvd_perp)
+        long_liquidations = self._flush_liquidations(inp, st)
+        return {
             "symbol": symbol,
             "ts_ms": inp.bar_close_ms,
             "entry_price": bar.close,
@@ -677,24 +626,43 @@ class MacroReboundEngine:
             "long_liquidations_usd_by_venue": long_liquidations,
         }
 
-        # Hard filter for SHORT_COVER_ONLY
-        if (delta_cvd_spot is not None and delta_cvd_spot <= 0.0
-                and oi_bounce_chg_pct is not None and oi_bounce_chg_pct <= cfg.short_cover_oi_drop_pct):
-            prev_low = st.flush_low
-            self._reset_armed(st)
-            st.phase = "COOLDOWN"
-            st.cooldown_until_ms = inp.bar_close_ms + cfg.cooldown_ms
-            st.last_flush_low = prev_low
-            events = self.flush_pending(inp.bar_close_ms)
-            events.append(self._build_event(
-                subtype="SHORT_COVER_ONLY", send_to_telegram=False, lead=lead_payload,
-            ))
-            return events
+    def _lead_tags(self, inp, st, oi_now, oi_flush_chg_pct, delta_cvd_spot, delta_cvd_perp):
+        cfg = self.config
+        symbol = inp.symbol
+        # Tags
+        tags: list[str] = []
+        if inp.structural_anchor:
+            tags.append("STRUCTURAL_ANCHOR")
+        if (st.oi_before_flush is not None and st.oi_at_low is not None and oi_now is not None
+                and oi_flush_chg_pct is not None and oi_flush_chg_pct <= cfg.oi_flush_pct[symbol]
+                and st.oi_before_flush > st.oi_at_low
+                and (oi_now - st.oi_at_low) >= 0.8 * (st.oi_before_flush - st.oi_at_low)):
+            tags.append("OI_ROUND_TRIP_80")
+        if delta_cvd_spot is not None and delta_cvd_spot > 0 and (
+            delta_cvd_perp is None or delta_cvd_spot >= max(0.0, delta_cvd_perp)
+        ):
+            tags.append("SPOT_LED_DEMAND")
+        if oi_flush_chg_pct is not None and oi_flush_chg_pct <= cfg.oi_flush_pct[symbol]:
+            tags.append("DELEVERAGED_BOUNCE")
 
-        # Gate B mandatory positive spot CVD + 1 of 2 confirmations
-        if delta_cvd_spot is None or delta_cvd_spot <= 0.0:
-            return self.flush_pending(inp.bar_close_ms)
+        return tags
 
+    @staticmethod
+    def _flush_liquidations(inp, st):
+        flush_start = st.flush_high_ts_ms or (st.flush_low_ts_ms - 30 * MINUTE_MS)
+        long_liquidations: dict[str, float] = {}
+        for pt in inp.liquidations:
+            if pt.venue and pt.side == "long" and flush_start <= pt.ts_ms <= st.flush_low_ts_ms:
+                long_liquidations[pt.venue] = long_liquidations.get(pt.venue, 0.0) + pt.notional_usd
+
+        return long_liquidations
+
+    def _confirmation_b(self, inp, bar, lead):
+        cfg = self.config
+        symbol = inp.symbol
+        oi_flush_chg_pct = lead["oi_flush_chg_pct"]
+        oi_bounce_chg_pct = lead["oi_bounce_chg_pct"]
+        long_liquidations = lead["long_liquidations_usd_by_venue"]
         liq_usd = max(long_liquidations.values(), default=0.0)
         liq_spike = liq_usd > 0 and (
             (bar.quote_volume is not None and bar.quote_volume > 0 and liq_usd >= 0.01 * bar.quote_volume)
@@ -709,15 +677,92 @@ class MacroReboundEngine:
             (inp.obi_binance is not None and inp.obi_binance >= cfg.min_obi)
             or (inp.obi_bingx is not None and inp.obi_bingx >= cfg.min_obi)
         )
-        if not (oi_or_liq_ok or obi_ok):
-            return self.flush_pending(inp.bar_close_ms)
+        return oi_or_liq_ok or obi_ok
 
-        # Confirmed!
+    def _enter_cooldown(self, inp, st):
         prev_low = st.flush_low
         self._reset_armed(st)
         st.phase = "COOLDOWN"
-        st.cooldown_until_ms = inp.bar_close_ms + cfg.cooldown_ms
+        st.cooldown_until_ms = inp.bar_close_ms + self.config.cooldown_ms
         st.last_flush_low = prev_low
+
+    def _route_candidate(self, inp, st, bar, lead_payload):
+        delta_cvd_spot = lead_payload["delta_cvd_spot"]
+        oi_bounce_chg_pct = lead_payload["oi_bounce_chg_pct"]
+        cfg = self.config
+        # Hard filter for SHORT_COVER_ONLY
+        if (delta_cvd_spot is not None and delta_cvd_spot <= 0.0
+                and oi_bounce_chg_pct is not None and oi_bounce_chg_pct <= cfg.short_cover_oi_drop_pct):
+            self._enter_cooldown(inp, st)
+            events = self.flush_pending(inp.bar_close_ms)
+            events.append(self._build_event(
+                subtype="SHORT_COVER_ONLY", send_to_telegram=False, lead=lead_payload,
+            ))
+            return events
+
+        # Gate B mandatory positive spot CVD + 1 of 2 confirmations
+        if delta_cvd_spot is None or delta_cvd_spot <= 0.0:
+            return self.flush_pending(inp.bar_close_ms)
+
+        if not self._confirmation_b(inp, bar, lead_payload):
+            return self.flush_pending(inp.bar_close_ms)
+        self._enter_cooldown(inp, st)
         events = self.flush_pending(inp.bar_close_ms)
         events.extend(self._finalize_confirmed(lead_payload))
         return events
+
+    def _process_armed(self, inp, st, bar):
+        symbol = inp.symbol
+        cfg = self.config
+        if st.flush_high is None or st.flush_low is None or st.flush_low_ts_ms is None:
+            raise RuntimeError('Armed macro rebound is missing flush coordinates')
+        if inp.bar_close_ms - st.flush_low_ts_ms > cfg.arm_ttl_ms:
+            logger.info(
+                "MacroRebound %s FLUSH_ARMED expired: flush_high=%.2f flush_low=%.2f",
+                symbol, st.flush_high, st.flush_low,
+            )
+            self._reset_armed(st)
+            return self._record_and_flush(inp, st)
+
+        self._live_metrics[symbol] = self._snapshot_metrics(symbol, inp, st)
+
+        # Check 3 gates on the closed 1m candle
+        flush_range = st.flush_high - st.flush_low
+        if flush_range <= 0 or st.flush_low <= 0:
+            return self.flush_pending(inp.bar_close_ms)
+
+        gate_a, gate_c, reclaim_ratio, bounce_pct = self._armed_gates(inp, st, bar, flush_range)
+        if not (gate_a and gate_c):
+            if reclaim_ratio >= cfg.reclaim_min:
+                logger.info(
+                    "MacroRebound %s skipped at reclaim=%.2f bounce=%.2f%%: gate_a=%s gate_c=%s spread=%s thin=%s gaps=%s",
+                    symbol, reclaim_ratio, bounce_pct, gate_a, gate_c,
+                    inp.spread_bps, inp.thin_book_risk, inp.data_gaps,
+                )
+            return self.flush_pending(inp.bar_close_ms)
+
+        lead = self._lead_payload(inp, st, bar, reclaim_ratio, bounce_pct)
+        return self._route_candidate(inp, st, bar, lead)
+
+    def step_symbol(self, inp: MacroReboundInput) -> list[MacroReboundEvent]:
+        symbol = inp.symbol
+        if symbol not in self.config.dp_15m_thresholds or not inp.bars_1m:
+            return self.flush_pending(inp.bar_close_ms)
+        bar = inp.bars_1m[-1]
+        if bar.ts_ms + MINUTE_MS != inp.bar_close_ms:
+            return self.flush_pending(inp.bar_close_ms)
+        st = self.get_state(symbol)
+        if bar.ts_ms <= st.last_bar_ts_ms:
+            return self.flush_pending(inp.bar_close_ms)
+        st.last_bar_ts_ms = bar.ts_ms
+
+        dp15, dp30, pz30, flush_hit = self._detect_flush(inp)
+        if not self._clear_cooldown(st, inp, bar, flush_hit):
+            return self._record_and_flush(inp, st)
+        if st.phase == "IDLE":
+            if not flush_hit:
+                return self._record_and_flush(inp, st)
+            self._arm_flush(st, inp.bars_1m, inp.flows, inp.oi_samples, dp15, dp30, pz30)
+        else:
+            self._update_armed(st, inp, bar)
+        return self._process_armed(inp, st, bar)

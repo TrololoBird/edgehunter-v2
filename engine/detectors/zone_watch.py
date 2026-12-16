@@ -102,6 +102,91 @@ class BreakoutUpdate:
     reclaim_displacement_atr: float | None = None
 
 
+def _record_sweep_evidence(state, bar_close_ms, atr, sign, extreme, signed_boundary, volume_spike, oi_qty, cvd_anomaly):
+    if atr and state.status == "INTACT" and sign * extreme < signed_boundary - .15 * atr:
+        state = replace(state, status="SWEEP_PENDING", sweep_extreme=extreme, sweep_atr=atr,
+                        sweep_deadline_ms=_sweep_deadline(state.tf, bar_close_ms),
+                        sweep_oi_start=oi_qty, sweep_start_ms=bar_close_ms)
+    if state.status == "SWEEP_PENDING":
+        confirming_sweep = sign * extreme < signed_boundary and (volume_spike or cvd_anomaly)
+        extreme = min(state.sweep_extreme, extreme) if sign > 0 else max(state.sweep_extreme, extreme)
+        state = replace(state, sweep_extreme=extreme,
+                        confirmed_sweep=state.confirmed_sweep or confirming_sweep)
+    return state
+
+
+def _observe_breakout_minute(state, bar, bar_close_ms, *, atr, sign, volume_spike, oi_qty, cvd_anomaly):
+    if bar.ts_ms > state.last_ms and state.status == "SWEEP_PENDING":
+        # A gap can hide a reclaim or displacement. Do not combine evidence across it.
+        state = replace(state, confirmed_sweep=False, sweep_oi_start=None)
+    state = replace(state, last_ms=bar_close_ms)
+    atr = state.sweep_atr or atr
+    extreme = bar.low if sign > 0 else bar.high
+    signed_boundary = sign * state.boundary
+    signed_close = sign * bar.close
+    state = _record_sweep_evidence(state, bar_close_ms, atr, sign, extreme, signed_boundary,
+                                   volume_spike, oi_qty, cvd_anomaly)
+    recovered = (state.status == "SWEEP_PENDING"
+                 and signed_close >= signed_boundary + .10 * state.sweep_atr)
+    oi_confirmed = (
+        oi_qty is not None and state.sweep_oi_start is not None and abs(oi_qty / state.sweep_oi_start - 1) >= .0025
+    )
+    confirmed = recovered and (state.confirmed_sweep or oi_confirmed)
+    return state, atr, confirmed, signed_close - signed_boundary
+
+
+def _reclaim_metrics(state, bar_close_ms, reclaim_distance):
+    bars = None
+    if state.sweep_start_ms is not None and bar_close_ms >= state.sweep_start_ms:
+        bars = max(1, (bar_close_ms - state.sweep_start_ms) // MINUTE + 1)
+    displacement = None
+    if state.sweep_atr and state.sweep_atr > 0:
+        displacement = reclaim_distance / state.sweep_atr
+    return bars, displacement
+
+
+def _closed_zone_displacement(state, zone_close, close_ms, atr, sign):
+    invalidation = state.outer_boundary if state.outer_boundary is not None else state.boundary
+    displacement_atr = atr or state.sweep_atr
+    distance = sign * (invalidation - zone_close.close) if zone_close is not None else 0.0
+    minimum = .25 * displacement_atr if displacement_atr else 0.0
+    broken = (zone_close is not None and close_ms > state.zone_close_ms and minimum > 0
+              and (distance >= minimum or math.isclose(distance, minimum, rel_tol=1e-12)))
+    if close_ms > state.zone_close_ms:
+        state = replace(state, zone_close_ms=close_ms)
+    return state, broken, distance, displacement_atr
+
+
+def _breakout_extreme(state, zone_broken, zone_close, sign):
+    extreme = state.sweep_extreme
+    if not zone_broken or zone_close is None:
+        return extreme
+    bar_extreme = zone_close.low if sign > 0 else zone_close.high
+    if extreme is None:
+        return bar_extreme
+    return min(extreme, bar_extreme) if sign > 0 else max(extreme, bar_extreme)
+
+
+def _close_unconfirmed_sweep(state, observed_ms, close_ms, bar):
+    if (state.status == "SWEEP_PENDING" and state.sweep_deadline_ms is not None
+            and observed_ms >= state.sweep_deadline_ms and (close_ms == observed_ms or bar is None)):
+        return _expire_sweep(state, observed_ms)
+    return state
+
+
+def _closed_minute_reclaim(state, bar, bar_close_ms, *, atr, sign, volume_spike, oi_qty, cvd_anomaly):
+    if bar is None or bar_close_ms <= state.last_ms:
+        return state, atr, None
+    state, atr, reclaimed, distance = _observe_breakout_minute(
+        state, bar, bar_close_ms, atr=atr, sign=sign, volume_spike=volume_spike,
+        oi_qty=oi_qty, cvd_anomaly=cvd_anomaly,
+    )
+    if not reclaimed:
+        return state, atr, None
+    bars, displacement = _reclaim_metrics(state, bar_close_ms, distance)
+    return state, atr, ("RECLAIMED", bar.close, bar_close_ms, bars, displacement)
+
+
 def observe_breakout(
     state: ZoneWatch, bar: Candle | None, *, atr: float | None,
     volume_spike: bool = False, oi_qty: float | None = None, cvd_anomaly: bool = False,
@@ -120,69 +205,18 @@ def observe_breakout(
     ):
         # A legacy pending state has no verifiable sweep start.
         return _expire_sweep(state, state.sweep_deadline_ms or state.last_ms), None
-    invalidation = state.outer_boundary if state.outer_boundary is not None else state.boundary
-    displacement_atr = atr or state.sweep_atr
-    distance = sign * (invalidation - zone_close.close) if zone_close is not None else 0.0
-    minimum = .25 * displacement_atr if displacement_atr else 0.0
-    zone_broken = (zone_close is not None and close_ms > state.zone_close_ms and minimum > 0
-                   and (distance >= minimum or math.isclose(distance, minimum, rel_tol=1e-12)))
-    if close_ms > state.zone_close_ms:
-        state = replace(state, zone_close_ms=close_ms)
-    kind = None
-    price = None
-    stamp = 0
-    reclaim_bars = None
-    reclaim_displacement_atr = None
-    if bar is not None and bar_close_ms > state.last_ms:
-        if bar.ts_ms > state.last_ms and state.status == "SWEEP_PENDING":
-            # A gap can hide a reclaim or displacement. Do not combine evidence across it.
-            state = replace(state, confirmed_sweep=False, sweep_oi_start=None)
-        state = replace(state, last_ms=bar_close_ms)
-        atr = state.sweep_atr or atr
-        extreme = bar.low if sign > 0 else bar.high
-        signed_boundary = sign * state.boundary
-        signed_close = sign * bar.close
-        if atr and state.status == "INTACT" and sign * extreme < signed_boundary - .15 * atr:
-            state = replace(state, status="SWEEP_PENDING", sweep_extreme=extreme, sweep_atr=atr,
-                            sweep_deadline_ms=_sweep_deadline(state.tf, bar_close_ms),
-                            sweep_oi_start=oi_qty, sweep_start_ms=bar_close_ms)
-        if state.status == "SWEEP_PENDING":
-            confirming_sweep = sign * extreme < signed_boundary and (volume_spike or cvd_anomaly)
-            extreme = min(state.sweep_extreme, extreme) if sign > 0 else max(state.sweep_extreme, extreme)
-            state = replace(state, sweep_extreme=extreme,
-                            confirmed_sweep=state.confirmed_sweep or confirming_sweep)
-        recovered = (state.status == "SWEEP_PENDING"
-                     and signed_close >= signed_boundary + .10 * state.sweep_atr)
-        oi_confirmed = (
-            oi_qty is not None and state.sweep_oi_start is not None and abs(oi_qty / state.sweep_oi_start - 1) >= .0025
-        )
-        if recovered and (state.confirmed_sweep or oi_confirmed):
-            kind = "RECLAIMED"
-        if kind:
-            price, stamp = bar.close, bar_close_ms
-            if state.sweep_start_ms is not None and bar_close_ms >= state.sweep_start_ms:
-                reclaim_bars = max(1, (bar_close_ms - state.sweep_start_ms) // MINUTE + 1)
-            if state.sweep_atr and state.sweep_atr > 0:
-                reclaim_displacement_atr = (signed_close - signed_boundary) / state.sweep_atr
+    state, zone_broken, distance, displacement_atr = _closed_zone_displacement(state, zone_close, close_ms, atr, sign)
+    state, atr, candidate = _closed_minute_reclaim(
+        state, bar, bar_close_ms, atr=atr, sign=sign, volume_spike=volume_spike,
+        oi_qty=oi_qty, cvd_anomaly=cvd_anomaly,
+    )
     if zone_broken:
-        kind, price, stamp = "DISPLACED", zone_close.close, close_ms
-        reclaim_bars = None
-        if displacement_atr and displacement_atr > 0:
-            reclaim_displacement_atr = distance / displacement_atr
-    if kind is None:
-        if (state.status == "SWEEP_PENDING" and state.sweep_deadline_ms is not None
-                and observed_ms >= state.sweep_deadline_ms
-                and (close_ms == observed_ms or bar is None)):
-            return _expire_sweep(state, observed_ms), None
-        return state, None
+        candidate = "DISPLACED", zone_close.close, close_ms, None, distance / displacement_atr
+    if candidate is None:
+        return _close_unconfirmed_sweep(state, observed_ms, close_ms, bar), None
+    kind, price, stamp, reclaim_bars, reclaim_displacement_atr = candidate
     direction = "LONG" if (sign > 0) == (kind == "RECLAIMED") else "SHORT"
-    extreme_val = state.sweep_extreme
-    if zone_broken and zone_close is not None:
-        bar_extreme = zone_close.low if sign > 0 else zone_close.high
-        if extreme_val is None:
-            extreme_val = bar_extreme
-        else:
-            extreme_val = min(extreme_val, bar_extreme) if sign > 0 else max(extreme_val, bar_extreme)
+    extreme_val = _breakout_extreme(state, zone_broken, zone_close, sign)
     return replace(state, status=kind), BreakoutUpdate(
         kind, stamp, price, state.boundary, state.tf, state.side, direction,
         state.zone_id, extreme_val, displacement_atr if zone_broken else state.sweep_atr or atr,

@@ -71,27 +71,9 @@ class _WSListener(picows.WSListener):
             return
         if frame.msg_type not in (picows.WSMsgType.TEXT, picows.WSMsgType.BINARY, picows.WSMsgType.CONTINUATION):
             return
-        continuation = frame.msg_type == picows.WSMsgType.CONTINUATION
-        if not continuation:
-            self._buf.clear()
-            self._discard_fragments = False
-            self._received_ms = time.time_ns() // 1_000_000 if self._timestamp_messages else None
-        if self._discard_fragments:
+        raw = self._message_payload(frame)
+        if raw is None:
             return
-        payload = frame.get_payload_as_memoryview()
-        if len(self._buf) + len(payload) > _MAX_MESSAGE_BYTES:
-            self._buf.clear()
-            self._discard_fragments = not frame.fin
-            self._on_error("oversized_message")
-            return
-        if not frame.fin:
-            self._buf.extend(payload)
-            return
-        if continuation:
-            self._buf.extend(payload)
-            raw = self._buf
-        else:
-            raw = payload
         try:
             msg = meteorjson.loads(raw)
         except meteorjson.JSONDecodeError:
@@ -99,6 +81,34 @@ class _WSListener(picows.WSListener):
             return
         finally:
             self._buf.clear()
+        if not self._consume_acknowledgement(msg):
+            self._dispatch_message(msg)
+
+    def _message_payload(self, frame):
+        continuation = frame.msg_type == picows.WSMsgType.CONTINUATION
+        if not continuation:
+            self._buf.clear()
+            self._discard_fragments = False
+            self._received_ms = time.time_ns() // 1_000_000 if self._timestamp_messages else None
+        if self._discard_fragments:
+            return None
+        payload = frame.get_payload_as_memoryview()
+        if len(self._buf) + len(payload) > _MAX_MESSAGE_BYTES:
+            self._buf.clear()
+            self._discard_fragments = not frame.fin
+            self._on_error("oversized_message")
+            return None
+        if not frame.fin:
+            self._buf.extend(payload)
+            return None
+        if continuation:
+            self._buf.extend(payload)
+            raw = self._buf
+        else:
+            raw = payload
+        return raw
+
+    def _consume_acknowledgement(self, msg):
         if isinstance(msg, dict) and isinstance(msg.get("id"), int):
             ack = self._acknowledgements.get(msg["id"])
             if ack is not None and not ack.done():
@@ -106,7 +116,10 @@ class _WSListener(picows.WSListener):
                     ack.set_result(None)
                 else:
                     ack.set_exception(RuntimeError(f"Binance subscription rejected: {msg.get('code', msg.get('error'))}"))
-            return
+            return True
+        return False
+
+    def _dispatch_message(self, msg):
         try:
             if self._on_data_frame is not None:
                 self._on_data_frame()

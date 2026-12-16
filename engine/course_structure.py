@@ -320,6 +320,27 @@ def _double_trap_end(bars, index, sign, near, far):
     return None
 
 
+def _bar_approach(bars, index):
+    return bars[index - 1].close if index else bars[index].open
+
+
+def _qualifying_trap_end(bars, index, sign, state, adverse, near, far, outer):
+    approach = sign * _bar_approach(bars, index)
+    if state in {"FRESH", "DOUBLE_TRAP"} and approach > near and adverse < outer:
+        return _double_trap_end(bars, index, sign, near, far)
+    return None
+
+
+def _signed_candle_extremes(bar, sign):
+    if sign > 0:
+        return sign * bar.high, sign * bar.low
+    return sign * bar.low, sign * bar.high
+
+
+def _approach_before_touch(approach_extreme, swing, favorable):
+    return max(approach_extreme, favorable) if swing is None else approach_extreme
+
+
 def zone_freshness(meta: StructureLevel, bars: tuple[Candle, ...], sign: int) -> tuple[str, int | None]:
     """Classify closed-bar reactions using distance measured toward the favorable side."""
     near, far = sorted((sign * meta.value_low, sign * meta.value_high), reverse=True)
@@ -332,25 +353,21 @@ def zone_freshness(meta: StructureLevel, bars: tuple[Candle, ...], sign: int) ->
     i = 0
     while i < len(bars):
         bar = bars[i]
-        favorable = sign * (bar.high if sign > 0 else bar.low)
-        adverse = sign * (bar.low if sign > 0 else bar.high)
+        favorable, adverse = _signed_candle_extremes(bar, sign)
         if swing is not None and favorable > swing and (favorable - near) >= min_reaction:
             return "USED", bar.ts_ms + width
-        if adverse <= core_near and favorable >= far:
-            approach = sign * (bars[i - 1].close if i else bar.open)
-            trap_end = _double_trap_end(bars, i, sign, near, far) if (
-                state in {"FRESH", "DOUBLE_TRAP"} and approach > near and adverse < outer
-            ) else None
-            if trap_end is not None:
-                state, state_at = "DOUBLE_TRAP", bars[trap_end].ts_ms + width
-                i = trap_end + 1
-                continue
-            if swing is None:
-                swing = approach_extreme
-            if state != "WEAKENED":
-                state, state_at = "WEAKENED", bar.ts_ms + width
-        elif swing is None:
-            approach_extreme = max(approach_extreme, favorable)
+        if not (adverse <= core_near and favorable >= far):
+            approach_extreme = _approach_before_touch(approach_extreme, swing, favorable)
+            i += 1
+            continue
+        trap_end = _qualifying_trap_end(bars, i, sign, state, adverse, near, far, outer)
+        if trap_end is not None:
+            state, state_at = "DOUBLE_TRAP", bars[trap_end].ts_ms + width
+            i = trap_end + 1
+            continue
+        swing = approach_extreme if swing is None else swing
+        if state != "WEAKENED":
+            state, state_at = "WEAKENED", bar.ts_ms + width
         i += 1
     return state, state_at
 
@@ -366,6 +383,10 @@ def _inside_zone_side(bars, outer, sign):
     return bars[-1].close >= outer if sign > 0 else bars[-1].close <= outer
 
 
+def _closed_beyond_zone(bars, index, outer, sign):
+    return index and sign * (bars[index - 1].close - outer) < 0 and sign * (bars[index].close - outer) < 0
+
+
 def _zone(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign: int) -> Zone:
     touches = 0
     contact = reacted = invalidated = False
@@ -378,11 +399,11 @@ def _zone(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign: int
         hit = bar.low <= meta.value_high and bar.high >= meta.value_low
         touches += int(hit and not contact)
         contact = hit
-        if i and sign * (bars[i-1].close - outer) < 0 and sign * (bar.close - outer) < 0:
+        if _closed_beyond_zone(bars, i, outer, sign):
             invalidated = True
             invalidated_at = bar.ts_ms + width
             break
-        approach = bars[i-1].close if i else bar.open
+        approach = _bar_approach(bars, i)
         if hit and _zone_retested(bar, approach, edge, outer, sign):
             retest = bar.ts_ms + width
         reacted |= hit and sign * (bar.close - edge) >= .1 * (meta.base_high - meta.base_low)
@@ -512,144 +533,300 @@ def _atr_envelope_levels(symbol, tf, bars, minutes):
             yield from _poc_zones(symbol, volume, bars[end + 2:], sign, bars[:end + 2])
 
 
+def _alternating_pivots(pivots):
+    alternating = []
+    for pivot in pivots:
+        if not alternating or alternating[-1].side != pivot.side:
+            alternating.append(pivot)
+        elif pivot.side * pivot.price > pivot.side * alternating[-1].price:
+            alternating[-1] = pivot
+    return alternating
+
+
+def _range_borders(bars, points):
+    if any(a.side == b.side for a, b in zip(points, points[1:])):
+        return None
+    start, finish = points[0].index, points[-1].index
+    ready = finish + PIVOT_RIGHT
+    if not 5 <= finish - start <= 72:
+        return None
+    first, second = points[:2]
+    low, high = (first.price, second.price) if first.side < 0 else (second.price, first.price)
+    if high <= low or any(abs(p.price - (high if p.side > 0 else low)) > .2 * (high - low) for p in points):
+        return None
+    base = bars[start:ready+1]
+    if any(not low <= b.close <= high for b in base):
+        return None
+    return start, ready, low, high, min(b.low for b in base), max(b.high for b in base)
+
+
+def _range_merge_eligible(meta, prior, prior_low, prior_high, entry, atr):
+    intersection = min(meta.wick_high, prior_high) - max(meta.wick_low, prior_low)
+    span = max(meta.wick_high, prior_high) - min(meta.wick_low, prior_low)
+    invalidated = prior.invalidated_at_ms
+    return not (prior.direction != meta.direction
+                or prior.breakout_at_ms < meta.started_at_ms
+                or invalidated is not None and invalidated <= meta.breakout_at_ms
+                or not (intersection > 0.5 * span or abs(prior.poc - entry) <= LEVEL_CLUSTER_ATR * atr))
+
+
+def _merge_range_geometry(meta, prior, prior_low, prior_high, atr, bars, ready, sign):
+    merged_low, merged_high = min(meta.base_low, prior.base_low), max(meta.base_high, prior.base_high)
+    between = tuple(bar for bar in bars[:ready + 1]
+                    if min(prior.breakout_at_ms, meta.started_at_ms) <= bar.ts_ms
+                    < max(prior.breakout_at_ms, meta.started_at_ms))
+    if not can_merge_ranges(meta.timeframe, merged_low, merged_high, atr, between):
+        return meta
+    edge = merged_low if sign > 0 else merged_high
+    return replace(meta, started_at_ms=prior.started_at_ms, base_low=merged_low, base_high=merged_high,
+                   poc=edge, value_low=edge, value_high=edge,
+                   wick_low=min(meta.wick_low, prior_low), wick_high=max(meta.wick_high, prior_high))
+
+
+def _record_range_boundary(symbol, ranges, meta, bars, ready, sign, atr):
+    for index, previous in enumerate(ranges):
+        prior = previous.structure
+        prior_low, prior_high = structure_bounds(prior)
+        if not _range_merge_eligible(meta, prior, prior_low, prior_high, meta.poc, atr):
+            continue
+        merged = _merge_range_geometry(meta, prior, prior_low, prior_high, atr, bars, ready, sign)
+        ranges[index] = _zone(symbol, merged, bars[ready+1:], sign)
+        return
+    ranges.append(_zone(symbol, meta, bars[ready+1:], sign))
+
+
+def _range_boundaries(symbol, tf, bars, ranges, borders, count, dominant):
+    start, ready, low, high, wick_low, wick_high = borders
+    closed_at = bars[ready].ts_ms + TIMEFRAME_MS[tf]
+    trend = dominant(closed_at)
+    for sign in ((trend,) if trend else (1, -1)):
+        edge = low if sign > 0 else high
+        meta = StructureLevel(tf, "RANGE", "LONG" if sign > 0 else "SHORT",
+                              bars[start].ts_ms, closed_at, low, high,
+                              edge, edge, edge, count, 0.0, "range_boundary",
+                              wick_low=wick_low, wick_high=wick_high)
+        atr = atr14(bars[:ready+1]) or 0
+        if compact_zone(tf, low, high, atr):
+            _record_range_boundary(symbol, ranges, meta, bars, ready, sign, atr)
+
+
+def _first_range_exit(bars, ready, low, high):
+    for index in range(ready + 2, min(len(bars), ready + 73)):
+        sign = _breakout_sign(bars[index-1], bars[index], low, high)
+        if sign:
+            return index, sign
+    return None
+
+
+def _range_exit_levels(symbol, tf, bars, borders, count, minutes, used):
+    start, ready, _, _, wick_low, wick_high = borders
+    exit_point = _first_range_exit(bars, ready, wick_low, wick_high)
+    if exit_point is None:
+        return []
+    index, sign = exit_point
+    full_base = bars[start:index-1]
+    low = min(bar.low for bar in full_base)
+    high = max(bar.high for bar in full_base)
+    width = TIMEFRAME_MS[tf]
+    if index in used or not (result := base_profile(full_base, low, high, width, minutes or {})):
+        return []
+    used.add(index)
+    (poc, val, vah, share), method, coverage = result
+    meta = StructureLevel(tf, "POC", "LONG" if sign > 0 else "SHORT",
+                          full_base[0].ts_ms, bars[index].ts_ms + width, low, high,
+                          poc, val, vah, count, share, method, minute_coverage_pct=coverage)
+    return _poc_zones(symbol, meta, bars[index+1:], sign, bars[:index+1])
+
+
+def _range_envelope_overlaps(meta, peers):
+    return any(other.structure.direction == meta.direction and other.structure.kind == meta.kind
+               and max(other.structure.started_at_ms, meta.started_at_ms)
+               < min(other.structure.breakout_at_ms, meta.breakout_at_ms)
+               and min(other.structure.base_high, meta.base_high) > max(other.structure.base_low, meta.base_low)
+               for other in peers)
+
+
 def range_levels(snapshot: MarketSnapshot, tf: str, bars: tuple[Candle, ...],
                  pivots: tuple[Pivot, ...], dominant, minutes=None) -> list[Zone]:
     levels = []
     ranges: list[Zone] = []
     used = set()
-    width = TIMEFRAME_MS[tf]
-    alternating = []
-    for pivot in pivots:
-        if alternating and alternating[-1].side == pivot.side:
-            if pivot.side * pivot.price > pivot.side * alternating[-1].price:
-                alternating[-1] = pivot
-        else:
-            alternating.append(pivot)
-    pivots = tuple(alternating)
+    pivots = _alternating_pivots(pivots)
     for end in range(3, len(pivots)):
         for count in range(min(6, end + 1), 3, -1):
-            points = pivots[end-count+1:end+1]
-            if any(a.side == b.side for a, b in zip(points, points[1:])):
+            borders = _range_borders(bars, pivots[end-count+1:end+1])
+            if borders is None:
                 continue
-            start, finish = points[0].index, points[-1].index
-            ready = finish + PIVOT_RIGHT
-            if not 5 <= finish - start <= 72:
-                continue
-            first, second = points[:2]
-            low, high = (first.price, second.price) if first.side < 0 else (second.price, first.price)
-            if high <= low or any(abs(p.price - (high if p.side > 0 else low)) > .2 * (high - low) for p in points):
-                continue
-            base = bars[start:ready+1]
-            if any(not low <= b.close <= high for b in base):
-                continue
-            wick_low, wick_high = min(b.low for b in base), max(b.high for b in base)
-            trend = dominant(bars[ready].ts_ms + width)
-            for sign in ((trend,) if trend else (1, -1)):
-                entry = low if sign > 0 else high
-                meta = StructureLevel(tf, "RANGE", "LONG" if sign > 0 else "SHORT",
-                                      base[0].ts_ms, bars[ready].ts_ms + width, low, high,
-                                      entry, entry, entry, count, 0.0, "range_boundary",
-                                      wick_low=wick_low, wick_high=wick_high)
-                atr = atr14(bars[:ready+1]) or 0
-                if not compact_zone(tf, low, high, atr):
-                    continue
-                for index, previous in enumerate(ranges):
-                    prior = previous.structure
-                    prior_low, prior_high = structure_bounds(prior)
-                    intersection = min(wick_high, prior_high) - max(wick_low, prior_low)
-                    span = max(wick_high, prior_high) - min(wick_low, prior_low)
-                    invalidated = prior.invalidated_at_ms
-                    if (prior.direction != meta.direction
-                            or prior.breakout_at_ms < meta.started_at_ms
-                            or invalidated is not None and invalidated <= meta.breakout_at_ms
-                            or not (intersection > 0.5 * span or abs(prior.poc - entry) <= LEVEL_CLUSTER_ATR * atr)):
-                        continue
-                    merged_low, merged_high = min(low, prior.base_low), max(high, prior.base_high)
-                    between = tuple(bar for bar in bars[:ready + 1]
-                                    if min(prior.breakout_at_ms, meta.started_at_ms) <= bar.ts_ms
-                                    < max(prior.breakout_at_ms, meta.started_at_ms))
-                    if not can_merge_ranges(tf, merged_low, merged_high, atr, between):
-                        ranges[index] = _zone(snapshot.symbol, meta, bars[ready + 1:], sign)
-                        break
-                    edge = merged_low if sign > 0 else merged_high
-                    updated = replace(meta, started_at_ms=prior.started_at_ms,
-                                      base_low=merged_low, base_high=merged_high,
-                                      poc=edge, value_low=edge, value_high=edge,
-                                      wick_low=min(wick_low, prior_low), wick_high=max(wick_high, prior_high))
-                    ranges[index] = _zone(snapshot.symbol, updated, bars[ready+1:], sign)
-                    break
-                else:
-                    ranges.append(_zone(snapshot.symbol, meta, bars[ready+1:], sign))
-            low, high = wick_low, wick_high
-            for j in range(ready + 2, min(len(bars), ready + 73)):
-                sign = _breakout_sign(bars[j-1], bars[j], low, high)
-                if not sign:
-                    continue
-                full_base = bars[start : j - 1]
-                full_low = min(bar.low for bar in full_base)
-                full_high = max(bar.high for bar in full_base)
-                if j not in used and (result := base_profile(full_base, full_low, full_high, width, minutes or {})):
-                    used.add(j)
-                    (poc, val, vah, share), method, coverage = result
-                    meta = StructureLevel(tf, "POC", "LONG" if sign > 0 else "SHORT",
-                                          full_base[0].ts_ms, bars[j].ts_ms + width, full_low, full_high,
-                                          poc, val, vah, count, share, method, minute_coverage_pct=coverage)
-                    levels.extend(_poc_zones(snapshot.symbol, meta, bars[j+1:], sign, bars[:j+1]))
-                break
+            _range_boundaries(snapshot.symbol, tf, bars, ranges, borders, count, dominant)
+            levels.extend(_range_exit_levels(snapshot.symbol, tf, bars, borders, count, minutes, used))
             break
     for zone in _atr_envelope_levels(snapshot.symbol, tf, bars, minutes or {}):
         meta = zone.structure
         peers = ranges if meta.kind == "RANGE" else levels
-        if any(other.structure.direction == meta.direction and other.structure.kind == meta.kind
-               and max(other.structure.started_at_ms, meta.started_at_ms)
-               < min(other.structure.breakout_at_ms, meta.breakout_at_ms)
-               and min(other.structure.base_high, meta.base_high) > max(other.structure.base_low, meta.base_low)
-               for other in peers):
-            continue
-        peers.append(zone)
+        if not _range_envelope_overlaps(meta, peers):
+            peers.append(zone)
     return levels + ranges
+
+
+def _reversal_candidate(pivots, index):
+    initial, reference, endpoint = pivots[index-2:index+1]
+    if initial.side != endpoint.side or reference.side == endpoint.side:
+        return None
+    sign = reference.side
+    true_reversal = index >= 3 and structural_trend(pivots[index-3:index+1]) == -sign
+    if not true_reversal and initial.side * (endpoint.price - initial.price) >= 0:
+        return None
+    wick = reference.bar
+    low, high = (max(wick.open, wick.close), wick.high) if sign > 0 else (wick.low, min(wick.open, wick.close))
+    return reference, endpoint, sign, true_reversal, low, high
+
+
+def _confirmed_reversal(bars, ready, edge, sign):
+    for index in range(ready + 1, min(len(bars), ready + 25)):
+        if _two_bodies(bars[index-1], bars[index], edge, sign):
+            atr = atr14(bars[:index+1])
+            if atr is not None:
+                return index, atr
+    return None
+
+
+def _reversal_kind(pivots, index, endpoint, sign, true_reversal, senior_trend, closed_at):
+    broad = [p for p in pivots[:index + 1] if endpoint.index - p.index <= 48]
+    broad_trend = structural_trend(tuple(broad[:-2]))
+    senior = senior_trend(closed_at) if senior_trend else 0
+    if broad_trend == sign and senior == sign:
+        return "POC"
+    return "PP_TRUE" if true_reversal and broad_trend == -sign else "PP_EARLY"
+
+
+def _reversal_zone(symbol, tf, bars, pivots, index, candidate, senior_trend, width):
+    reference, endpoint, sign, true_reversal, low, high = candidate
+    edge = high if sign > 0 else low
+    breakout = _confirmed_reversal(bars, endpoint.index + PIVOT_RIGHT, edge, sign)
+    if breakout is None:
+        return None
+    j, atr = breakout
+    base_low = max(min(low, endpoint.bar.low), edge - 2.5 * atr) if sign > 0 else low
+    base_high = min(max(high, endpoint.bar.high), edge + 2.5 * atr) if sign < 0 else high
+    interval = bars[reference.index:j + 1]
+    closed_at = bars[j].ts_ms + width
+    kind = _reversal_kind(pivots, index, endpoint, sign, true_reversal, senior_trend, closed_at)
+    meta = StructureLevel(tf, kind, "LONG" if sign > 0 else "SHORT", reference.bar.ts_ms,
+                          closed_at, base_low, base_high,
+                          edge, max(low, base_low), min(high, base_high), 0, 0.0, "pivot_wick",
+                          wick_low=min(bar.low for bar in interval),
+                          wick_high=max(bar.high for bar in interval))
+    return _zone(symbol, meta, bars[j+1:], sign)
 
 
 def reversal_levels(symbol: str, tf: str, bars: tuple[Candle, ...], pivots: tuple[Pivot, ...], senior_trend=None) -> list[Zone]:
     levels = []
+    # Keep timeframe validation even when there are no candidate pivots.
     width = TIMEFRAME_MS[tf]
-    for i in range(2, len(pivots)):
-        initial, reference, endpoint = pivots[i-2:i+1]
-        if initial.side != endpoint.side or reference.side == endpoint.side:
-            continue
-        sign = reference.side
-        true_reversal = i >= 3 and structural_trend(pivots[i-3:i+1]) == -sign
-        if not true_reversal and initial.side * (endpoint.price - initial.price) >= 0:
-            continue
-        wick = reference.bar
-        low, high = (max(wick.open, wick.close), wick.high) if sign > 0 else (wick.low, min(wick.open, wick.close))
-        edge = high if sign > 0 else low
-
-        ready = endpoint.index + PIVOT_RIGHT
-        for j in range(ready + 1, min(len(bars), ready + 25)):
-            if not _two_bodies(bars[j-1], bars[j], edge, sign):
-                continue
-            atr = atr14(bars[:j+1])
-            if atr is None:
-                continue
-            base_low = max(min(low, endpoint.bar.low), edge - 2.5 * atr) if sign > 0 else low
-            base_high = min(max(high, endpoint.bar.high), edge + 2.5 * atr) if sign < 0 else high
-            interval = bars[reference.index:j + 1]
-            broad = [p for p in pivots[:i + 1] if endpoint.index - p.index <= 48]
-            broad_trend = structural_trend(tuple(broad[:-2]))
-            senior = senior_trend(bars[j].ts_ms + width) if senior_trend else 0
-            if broad_trend == sign and senior == sign:
-                kind = "POC"
-            else:
-                kind = "PP_TRUE" if true_reversal and broad_trend == -sign else "PP_EARLY"
-            meta = StructureLevel(tf, kind, "LONG" if sign > 0 else "SHORT", wick.ts_ms,
-                                  bars[j].ts_ms + width, base_low, base_high,
-                                  edge, max(low, base_low), min(high, base_high), 0, 0.0, "pivot_wick",
-                                  wick_low=min(bar.low for bar in interval),
-                                  wick_high=max(bar.high for bar in interval))
-            levels.append(_zone(symbol, meta, bars[j+1:], sign))
-            break
+    for index in range(2, len(pivots)):
+        candidate = _reversal_candidate(pivots, index)
+        if candidate is not None:
+            zone = _reversal_zone(symbol, tf, bars, pivots, index, candidate, senior_trend, width)
+            if zone is not None:
+                levels.append(zone)
     return levels
+
+
+def _figure_line(edge, index):
+    a, b = edge[0], edge[-1]
+    return b.price + (b.price - a.price) * (index - b.index) / (b.index - a.index)
+
+
+def _figure_line_broken(bars, ready, highs, lows):
+    # Two bodies outside either line end the working projection.
+    return any(
+        all((bar.open - _figure_line(edge, k)) * side > 0 and
+            (bar.close - _figure_line(edge, k)) * side > 0
+            for k, bar in ((j-1, bars[j-1]), (j, bars[j])))
+        for j in range(ready + 1, len(bars))
+        for edge, side in ((highs, 1), (lows, -1))
+    )
+
+
+def _figure_other_side_touched(bars, finish, ready, other, sign):
+    first_entry = _figure_line(other, ready + 1)
+    return (any(sign * ((bar.low if sign > 0 else bar.high) - first_entry) <= 0
+                for bar in bars[finish+1:ready+1])
+            or any(sign * ((bar.low if sign > 0 else bar.high) - _figure_line(other, k)) <= 0
+                   for k, bar in enumerate(bars[ready+1:], start=ready+1)))
+
+
+def _triangle_projection(bars, finish, ready, views):
+    highs, lows, leg, other, sign = views
+    if not (all(a.price > b.price for a, b in zip(highs, highs[1:]))
+            and all(a.price < b.price for a, b in zip(lows, lows[1:]))):
+        return None
+    entry = _figure_line(other, len(bars))
+    if sign * (_figure_line(leg, len(bars)) - entry) <= 0:
+        return None
+    if _figure_line_broken(bars, ready, highs, lows) or _figure_other_side_touched(bars, finish, ready, other, sign):
+        return None
+    return entry
+
+
+def _flag_confirmation(bars, points, ready, views):
+    highs, lows, leg, other, sign = views
+    if not all(sign * (b.price - a.price) < 0 for edge in (leg, other) for a, b in zip(edge, edge[1:])):
+        return None
+    first_width = highs[0].price - lows[0].price
+    last_width = highs[-1].price - lows[-1].price
+    if first_width <= 0 or not 0 < last_width <= 1.25 * first_width:
+        return None
+    kind = "WEDGE" if last_width < .75 * first_width else "FLAG"
+    slope = (leg[-1].price - leg[0].price) / (leg[-1].index - leg[0].index)
+
+    def boundary(index):
+        return leg[-1].price + slope * (index - leg[-1].index)
+
+    confirmed = next((j for j in range(ready + 1, min(len(bars), ready + 25))
+                      if all(sign * (price - boundary(k)) > 0
+                             for k in (j-1, j) for price in (bars[k].open, bars[k].close))), None)
+    if confirmed is None:
+        return None
+    return kind, points[-2].price, confirmed, None
+
+
+def _figure_candidate(bars, points, finish, ready, width):
+    sign = points[0].side
+    highs = [p for p in points if p.side > 0]
+    lows = [p for p in points if p.side < 0]
+    leg, other = (highs, lows) if sign > 0 else (lows, highs)
+    views = highs, lows, leg, other, sign
+    if len(points) == 5:
+        entry = _triangle_projection(bars, finish, ready, views)
+        if entry is None:
+            return None
+        return "TRIANGLE", entry, ready, bars[-1].ts_ms + width
+    return _flag_confirmation(bars, points, ready, views)
+
+
+def _figure_zone(symbol, tf, bars, points, dominant, width):
+    if any(a.side == b.side for a, b in zip(points, points[1:])):
+        return None
+    start, finish = points[0].index, points[-1].index
+    if not 5 <= finish - start <= 72:
+        return None
+    ready = finish + PIVOT_RIGHT
+    sign = points[0].side
+    candidate = _figure_candidate(bars, points, finish, ready, width)
+    if candidate is None or dominant(bars[ready].ts_ms + width) != sign:
+        return None
+    kind, entry, confirmed, revision = candidate
+    extent = bars[start:] if revision is not None else bars[start:ready+1]
+    low = min(bar.low for bar in extent)
+    high = max(bar.high for bar in extent)
+    if not low < entry < high:
+        return None
+    meta = StructureLevel(tf, kind, "LONG" if sign > 0 else "SHORT", bars[start].ts_ms,
+                          bars[confirmed].ts_ms + width, low, high, entry, entry, entry,
+                          len(points), 0.0, "projected_sixth_touch" if revision is not None else "early_pp_horizontal",
+                          entry_revision_ms=revision)
+    return _zone(symbol, meta, () if revision is not None else bars[confirmed+1:], sign)
 
 
 def figure_levels(symbol: str, tf: str, bars: tuple[Candle, ...], pivots: tuple[Pivot, ...], dominant) -> list[Zone]:
@@ -659,82 +836,76 @@ def figure_levels(symbol: str, tf: str, bars: tuple[Candle, ...], pivots: tuple[
         for count in (5, 6):
             if end + 1 < count:
                 continue
-            points = pivots[end-count+1:end+1]
-            if any(a.side == b.side for a, b in zip(points, points[1:])):
-                continue
-            start, finish = points[0].index, points[-1].index
-            if not 5 <= finish - start <= 72:
-                continue
-            ready = finish + PIVOT_RIGHT
-            sign = points[0].side
-            highs = [p for p in points if p.side > 0]
-            lows = [p for p in points if p.side < 0]
-            leg, other = (highs, lows) if sign > 0 else (lows, highs)
-            confirmed = ready
-            revision = None
-            if count == 5:
-                if not (all(a.price > b.price for a, b in zip(highs, highs[1:]))
-                        and all(a.price < b.price for a, b in zip(lows, lows[1:]))):
-                    continue
-                kind = "TRIANGLE"
-                def line(edge, index):
-                    a, b = edge[0], edge[-1]
-                    return b.price + (b.price - a.price) * (index - b.index) / (b.index - a.index)
-
-                latest = len(bars) - 1
-                entry = line(other, latest + 1)
-                if sign * (line(leg, latest + 1) - entry) <= 0:
-                    continue
-                # There is no working projection after two closes outside either line.
-                if any(
-                    all((bar.open - line(edge, k)) * side > 0 and
-                        (bar.close - line(edge, k)) * side > 0
-                        for k, bar in ((j-1, bars[j-1]), (j, bars[j])))
-                    for j in range(ready + 1, latest + 1)
-                    for edge, side in ((highs, 1), (lows, -1))
-                ):
-                    continue
-                first_entry = line(other, ready + 1)
-                if any(sign * ((bar.low if sign > 0 else bar.high) - first_entry) <= 0
-                       for bar in bars[finish+1:ready+1]):
-                    continue
-                if any(sign * ((bar.low if sign > 0 else bar.high) - line(other, k)) <= 0
-                       for k, bar in enumerate(bars[ready+1:], start=ready+1)):
-                    continue
-                revision = bars[-1].ts_ms + width
-            else:
-                if not all(sign * (b.price - a.price) < 0 for edge in (leg, other)
-                           for a, b in zip(edge, edge[1:])):
-                    continue
-                first_width = highs[0].price - lows[0].price
-                last_width = highs[-1].price - lows[-1].price
-                if first_width <= 0 or not 0 < last_width <= 1.25 * first_width:
-                    continue
-                kind = "WEDGE" if last_width < .75 * first_width else "FLAG"
-                slope = (leg[-1].price - leg[0].price) / (leg[-1].index - leg[0].index)
-
-                def boundary(index):
-                    return leg[-1].price + slope * (index - leg[-1].index)
-
-                confirmed = next((j for j in range(ready + 1, min(len(bars), ready + 25))
-                                  if all(sign * (price - boundary(k)) > 0
-                                         for k in (j-1, j) for price in (bars[k].open, bars[k].close))), None)
-                if confirmed is None:
-                    continue
-                entry = points[-2].price
-            if dominant(bars[ready].ts_ms + width) != sign:
-                continue
-            extent = bars[start:] if revision is not None else bars[start:ready+1]
-            low = min(bar.low for bar in extent)
-            high = max(bar.high for bar in extent)
-            if not low < entry < high:
-                continue
-            meta = StructureLevel(tf, kind, "LONG" if sign > 0 else "SHORT", bars[start].ts_ms,
-                                  bars[confirmed].ts_ms + width, low, high, entry, entry, entry,
-                                  count, 0.0, "projected_sixth_touch" if revision is not None else "early_pp_horizontal",
-                                  entry_revision_ms=revision)
-            levels.append(_zone(symbol, meta, () if revision is not None else bars[confirmed+1:], sign))
+            zone = _figure_zone(symbol, tf, bars, pivots[end-count+1:end+1], dominant, width)
+            if zone is not None:
+                levels.append(zone)
     return levels
+
+
+def _stop_volume_origin(meta, tf, direction, sign, low, high, first_stamp, at, width):
+    span = high - low
+    if (meta.direction != direction or meta.breakout_at_ms > at
+            or (meta.invalidated_at_ms is not None and meta.invalidated_at_ms <= at)
+            or span >= meta.base_high - meta.base_low):
+        return None
+    center = (low + high) / 2
+    boundary = meta.base_high if sign > 0 else meta.base_low
+    if meta.kind.startswith("PP_") and low <= meta.poc + span and high >= meta.poc - span:
+        return "pp_break"
+    if TF_RANK[meta.timeframe] > TF_RANK[tf] and (
+            meta.base_low <= low <= high <= meta.base_high and abs(center-boundary) <= 1.5*span):
+        return "nested"
+    if meta.kind == "POC" and 0 <= first_stamp - meta.breakout_at_ms <= 6 * width and (
+            -span <= sign * (center - boundary) <= 3 * span):
+        return "post_break"
+    return None
+
+
+def _stop_volume_parent(parents, tf, direction, sign, low, high, base, width):
+    at = base[-1].ts_ms + width
+    for candidate in parents:
+        kind = _stop_volume_origin(candidate.structure, tf, direction, sign, low, high, base[0].ts_ms, at, width)
+        if kind is not None:
+            return candidate, kind
+    return None
+
+
+def _stop_volume_evidence(bars, start, base, low, high, width, minutes):
+    reference = median(bar.volume for bar in bars[start-50:start])
+    if reference <= 0 or not (
+        median(bar.volume for bar in base) >= reference
+        or sum(bar.volume > 1.5 * reference for bar in base) >= 2
+    ):
+        return None
+    return base_profile(base, low, high, width, minutes or {})
+
+
+def _stop_volume_candidate(tf, bars, parents, index, count, width, used, minutes):
+    a, b = bars[index-1:index+1]
+    end = index - 1
+    start = end - count
+    base = bars[start:end]
+    low = min(bar.low for bar in base)
+    high = max(bar.high for bar in base)
+    if high - low <= 0:
+        return None
+    sign = _breakout_sign(a, b, low, high)
+    direction = "LONG" if sign > 0 else "SHORT"
+    key = (base[0].ts_ms, direction)
+    if not sign or key in used:
+        return None
+    lineage = _stop_volume_parent(parents, tf, direction, sign, low, high, base, width)
+    if lineage is None:
+        return None
+    profile = _stop_volume_evidence(bars, start, base, low, high, width, minutes)
+    if profile is None:
+        return None
+    parent, kind = lineage
+    (poc, val, vah, share), method, coverage = profile
+    meta = StructureLevel(tf, "STOP_VOLUME", direction, base[0].ts_ms, b.ts_ms + width,
+                          low, high, poc, val, vah, count, share, method,
+                          parent_zone_id=parent.zone_id, setup_origin=kind, minute_coverage_pct=coverage)
+    return meta, sign, key
 
 
 def stop_volume_levels(symbol: str, tf: str, bars: tuple[Candle, ...],
@@ -748,65 +919,83 @@ def stop_volume_levels(symbol: str, tf: str, bars: tuple[Candle, ...],
         return []
     levels = []
     used = set()
-    for j in range(55, len(bars)):
-        a, b = bars[j-1:j+1]
-        counts = sorted(range(4, min(20, j - 51) + 1), reverse=True,
-                        key=lambda size, j=j: sum(row.volume for row in bars[j-1-size:j-1]) / size)
+    for index in range(55, len(bars)):
+        counts = sorted(range(4, min(20, index - 51) + 1), reverse=True,
+                        key=lambda size, index=index: sum(row.volume for row in bars[index-1-size:index-1]) / size)
         for count in counts:
-            end = j - 1
-            start = end - count
-            base = bars[start:end]
-            low = min(bar.low for bar in base)
-            high = max(bar.high for bar in base)
-            span = high - low
-            if span <= 0:
+            candidate = _stop_volume_candidate(tf, bars, parents, index, count, width, used, minutes)
+            if candidate is None:
                 continue
-            sign = _breakout_sign(a, b, low, high)
-            direction = "LONG" if sign > 0 else "SHORT"
-            if not sign or (base[0].ts_ms, direction) in used:
-                continue
-            at = base[-1].ts_ms + width
-            center = (low + high) / 2
-            parent = None
-            kind = None
-            for candidate in parents:
-                meta = candidate.structure
-                if (meta.direction != direction or meta.breakout_at_ms > at
-                        or (meta.invalidated_at_ms is not None and meta.invalidated_at_ms <= at)
-                        or span >= meta.base_high - meta.base_low):
-                    continue
-                boundary = meta.base_high if sign > 0 else meta.base_low
-                if meta.kind.startswith("PP_") and low <= meta.poc + span and high >= meta.poc - span:
-                    kind = "pp_break"
-                elif TF_RANK[meta.timeframe] > TF_RANK[tf] and (
-                        meta.base_low <= low <= high <= meta.base_high and abs(center-boundary) <= 1.5*span):
-                    kind = "nested"
-                elif meta.kind == "POC" and 0 <= base[0].ts_ms - meta.breakout_at_ms <= 6 * width and (
-                        -span <= sign * (center - boundary) <= 3 * span):
-                    kind = "post_break"
-                else:
-                    continue
-                parent = candidate
-                break
-            if parent is None:
-                continue
-            reference = median(bar.volume for bar in bars[start-50:start])
-            if reference <= 0 or not (
-                median(bar.volume for bar in base) >= reference
-                or sum(bar.volume > 1.5 * reference for bar in base) >= 2
-            ):
-                continue
-            profile = base_profile(base, low, high, width, minutes or {})
-            if profile is None:
-                continue
-            (poc, val, vah, share), method, coverage = profile
-            meta = StructureLevel(tf, "STOP_VOLUME", direction, base[0].ts_ms, b.ts_ms + width,
-                                  low, high, poc, val, vah, count, share, method,
-                                  parent_zone_id=parent.zone_id, setup_origin=kind, minute_coverage_pct=coverage)
-            levels.extend(_poc_zones(symbol, meta, bars[j+1:], sign, bars[:j+1]))
-            used.add((base[0].ts_ms, direction))
+            meta, sign, key = candidate
+            levels.extend(_poc_zones(symbol, meta, bars[index+1:], sign, bars[:index+1]))
+            used.add(key)
             break
     return levels
+
+
+def _retain_compact_levels(candidates, atrs, counts):
+    result = []
+    for zone in candidates:
+        meta = zone.structure
+        count = counts.setdefault(meta.timeframe, {}) if counts is not None else None
+        if count is not None:
+            count["built"] = count.get("built", 0) + 1
+        if compact_zone(meta.timeframe, meta.base_low, meta.base_high, atrs[meta.timeframe]):
+            result.append(zone)
+        elif count is not None:
+            count["noncompact"] = count.get("noncompact", 0) + 1
+    return result
+
+
+def _native_course_geometry(snapshot, tf, bars, pivots, historical_trend, minutes):
+    def dominant(stamp):
+        return next((trend for other in senior_timeframes(tf)
+                     if (trend := historical_trend(other, stamp))), 0)
+
+    yield from range_levels(snapshot, tf, bars, pivots, dominant, minutes)
+    yield from reversal_levels(snapshot.symbol, tf, bars, pivots, dominant)
+
+
+def _collect_course_geometry(snapshot, rows, pivots, historical_trend, minutes, minute_revision, cached):
+    for tf in STRUCTURE_TFS:
+        bars = rows[tf]
+        if not bars:
+            continue
+        close_ms = bars[-1].ts_ms + TIMEFRAME_MS[tf]
+        senior = tuple(
+            (other, tuple(bar for bar in (getattr(snapshot, f"candles_{other}") or ())
+                          if bar.ts_ms + TIMEFRAME_MS[other] <= close_ms))
+            for other in senior_timeframes(tf)
+        )
+        key = bars[-1].ts_ms, bars, senior, minute_revision(tf, bars)
+        yield from cached(tf, "structure", key, lambda tf=tf, bars=bars: _native_course_geometry(
+            snapshot, tf, bars, pivots[tf], historical_trend, minutes,
+        ))
+
+
+def _eligible_stop_volume_parents(parents, tf, end):
+    return [z for z in parents if TF_RANK[z.structure.timeframe] >= TF_RANK[tf]
+            and z.structure.kind in {"RANGE", "POC", "PP_EARLY", "PP_TRUE"}
+            and z.structure.breakout_at_ms <= end]
+
+
+def _collect_stop_volume_geometry(symbol, rows, parents, minutes, minute_revision, cached):
+    for tf in ("5m", "15m", "1h", "4h"):
+        bars = rows[tf]
+        if not bars:
+            continue
+        end = bars[-1].ts_ms
+        eligible = _eligible_stop_volume_parents(parents, tf, end)
+        parent_geometry = tuple(
+            (z.zone_id, z.structure.base_low, z.structure.base_high, z.structure.poc,
+             z.structure.invalidated_at_ms if (z.structure.invalidated_at_ms or end + 1) <= end else None)
+            for z in eligible
+        )
+        key = end, bars, parent_geometry, minute_revision(tf, bars)
+        yield from cached(tf, "stop_volume", key, lambda tf=tf, bars=bars, eligible=eligible: stop_volume_levels(
+            symbol, tf, bars, eligible, minutes,
+        ))
+
 
 def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None, counts=None) -> tuple[list[Zone], dict[str, int]]:
     rows = {tf: closed_series(snapshot, tf) for tf in STRUCTURE_TFS}
@@ -817,7 +1006,7 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None, counts=None)
     }
     pivots = {tf: confirmed_pivots(bars) for tf, bars in rows.items()}
     trends = {tf: structural_trend(points, rows[tf]) for tf, points in pivots.items()}
-    levels = []
+
     @lru_cache(maxsize=None)
     def historical_trend(tf, stamp):
         bars = closed_series(replace(snapshot, as_of_ms=stamp), tf)
@@ -840,60 +1029,12 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None, counts=None)
             minute_revisions[tf] = tuple(bar for stamp, bar in minutes.items() if first <= stamp < end)
         return minute_revisions[tf]
 
-    for tf in STRUCTURE_TFS:
-        bars = rows[tf]
-        if not bars:
-            continue
-        close_ms = bars[-1].ts_ms + TIMEFRAME_MS[tf]
-        senior = tuple(
-            (other, tuple(bar for bar in (getattr(snapshot, f"candles_{other}") or ())
-                          if bar.ts_ms + TIMEFRAME_MS[other] <= close_ms))
-            for other in senior_timeframes(tf)
-        )
-
-        def structures(tf=tf, bars=bars):
-            def dominant(stamp):
-                return next((trend for other in senior_timeframes(tf)
-                             if (trend := historical_trend(other, stamp))), 0)
-
-            yield from range_levels(snapshot, tf, bars, pivots[tf], dominant, minutes)
-            yield from reversal_levels(snapshot.symbol, tf, bars, pivots[tf], dominant)
-
-        levels.extend(cached(tf, "structure", (bars[-1].ts_ms, bars, senior, minute_revision(tf, bars)), structures))
+    candidates = list(_collect_course_geometry(snapshot, rows, pivots, historical_trend, minutes, minute_revision, cached))
     atrs = {tf: atr14(bars) or 0 for tf, bars in rows.items()}
-    def retain_compact(candidates):
-        result = []
-        for zone in candidates:
-            meta = zone.structure
-            count = counts.setdefault(meta.timeframe, {}) if counts is not None else None
-            if count is not None:
-                count["built"] = count.get("built", 0) + 1
-            if compact_zone(meta.timeframe, meta.base_low, meta.base_high, atrs[meta.timeframe]):
-                result.append(zone)
-            elif count is not None:
-                count["noncompact"] = count.get("noncompact", 0) + 1
-        return result
-
-    levels = retain_compact(levels)
+    levels = _retain_compact_levels(candidates, atrs, counts)
     parents = sorted(levels, key=lambda z: (z.structure.breakout_at_ms, z.zone_id), reverse=True)
-    stop_levels = []
-    for tf in ("5m", "15m", "1h", "4h"):
-        bars = rows[tf]
-        if not bars:
-            continue
-        end = bars[-1].ts_ms
-        eligible = [z for z in parents if TF_RANK[z.structure.timeframe] >= TF_RANK[tf]
-                    and z.structure.kind in {"RANGE", "POC", "PP_EARLY", "PP_TRUE"}
-                    and z.structure.breakout_at_ms <= end]
-        parent_geometry = tuple(
-            (z.zone_id, z.structure.base_low, z.structure.base_high, z.structure.poc,
-             z.structure.invalidated_at_ms if (z.structure.invalidated_at_ms or end + 1) <= end else None)
-            for z in eligible
-        )
-        stop_levels.extend(cached(tf, "stop_volume", (end, bars, parent_geometry, minute_revision(tf, bars)),
-                             lambda tf=tf, bars=bars, eligible=eligible: stop_volume_levels(
-                                 snapshot.symbol, tf, bars, eligible, minutes)))
-    levels.extend(retain_compact(stop_levels))
+    stop_levels = list(_collect_stop_volume_geometry(snapshot.symbol, rows, parents, minutes, minute_revision, cached))
+    levels.extend(_retain_compact_levels(stop_levels, atrs, counts))
     _supersede_pp_levels(levels, counts)
     return _deduplicate_levels(levels, atrs, counts), trends
 

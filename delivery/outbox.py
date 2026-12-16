@@ -75,103 +75,136 @@ async def dispatch_outbox(bot, repo, settings, *, recover_claims: bool = True):
             idle_sleep = min(0.5, idle_sleep * 2.0)
             continue
         idle_sleep = 0.1
-        ttl_ms = None
-        try:
-            payload = json.loads(row["payload_json"])
-            if not isinstance(payload, dict):
-                raise ValueError("Outbox payload must be an object")
-            if not isinstance(payload.get("text"), str):
-                raise ValueError("Outbox text must be a string")
-            followup_ids = normalize_followup_ids(payload.pop("_followup_ids", None))
-            if payload.get("_operation") == "followup" and not followup_ids:
-                raise ValueError("Missing follow-up IDs")
-            if payload.get("_operation") == "course_root":
-                signal = await repo.get_signal(payload["signal_id"])
-                if signal is None or signal["tg_root_msg_id"] or signal["state"] not in {"PENDING", "IN_TRADE"}:
-                    await repo.finish_delivery(row["id"], "SKIPPED_INFO")
-                    continue
-            policy = payload.pop("_delivery_policy", "send")
-            if policy not in {"send", "muted"}:
-                raise ValueError("Invalid delivery policy")
-            if policy == "muted":
-                await repo.finish_delivery(row["id"], "telegram_muted")
-                continue
-            zone_keys = payload.pop("_zone_alert_keys", ())
-            if zone_keys and not settings.tg_send_raw_zone_alerts:
-                await repo.finish_delivery(row["id"], "telegram_muted")
-                continue
-            ttl_ms = payload.pop("_transport_ttl_ms", None)
-            urgent = bool(payload.pop("_urgent", False))
-            age_ms = time.time_ns() // 1_000_000 - row["created_at_ms"]
-            if (payload.get("topic") == MINUTE_ALERT_TOPIC and hasattr(bot, "minute_alerts_enabled")
-                    and not bot.minute_alerts_enabled() and not payload.get("chat_id")):
-                await repo.finish_delivery(row["id"], "ROUTE_UNAVAILABLE")
-                continue
-            if ttl_ms is not None and age_ms >= ttl_ms:
-                await repo.finish_delivery(row["id"], "DISPATCH_SLA_BREACH")
-                continue
-            if age_ms > 10 * 60_000:
-                await repo.finish_delivery(row["id"], "TRANSPORT_EXPIRED")
-                continue
-            reply_required = payload.pop("_reply_required", False)
-            if row["reply_message_id"] is not None:
-                payload["reply_to"] = row["reply_message_id"]
-            elif reply_required:
-                await repo.finish_delivery(row["id"], "ROUTE_UNAVAILABLE")
-                continue
-            timeout_s = CLAIM_TIMEOUT_S if ttl_ms is None else min(CLAIM_TIMEOUT_S, max(0.05, (ttl_ms - age_ms) / 1000.0))
-            deadline_m = time.monotonic() + timeout_s if ttl_ms is not None else None
-            send_kwargs = dict(payload)
-            if "urgent" not in send_kwargs and urgent:
-                send_kwargs["urgent"] = True
-            if deadline_m is not None:
-                send_kwargs["deadline_monotonic"] = deadline_m
-            sender, args, event_id = prepare_operation(bot, send_kwargs)
-        except Exception as exc:
-            await repo.finish_delivery(row["id"], "FAILED_PRE_SEND")
-            logger.warning("Telegram outbox preparation failed for row %s: %s", row["id"], type(exc).__name__)
-            continue
-        try:
-            result = await asyncio.wait_for(sender(*args, **send_kwargs), timeout_s)
-            if event_id is not None:
-                await repo.mark_macro_notified(event_id, time.time_ns() // 1_000_000, result["message_id"])
-        except TelegramPermanentError as exc:
-            await repo.finish_delivery(row["id"], "FAILED")
-            logger.warning("Telegram outbox permanent failure for row %s: %s", row["id"], type(exc).__name__)
-        except TelegramRetryAfter as exc:
-            retry_at = time.time_ns() // 1_000_000 + round(exc.seconds * 1000)
-            age_limit = min(ttl_ms, 10 * 60_000) if ttl_ms is not None else 10 * 60_000
-            if retry_at >= row["created_at_ms"] + age_limit:
-                await repo.finish_delivery(row["id"], "DISPATCH_SLA_BREACH" if ttl_ms is not None else "TRANSPORT_EXPIRED")
-            else:
-                await repo.defer_delivery(row["id"], retry_at)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            await repo.finish_delivery(row["id"], "AMBIGUOUS")
-            logger.warning("Telegram outbox result ambiguous for row %s: %s", row["id"], type(exc).__name__)
+        await _dispatch_claim(bot, repo, settings, row)
+
+
+def _transport_rejection(bot, payload, ttl_ms, age_ms) -> str | None:
+    if (payload.get("topic") == MINUTE_ALERT_TOPIC and hasattr(bot, "minute_alerts_enabled")
+            and not bot.minute_alerts_enabled() and not payload.get("chat_id")):
+        return "ROUTE_UNAVAILABLE"
+    if ttl_ms is not None and age_ms >= ttl_ms:
+        return "DISPATCH_SLA_BREACH"
+    if age_ms > 10 * 60_000:
+        return "TRANSPORT_EXPIRED"
+    return None
+
+
+async def _delivery_policy_allows_send(repo, settings, row, payload) -> bool:
+    if payload.get("_operation") == "course_root":
+        signal = await repo.get_signal(payload["signal_id"])
+        if signal is None or signal["tg_root_msg_id"] or signal["state"] not in {"PENDING", "IN_TRADE"}:
+            await repo.finish_delivery(row["id"], "SKIPPED_INFO")
+            return False
+    policy = payload.pop("_delivery_policy", "send")
+    if policy not in {"send", "muted"}:
+        raise ValueError("Invalid delivery policy")
+    if policy == "muted":
+        await repo.finish_delivery(row["id"], "telegram_muted")
+        return False
+    zone_keys = payload.pop("_zone_alert_keys", ())
+    if zone_keys and not settings.tg_send_raw_zone_alerts:
+        await repo.finish_delivery(row["id"], "telegram_muted")
+        return False
+    return True
+
+
+async def _prepare_claim(bot, repo, settings, row):
+    payload = json.loads(row["payload_json"])
+    if not isinstance(payload, dict):
+        raise ValueError("Outbox payload must be an object")
+    if not isinstance(payload.get("text"), str):
+        raise ValueError("Outbox text must be a string")
+    followup_ids = normalize_followup_ids(payload.pop("_followup_ids", None))
+    if payload.get("_operation") == "followup" and not followup_ids:
+        raise ValueError("Missing follow-up IDs")
+    if not await _delivery_policy_allows_send(repo, settings, row, payload):
+        return None
+    ttl_ms = payload.pop("_transport_ttl_ms", None)
+    urgent = bool(payload.pop("_urgent", False))
+    age_ms = time.time_ns() // 1_000_000 - row["created_at_ms"]
+    if status := _transport_rejection(bot, payload, ttl_ms, age_ms):
+        await repo.finish_delivery(row["id"], status)
+        return None
+    reply_required = payload.pop("_reply_required", False)
+    if row["reply_message_id"] is not None:
+        payload["reply_to"] = row["reply_message_id"]
+    elif reply_required:
+        await repo.finish_delivery(row["id"], "ROUTE_UNAVAILABLE")
+        return None
+    timeout_s = CLAIM_TIMEOUT_S if ttl_ms is None else min(CLAIM_TIMEOUT_S, max(0.05, (ttl_ms - age_ms) / 1000.0))
+    deadline_m = time.monotonic() + timeout_s if ttl_ms is not None else None
+    send_kwargs = dict(payload)
+    if "urgent" not in send_kwargs and urgent:
+        send_kwargs["urgent"] = True
+    if deadline_m is not None:
+        send_kwargs["deadline_monotonic"] = deadline_m
+    sender, args, event_id = prepare_operation(bot, send_kwargs)
+    return sender, args, event_id, send_kwargs, followup_ids, ttl_ms, timeout_s
+
+
+async def _dispatch_claim(bot, repo, settings, row) -> None:
+    try:
+        prepared = await _prepare_claim(bot, repo, settings, row)
+    except Exception as exc:
+        await repo.finish_delivery(row["id"], "FAILED_PRE_SEND")
+        logger.warning("Telegram outbox preparation failed for row %s: %s", row["id"], type(exc).__name__)
+        return
+    if prepared is None:
+        return
+    sender, args, event_id, send_kwargs, followup_ids, ttl_ms, timeout_s = prepared
+    try:
+        result = await asyncio.wait_for(sender(*args, **send_kwargs), timeout_s)
+        if event_id is not None:
+            await repo.mark_macro_notified(event_id, time.time_ns() // 1_000_000, result["message_id"])
+    except TelegramPermanentError as exc:
+        await repo.finish_delivery(row["id"], "FAILED")
+        logger.warning("Telegram outbox permanent failure for row %s: %s", row["id"], type(exc).__name__)
+    except TelegramRetryAfter as exc:
+        await _reschedule_claim(repo, row, ttl_ms, exc.seconds)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        await repo.finish_delivery(row["id"], "AMBIGUOUS")
+        logger.warning("Telegram outbox result ambiguous for row %s: %s", row["id"], type(exc).__name__)
+    else:
+        if followup_ids:
+            await _finish_followup(repo, row, result)
         else:
-            if followup_ids:
-                retry_at = (time.time_ns() // 1_000_000 + result.retry_after_s * 1000
-                            if result.retry_after_s is not None else None)
-                if result.status == "RETRY" and retry_at is not None:
-                    if retry_at < row["created_at_ms"] + 10 * 60_000:
-                        await repo.defer_delivery(row["id"], retry_at)
-                    else:
-                        await repo.finish_delivery(row["id"], "TRANSPORT_EXPIRED")
-                    continue
-                await repo.finish_delivery(row["id"], result.status, message_id=result.message_id, retry_at_ms=retry_at)
-                continue
-            message_id = result.get("message_id") if isinstance(result, dict) else None
-            ack_ms = time.time_ns() // 1_000_000
-            if isinstance(result, dict) and (route := result.get("_root_route")) is not None:
-                await repo.finish_delivery(row["id"], "SENT", ack_ms=ack_ms, message_id=message_id,
-                                           root_route=route)
-                if details := result.get("_course_details"):
-                    try:
-                        await repo.enqueue_delivery(details)
-                    except Exception as exc:
-                        logger.error("Telegram root %s acknowledged; details enqueue failed: %s",
-                                     row["id"], type(exc).__name__)
-            else:
-                await repo.finish_delivery(row["id"], "SENT", ack_ms=ack_ms, message_id=message_id)
+            await _finish_message(repo, row, result)
+
+
+async def _reschedule_claim(repo, row, ttl_ms, retry_seconds) -> None:
+    retry_at = time.time_ns() // 1_000_000 + round(retry_seconds * 1000)
+    age_limit = min(ttl_ms, 10 * 60_000) if ttl_ms is not None else 10 * 60_000
+    if retry_at >= row["created_at_ms"] + age_limit:
+        await repo.finish_delivery(row["id"], "DISPATCH_SLA_BREACH" if ttl_ms is not None else "TRANSPORT_EXPIRED")
+    else:
+        await repo.defer_delivery(row["id"], retry_at)
+
+
+async def _finish_followup(repo, row, result) -> None:
+    retry_at = (time.time_ns() // 1_000_000 + result.retry_after_s * 1000
+                if result.retry_after_s is not None else None)
+    if result.status == "RETRY" and retry_at is not None:
+        if retry_at < row["created_at_ms"] + 10 * 60_000:
+            await repo.defer_delivery(row["id"], retry_at)
+        else:
+            await repo.finish_delivery(row["id"], "TRANSPORT_EXPIRED")
+        return
+    await repo.finish_delivery(row["id"], result.status, message_id=result.message_id, retry_at_ms=retry_at)
+
+
+async def _finish_message(repo, row, result) -> None:
+    message_id = result.get("message_id") if isinstance(result, dict) else None
+    ack_ms = time.time_ns() // 1_000_000
+    if isinstance(result, dict) and (route := result.get("_root_route")) is not None:
+        await repo.finish_delivery(row["id"], "SENT", ack_ms=ack_ms, message_id=message_id,
+                                   root_route=route)
+        if details := result.get("_course_details"):
+            try:
+                await repo.enqueue_delivery(details)
+            except Exception as exc:
+                logger.error("Telegram root %s acknowledged; details enqueue failed: %s",
+                             row["id"], type(exc).__name__)
+    else:
+        await repo.finish_delivery(row["id"], "SENT", ack_ms=ack_ms, message_id=message_id)
