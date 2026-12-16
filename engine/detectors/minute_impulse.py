@@ -159,6 +159,59 @@ def cusum_seed_sigma(returns: Sequence[float]) -> float:
     return max(0.0010, median(abs(value) for value in returns[:15]) * 1.4826)
 
 
+def _creeping_flow(w15, baseline_turnover):
+    q15 = 0.0
+    buy15 = 0.0
+    for b in w15:
+        qv = b.quote_volume
+        bv = b.taker_buy_quote
+        if qv is None or bv is None or not 0 <= bv <= qv:
+            return None
+        q15 += qv
+        buy15 += bv
+    if q15 < 150_000:
+        return None
+    rvol15 = (q15 / 15.0) / baseline_turnover
+    if rvol15 < 1.30:
+        return None
+    di15 = (2.0 * buy15 / q15 - 1.0) if q15 > 0 else 0.0
+    if abs(di15) < 0.06:
+        return None
+    return q15, rvol15, di15
+
+
+def _consecutive_returns(recent):
+    returns = []
+    for prev, curr in zip(recent, recent[1:]):
+        if prev.close <= 0 or curr.close <= 0 or curr.ts_ms - prev.ts_ms != 60_000:
+            return None
+        returns.append(curr.close / prev.close - 1.0)
+    return returns
+
+
+def _cusum_state(returns):
+    # Winsorized slow EWMA volatility prevents self-blinding during a trend.
+    alpha = 2.0 / 61.0
+    sigma = cusum_seed_sigma(returns)
+    s_pos_fast = s_neg_fast = 0.0
+    s_pos_slow = s_neg_slow = 0.0
+    for r in returns[15:]:
+        z = max(-3.5, min(3.5, r / sigma))
+        s_pos_fast = max(0.0, s_pos_fast + z - 0.35)
+        s_neg_fast = max(0.0, s_neg_fast - z - 0.35)
+        s_pos_slow = max(0.0, s_pos_slow + z - 0.20)
+        s_neg_slow = max(0.0, s_neg_slow - z - 0.20)
+        sigma = max(0.0010, (1.0 - alpha) * sigma + alpha * 1.2533 * min(abs(r), 3.0 * sigma))
+    return s_pos_fast, s_neg_fast, s_pos_slow, s_neg_slow, sigma
+
+
+def _efficiency_ratio(window: Sequence[Candle]) -> float:
+    path = abs(window[0].close - window[0].open) + sum(
+        abs(b.close - a.close) for a, b in zip(window, window[1:])
+    )
+    return abs(window[-1].close - window[0].open) / path if path > 0 else 0.0
+
+
 def detect_creeping_impulse(
     symbol: str,
     history: Sequence[Candle],
@@ -180,54 +233,16 @@ def detect_creeping_impulse(
     if abs(ret_1m) > 0.05:
         return None
     w15 = bars[-15:]
-    q15 = 0.0
-    buy15 = 0.0
-    for b in w15:
-        qv = b.quote_volume
-        bv = b.taker_buy_quote
-        if qv is None or bv is None or not 0 <= bv <= qv:
-            return None
-        q15 += qv
-        buy15 += bv
-    if q15 < 150_000:
+    flow = _creeping_flow(w15, baseline_turnover)
+    if flow is None:
         return None
-    rvol15 = (q15 / 15.0) / baseline_turnover
-    if rvol15 < 1.30:
+    q15, rvol15, di15 = flow
+    returns = _consecutive_returns(bars[-31:])
+    if returns is None or len(returns) < 15:
         return None
-    di15 = (2.0 * buy15 / q15 - 1.0) if q15 > 0 else 0.0
-    if abs(di15) < 0.06:
-        return None
-
-    recent = bars[-31:]
-    returns = []
-    for prev, curr in zip(recent, recent[1:]):
-        if prev.close <= 0 or curr.close <= 0 or curr.ts_ms - prev.ts_ms != 60_000:
-            return None
-        returns.append(curr.close / prev.close - 1.0)
-    if len(returns) < 15:
-        return None
-
-    # Winsorized slow EWMA volatility prevents self-blinding during a trend.
-    alpha = 2.0 / 61.0
-    sigma = cusum_seed_sigma(returns)
-    s_pos_fast = s_neg_fast = 0.0
-    s_pos_slow = s_neg_slow = 0.0
-    for r in returns[15:]:
-        z = max(-3.5, min(3.5, r / sigma))
-        s_pos_fast = max(0.0, s_pos_fast + z - 0.35)
-        s_neg_fast = max(0.0, s_neg_fast - z - 0.35)
-        s_pos_slow = max(0.0, s_pos_slow + z - 0.20)
-        s_neg_slow = max(0.0, s_neg_slow - z - 0.20)
-        sigma = max(0.0010, (1.0 - alpha) * sigma + alpha * 1.2533 * min(abs(r), 3.0 * sigma))
-
-    def _er(window: Sequence[Candle]) -> float:
-        path = abs(window[0].close - window[0].open) + sum(
-            abs(b.close - a.close) for a, b in zip(window, window[1:])
-        )
-        return abs(window[-1].close - window[0].open) / path if path > 0 else 0.0
-
+    s_pos_fast, s_neg_fast, s_pos_slow, s_neg_slow, sigma = _cusum_state(returns)
     w30 = bars[-30:]
-    er15, er30 = _er(w15), _er(w30)
+    er15, er30 = _efficiency_ratio(w15), _efficiency_ratio(w30)
 
     hi60 = max(b.high for b in bars[-60:])
     lo60 = min(b.low for b in bars[-60:])
@@ -331,6 +346,24 @@ class ImpulseWave:
     retrace_dist: float | None = None
 
 
+def _advance_impulse_wave(state, bar, event, stamp):
+    if stamp <= state.last_ms:
+        return state, False
+    sign = 1 if state.direction == "LONG" else -1
+    if state.retrace_dist is not None and state.retrace_dist > 0:
+        threshold = state.retrace_dist
+    else:
+        threshold = (2.0 if state.kind.startswith("CREEPING_") else 0.5) * state.atr
+    retraced = sign * bar.close <= sign * state.extreme - threshold
+    reversed_impulse = event is not None and event.direction != state.direction
+    if not retraced and not reversed_impulse:
+        extreme = max(state.extreme, bar.high) if sign > 0 else min(state.extreme, bar.low)
+        return replace(state, extreme=extreme, last_ms=stamp), False
+    # Only a reversal rearms on this candle, never a same-direction creeping
+    # event trying to replace a previous breakout as it closes.
+    return None, reversed_impulse
+
+
 def observe_impulse_wave(
     state: ImpulseWave | None, bar: Candle, event: MinuteImpulse | None, atr: float | None,
     *, retrace_dist: float | None = None,
@@ -338,25 +371,9 @@ def observe_impulse_wave(
     """Latch on a qualified close and rearm after an observed ATR retracement or reversal."""
     stamp = bar.ts_ms + MINUTE
     if state is not None:
-        if stamp <= state.last_ms:
+        state, can_rearm = _advance_impulse_wave(state, bar, event, stamp)
+        if not can_rearm:
             return state, False
-        sign = 1 if state.direction == "LONG" else -1
-        if state.retrace_dist is not None and state.retrace_dist > 0:
-            threshold = state.retrace_dist
-        else:
-            threshold = 2.0 * state.atr if state.kind.startswith("CREEPING_") else 0.5 * state.atr
-        retraced = sign * bar.close <= sign * state.extreme - threshold
-        reversed_impulse = event is not None and event.direction != state.direction
-        if not retraced and not reversed_impulse:
-            extreme = max(state.extreme, bar.high) if sign > 0 else min(state.extreme, bar.low)
-            return replace(state, extreme=extreme, last_ms=stamp), False
-        # Do not let a CREEPING_* wave open in the same direction immediately over an active/closing BREAKOUT wave.
-        if (event is not None and event.kind.startswith("CREEPING_")
-                and state.kind == "BREAKOUT" and event.direction == state.direction):
-            return None, False
-        state = None
-        if not reversed_impulse:
-            return None, False
     if event is None or not atr:
         return state, False
     extreme = bar.high if event.direction == "LONG" else bar.low

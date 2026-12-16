@@ -170,64 +170,69 @@ class GapRecovery:
         self.minute_counts["gap_rest_candles"] += len(recovered)
         return first_missing
 
+    def _next_gap(self, retries, clock):
+        symbol = next((s for s in self._minute_gaps if retries.get((s, "1m"), (0, 0))[0] <= clock), None)
+        if symbol is not None:
+            return (symbol, "1m"), self._minute_gaps, symbol
+        macro = next((k for k in self._macro_gaps if retries.get(k, (0, 0))[0] <= clock), None)
+        if macro is not None:
+            return macro, self._macro_gaps, macro
+        return None
+
+    async def _wait_for_gap(self, retries, clock):
+        delays = [retries[(s, "1m")][0] - clock for s in self._minute_gaps if (s, "1m") in retries]
+        delays.extend(retries[k][0] - clock for k in self._macro_gaps if k in retries)
+        try:
+            await asyncio.wait_for(self._gap_pending.wait(), timeout=min(delays, default=None))
+        except TimeoutError:
+            return  # The next retry is due; the scheduler will poll both queues again.
+
+    async def _repair_one_gap(self, name, timeframe, start, end):
+        if timeframe == "1m":
+            self._gap_inflight = name
+        try:
+            if timeframe == "1m":
+                return await self._repair_minute_gap(name, start, end)
+            return await self._repair_macro_gap(name, timeframe, start, end)
+        except asyncio.CancelledError:
+            self._gap_pending.set()
+            raise
+        except Exception as exc:
+            self._rest_errors += 1
+            self.minute_counts["gap_retry_errors"] += 1
+            logger.warning("%s gap recovery failed for %s: %s", timeframe, name, exc)
+            return start
+        finally:
+            self._gap_inflight = None
+
+    def _record_gap_progress(self, queue, queue_key, retries, key, start, advanced):
+        current_start, current_end = queue[queue_key]
+        if current_start >= start:
+            if advanced >= current_end:
+                del queue[queue_key]
+            else:
+                queue[queue_key] = (max(current_start, advanced), current_end)
+        recovered_count = "gaps_recovered" if key[1] == "1m" else "macro_gaps_recovered"
+        if queue_key not in queue:
+            retries.pop(key, None)
+            self.minute_counts[recovered_count] += 1
+        else:
+            count = retries.get(key, (0, 0))[1] + 1 if advanced <= start else 0
+            delay = min(60.0, 2 ** min(count, 6)) * jitter_uniform(0.85, 1.15) if count else 0.0
+            retries[key] = (time.monotonic() + delay, count)
+
     async def _gap_recovery_loop(self) -> None:
         retries: dict[tuple[str, str], tuple[float, int]] = {}
         while not self._stop.is_set():
             self._gap_pending.clear()
             clock = time.monotonic()
-            symbol = next((s for s in self._minute_gaps if retries.get((s, "1m"), (0, 0))[0] <= clock), None)
-            macro_key = None if symbol is not None else next(
-                (k for k in self._macro_gaps if retries.get(k, (0, 0))[0] <= clock), None
-            )
-            if symbol is None and macro_key is None:
-                delays = [retries[(s, "1m")][0] - clock for s in self._minute_gaps if (s, "1m") in retries]
-                delays.extend(retries[k][0] - clock for k in self._macro_gaps if k in retries)
-                delay = min(delays, default=None)
-                try:
-                    await asyncio.wait_for(self._gap_pending.wait(), timeout=delay)
-                except TimeoutError:
-                    pass
+            work = self._next_gap(retries, clock)
+            if work is None:
+                await self._wait_for_gap(retries, clock)
                 continue
-            if symbol is not None:
-                key = (symbol, "1m")
-                queue, queue_key = self._minute_gaps, symbol
-            else:
-                if macro_key is None:
-                    raise RuntimeError('Gap scheduler selected no recovery key')
-                key = macro_key
-                queue, queue_key = self._macro_gaps, macro_key
-            name, timeframe = key
+            key, queue, queue_key = work
             start, end = queue[queue_key]
-            if timeframe == "1m":
-                self._gap_inflight = name
-            try:
-                advanced = (await self._repair_minute_gap(name, start, end) if timeframe == "1m"
-                            else await self._repair_macro_gap(name, timeframe, start, end))
-            except asyncio.CancelledError:
-                self._gap_pending.set()
-                raise
-            except Exception as exc:
-                self._rest_errors += 1
-                self.minute_counts["gap_retry_errors"] += 1
-                logger.warning("%s gap recovery failed for %s: %s", timeframe, name, exc)
-                advanced = start
-            finally:
-                self._gap_inflight = None
-            current_start, current_end = queue[queue_key]
-            if current_start >= start:
-                if advanced >= current_end:
-                    del queue[queue_key]
-                else:
-                    queue[queue_key] = (max(current_start, advanced), current_end)
-            if key == (name, "1m"):
-                recovered_count = "gaps_recovered"
-            else:
-                recovered_count = "macro_gaps_recovered"
-            if queue_key not in queue:
-                retries.pop(key, None)
-                self.minute_counts[recovered_count] += 1
-            else:
-                count = retries.get(key, (0, 0))[1] + 1 if advanced <= start else 0
-                delay = min(60.0, 2 ** min(count, 6)) * jitter_uniform(0.85, 1.15) if count else 0.0
-                retries[key] = (time.monotonic() + delay, count)
+            name, timeframe = key
+            advanced = await self._repair_one_gap(name, timeframe, start, end)
+            self._record_gap_progress(queue, queue_key, retries, key, start, advanced)
             await asyncio.sleep(0.05)

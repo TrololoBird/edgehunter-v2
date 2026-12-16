@@ -506,30 +506,17 @@ def _impulse_bars(feat: PumpDumpFeatures, start_ms: int) -> tuple[Candle, ...]:
     return tuple(bar for segment in reversed(segments) for bar in segment)
 
 
-def compute_pump_dump_features(
-    snapshot: MarketSnapshot,
-    spot_flow: Sequence[tuple[int, float, float]],
-    liquidations: Sequence[LiquidationPoint],
-    *,
-    derivatives: Optional[dict[str, Any]] = None,
-    oi_samples: Sequence[tuple[int, float]] = (),
-    oi_as_of_ms: Optional[int] = None,
-    config: PumpDumpConfig = PumpDumpConfig(),
-    bid_depth_history: Optional[list[float]] = None,
-) -> PumpDumpFeatures:
-    as_of_ms = snapshot.as_of_ms
-    closed_15m = tuple(_closed_bars(snapshot.candles_15m, TIMEFRAME_MS["15m"], as_of_ms))
-    closed_1h = tuple(_closed_bars(snapshot.candles_1h, TIMEFRAME_MS["1h"], as_of_ms))
-    closed_5m = tuple(_closed_bars(snapshot.candles_5m, TIMEFRAME_MS["5m"], as_of_ms))
-    last_15m = closed_15m[-1] if closed_15m else None
-    last_5m = closed_5m[-1] if closed_5m else None
-
+def _feature_price(snapshot, last_5m, last_15m):
     if snapshot.price and snapshot.price > 0:
         price_last = float(snapshot.price)
     elif last_5m:
         price_last = float(last_5m.close)
     else:
         price_last = float(last_15m.close) if last_15m else 0.0
+    return price_last
+
+
+def _feature_book(snapshot, bid_depth_history):
     bid1 = float(snapshot.bids[0][0]) if snapshot.bids else None
     ask1 = float(snapshot.asks[0][0]) if snapshot.asks else None
     spread_bps = (
@@ -556,16 +543,20 @@ def compute_pump_dump_features(
                 med_b = float(np.median(bid_depth_history))
                 if med_b > 0:
                     lvi_bid = b20 / med_b
+    return bid1, ask1, spread_bps, obi_top5, obi_20, lvi_bid
 
-    rvol_15m, vol_z_15m = _rvol_and_z(closed_15m, config.vol_len)
+
+def _feature_last_bar_shape(last_15m):
     eff_ratio = 0.0
     upper_wick = 0.0
     if last_15m is not None and last_15m.high > last_15m.low:
         span = last_15m.high - last_15m.low
         eff_ratio = abs(last_15m.close - last_15m.open) / span
         upper_wick = (last_15m.high - max(last_15m.open, last_15m.close)) / span
-    piv_h, piv_l = _confirmed_pivots(closed_15m[-60:], config.swing_left, config.swing_right)
+    return eff_ratio, upper_wick
 
+
+def _feature_oi(oi_samples, oi_as_of_ms, as_of_ms, price_last, derivatives):
     oi_ts = oi_as_of_ms if oi_as_of_ms is not None else as_of_ms
     oi_coin, oi_15m, oi_1h, oi_4h = quantity_oi_deltas(oi_samples, oi_ts)
     oi_30m = _oi_change_window(oi_samples, oi_ts, 1_800_000)
@@ -573,6 +564,58 @@ def compute_pump_dump_features(
         oi_usd = oi_coin * price_last
     else:
         oi_usd = float(derivatives["oi_usd"]) if derivatives and derivatives.get("oi_usd") else None
+    return oi_coin, oi_15m, oi_1h, oi_4h, oi_30m, oi_usd
+
+
+def _feature_turnover(snapshot, derivatives, closed_15m, as_of_ms):
+    adv_24h = snapshot.adv_24h
+    if adv_24h is None or not math.isfinite(adv_24h) or adv_24h <= 0:
+        adv_24h = None
+        ticker_adv = (derivatives or {}).get("quote_volume_24h")
+        if isinstance(ticker_adv, (float, int)) and math.isfinite(ticker_adv) and ticker_adv > 0:
+            adv_24h = float(ticker_adv)
+        elif len(closed_15m) >= 96:
+            width = TIMEFRAME_MS["15m"]
+            end = as_of_ms // width * width
+            start = end - 96 * width
+            window = closed_15m[-96:]
+            if all(b.ts_ms == start + i * width and b.quote_volume is not None
+                   and math.isfinite(b.quote_volume) and b.quote_volume >= 0
+                   for i, b in enumerate(window)):
+                total = sum(b.quote_volume for b in window if b.quote_volume is not None)
+                if math.isfinite(total) and total > 0:
+                    adv_24h = total
+    return adv_24h
+
+
+def compute_pump_dump_features(
+    snapshot: MarketSnapshot,
+    spot_flow: Sequence[tuple[int, float, float]],
+    liquidations: Sequence[LiquidationPoint],
+    *,
+    derivatives: Optional[dict[str, Any]] = None,
+    oi_samples: Sequence[tuple[int, float]] = (),
+    oi_as_of_ms: Optional[int] = None,
+    config: PumpDumpConfig = PumpDumpConfig(),
+    bid_depth_history: Optional[list[float]] = None,
+) -> PumpDumpFeatures:
+    as_of_ms = snapshot.as_of_ms
+    closed_15m = tuple(_closed_bars(snapshot.candles_15m, TIMEFRAME_MS["15m"], as_of_ms))
+    closed_1h = tuple(_closed_bars(snapshot.candles_1h, TIMEFRAME_MS["1h"], as_of_ms))
+    closed_5m = tuple(_closed_bars(snapshot.candles_5m, TIMEFRAME_MS["5m"], as_of_ms))
+    last_15m = closed_15m[-1] if closed_15m else None
+    last_5m = closed_5m[-1] if closed_5m else None
+
+    price_last = _feature_price(snapshot, last_5m, last_15m)
+    bid1, ask1, spread_bps, obi_top5, obi_20, lvi_bid = _feature_book(snapshot, bid_depth_history)
+
+    rvol_15m, vol_z_15m = _rvol_and_z(closed_15m, config.vol_len)
+    eff_ratio, upper_wick = _feature_last_bar_shape(last_15m)
+    piv_h, piv_l = _confirmed_pivots(closed_15m[-60:], config.swing_left, config.swing_right)
+
+    oi_coin, oi_15m, oi_1h, oi_4h, oi_30m, oi_usd = _feature_oi(
+        oi_samples, oi_as_of_ms, as_of_ms, price_last, derivatives,
+    )
 
     funding = funding_provenance(
         derivatives, as_of_ms=as_of_ms,
@@ -601,23 +644,7 @@ def compute_pump_dump_features(
     )
 
     is_perp_only = snapshot.has_spot_market is False
-    adv_24h = snapshot.adv_24h
-    if adv_24h is None or not math.isfinite(adv_24h) or adv_24h <= 0:
-        adv_24h = None
-        ticker_adv = (derivatives or {}).get("quote_volume_24h")
-        if isinstance(ticker_adv, (float, int)) and math.isfinite(ticker_adv) and ticker_adv > 0:
-            adv_24h = float(ticker_adv)
-        elif len(closed_15m) >= 96:
-            width = TIMEFRAME_MS["15m"]
-            end = as_of_ms // width * width
-            start = end - 96 * width
-            window = closed_15m[-96:]
-            if all(b.ts_ms == start + i * width and b.quote_volume is not None
-                   and math.isfinite(b.quote_volume) and b.quote_volume >= 0
-                   for i, b in enumerate(window)):
-                total = sum(b.quote_volume for b in window if b.quote_volume is not None)
-                if math.isfinite(total) and total > 0:
-                    adv_24h = total
+    adv_24h = _feature_turnover(snapshot, derivatives, closed_15m, as_of_ms)
     oi_to_adv = (
         oi_usd / adv_24h
         if oi_usd is not None and math.isfinite(oi_usd) and oi_usd > 0 and adv_24h is not None
@@ -788,29 +815,40 @@ class PumpDumpEngine:
             and (perp_dom or oi_dom or spot_div)
         )
         if not vertical:
-            if feat.oi_coin is None:
+            gradual = self._gradual_pump_leg(h1, feat)
+            if gradual is None:
                 return False
-            for hours in (6, 12, 18, 24):
-                leg = h1[-hours:]
-                start = leg[0]
-                anchor = max(
-                    ((ts, value) for ts, value in feat.oi_samples
-                     if 0 <= start.ts_ms - ts <= TIMEFRAME_MS["15m"] and math.isfinite(value) and value > 0),
-                    key=lambda point: point[0], default=None,
-                )
-                earlier = h1[max(0, len(h1) - hours - 24):-hours]
-                if (anchor is not None and start.open > 0 and leg[-1].close >= 1.25 * start.open
-                        and feat.oi_coin >= anchor[1]
-                        and feat.oi_coin * leg[-1].close >= 1.15 * anchor[1] * start.open and earlier
-                        and sum(map(_bar_notional, leg)) / len(leg)
-                        >= 1.25 * sum(map(_bar_notional, earlier)) / len(earlier)):
-                    low_bar = start
-                    high_bar = max(leg, key=lambda bar: bar.high)
-                    break
-            else:
-                return False
+            low_bar, high_bar = gradual
         origin = low_bar.low if vertical else low_bar.open
 
+        self._update_qualified_pump(st, feat, low_bar, high_bar, origin)
+        self._refresh_impulse_profile(st, feat)
+        st.tags = ["BSE_PUMP_QUALIFIED"]
+        return True
+
+    @staticmethod
+    def _gradual_pump_leg(h1, feat):
+        if feat.oi_coin is None:
+            return None
+        for hours in (6, 12, 18, 24):
+            leg = h1[-hours:]
+            start = leg[0]
+            anchor = max(
+                ((ts, value) for ts, value in feat.oi_samples
+                 if 0 <= start.ts_ms - ts <= TIMEFRAME_MS["15m"] and math.isfinite(value) and value > 0),
+                key=lambda point: point[0], default=None,
+            )
+            earlier = h1[max(0, len(h1) - hours - 24):-hours]
+            if (anchor is not None and start.open > 0 and leg[-1].close >= 1.25 * start.open
+                    and feat.oi_coin >= anchor[1]
+                    and feat.oi_coin * leg[-1].close >= 1.15 * anchor[1] * start.open and earlier
+                    and sum(map(_bar_notional, leg)) / len(leg)
+                    >= 1.25 * sum(map(_bar_notional, earlier)) / len(earlier)):
+                return start, max(leg, key=lambda bar: bar.high)
+        return None
+
+    @staticmethod
+    def _update_qualified_pump(st, feat, low_bar, high_bar, origin):
         # Initialize or update pump qualification state
         if st.phase == "NEUTRAL" or st.pump_start_ms != low_bar.ts_ms:
             st.phase = "PUMP_QUALIFIED"
@@ -834,9 +872,6 @@ class PumpDumpEngine:
                 st.bse_lh_ts_ms = None
             if feat.basis_pct is not None:
                 st.bse_peak_basis = max(st.bse_peak_basis, feat.basis_pct) if st.bse_peak_basis is not None else feat.basis_pct
-        self._refresh_impulse_profile(st, feat)
-        st.tags = ["BSE_PUMP_QUALIFIED"]
-        return True
 
     def _evaluate_bse_5m(
         self,
@@ -867,25 +902,9 @@ class PumpDumpEngine:
         if st.phase == "NEUTRAL" and not self._qualify_dump(st, feat, bar):
             self._qualify_pump(st, feat)
         if st.phase == "PUMP_QUALIFIED":
-            if st.impulse_origin_price is None:
-                st.impulse_origin_price = st.base_price
-            if st.impulse_high_ts_ms is not None:
-                same_peak = [item.ts_ms for item in feat.closed_15m[-5:]
-                             if item.ts_ms >= st.impulse_high_ts_ms and item.high == st.impulse_high]
-                if same_peak:
-                    st.impulse_high_ts_ms = max(same_peak)
-            if st.impulse_high is None or bar.high > st.impulse_high:
-                st.impulse_high, st.impulse_high_ts_ms = bar.high, bar.ts_ms
-            if st.base_price and bar.close <= st.base_price:
-                self.reset_phase(st)
-                self._qualify_dump(st, feat, bar)
+            self._advance_qualified_pump(st, feat, bar)
         if st.phase == "DUMP_QUALIFIED":
-            if st.impulse_low is None or bar.low < st.impulse_low:
-                st.impulse_low, st.impulse_low_ts_ms = bar.low, bar.ts_ms
-                st.dump_peak_volume = max(st.dump_peak_volume, _bar_notional(bar))
-                self._update_dump_oi(st, feat)
-            if st.base_price and bar.close >= st.base_price:
-                self.reset_phase(st)
+            self._advance_qualified_dump(st, feat, bar)
         if st.phase in {"PUMP_QUALIFIED", "DUMP_QUALIFIED"}:
             self._refresh_impulse_profile(st, feat)
             signal = self._evaluate_shadow(st, feat, bar, prev_state)
@@ -895,6 +914,28 @@ class PumpDumpEngine:
             self._reset_pump_observation(st)
             return None
         return self._evaluate_pump_observations(st, feat, bar)
+
+    def _advance_qualified_pump(self, st, feat, bar):
+        if st.impulse_origin_price is None:
+            st.impulse_origin_price = st.base_price
+        if st.impulse_high_ts_ms is not None:
+            same_peak = [item.ts_ms for item in feat.closed_15m[-5:]
+                         if item.ts_ms >= st.impulse_high_ts_ms and item.high == st.impulse_high]
+            if same_peak:
+                st.impulse_high_ts_ms = max(same_peak)
+        if st.impulse_high is None or bar.high > st.impulse_high:
+            st.impulse_high, st.impulse_high_ts_ms = bar.high, bar.ts_ms
+        if st.base_price and bar.close <= st.base_price:
+            self.reset_phase(st)
+            self._qualify_dump(st, feat, bar)
+
+    def _advance_qualified_dump(self, st, feat, bar):
+        if st.impulse_low is None or bar.low < st.impulse_low:
+            st.impulse_low, st.impulse_low_ts_ms = bar.low, bar.ts_ms
+            st.dump_peak_volume = max(st.dump_peak_volume, _bar_notional(bar))
+            self._update_dump_oi(st, feat)
+        if st.base_price and bar.close >= st.base_price:
+            self.reset_phase(st)
 
     def _refresh_impulse_profile(self, st: SymbolPumpDumpState, feat: PumpDumpFeatures) -> None:
         start = st.pump_start_ms
@@ -1109,28 +1150,33 @@ class PumpDumpEngine:
             st.observation_poc = volume_profile_poc(feat.closed_1m, st.observation_start_ms)
             st.observation_vwap = _anchored_vwap(_impulse_bars(feat, st.observation_start_ms), st.observation_start_ms)
         if base is not None and st.observation_high is not None:
-            high = max(st.observation_high, bar.high)
-            st.observation_high = high
-            drawdown = (high - bar.close) / high
-            if bar.close <= base or drawdown >= 0.25:
-                self._reset_pump_observation(st)
-                return None
-            if (
-                (high - base) / base > 0.25
-                and feat.oi_chg_15m is not None and feat.oi_chg_15m < -0.5
-                and feat.perp_norm_delta_15m is not None and feat.perp_norm_delta_15m < 0
-                and (feat.spot_cvd_status == "unavailable" if feat.spot_norm_delta_15m is None
-                     else feat.spot_norm_delta_15m < 0)
-                and feat.rvol_15m >= 1.5
-                and (st.observation_exhaustion_high is None or high > st.observation_exhaustion_high)
-                and self._cooldown_ok(st, "PUMP_EXHAUSTION", feat.as_of_ms, 1_800_000)
-            ):
-                st.observation_exhaustion_high = high
-                return self._emit_pump_observation(
-                    st, feat, "PUMP_EXHAUSTION", "SHORT", "EXPANSION", ("OI_DROP", "NEG_CVD", "ACTIVE_RVOL"),
-                )
-            return None
+            return self._observe_active_pump(st, feat, bar, base)
+        return self._start_pump_observation(st, feat)
 
+    def _observe_active_pump(self, st, feat, bar, base):
+        high = max(st.observation_high, bar.high)
+        st.observation_high = high
+        drawdown = (high - bar.close) / high
+        if bar.close <= base or drawdown >= 0.25:
+            self._reset_pump_observation(st)
+            return None
+        if (
+            (high - base) / base > 0.25
+            and feat.oi_chg_15m is not None and feat.oi_chg_15m < -0.5
+            and feat.perp_norm_delta_15m is not None and feat.perp_norm_delta_15m < 0
+            and (feat.spot_cvd_status == "unavailable" if feat.spot_norm_delta_15m is None
+                 else feat.spot_norm_delta_15m < 0)
+            and feat.rvol_15m >= 1.5
+            and (st.observation_exhaustion_high is None or high > st.observation_exhaustion_high)
+            and self._cooldown_ok(st, "PUMP_EXHAUSTION", feat.as_of_ms, 1_800_000)
+        ):
+            st.observation_exhaustion_high = high
+            return self._emit_pump_observation(
+                st, feat, "PUMP_EXHAUSTION", "SHORT", "EXPANSION", ("OI_DROP", "NEG_CVD", "ACTIVE_RVOL"),
+            )
+        return None
+
+    def _start_pump_observation(self, st, feat):
         window = feat.closed_15m[-96:]
         trough = min(range(len(window)), key=lambda i: window[i].low)
         impulse = window[trough:]

@@ -251,22 +251,27 @@ class CandleRingBuffer:
             return ()
         cutoff = as_of_ms - interval_ms
         if max_items is not None:
-            matched_indices: list[int] = []
-            rows = self._rows
-            for offset in range(1, self._count + 1):
-                idx = (self._head - offset) % self.capacity
-                row = rows[idx]
-                if int(row["ts_ms"]) > cutoff:
-                    continue
-                if require_taker_buy_quote and (not bool(row["quote_valid"]) or not bool(row["taker_valid"])):
-                    continue
-                matched_indices.append(idx)
-                if len(matched_indices) >= max_items:
-                    break
-            matched_indices.reverse()
-            return tuple(self._row_to_candle(rows[idx]) for idx in matched_indices)
+            return self._limited_snapshot(cutoff, require_taker_buy_quote, max_items)
+        return self._full_snapshot(cutoff, (interval_ms, require_taker_buy_quote))
+
+    def _limited_snapshot(self, cutoff: int, require_taker_buy_quote: bool, max_items: int) -> tuple[Candle, ...]:
+        matched_indices: list[int] = []
+        rows = self._rows
+        for offset in range(1, self._count + 1):
+            idx = (self._head - offset) % self.capacity
+            row = rows[idx]
+            if int(row["ts_ms"]) > cutoff:
+                continue
+            if require_taker_buy_quote and (not bool(row["quote_valid"]) or not bool(row["taker_valid"])):
+                continue
+            matched_indices.append(idx)
+            if len(matched_indices) >= max_items:
+                break
+        matched_indices.reverse()
+        return tuple(self._row_to_candle(rows[idx]) for idx in matched_indices)
+
+    def _full_snapshot(self, cutoff: int, cache_key: tuple[int, bool]) -> tuple[Candle, ...]:
         latest_ts = int(self._rows[(self._head - 1) % self.capacity]["ts_ms"])
-        cache_key = (interval_ms, require_taker_buy_quote)
         if cutoff >= latest_ts:
             cached = self._full_cache.get(cache_key)
             if cached is not None and cached[0] == self.revision and cached[1] <= cutoff:
@@ -275,10 +280,17 @@ class CandleRingBuffer:
         indices = (start + np.arange(self._count)) % self.capacity
         rows = self._rows[indices]
         eligible = rows["ts_ms"] <= cutoff
-        if require_taker_buy_quote:
+        if cache_key[1]:
             eligible &= rows["quote_valid"] & rows["taker_valid"]
         sub = rows[eligible]
-        result = tuple(
+        result = self._decode_candle_rows(sub)
+        if cutoff >= latest_ts:
+            self._full_cache[cache_key] = (self.revision, latest_ts, result)
+        return result
+
+    @staticmethod
+    def _decode_candle_rows(sub: np.ndarray) -> tuple[Candle, ...]:
+        return tuple(
             Candle(ts, o, h, low_v, c, v, q if qv else None, t if tv else None)
             for ts, o, h, low_v, c, v, q, t, qv, tv in zip(
                 sub["ts_ms"].tolist(),
@@ -293,9 +305,6 @@ class CandleRingBuffer:
                 sub["taker_valid"].tolist(),
             )
         ) if len(sub) else ()
-        if cutoff >= latest_ts:
-            self._full_cache[cache_key] = (self.revision, latest_ts, result)
-        return result
 
     def latest_closed(self, *, as_of_ms: int, interval_ms: int,
                       require_taker_buy_quote: bool = True) -> Optional[Candle]:
@@ -331,47 +340,52 @@ class _FlowRing:
         vals = [spot_cvd, futures_cvd, oi_usd, oi_agg_usd]
         valid = [value is not None and math.isfinite(value) for value in vals]
         mask = int(oi_venues_mask) if valid[3] else 0
-        fields = FLOW_VALID.items()
-        for (field, _), value, is_valid in zip(fields, vals, valid):
+        self._update_latest_values(ts_ms, vals, valid)
+        if self.count and ts_ms <= self.rows[(self.head - 1) % self.capacity]["ts_ms"]:
+            self._store_out_of_order(ts_ms, vals, valid, mask)
+            return
+        index = self.head
+        self.head = (self.head + 1) % self.capacity
+        self.count = min(self.count + 1, self.capacity)
+        self.rows[index] = self._pack_row(ts_ms, vals, valid, mask)
+
+    def _update_latest_values(self, ts_ms: int, vals, valid) -> None:
+        for field, value, is_valid in zip(FLOW_VALID, vals, valid):
             previous = self.latest_values.get(field)
             if is_valid and value is not None and (previous is None or ts_ms >= previous[0]):
                 self.latest_values[field] = (ts_ms, value)
-        if self.count and ts_ms <= self.rows[(self.head - 1) % self.capacity]["ts_ms"]:
-            start = (self.head - self.count) % self.capacity
-            ordered = self.rows[(start + np.arange(self.count)) % self.capacity]
-            timestamps = ordered["ts_ms"]
-            position = int(np.searchsorted(timestamps, ts_ms))
-            if position < self.count and int(timestamps[position]) == ts_ms:
-                index = (start + position) % self.capacity
-                previous = self.rows[index]
-                for offset, (value_field, valid_field) in enumerate(fields):
-                    if not valid[offset] and previous[valid_field]:
-                        vals[offset] = float(previous[value_field])
-                        valid[offset] = True
-                if (not valid[3] or not mask) and previous["oi_agg_valid"]:
-                    mask = int(previous["oi_venues_mask"])
-            elif ts_ms < int(timestamps[-1]):
-                row = np.array([(
-                    ts_ms,
-                    float(vals[0]) if valid[0] else np.nan,
-                    float(vals[1]) if valid[1] else np.nan,
-                    float(vals[2]) if valid[2] else np.nan,
-                    float(vals[3]) if valid[3] else np.nan,
-                    mask,
-                    *valid,
-                )], dtype=self.rows.dtype)
-                merged = np.concatenate((ordered[:position], row, ordered[position:]))
-                if len(merged) > self.capacity:
-                    merged = merged[-self.capacity:]
-                self.rows[:len(merged)] = merged
-                self.count = len(merged)
-                self.head = self.count % self.capacity
-                return
-        else:
-            index = self.head
-            self.head = (self.head + 1) % self.capacity
-            self.count = min(self.count + 1, self.capacity)
-        self.rows[index] = (
+
+    def _store_out_of_order(self, ts_ms: int, vals, valid, mask: int) -> None:
+        start = (self.head - self.count) % self.capacity
+        ordered = self.rows[(start + np.arange(self.count)) % self.capacity]
+        timestamps = ordered["ts_ms"]
+        position = int(np.searchsorted(timestamps, ts_ms))
+        if position < self.count and int(timestamps[position]) == ts_ms:
+            index = (start + position) % self.capacity
+            mask = self._merge_existing_fields(self.rows[index], vals, valid, mask)
+            self.rows[index] = self._pack_row(ts_ms, vals, valid, mask)
+            return
+        row = np.array([self._pack_row(ts_ms, vals, valid, mask)], dtype=self.rows.dtype)
+        merged = np.concatenate((ordered[:position], row, ordered[position:]))
+        if len(merged) > self.capacity:
+            merged = merged[-self.capacity:]
+        self.rows[:len(merged)] = merged
+        self.count = len(merged)
+        self.head = self.count % self.capacity
+
+    @staticmethod
+    def _merge_existing_fields(previous, vals, valid, mask: int) -> int:
+        for offset, (value_field, valid_field) in enumerate(FLOW_VALID.items()):
+            if not valid[offset] and previous[valid_field]:
+                vals[offset] = float(previous[value_field])
+                valid[offset] = True
+        if (not valid[3] or not mask) and previous["oi_agg_valid"]:
+            return int(previous["oi_venues_mask"])
+        return mask
+
+    @staticmethod
+    def _pack_row(ts_ms: int, vals, valid, mask: int) -> tuple:
+        return (
             ts_ms,
             float(vals[0]) if valid[0] else np.nan,
             float(vals[1]) if valid[1] else np.nan,
@@ -445,39 +459,33 @@ class _FlowRing:
         if not self.count or max_items == 0:
             return ()
         if max_items is not None:
-            out: list[FlowPoint] = []
-            for offset in range(1, self.count + 1):
-                row = self.rows[(self.head - offset) % self.capacity]
-                ts = int(row["ts_ms"])
-                if ts > as_of_ms:
-                    continue
-                out.append(FlowPoint(
-                    ts,
-                    float(row["spot_cvd"]) if row["spot_valid"] else None,
-                    float(row["futures_cvd"]) if row["futures_valid"] else None,
-                    float(row["oi_usd"]) if row["oi_valid"] else None,
-                    float(row["oi_agg_usd"]) if row["oi_agg_valid"] else None,
-                    int(row["oi_venues_mask"]) if row["oi_agg_valid"] else 0,
-                ))
-                if len(out) >= max_items:
-                    break
-            out.reverse()
-            return tuple(out)
+            return self._limited_snapshot(as_of_ms, max_items)
         start = (self.head - self.count) % self.capacity
         indices = (start + np.arange(self.count)) % self.capacity
-        out = []
-        for row in self.rows[indices]:
+        return tuple(self._as_flow_point(row) for row in self.rows[indices] if int(row["ts_ms"]) <= as_of_ms)
+
+    def _limited_snapshot(self, as_of_ms: int, max_items: int) -> tuple[FlowPoint, ...]:
+        out: list[FlowPoint] = []
+        for offset in range(1, self.count + 1):
+            row = self.rows[(self.head - offset) % self.capacity]
             if int(row["ts_ms"]) > as_of_ms:
                 continue
-            out.append(FlowPoint(
-                int(row["ts_ms"]),
-                float(row["spot_cvd"]) if row["spot_valid"] else None,
-                float(row["futures_cvd"]) if row["futures_valid"] else None,
-                float(row["oi_usd"]) if row["oi_valid"] else None,
-                float(row["oi_agg_usd"]) if row["oi_agg_valid"] else None,
-                int(row["oi_venues_mask"]) if row["oi_agg_valid"] else 0,
-            ))
+            out.append(self._as_flow_point(row))
+            if len(out) >= max_items:
+                break
+        out.reverse()
         return tuple(out)
+
+    @staticmethod
+    def _as_flow_point(row) -> FlowPoint:
+        return FlowPoint(
+            int(row["ts_ms"]),
+            float(row["spot_cvd"]) if row["spot_valid"] else None,
+            float(row["futures_cvd"]) if row["futures_valid"] else None,
+            float(row["oi_usd"]) if row["oi_valid"] else None,
+            float(row["oi_agg_usd"]) if row["oi_agg_valid"] else None,
+            int(row["oi_venues_mask"]) if row["oi_agg_valid"] else 0,
+        )
 
     def latest(self, *, as_of_ms: int) -> Optional[FlowPoint]:
         if not self.count:
@@ -485,11 +493,7 @@ class _FlowRing:
         row = self.rows[(self.head - 1) % self.capacity]
         if int(row["ts_ms"]) > as_of_ms:
             return None
-        return FlowPoint(int(row["ts_ms"]), float(row["spot_cvd"]) if row["spot_valid"] else None,
-                         float(row["futures_cvd"]) if row["futures_valid"] else None,
-                         float(row["oi_usd"]) if row["oi_valid"] else None,
-                         float(row["oi_agg_usd"]) if row["oi_agg_valid"] else None,
-                         int(row["oi_venues_mask"]) if row["oi_agg_valid"] else 0)
+        return self._as_flow_point(row)
 
 
 class _ChartFlowHistory:
@@ -906,6 +910,36 @@ class SnapshotStore:
         aggregated = derivatives.get("oi_usd") if derivatives else None
         ring = self._flows[symbol]
         binance = ring._at_or_before("oi_usd", ref_ms, 300_000)
+        spot, futures = self._recent_archival_cvd(ring, point)
+        live = self._flow_cvd_live.get(symbol)
+        spot_live, futures_live = (True, True) if live is None else (bool(live[0]), bool(live[1]))
+        if not spot_live:
+            spot = None
+        if not futures_live:
+            futures = None
+        funding_rate, funding_interval_h = self._archival_funding(symbol, ref_ms, derivatives)
+        aux = self._flow_aux.get(symbol) or {}
+        mark_price = self._archival_aux_value(aux, "mark_price", "mark_ts_ms", ref_ms)
+        basis_pct = self._archival_aux_value(aux, "basis_pct", "basis_ts_ms", ref_ms)
+        spot_quote_volume = None
+        if spot_live:
+            spot_quote_volume = self._archival_aux_value(aux, "spot_quote_volume", "spot_vol_ts_ms", ref_ms)
+        obi_top5 = self._archival_book_imbalance(symbol, ref_ms)
+
+        return FlowPoint(
+            point.ts_ms, spot, futures, binance[1] if binance else None,
+            aggregated if aggregated is not None else point.oi_agg_usd,
+            derivatives.get("oi_venues_mask", 0) if aggregated is not None else point.oi_venues_mask,
+            funding_rate=funding_rate,
+            funding_interval_h=funding_interval_h,
+            basis_pct=basis_pct,
+            spot_quote_volume=spot_quote_volume,
+            obi_top5=obi_top5,
+            mark_price=mark_price,
+        )
+
+    @classmethod
+    def _recent_archival_cvd(cls, ring: _FlowRing, point: FlowPoint) -> tuple[float | None, float | None]:
         spot, futures = point.spot_cvd, point.futures_cvd
         for offset in range(1, ring.count + 1):
             if spot is not None and futures is not None:
@@ -919,83 +953,69 @@ class SnapshotStore:
                 continue
             if age_ms > 2_000:
                 break
-            if spot is None and row["spot_valid"]:
-                spot = float(row["spot_cvd"])
-            if futures is None and row["futures_valid"]:
-                futures = float(row["futures_cvd"])
-        live = self._flow_cvd_live.get(symbol)
-        spot_live = True if live is None else bool(live[0])
-        futures_live = True if live is None else bool(live[1])
-        if not spot_live:
-            spot = None
-        if not futures_live:
-            futures = None
+            if spot is None:
+                spot = cls._archival_cvd_value(row, "spot_valid", "spot_cvd")
+            if futures is None:
+                futures = cls._archival_cvd_value(row, "futures_valid", "futures_cvd")
+        return spot, futures
 
-        funding_rate: Optional[float] = None
-        funding_interval_h: Optional[int] = None
-        if derivatives:
-            b_venue = (derivatives.get("venues") or {}).get("binanceusdm")
-            if isinstance(b_venue, dict):
-                raw_f = b_venue.get("funding")
-                if isinstance(raw_f, (int, float)) and math.isfinite(raw_f):
-                    funding_rate = float(raw_f)
-                raw_h = b_venue.get("funding_hours")
-                if isinstance(raw_h, (int, float)) and math.isfinite(raw_h) and raw_h > 0:
-                    funding_interval_h = int(round(raw_h))
+    @staticmethod
+    def _archival_cvd_value(row, valid_field: str, value_field: str) -> float | None:
+        return float(row[value_field]) if row[valid_field] else None
+
+    def _archival_funding(self, symbol: str, ref_ms: int, derivatives: dict | None) -> tuple[float | None, int | None]:
+        funding_rate, funding_interval_h = self._archival_binance_funding(derivatives)
         if funding_rate is None:
-            market = self._last_market.get(symbol)
-            aux_ts = self._market_aux_ts.get(symbol)
-            if market is not None and aux_ts is not None and 0 <= ref_ms - aux_ts <= 300_000 and market[2] is not None:
-                if math.isfinite(market[2]):
-                    funding_rate = float(market[2])
-        if funding_rate is None and derivatives and derivatives.get("funding_8h") is not None:
-            raw_f8 = derivatives["funding_8h"]
-            if isinstance(raw_f8, (int, float)) and math.isfinite(raw_f8):
-                funding_rate = float(raw_f8)
-                if funding_interval_h is None:
-                    funding_interval_h = 8
+            funding_rate = self._archival_market_funding(symbol, ref_ms)
+        if funding_rate is None and derivatives:
+            funding_rate = self._finite_archival_funding(derivatives.get("funding_8h"))
+            if funding_rate is not None and funding_interval_h is None:
+                funding_interval_h = 8
+        return funding_rate, funding_interval_h
 
-        aux = self._flow_aux.get(symbol) or {}
-        mark_ts = aux.get("mark_ts_ms")
-        mark_price = (
-            float(aux["mark_price"])
-            if isinstance(mark_ts, int) and 0 <= ref_ms - mark_ts <= 60_000 and aux.get("mark_price") is not None
-            else None
-        )
-        basis_ts = aux.get("basis_ts_ms")
-        basis_pct = (
-            float(aux["basis_pct"])
-            if isinstance(basis_ts, int) and 0 <= ref_ms - basis_ts <= 60_000 and aux.get("basis_pct") is not None
-            else None
-        )
-        spot_vol_ts = aux.get("spot_vol_ts_ms")
-        spot_quote_volume = (
-            float(aux["spot_quote_volume"])
-            if (spot_live and isinstance(spot_vol_ts, int) and 0 <= ref_ms - spot_vol_ts <= 60_000
-                and aux.get("spot_quote_volume") is not None)
-            else None
-        )
+    @classmethod
+    def _archival_binance_funding(cls, derivatives: dict | None) -> tuple[float | None, int | None]:
+        if not derivatives:
+            return None, None
+        b_venue = (derivatives.get("venues") or {}).get("binanceusdm")
+        if not isinstance(b_venue, dict):
+            return None, None
+        funding_rate = cls._finite_archival_funding(b_venue.get("funding"))
+        hours = b_venue.get("funding_hours")
+        if isinstance(hours, (int, float)) and math.isfinite(hours) and hours > 0:
+            return funding_rate, int(round(hours))
+        return funding_rate, None
 
-        obi_top5: Optional[float] = None
+    @staticmethod
+    def _finite_archival_funding(value) -> float | None:
+        if isinstance(value, (int, float)) and math.isfinite(value):
+            return float(value)
+        return None
+
+    def _archival_market_funding(self, symbol: str, ref_ms: int) -> float | None:
+        market = self._last_market.get(symbol)
+        aux_ts = self._market_aux_ts.get(symbol)
+        if market is not None and aux_ts is not None and 0 <= ref_ms - aux_ts <= 300_000:
+            rate = market[2]
+            if rate is not None and math.isfinite(rate):
+                return float(rate)
+        return None
+
+    @staticmethod
+    def _archival_aux_value(aux: dict, value_field: str, ts_field: str, ref_ms: int) -> float | None:
+        stamp = aux.get(ts_field)
+        if isinstance(stamp, int) and 0 <= ref_ms - stamp <= 60_000 and aux.get(value_field) is not None:
+            return float(aux[value_field])
+        return None
+
+    def _archival_book_imbalance(self, symbol: str, ref_ms: int) -> float | None:
         book = self.latest_book(symbol, as_of_ms=ref_ms, max_age_ms=10_000)
-        if book is not None and book.bids and book.asks:
-            bid_vol = sum(q for _, q in book.bids[:5] if math.isfinite(q) and q > 0)
-            ask_vol = sum(q for _, q in book.asks[:5] if math.isfinite(q) and q > 0)
-            denom = bid_vol + ask_vol
-            if denom > 0:
-                obi_top5 = (bid_vol - ask_vol) / denom
-
-        return FlowPoint(
-            point.ts_ms, spot, futures, binance[1] if binance else None,
-            aggregated if aggregated is not None else point.oi_agg_usd,
-            derivatives.get("oi_venues_mask", 0) if aggregated is not None else point.oi_venues_mask,
-            funding_rate=funding_rate,
-            funding_interval_h=funding_interval_h,
-            basis_pct=basis_pct,
-            spot_quote_volume=spot_quote_volume,
-            obi_top5=obi_top5,
-            mark_price=mark_price,
-        )
+        if book is None or not book.bids or not book.asks:
+            return None
+        bid_vol = sum(q for _, q in book.bids[:5] if math.isfinite(q) and q > 0)
+        ask_vol = sum(q for _, q in book.asks[:5] if math.isfinite(q) and q > 0)
+        denom = bid_vol + ask_vol
+        return (bid_vol - ask_vol) / denom if denom > 0 else None
 
     def latest_market(self, symbol: str) -> Optional[tuple[int, Optional[float], Optional[float], Optional[float], Optional[float]]]:
         return self._last_market.get(symbol)
@@ -1123,45 +1143,9 @@ class SnapshotStore:
             for timeframe, interval in TIMEFRAME_MS.items()
         }
         metadata = self._metadata.get(symbol)
-        market = self._last_market.get(symbol)
-        aux_ts = self._market_aux_ts.get(symbol)
-        aux = market if aux_ts is not None and 0 <= as_of_ms - aux_ts <= 300_000 else None
-        fresh = market if market is not None and market[0] <= as_of_ms and as_of_ms - market[0] <= 60_000 else None
-        price, price_ts = None, None
-        if fresh is not None and fresh[1] is not None:
-            price_ts, price = fresh[:2]
-        elif bars["1m"]:
-            closing_bar = bars["1m"][-1]
-            price = closing_bar.close
+        price, price_ts, aux = self._snapshot_market_values(symbol, as_of_ms, bars["1m"])
         meta = metadata
         liq = tuple((row.price, row.notional_usd, row.side) for row in self.liquidation_points(symbol, as_of_ms=as_of_ms))
-        ring = self._flows.get(symbol)
-        spot_live, futures_live = self._flow_cvd_live.get(symbol, (True, True))
-        spot_live = spot_live and (meta is None or meta.has_spot_market is not False)
-
-        def flow(field, live=True):
-            return ring.latest_value(field, as_of_ms) if ring is not None and live else None
-
-        def delta(field, window, live):
-            return ring.window_delta(field, as_of_ms, TIMEFRAME_MS[window]) if ring is not None and live else None
-
-        def cached_atr(tf: str) -> Optional[float]:
-            series = bars[tf]
-            if len(series) < 14:
-                return None
-            width = TIMEFRAME_MS[tf]
-            tail = series[-14:]
-            if any(tail[i].ts_ms - tail[i - 1].ts_ms != width for i in range(1, len(tail))):
-                return None
-            rev = buffers[tf].revision
-            last_ts = series[-1].ts_ms
-            entry = self._atr_cache.get((symbol, tf))
-            if entry is not None and entry[0] == rev and entry[1] == last_ts:
-                return entry[2]
-            value = wilder_atr(series)
-            self._atr_cache[(symbol, tf)] = (rev, last_ts, value)
-            return value
-
         book = self.latest_book(symbol, as_of_ms=as_of_ms, max_age_ms=30_000)
         return MarketSnapshot(
             symbol=symbol,
@@ -1170,9 +1154,9 @@ class SnapshotStore:
             price_ts_ms=price_ts,
             tick_size=meta.tick_size if meta else None,
             adv_24h=meta.adv_24h if meta else None,
-            atr_15m=cached_atr("15m"),
-            atr_1h=cached_atr("1h"),
-            atr_4h=cached_atr("4h"),
+            atr_15m=self._snapshot_atr(symbol, "15m", bars["15m"], buffers["15m"].revision),
+            atr_1h=self._snapshot_atr(symbol, "1h", bars["1h"], buffers["1h"].revision),
+            atr_4h=self._snapshot_atr(symbol, "4h", bars["4h"], buffers["4h"].revision),
             candles_1m=bars["1m"] or None,
             candles_5m=bars["5m"] or None,
             candles_15m=bars["15m"] or None,
@@ -1186,19 +1170,56 @@ class SnapshotStore:
             funding_rate=aux[2] if aux is not None else None,
             ls_global=aux[3] if aux is not None else None,
             top_ratio=aux[4] if aux is not None else None,
-            spot_cvd=flow("spot_cvd", spot_live),
-            futures_cvd=flow("futures_cvd", futures_live),
-            oi_usd=flow("oi_usd"),
-            spot_cvd_15m=delta("spot_cvd", "15m", spot_live),
-            futures_cvd_15m=delta("futures_cvd", "15m", futures_live),
-            spot_cvd_1h=delta("spot_cvd", "1h", spot_live),
-            futures_cvd_1h=delta("futures_cvd", "1h", futures_live),
             live_candle_1d=self._live_daily(symbol, bars, as_of_ms),
             bids=book.bids if book is not None else None,
             asks=book.asks if book is not None else None,
             orderbook_ts_ms=book.ts_ms if book is not None else None,
             has_spot_market=meta.has_spot_market if meta else None,
+            **self._snapshot_flow_fields(symbol, as_of_ms, meta),
         )
+
+    def _snapshot_market_values(self, symbol, as_of_ms, minute_bars):
+        market = self._last_market.get(symbol)
+        aux_ts = self._market_aux_ts.get(symbol)
+        aux = market if aux_ts is not None and 0 <= as_of_ms - aux_ts <= 300_000 else None
+        fresh = market if market is not None and market[0] <= as_of_ms and as_of_ms - market[0] <= 60_000 else None
+        price, price_ts = None, None
+        if fresh is not None and fresh[1] is not None:
+            price_ts, price = fresh[:2]
+        elif minute_bars:
+            closing_bar = minute_bars[-1]
+            price = closing_bar.close
+        return price, price_ts, aux
+
+    def _snapshot_atr(self, symbol: str, tf: str, series: tuple[Candle, ...], revision: int) -> float | None:
+        if len(series) < 14:
+            return None
+        width = TIMEFRAME_MS[tf]
+        tail = series[-14:]
+        if any(tail[i].ts_ms - tail[i - 1].ts_ms != width for i in range(1, len(tail))):
+            return None
+        last_ts = series[-1].ts_ms
+        key = (symbol, tf)
+        entry = self._atr_cache.get(key)
+        if entry is not None and entry[0] == revision and entry[1] == last_ts:
+            return entry[2]
+        value = wilder_atr(series)
+        self._atr_cache[key] = (revision, last_ts, value)
+        return value
+
+    def _snapshot_flow_fields(self, symbol, as_of_ms, meta) -> dict[str, float | None]:
+        ring = self._flows.get(symbol)
+        if ring is None:
+            return {}
+        spot_live, futures_live = self._flow_cvd_live.get(symbol, (True, True))
+        spot_live = spot_live and (meta is None or meta.has_spot_market is not False)
+        fields = {"oi_usd": ring.latest_value("oi_usd", as_of_ms)}
+        for field, live in (("spot_cvd", spot_live), ("futures_cvd", futures_live)):
+            if live:
+                fields[field] = ring.latest_value(field, as_of_ms)
+                fields[f"{field}_15m"] = ring.window_delta(field, as_of_ms, TIMEFRAME_MS["15m"])
+                fields[f"{field}_1h"] = ring.window_delta(field, as_of_ms, TIMEFRAME_MS["1h"])
+        return fields
 
 
 def _clean_book_side(rows: Sequence[Sequence[float]], *, reverse: bool) -> tuple[tuple[float, float], ...]:

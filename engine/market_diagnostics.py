@@ -52,13 +52,20 @@ def book_imbalance(bids, asks):
     return (buy - sell) / (buy + sell), spread, "ok"
 
 
-def thin_book_metrics(bars, trade_minutes, books, *, as_of_ms=None):
-    """Compute book and closed-candle diagnostics. trade_minutes is kept for older callers."""
-    if as_of_ms is not None:
-        bars = tuple(bar for bar in bars if bar.ts_ms + MINUTE_MS <= as_of_ms)
-        expected = as_of_ms // MINUTE_MS * MINUTE_MS - MINUTE_MS
-    else:
-        expected = bars[-1].ts_ms if bars else None
+def _kyle_observation(window, close):
+    if len(window) != 16 or not all(b[0] - a[0] == MINUTE_MS for a, b in zip(window, window[1:])):
+        return None
+    venues = window[-1][2]
+    if not venues or not all(point[2] == venues for point in window[1:]):
+        return None
+    net_flow = abs(sum(point[3] for point in window[1:]))
+    start = window[0][1]
+    if not (net_flow >= KYLE_MIN_NET_FLOW_USD and isfinite(start) and start > 0 and isfinite(close) and close > 0):
+        return None
+    return venues, abs(close - start) / start / net_flow
+
+
+def _liquidity_observations(bars):
     amihud = []
     lambdas = []
     window = []
@@ -77,14 +84,14 @@ def thin_book_metrics(bars, trade_minutes, books, *, as_of_ms=None):
         window.append((bar.ts_ms, bar.close, frozenset(delta), sum(delta.values())))
         if len(window) > 16:
             window.pop(0)
-        if len(window) == 16 and all(b[0] - a[0] == MINUTE_MS for a, b in zip(window, window[1:])):
-            venues = window[-1][2]
-            if venues and all(point[2] == venues for point in window[1:]):
-                net_flow = abs(sum(point[3] for point in window[1:]))
-                start = window[0][1]
-                if net_flow >= KYLE_MIN_NET_FLOW_USD and isfinite(start) and start > 0 and isfinite(bar.close) and bar.close > 0:
-                    lambdas.append((bar.ts_ms, venues, abs(bar.close - start) / start / net_flow))
+        estimate = _kyle_observation(window, bar.close)
+        if estimate is not None:
+            venues, value = estimate
+            lambdas.append((bar.ts_ms, venues, value))
+    return amihud, lambdas
 
+
+def _amihud_tail(amihud, expected):
     illiq = None
     quote_venues = frozenset()
     amihud_count = 0
@@ -102,7 +109,10 @@ def thin_book_metrics(bars, trade_minutes, books, *, as_of_ms=None):
                 typical = median(baseline)
                 if typical > 0:
                     illiq = median(value for _, _, value in tail) / typical
+    return illiq, quote_venues, amihud_count
 
+
+def _kyle_tail(lambdas, expected):
     kyle = p90 = None
     delta_venues = frozenset()
     kyle_count = 0
@@ -112,6 +122,19 @@ def thin_book_metrics(bars, trade_minutes, books, *, as_of_ms=None):
         kyle_count = len(history)
         if len(history) >= 20:
             p90 = percentile(history, .9)
+    return kyle, p90, delta_venues, kyle_count
+
+
+def thin_book_metrics(bars, trade_minutes, books, *, as_of_ms=None):
+    """Compute book and closed-candle diagnostics. trade_minutes is kept for older callers."""
+    if as_of_ms is not None:
+        bars = tuple(bar for bar in bars if bar.ts_ms + MINUTE_MS <= as_of_ms)
+        expected = as_of_ms // MINUTE_MS * MINUTE_MS - MINUTE_MS
+    else:
+        expected = bars[-1].ts_ms if bars else None
+    amihud, lambdas = _liquidity_observations(bars)
+    illiq, quote_venues, amihud_count = _amihud_tail(amihud, expected)
+    kyle, p90, delta_venues, kyle_count = _kyle_tail(lambdas, expected)
     breach = kyle is not None and p90 is not None and kyle > max(p90, 0.0)
     views = {venue: ((None, None, frame["status"]) if "status" in frame
                      else book_imbalance(frame.get("bids", ()), frame.get("asks", ())))
@@ -212,6 +235,18 @@ def _funding_extreme_streak(points, threshold, funding_hours):
     return streak, last_sign
 
 
+def _basis_regime_tag(current, values, p10, p90):
+    if current is None or len(values) < 8:
+        return None
+    low_thresh = min(values) if p10 is None else p10
+    high_thresh = max(values) if p90 is None else p90
+    if current <= -0.0015 and current <= low_thresh:
+        return "EXTREME_DISCOUNT"
+    if current >= 0.0015 and current >= high_thresh:
+        return "EXTREME_PREMIUM"
+    return None
+
+
 def basis_history_metrics(
     samples, *, current_basis: float | None = None, as_of_ms: int | None = None,
 ) -> dict:
@@ -236,14 +271,7 @@ def basis_history_metrics(
     else:
         cur = vals[-1] if vals else None
     dev = (cur - med) if (cur is not None and med is not None) else None
-    tag = None
-    if cur is not None and len(vals) >= 8:
-        low_thresh = min(vals) if p10 is None else p10
-        high_thresh = max(vals) if p90 is None else p90
-        if cur <= -0.0015 and cur <= low_thresh:
-            tag = "EXTREME_DISCOUNT"
-        elif cur >= 0.0015 and cur >= high_thresh:
-            tag = "EXTREME_PREMIUM"
+    tag = _basis_regime_tag(cur, vals, p10, p90)
     return {
         "basis_median_24h": med,
         "basis_deviation_24h": dev,
@@ -276,6 +304,18 @@ def homogeneous_basis_context(mark_history, premium_history, *, current_mark_bas
     }
 
 
+def _funding_window(next_funding, normalized, interval, as_of_ms, pre_ms, post_ms):
+    if normalized is None or interval is None or next_funding is None:
+        return "NORMAL"
+    remaining = next_funding - as_of_ms
+    elapsed = -remaining if remaining < 0 else interval * HOUR_MS - remaining
+    if 0 <= remaining <= pre_ms:
+        return "PRE_30M"
+    if 0 <= elapsed <= post_ms:
+        return "POST_15M"
+    return "NORMAL"
+
+
 def funding_provenance(derivatives, *, as_of_ms, pre_ms=30 * MINUTE_MS, post_ms=15 * MINUTE_MS):
     derivatives = derivatives or {}
     venue = (derivatives.get("venues") or {}).get("binanceusdm") or {}
@@ -288,15 +328,7 @@ def funding_provenance(derivatives, *, as_of_ms, pre_ms=30 * MINUTE_MS, post_ms=
     if interval is not None and (not isfinite(interval) or interval <= 0):
         interval = None
     normalized = raw * 8 / interval if raw is not None and interval is not None else None
-    tag = "NORMAL"
-    next_funding = venue.get("next_funding_ms")
-    if normalized is not None and interval is not None and next_funding is not None:
-        remaining = next_funding - as_of_ms
-        elapsed = -remaining if remaining < 0 else interval * HOUR_MS - remaining
-        if 0 <= remaining <= pre_ms:
-            tag = "PRE_30M"
-        elif 0 <= elapsed <= post_ms:
-            tag = "POST_15M"
+    tag = _funding_window(venue.get("next_funding_ms"), normalized, interval, as_of_ms, pre_ms, post_ms)
     return {
         "binance_funding_raw": raw,
         "binance_funding_8h": normalized,

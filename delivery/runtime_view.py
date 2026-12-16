@@ -130,6 +130,23 @@ def contiguous_candle_tail(candles: list[dict], timeframe: str) -> list[dict]:
     return candles
 
 
+def _update_flow_chart_bucket(row, ts_ms, values, oi_venues_mask):
+    row["ts_ms"] = max(ts_ms, row["ts_ms"])
+    for field, value, stamp in values:
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            continue
+        clock = "oi_ts_ms" if field == "oi_usd" else f"{field.removesuffix('_usd')}_ts_ms"
+        stamp = ts_ms if stamp is None else stamp
+        if stamp < row.get(clock, -1):
+            continue
+        row[field] = value
+        row[clock] = stamp
+        if field == "oi_usd":
+            row["oi_binance_usd"] = value
+        elif field == "oi_agg_usd":
+            row["oi_venues_mask"] = oi_venues_mask
+
+
 def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, live_flows) -> tuple[list[dict], str | None]:
     width = TIMEFRAME_MS[timeframe]
     origin = 4 * 86_400_000 if width == 7 * 86_400_000 else 0
@@ -143,23 +160,10 @@ def _load_coin_flows(history, symbol, timeframe, *, start_ms: int, end_ms: int, 
             "ts_ms": ts_ms, "oi_usd": None, "oi_binance_usd": None, "oi_agg_usd": None,
             "oi_venues_mask": None, "spot_cvd": None, "futures_cvd": None,
         })
-        row["ts_ms"] = max(ts_ms, row["ts_ms"])
-        for field, value, stamp in (
+        _update_flow_chart_bucket(row, ts_ms, (
             ("oi_usd", oi_usd, oi_ts_ms), ("oi_agg_usd", oi_agg_usd, oi_agg_ts_ms),
             ("spot_cvd", spot_cvd, spot_cvd_ts_ms), ("futures_cvd", futures_cvd, futures_cvd_ts_ms),
-        ):
-            if not isinstance(value, (int, float)) or not math.isfinite(value):
-                continue
-            clock = "oi_ts_ms" if field == "oi_usd" else f"{field.removesuffix('_usd')}_ts_ms"
-            stamp = ts_ms if stamp is None else stamp
-            if stamp < row.get(clock, -1):
-                continue
-            row[field] = value
-            row[clock] = stamp
-            if field == "oi_usd":
-                row["oi_binance_usd"] = value
-            elif field == "oi_agg_usd":
-                row["oi_venues_mask"] = oi_venues_mask
+        ), oi_venues_mask)
 
     archive_error: str | None = None
     if history is not None and hasattr(history, "flow_bars"):

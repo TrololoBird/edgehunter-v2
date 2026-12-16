@@ -679,34 +679,41 @@ class SignalBook:
 
     @staticmethod
     def _update_structure(trade: _Trade, candle: Candle, close_ts: int) -> None:
-        plan, sign = trade.plan, trade.direction_sign
-        width = TIMEFRAME_MS[plan.structure_tf]
+        width = TIMEFRAME_MS[trade.plan.structure_tf]
         if candle.ts_ms % width == 0 and candle.ts_ms >= trade.entry_ms:
             trade.origin_open = candle.open
-        if close_ts % width == 0 and trade.origin_open is not None:
-            if trade.invalidated_at_ms is None:
-                boundary = plan.invalidation_low if sign > 0 else plan.invalidation_high
-                outside = max(trade.origin_open, candle.close) < boundary if sign > 0 else (
-                    min(trade.origin_open, candle.close) > boundary
-                )
-                trade.adverse_bodies = trade.adverse_bodies + 1 if outside else 0
-                if trade.adverse_bodies >= 2:
-                    trade.invalidated_at_ms = close_ts
-            if not trade.trap_breakeven:
-                if plan.setup_kind == "RANGE":
-                    protected = (plan.invalidation_low if sign > 0 else plan.invalidation_high)
-                    if protected is None:
-                        protected = trade.entry
-                else:
-                    protected = trade.entry
-                if sign * (candle.close - protected) < 0:
-                    trade.trap_adverse_closes += 1
-                    if trade.trap_adverse_closes >= 2:
-                        trade.trap_breakeven = True
-                        trade.trap_armed_at_ms = close_ts
-                else:
-                    trade.trap_adverse_closes = 0
-            trade.origin_open = None
+        if close_ts % width != 0 or trade.origin_open is None:
+            return
+        if trade.invalidated_at_ms is None:
+            SignalBook._check_structure_invalidation(trade, candle.close, close_ts)
+        if not trade.trap_breakeven:
+            SignalBook._update_trap_arm(trade, candle.close, close_ts)
+        trade.origin_open = None
+
+    @staticmethod
+    def _check_structure_invalidation(trade: _Trade, close: float, close_ts: int) -> None:
+        plan, sign, opened = trade.plan, trade.direction_sign, trade.origin_open
+        boundary = plan.invalidation_low if sign > 0 else plan.invalidation_high
+        outside = max(opened, close) < boundary if sign > 0 else min(opened, close) > boundary
+        trade.adverse_bodies = trade.adverse_bodies + 1 if outside else 0
+        if trade.adverse_bodies >= 2:
+            trade.invalidated_at_ms = close_ts
+
+    @staticmethod
+    def _update_trap_arm(trade: _Trade, close: float, close_ts: int) -> None:
+        plan, sign = trade.plan, trade.direction_sign
+        protected = trade.entry
+        if plan.setup_kind == "RANGE":
+            boundary = plan.invalidation_low if sign > 0 else plan.invalidation_high
+            if boundary is not None:
+                protected = boundary
+        if sign * (close - protected) < 0:
+            trade.trap_adverse_closes += 1
+            if trade.trap_adverse_closes >= 2:
+                trade.trap_breakeven = True
+                trade.trap_armed_at_ms = close_ts
+        else:
+            trade.trap_adverse_closes = 0
 
     def _advance_track(self, trade: _Trade, track: _Track, candle: Candle, ts_ms: int, *, ordered: bool = False) -> None:
         plan, sign = trade.plan, trade.direction_sign

@@ -331,6 +331,112 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                 self._liquidation_history_progress[key] = progress
         await self._run_write(write)
 
+    @staticmethod
+    def _outbox_dedup_id(db, payload):
+        if delivery_key := payload.get("_delivery_key"):
+            existing = db.execute("""
+                SELECT id FROM delivery_outbox
+                WHERE state IN ('PENDING','SENDING','SENT','AMBIGUOUS','AMBIGUOUS_VERIFY','SKIPPED_AMBIGUOUS')
+                  AND dedup_key=?
+                ORDER BY id DESC LIMIT 1
+            """, (delivery_key,)).fetchone()
+            if existing is not None:
+                return existing["id"]
+
+    @staticmethod
+    def _linked_phase_outbox_id(db, phase_ids):
+        if phase_ids:
+            phases = db.execute("""
+                SELECT outbox_id FROM microstructure_events
+                WHERE family='phase' AND signal_id IN (SELECT value FROM json_each(?))
+            """, (json.dumps(phase_ids),)).fetchall()
+            if len(phases) != len(phase_ids):
+                raise ValueError("Unknown Pump/Dump event in outbox association")
+            existing = {row["outbox_id"] for row in phases}
+            if None not in existing and len(existing) == 1:
+                return existing.pop()
+            if existing != {None}:
+                raise ValueError("Pump/Dump events already belong to different outbox messages")
+
+    @staticmethod
+    def _linked_minute_outbox_id(db, minute_alert_id):
+        if minute_alert_id is not None:
+            minute = db.execute("""
+                SELECT outbox_id,delivered_ms,reject_reason,delivery_channel
+                FROM minute_alert_candidates WHERE id=?
+            """, (minute_alert_id,)).fetchone()
+            if minute is None:
+                raise ValueError(f"Unknown minute alert: {minute_alert_id}")
+            if minute["outbox_id"] is not None:
+                return minute["outbox_id"]
+            if (minute["delivered_ms"] is not None or minute["reject_reason"] is not None
+                    or minute["delivery_channel"] != "telegram"):
+                raise ValueError(f"Minute alert is not pending: {minute_alert_id}")
+
+    @staticmethod
+    def _linked_rebound_outbox_id(db, rebound_signal_id):
+        if rebound_signal_id is not None:
+            rebound = db.execute("""
+                SELECT outbox_id FROM macro_rebound_events WHERE signal_id=?
+            """, (rebound_signal_id,)).fetchone()
+            if rebound is None:
+                raise ValueError(f"Unknown V-rebound event: {rebound_signal_id}")
+            if rebound["outbox_id"] is not None:
+                return rebound["outbox_id"]
+
+    @staticmethod
+    def _parent_outbox_row(db, phase_ids, payload):
+        parent = None
+        if len(phase_ids) == 1 and payload.get("reply_to") is None:
+            parent = db.execute("""
+                SELECT m.outbox_id,m.episode_ms
+                FROM microstructure_events p
+                JOIN minute_impulse_waves w ON w.symbol=p.symbol
+                JOIN microstructure_events m ON m.symbol=p.symbol AND m.family='minute'
+                    AND m.direction=p.direction AND m.kind='BREAKOUT'
+                    AND m.ts_ms=CAST(json_extract(w.state_json,'$.origin_ms') AS INTEGER)
+                JOIN delivery_outbox o ON o.id=m.outbox_id
+                JOIN minute_alert_candidates c ON c.outbox_id=o.id
+                WHERE CASE p.direction
+                    WHEN 'SHORT' THEN p.price_last < json_extract(c.payload,'$.level')
+                    WHEN 'LONG' THEN p.price_last > json_extract(c.payload,'$.level')
+                    ELSE 0 END
+                  AND p.family='phase' AND p.signal_id=?
+                  AND p.signal_type IN ('DUMP_CONFIRMATION','MARKET_DUMP_BREAKDOWN',
+                                        'EARLY_IGNITION','EARLY_EXPANSION')
+                  AND m.ts_ms BETWEEN COALESCE(p.bar_close_ms,p.ts_ms)-1800000
+                                  AND COALESCE(p.bar_close_ms,p.ts_ms)
+                  AND o.state IN ('PENDING','SENDING','SENT')
+                  AND json_extract(o.payload_json,'$.topic') IS ?
+                  AND json_extract(o.payload_json,'$.chat_id') IS ?
+                  AND json_extract(o.payload_json,'$.topic_id') IS ?
+            """, (phase_ids[0], payload.get("topic"), payload.get("chat_id"),
+                  payload.get("topic_id"))).fetchone()
+        return parent
+
+    def _associate_new_outbox(self, db, phase_ids, minute_alert_id, rebound_signal_id, payload, parent, outbox_id):
+        if parent is not None:
+            db.execute("UPDATE microstructure_events SET episode_ms=? WHERE signal_id=?",
+                       (parent["episode_ms"], phase_ids[0]))
+        if phase_ids:
+            db.execute("""
+                UPDATE microstructure_events SET outbox_id=?,tg_delivery_status='PENDING'
+                WHERE family='phase' AND signal_id IN (SELECT value FROM json_each(?))
+            """, (outbox_id, json.dumps(phase_ids)))
+        if minute_alert_id is not None:
+            self._link_minute_delivery(db, minute_alert_id, outbox_id)
+        if rebound_signal_id is not None:
+            db.execute("""
+                UPDATE macro_rebound_events SET outbox_id=?,tg_delivery_status='PENDING'
+                WHERE signal_id=?
+            """, (outbox_id, rebound_signal_id))
+        zone_keys = payload.get("_zone_alert_keys") or ()
+        if zone_keys:
+            db.executemany("""
+                UPDATE breakout_zone_watch SET delivery_reason='QUEUED'
+                WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
+            """, [(k[0], k[1]) for k in zone_keys if isinstance(k, (list, tuple)) and len(k) == 2])
+
     async def enqueue_delivery(
         self,
         payload: dict,
@@ -350,98 +456,21 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
         def write():
             stamp = time.time_ns() // 1_000_000
             with self._connection() as db:
-                if delivery_key := payload.get("_delivery_key"):
-                    existing = db.execute("""
-                        SELECT id FROM delivery_outbox
-                        WHERE state IN ('PENDING','SENDING','SENT','AMBIGUOUS','AMBIGUOUS_VERIFY','SKIPPED_AMBIGUOUS')
-                          AND dedup_key=?
-                        ORDER BY id DESC LIMIT 1
-                    """, (delivery_key,)).fetchone()
+                for lookup, argument in (
+                    (self._outbox_dedup_id, payload),
+                    (self._linked_phase_outbox_id, phase_ids),
+                    (self._linked_minute_outbox_id, minute_alert_id),
+                    (self._linked_rebound_outbox_id, rebound_signal_id),
+                ):
+                    existing = lookup(db, argument)
                     if existing is not None:
-                        return existing["id"]
-                if phase_ids:
-                    phases = db.execute("""
-                        SELECT outbox_id FROM microstructure_events
-                        WHERE family='phase' AND signal_id IN (SELECT value FROM json_each(?))
-                    """, (json.dumps(phase_ids),)).fetchall()
-                    if len(phases) != len(phase_ids):
-                        raise ValueError("Unknown Pump/Dump event in outbox association")
-                    existing = {row["outbox_id"] for row in phases}
-                    if None not in existing and len(existing) == 1:
-                        return existing.pop()
-                    if existing != {None}:
-                        raise ValueError("Pump/Dump events already belong to different outbox messages")
-                if minute_alert_id is not None:
-                    minute = db.execute("""
-                        SELECT outbox_id,delivered_ms,reject_reason,delivery_channel
-                        FROM minute_alert_candidates WHERE id=?
-                    """, (minute_alert_id,)).fetchone()
-                    if minute is None:
-                        raise ValueError(f"Unknown minute alert: {minute_alert_id}")
-                    if minute["outbox_id"] is not None:
-                        return minute["outbox_id"]
-                    if (minute["delivered_ms"] is not None or minute["reject_reason"] is not None
-                            or minute["delivery_channel"] != "telegram"):
-                        raise ValueError(f"Minute alert is not pending: {minute_alert_id}")
-                if rebound_signal_id is not None:
-                    rebound = db.execute("""
-                        SELECT outbox_id FROM macro_rebound_events WHERE signal_id=?
-                    """, (rebound_signal_id,)).fetchone()
-                    if rebound is None:
-                        raise ValueError(f"Unknown V-rebound event: {rebound_signal_id}")
-                    if rebound["outbox_id"] is not None:
-                        return rebound["outbox_id"]
-                parent = None
-                if len(phase_ids) == 1 and payload.get("reply_to") is None:
-                    parent = db.execute("""
-                        SELECT m.outbox_id,m.episode_ms
-                        FROM microstructure_events p
-                        JOIN minute_impulse_waves w ON w.symbol=p.symbol
-                        JOIN microstructure_events m ON m.symbol=p.symbol AND m.family='minute'
-                            AND m.direction=p.direction AND m.kind='BREAKOUT'
-                            AND m.ts_ms=CAST(json_extract(w.state_json,'$.origin_ms') AS INTEGER)
-                        JOIN delivery_outbox o ON o.id=m.outbox_id
-                        JOIN minute_alert_candidates c ON c.outbox_id=o.id
-                        WHERE CASE p.direction
-                            WHEN 'SHORT' THEN p.price_last < json_extract(c.payload,'$.level')
-                            WHEN 'LONG' THEN p.price_last > json_extract(c.payload,'$.level')
-                            ELSE 0 END
-                          AND p.family='phase' AND p.signal_id=?
-                          AND p.signal_type IN ('DUMP_CONFIRMATION','MARKET_DUMP_BREAKDOWN',
-                                                'EARLY_IGNITION','EARLY_EXPANSION')
-                          AND m.ts_ms BETWEEN COALESCE(p.bar_close_ms,p.ts_ms)-1800000
-                                          AND COALESCE(p.bar_close_ms,p.ts_ms)
-                          AND o.state IN ('PENDING','SENDING','SENT')
-                          AND json_extract(o.payload_json,'$.topic') IS ?
-                          AND json_extract(o.payload_json,'$.chat_id') IS ?
-                          AND json_extract(o.payload_json,'$.topic_id') IS ?
-                    """, (phase_ids[0], payload.get("topic"), payload.get("chat_id"),
-                          payload.get("topic_id"))).fetchone()
+                        return existing
+                parent = self._parent_outbox_row(db, phase_ids, payload)
                 outbox_id = db.execute("""
                     INSERT INTO delivery_outbox(created_at_ms,payload_json,reply_outbox_id,dedup_key) VALUES(?,?,?,?)
                 """, (stamp, json.dumps(payload, allow_nan=False), parent["outbox_id"] if parent else None,
                       payload.get("_delivery_key"))).lastrowid
-                if parent is not None:
-                    db.execute("UPDATE microstructure_events SET episode_ms=? WHERE signal_id=?",
-                               (parent["episode_ms"], phase_ids[0]))
-                if phase_ids:
-                    db.execute("""
-                        UPDATE microstructure_events SET outbox_id=?,tg_delivery_status='PENDING'
-                        WHERE family='phase' AND signal_id IN (SELECT value FROM json_each(?))
-                    """, (outbox_id, json.dumps(phase_ids)))
-                if minute_alert_id is not None:
-                    self._link_minute_delivery(db, minute_alert_id, outbox_id)
-                if rebound_signal_id is not None:
-                    db.execute("""
-                        UPDATE macro_rebound_events SET outbox_id=?,tg_delivery_status='PENDING'
-                        WHERE signal_id=?
-                    """, (outbox_id, rebound_signal_id))
-                zone_keys = payload.get("_zone_alert_keys") or ()
-                if zone_keys:
-                    db.executemany("""
-                        UPDATE breakout_zone_watch SET delivery_reason='QUEUED'
-                        WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
-                    """, [(k[0], k[1]) for k in zone_keys if isinstance(k, (list, tuple)) and len(k) == 2])
+                self._associate_new_outbox(db, phase_ids, minute_alert_id, rebound_signal_id, payload, parent, outbox_id)
                 return outbox_id
         return await self._run_write(write)
 
@@ -574,6 +603,42 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                 break
         SQLiteRepo._mark_followup_ids_ambiguous(db, pending)
 
+    @staticmethod
+    def _finish_delivery_projections(db, row, state, ack_ms, message_id, retry_at_ms, root_route):
+        if row is None or not row["payload_json"]:
+            return
+        try:
+            payload = json.loads(row["payload_json"])
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        if root_route is not None:
+            chat, thread = root_route
+            db.execute("""
+                UPDATE signals SET tg_topic_id=?,tg_root_msg_id=?,tg_chat_id=?,
+                    tg_published_at_ms=?,tg_ack_ms=?
+                WHERE signal_id=? AND tg_root_msg_id IS NULL
+            """, (thread, message_id, chat, ack_ms, ack_ms, payload["signal_id"]))
+        keys = payload.get("_zone_alert_keys") or ()
+        ids = trade_journal.normalize_followup_ids(payload.get("_followup_ids"))
+        followup_state = "AMBIGUOUS_VERIFY" if state == "AMBIGUOUS" else state
+        retry = (time.time_ns() // 1_000_000 + 120_000
+                 if followup_state == "AMBIGUOUS_VERIFY" else retry_at_ms)
+        db.executemany("""
+            UPDATE trade_events SET tg_state=?,tg_message_id=?,tg_retry_at_ms=?
+            WHERE id=? AND tg_state='SENDING'
+        """, [(followup_state, message_id, retry, event_id) for event_id in ids])
+        if keys:
+            delivered = ack_ms if state == "SENT" else None
+            reason = None if state == "SENT" else state
+            db.executemany("""
+                UPDATE breakout_zone_watch SET
+                    status=CASE status WHEN 'RECLAIMED' THEN 'COMPLETED' ELSE 'BROKEN' END,
+                    delivered_ms=?,delivery_reason=?
+                WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
+            """, [(delivered, reason, k[0], k[1]) for k in keys if isinstance(k, list) and len(k) == 2])
+
     async def finish_delivery(self, row_id: int, state: str, *, ack_ms: int | None = None,
                               message_id: int | None = None, retry_at_ms: int | None = None,
                               root_route: tuple[str, int | None] | None = None) -> None:
@@ -587,38 +652,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
                 )
                 if changed.rowcount:
                     self._update_linked_delivery(db, row_id, state, ack_ms)
-                    if row is not None and row["payload_json"]:
-                        try:
-                            payload = json.loads(row["payload_json"])
-                        except ValueError:
-                            payload = {}
-                        if not isinstance(payload, dict):
-                            payload = {}
-                        if root_route is not None:
-                            chat, thread = root_route
-                            db.execute("""
-                                UPDATE signals SET tg_topic_id=?,tg_root_msg_id=?,tg_chat_id=?,
-                                    tg_published_at_ms=?,tg_ack_ms=?
-                                WHERE signal_id=? AND tg_root_msg_id IS NULL
-                            """, (thread, message_id, chat, ack_ms, ack_ms, payload["signal_id"]))
-                        keys = payload.get("_zone_alert_keys") or ()
-                        ids = trade_journal.normalize_followup_ids(payload.get("_followup_ids"))
-                        followup_state = "AMBIGUOUS_VERIFY" if state == "AMBIGUOUS" else state
-                        retry = (time.time_ns() // 1_000_000 + 120_000
-                                 if followup_state == "AMBIGUOUS_VERIFY" else retry_at_ms)
-                        db.executemany("""
-                            UPDATE trade_events SET tg_state=?,tg_message_id=?,tg_retry_at_ms=?
-                            WHERE id=? AND tg_state='SENDING'
-                        """, [(followup_state, message_id, retry, event_id) for event_id in ids])
-                        if keys:
-                            delivered = ack_ms if state == "SENT" else None
-                            reason = None if state == "SENT" else state
-                            db.executemany("""
-                                UPDATE breakout_zone_watch SET
-                                    status=CASE status WHEN 'RECLAIMED' THEN 'COMPLETED' ELSE 'BROKEN' END,
-                                    delivered_ms=?,delivery_reason=?
-                                WHERE symbol=? AND zone_id=? AND status IN ('RECLAIMED','DISPLACED')
-                            """, [(delivered, reason, k[0], k[1]) for k in keys if isinstance(k, list) and len(k) == 2])
+                    self._finish_delivery_projections(db, row, state, ack_ms, message_id, retry_at_ms, root_route)
         await self._run_write(write)
 
     async def defer_delivery(self, row_id: int, next_attempt_at_ms: int) -> None:
