@@ -639,15 +639,6 @@ async def _evaluate_course(in_core, snapshot, state, selection, phase_copy, repo
     return evaluation, diagnostics, course_phase, admission_context
 
 
-def _record_decision_rejection(snapshot, zone, plan, strategy, reason, metrics):
-    if plan is not None and reason:
-        metrics["zone_tier"] = course_zone_tier(reason)
-        if isinstance(metrics.get("geometry"), dict):
-            metrics["geometry"]["zone_tier"] = metrics["zone_tier"]
-    if reason:
-        record_course_rejection(snapshot, zone, strategy, reason, metrics)
-
-
 async def _course_decision_record(decision, snapshot, state, selection, diagnostics, repo, as_of_ms, admit_course):
     zone, plan, reason = decision.zone, decision.plan, decision.final_reason
     await asyncio.sleep(0)
@@ -662,8 +653,14 @@ async def _course_decision_record(decision, snapshot, state, selection, diagnost
         )
         if decision.final_reason is None:
             admission_status = "rejected" if reason else "passed"
-    _record_decision_rejection(snapshot, zone, plan, strategy, reason, metrics)
-    return _decision_payload(decision, zone, plan, reason, admission_status, strategy, metrics)
+    if plan is not None and reason:
+        metrics["zone_tier"] = course_zone_tier(reason)
+        if isinstance(metrics.get("geometry"), dict):
+            metrics["geometry"]["zone_tier"] = metrics["zone_tier"]
+    payload = _decision_payload(decision, zone, plan, reason, admission_status, strategy, metrics)
+    if reason:
+        record_course_rejection(snapshot, zone, strategy, reason, metrics, decision_fields=payload)
+    return payload
 
 
 def _decision_payload(decision, zone, plan, reason, admission_status, strategy, metrics):
