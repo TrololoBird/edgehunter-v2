@@ -59,6 +59,57 @@ class TelegramRetryAfter(RuntimeError):
         super().__init__("Telegram attempt deferred before send")
 
 
+def _telegram_post_fields(payload: dict[str, Any], photo: bytes | None) -> dict[str, Any]:
+    if photo is None:
+        return {"json": payload}
+    form = aiohttp.FormData()
+    for key, value in payload.items():
+        form.add_field(key, json.dumps(value) if isinstance(value, dict) else str(value))
+    form.add_field("photo", io.BytesIO(photo), filename="card.png", content_type="image/png")
+    return {"data": form}
+
+
+def _decode_post_response(data, status, retry_header, payload) -> dict[str, Any]:
+    data = data if isinstance(data, dict) else {}
+    params = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
+    code = data.get("error_code", status)
+    if status == 429 or code == 429:
+        try:
+            retry = float(params.get("retry_after") or retry_header or 1.0)
+        except (ValueError, TypeError):
+            retry = 1.0
+        raise TelegramRetryAfter(max(1.0, retry) if math.isfinite(retry) else 1.0)
+    if data.get("ok") and isinstance(result := data.get("result"), dict) and "message_id" in result:
+        return {**result, "_actual_chat_id": (result.get("chat") or {}).get("id", payload["chat_id"]),
+                "_actual_thread_id": result.get("message_thread_id", payload.get("message_thread_id"))}
+    if isinstance(code, int) and 400 <= code < 500:
+        raise TelegramPermanentError(code, str(data.get("description") or ""))
+    raise RuntimeError(f"Telegram returned an unconfirmed result (HTTP {status})")
+
+def _decode_followup_response(data, status) -> FollowupResult:
+    if data.get("ok"):
+        result = data.get("result")
+        message_id = result.get("message_id") if isinstance(result, dict) else None
+        return FollowupResult("SENT", message_id) if isinstance(message_id, int) else FollowupResult("AMBIGUOUS_VERIFY")
+    code = data.get("error_code", status)
+    if code == 429:
+        retry = (data.get("parameters") or {}).get("retry_after") or 1
+        return FollowupResult("RETRY", retry_after_s=max(1, int(retry)))
+    description = str(data.get("description") or "").lower()
+    if code in (403, 404) or code == 400 and any(
+        msg in description for msg in ("message to be replied", "reply message", "thread not found", "topic_closed",
+                                       "topic closed", "chat not found", "message_id_invalid")
+    ):
+        return FollowupResult("ROOT_UNAVAILABLE")
+    if isinstance(code, int) and 400 <= code < 500:
+        return FollowupResult("FAILED")
+    return FollowupResult("AMBIGUOUS_VERIFY")
+
+
+def _is_photo_reply(result) -> bool:
+    return isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], bytes)
+
+
 class TelegramBot:
     def __init__(self, *, token: Optional[str] = None, chat_id: Optional[str] = None,
                  topic_ids: Optional[Mapping[str, int]] = None, repository: Any = None,
@@ -212,13 +263,7 @@ class TelegramBot:
             raise TelegramRetryAfter(0.1)
         if not fallback_retry:
             await self._throttle(str(payload.get("chat_id") or self.chat_id), urgent=urgent, defer=True)
-        fields: dict[str, Any] = {"json": payload}
-        if photo is not None:
-            form = aiohttp.FormData()
-            for key, value in payload.items():
-                form.add_field(key, json.dumps(value) if isinstance(value, dict) else str(value))
-            form.add_field("photo", io.BytesIO(photo), filename="card.png", content_type="image/png")
-            fields = {"data": form}
+        fields = _telegram_post_fields(payload, photo)
         limit = min(remaining, self.timeout_s, 10.0)
         try:
             async with self._session.post(
@@ -235,21 +280,7 @@ class TelegramBot:
                     data = None
         except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError) as exc:
             raise TelegramRetryAfter(2) from exc
-        data = data if isinstance(data, dict) else {}
-        params = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
-        code = data.get("error_code", status)
-        if status == 429 or code == 429:
-            try:
-                retry = float(params.get("retry_after") or retry_header or 1.0)
-            except (ValueError, TypeError):
-                retry = 1.0
-            raise TelegramRetryAfter(max(1.0, retry) if math.isfinite(retry) else 1.0)
-        if data.get("ok") and isinstance(result := data.get("result"), dict) and "message_id" in result:
-            return {**result, "_actual_chat_id": (result.get("chat") or {}).get("id", payload["chat_id"]),
-                    "_actual_thread_id": result.get("message_thread_id", payload.get("message_thread_id"))}
-        if isinstance(code, int) and 400 <= code < 500:
-            raise TelegramPermanentError(code, str(data.get("description") or ""))
-        raise RuntimeError(f"Telegram returned an unconfirmed result (HTTP {status})")
+        return _decode_post_response(data, status, retry_header, payload)
 
     async def _send_with_topic_fallback(self, method, payload, *, text_field, topic, limit, **kwargs):
         try:
@@ -336,23 +367,16 @@ class TelegramBot:
             return FollowupResult("RETRY", retry_after_s=15)
         except (aiohttp.ClientError, TimeoutError, ValueError):
             return FollowupResult("AMBIGUOUS_VERIFY")
-        if data.get("ok"):
-            result = data.get("result")
-            message_id = result.get("message_id") if isinstance(result, dict) else None
-            return FollowupResult("SENT", message_id) if isinstance(message_id, int) else FollowupResult("AMBIGUOUS_VERIFY")
-        code = data.get("error_code", response.status)
-        if code == 429:
-            retry = (data.get("parameters") or {}).get("retry_after") or 1
-            return FollowupResult("RETRY", retry_after_s=max(1, int(retry)))
-        description = str(data.get("description") or "").lower()
-        if code in (403, 404) or code == 400 and any(
-            msg in description for msg in ("message to be replied", "reply message", "thread not found", "topic_closed",
-                                           "topic closed", "chat not found", "message_id_invalid")
-        ):
-            return FollowupResult("ROOT_UNAVAILABLE")
-        if isinstance(code, int) and 400 <= code < 500:
-            return FollowupResult("FAILED")
-        return FollowupResult("AMBIGUOUS_VERIFY")
+        return _decode_followup_response(data, response.status)
+
+    def _split_course_caption(self, text: str, split: bool) -> tuple[str, str]:
+        summary, marker, details = text.partition("<b>Факторы курса</b>")
+        if not split:
+            return text, text
+        summary = summary.rstrip()
+        if marker and caption_units(summary) <= 1024:
+            return summary, marker + details
+        return self.trim_caption(summary), text
 
     async def publish_trade_event(self, signal_id: str, text: str, *, topic: str = "Коллы дня",
                                   first: bool = False, photo: bytes | None = None,
@@ -367,15 +391,7 @@ class TelegramBot:
         if photo is None:
             result = await self.send(text, topic=topic, reply_to=root, deadline_monotonic=deadline_monotonic)
         else:
-            summary, marker, details = text.partition("<b>Факторы курса</b>")
-            compact = split and bool(marker) and caption_units(summary.rstrip()) <= 1024
-            if not split:
-                caption = text
-            elif compact:
-                caption = summary.rstrip()
-                text = marker + details
-            else:
-                caption = self.trim_caption(summary.rstrip())
+            caption, text = self._split_course_caption(text, split)
             result = await self.send_card(photo, caption, topic=topic, reply_to=root,
                                           deadline_monotonic=deadline_monotonic)
         message_id = result["message_id"]
@@ -395,14 +411,17 @@ class TelegramBot:
                 published_at_ms=time.time_ns() // 1_000_000,
             )
         if split:
-            if first and self.repository is not None:
-                await self.repository.enqueue_delivery({
-                    "_delivery_key": f"course-details:{signal_id}", "text": text, "topic": None,
-                    "chat_id": str(chat), "topic_id": thread, "reply_to": message_id,
-                })
-            else:
-                await self.send(text, topic=None, chat_id=str(chat), topic_id=thread, reply_to=message_id)
+            await self._send_course_details(signal_id, text, chat, thread, message_id, first=first)
         return result
+
+    async def _send_course_details(self, signal_id, text, chat, thread, message_id, *, first) -> None:
+        if first and self.repository is not None:
+            await self.repository.enqueue_delivery({
+                "_delivery_key": f"course-details:{signal_id}", "text": text, "topic": None,
+                "chat_id": str(chat), "topic_id": thread, "reply_to": message_id,
+            })
+        else:
+            await self.send(text, topic=None, chat_id=str(chat), topic_id=thread, reply_to=message_id)
 
     async def handle_command(self, text: str) -> Any:
         words = text.strip().split(maxsplit=1)
@@ -418,6 +437,47 @@ class TelegramBot:
         if handler is None:
             return {"error": "Команда временно недоступна"}
         return await handler(symbol)
+
+    async def _handle_poll_update(self, update) -> None:
+        message = update.get("message", {})
+        text = message.get("text", "")
+        head, *_ = text.strip().split(maxsplit=1) or ("",)
+        command = head.partition("@")[0].lower()
+        if not (self.chat_id is not None and str(message.get("chat", {}).get("id")) == str(self.chat_id)
+                and command.startswith("/") and command[1:] in COMMAND_TOPICS):
+            return
+        try:
+            result = await self.handle_command(text)
+        except Exception as exc:
+            # Persist a reply and confirm this update even if its market lookup failed.
+            # Keep reply enqueue and offset persistence outside this handler guard.
+            logger.warning("Telegram command %s failed (%s)", command, type(exc).__name__)
+            result = "Не удалось обработать команду. Проверь тикер и попробуй снова."
+        thread_id = message.get("message_thread_id")
+        topic = next((name for name, configured in self.topic_ids.items()
+                      if configured and configured == thread_id), "BTC: план и уровни")
+        reply_to = message.get("message_id")
+        await self._answer_poll_update(update, result, topic, reply_to)
+
+    async def _answer_poll_update(self, update, result, topic, reply_to) -> None:
+        if self.queue_command_replies and self.repository is not None:
+            reply = {"topic": topic, "reply_to": reply_to,
+                     "_delivery_key": f"command:{update['update_id']}"}
+            if _is_photo_reply(result):
+                reply.update(_operation="photo", photo=base64.b64encode(result[0]).decode("ascii"),
+                             text=str(result[1]))
+            elif hasattr(result, "png") and hasattr(result, "template"):
+                reply.update(_operation="photo", photo=base64.b64encode(result.png).decode("ascii"),
+                             text=str(result.template))
+            else:
+                reply["text"] = self.escape(str(result))
+            await self.repository.enqueue_delivery(reply)
+        elif _is_photo_reply(result):
+            await self.send_card(result[0], str(result[1]), topic=topic, reply_to=reply_to)
+        elif hasattr(result, "png") and hasattr(result, "template"):
+            await self.send_card(result.png, f"{result.template}", topic=topic, reply_to=reply_to)
+        else:
+            await self.send(self.escape(str(result)), topic=topic, reply_to=reply_to)
 
     async def poll_once(self, *, timeout_s: int = 20) -> int:
         """Poll Telegram updates once and answer supported group commands in-thread."""
@@ -448,41 +508,7 @@ class TelegramBot:
             raise RuntimeError(f"Telegram getUpdates error {code}")
         updates = payload.get("result", [])
         for update in sorted(updates, key=lambda item: int(item["update_id"])):
-            message = update.get("message", {})
-            text = message.get("text", "")
-            head, *_ = text.strip().split(maxsplit=1) or ("",)
-            command = head.partition("@")[0].lower()
-            if (self.chat_id is not None and str(message.get("chat", {}).get("id")) == str(self.chat_id)
-                    and command.startswith("/") and command[1:] in COMMAND_TOPICS):
-                try:
-                    result = await self.handle_command(text)
-                except Exception as exc:
-                    # Persist a reply and confirm this update even if its market lookup failed.
-                    # Keep reply enqueue and offset persistence outside this handler guard.
-                    logger.warning("Telegram command %s failed (%s)", command, type(exc).__name__)
-                    result = "Не удалось обработать команду. Проверь тикер и попробуй снова."
-                thread_id = message.get("message_thread_id")
-                topic = next((name for name, configured in self.topic_ids.items()
-                              if configured and configured == thread_id), "BTC: план и уровни")
-                reply_to = message.get("message_id")
-                if self.queue_command_replies and self.repository is not None:
-                    reply = {"topic": topic, "reply_to": reply_to,
-                             "_delivery_key": f"command:{update['update_id']}"}
-                    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], bytes):
-                        reply.update(_operation="photo", photo=base64.b64encode(result[0]).decode("ascii"),
-                                     text=str(result[1]))
-                    elif hasattr(result, "png") and hasattr(result, "template"):
-                        reply.update(_operation="photo", photo=base64.b64encode(result.png).decode("ascii"),
-                                     text=str(result.template))
-                    else:
-                        reply["text"] = self.escape(str(result))
-                    await self.repository.enqueue_delivery(reply)
-                elif isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], bytes):
-                    await self.send_card(result[0], str(result[1]), topic=topic, reply_to=reply_to)
-                elif hasattr(result, "png") and hasattr(result, "template"):
-                    await self.send_card(result.png, f"{result.template}", topic=topic, reply_to=reply_to)
-                else:
-                    await self.send(self.escape(str(result)), topic=topic, reply_to=reply_to)
+            await self._handle_poll_update(update)
             next_offset = max(self._update_offset, int(update["update_id"]) + 1)
             if self.repository:
                 await self.repository.save_telegram_update_offset(next_offset)
