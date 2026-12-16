@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from stat import S_IMODE
 import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from dataclasses import asdict, replace
@@ -39,11 +40,15 @@ def test_parquet_keeps_complete_rows_and_replaces_equal_quality(tmp_path, candle
             await recorder.close()
 
     asyncio.run(write())
-    assert len(list((tmp_path / "candles").rglob("stage-*.parquet"))) == 3
+    staged = list((tmp_path / "candles").rglob("stage-*.parquet"))
+    assert len(staged) == 3
+    assert all(S_IMODE(path.stat().st_mode) == 0o600 for path in staged)
     assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 120_000) == (replace(candle, close=104),)
     assert read_flow(tmp_path, "BTCUSDT", 0, 120_000) == (FlowPoint(70_000, 2.0, None, 700.0, None, None),)
     compact(tmp_path, before_ms=86_400_000)
-    assert len(list((tmp_path / "candles").rglob("*.parquet"))) == 1
+    candle_day, = (tmp_path / "candles").rglob("day.parquet")
+    flow_day, = (tmp_path / "flow").rglob("day.parquet")
+    assert all(S_IMODE(path.stat().st_mode) == 0o600 for path in (candle_day, flow_day))
     assert read_closed_candles(tmp_path, "BTCUSDT", "1m", 0, 120_000) == (replace(candle, close=104),)
 
 

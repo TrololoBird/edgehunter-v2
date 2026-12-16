@@ -134,26 +134,7 @@ class HyperliquidFeed:
             return None
         semaphore = asyncio.Semaphore(10)
 
-        async def get(wallet: str) -> Optional[tuple[float, int, dict[str, Any]]]:
-            remaining = self.min_poll_interval_s - (time.monotonic() - self._last_poll.get(wallet, 0.0))
-            if remaining > 0:
-                await asyncio.sleep(remaining)
-            async with semaphore:
-                try:
-                    positions = await self.transport.positions(wallet)
-                    received_mono = time.monotonic()
-                    received_ms = _exchange_now_ms()
-                    payload = {"assetPositions": [
-                        {"position": p["info"].get("position", p["info"])} for p in positions
-                    ]}
-                except Exception as exc:
-                    if type(exc).__name__ != "RestCircuitOpen":
-                        self._record_error(type(exc).__name__)
-                    return None
-                self._last_poll[wallet] = received_mono
-                return received_mono, received_ms, payload
-
-        payloads = await asyncio.gather(*(get(wallet) for wallet in batch))
+        payloads = await asyncio.gather(*(self._fetch_wallet(wallet, semaphore) for wallet in batch))
         successful = [(wallet, payload) for wallet, payload in zip(batch, payloads, strict=True)
                       if payload is not None]
         self.last_batch_successful_wallets = len(successful)
@@ -161,25 +142,7 @@ class HyperliquidFeed:
         positions: list[HyperliquidPosition] = []
         fetched_at = time.monotonic()
         for wallet, (received_mono, received_ms, payload) in successful:
-            wallet_positions = []
-            for row in payload.get("assetPositions", []):
-                position = row.get("position", {})
-                try:
-                    size = float(position["szi"])
-                    notional = abs(float(position["positionValue"]))
-                    liq = _optional_float(position.get("liquidationPx"))
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if not size or notional <= 0 or liq is None:
-                    continue
-                side = "long" if size > 0 else "short"
-                wallet_positions.append(HyperliquidPosition(
-                    position_id=f"{wallet}:{position.get('coin', '')}", side=side,
-                    liquidation_price=liq, notional_usd=notional,
-                    source_as_of_ms=received_ms, confirmed_at=received_ms,
-                    coin=str(position.get("coin", "")).upper() or None,
-                ))
-            self._position_cache[wallet] = (received_mono, tuple(wallet_positions))
+            self._position_cache[wallet] = (received_mono, self._wallet_positions(wallet, received_ms, payload))
         cache_ttl = 40 * 60 if not successful and self._position_cache else 20 * 60
         self._position_cache = {wallet: row for wallet, row in self._position_cache.items()
                                 if fetched_at - row[0] <= cache_ttl}
@@ -189,6 +152,48 @@ class HyperliquidFeed:
         if not successful and not self._position_cache:
             return None
         return tuple(positions)
+
+    async def _fetch_wallet(self, wallet: str, semaphore: asyncio.Semaphore) -> Optional[tuple[float, int, dict[str, Any]]]:
+        remaining = self.min_poll_interval_s - (time.monotonic() - self._last_poll.get(wallet, 0.0))
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+        async with semaphore:
+            try:
+                positions = await self.transport.positions(wallet)
+                received_mono = time.monotonic()
+                received_ms = _exchange_now_ms()
+                payload = {"assetPositions": [
+                    {"position": position["info"].get("position", position["info"])}
+                    for position in positions
+                ]}
+            except Exception as exc:
+                if type(exc).__name__ != "RestCircuitOpen":
+                    self._record_error(type(exc).__name__)
+                return None
+            self._last_poll[wallet] = received_mono
+            return received_mono, received_ms, payload
+
+    @staticmethod
+    def _wallet_positions(wallet: str, received_ms: int, payload: dict[str, Any]) -> tuple[HyperliquidPosition, ...]:
+        wallet_positions = []
+        for row in payload.get("assetPositions", []):
+            position = row.get("position", {})
+            try:
+                size = float(position["szi"])
+                notional = abs(float(position["positionValue"]))
+                liq = _optional_float(position.get("liquidationPx"))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not size or notional <= 0 or liq is None:
+                continue
+            side = "long" if size > 0 else "short"
+            wallet_positions.append(HyperliquidPosition(
+                position_id=f"{wallet}:{position.get('coin', '')}", side=side,
+                liquidation_price=liq, notional_usd=notional,
+                source_as_of_ms=received_ms, confirmed_at=received_ms,
+                coin=str(position.get("coin", "")).upper() or None,
+            ))
+        return tuple(wallet_positions)
 
     def wallet_coverage(self) -> dict:
         attempted = self.last_batch_successful_wallets + self.last_batch_failed_wallets
@@ -233,64 +238,73 @@ class MacroFeed(_SessionOwner):
         self.last_error_by_source[key] = reason
 
     async def fetch(self) -> dict[str, Optional[Any]]:
-        result: dict[str, Optional[Any]] = {key: None for key in MACRO_KEYS}
+        result: dict[str, Optional[Any]] = dict.fromkeys(MACRO_KEYS)
         if not self.endpoints:
             return result
         timeout = aiohttp.ClientTimeout(total=self.timeout_s, connect=5.0, sock_read=self.timeout_s)
         now = time.monotonic()
-        ttl_by_key = {"macro_calendar": 4 * 3600.0, "ETF_flows": 1800.0}
         async with self.session(timeout=timeout, headers={"User-Agent": "Mozilla/5.0 EdgeHunterV2/2.0"}) as session:
-            async def request(key: str, url: str) -> tuple[str, Optional[Any]]:
-                cached = self._cache.get(key)
-                if cached is not None and now - cached[0] < ttl_by_key.get(key, 0.0):
-                    return key, cached[1]
-                if key == "ETF_flows":
-                    local_value = _load_local_etf_flows(self.etf_flows_path)
-                    if local_value is not None:
-                        try:
-                            file_mtime_ms = int(self.etf_flows_path.stat().st_mtime * 1000)
-                        except OSError:
-                            file_mtime_ms = time.time_ns() // 1_000_000
-                        self.fetched_at_ms[key] = file_mtime_ms
-                        self._cache[key] = (now, local_value)
-                        return key, local_value
-                if now < self._cooldown_until.get(key, 0.0):
-                    return key, cached[1] if cached is not None else None
-                try:
-                    async with session.get(url) as response:
-                        if response.status != 200:
-                            if response.status == 429:
-                                self._cooldown_until[key] = now + 1800.0
-                            self._record_error(key, f"http_{response.status}")
-                            await response.read()
-                            return key, cached[1] if cached is not None else None
-                        body = await response.read()
-                    value, source_ts_ms = _parse_macro_payload_with_ts(key, url, body)
-                    if value is None:
-                        self._record_error(key, "unrecognized_or_empty_payload")
-                        return key, cached[1] if cached is not None else None
-                    self.fetched_at_ms[key] = time.time_ns() // 1_000_000
-                    if source_ts_ms is not None:
-                        self.source_ts_ms[key] = source_ts_ms
-                    if key in ttl_by_key:
-                        self._cache[key] = (now, value)
-                    return key, value
-                except asyncio.TimeoutError:
-                    self._record_error(key, "timeout")
-                    return key, None
-                except aiohttp.ClientResponseError as exc:
-                    self._record_error(key, f"http_{exc.status}")
-                    return key, None
-                except aiohttp.ClientError:
-                    self._record_error(key, "client_error")
-                    return key, None
-                except (ValueError, TypeError, csv.Error, UnicodeError):
-                    self._record_error(key, "parse_error")
-                    return key, None
-            rows = await asyncio.gather(*(request(key, url) for key, url in self.endpoints.items()
-                                          if key in result))
+            rows = await asyncio.gather(*(
+                self._fetch_macro_endpoint(session, key, url, now) for key, url in self.endpoints.items()
+                if key in result
+            ))
         result.update(rows)
         return result
+
+    CACHE_TTL_SECONDS = {"macro_calendar": 4 * 3600.0, "ETF_flows": 1800.0}
+
+    async def _fetch_macro_endpoint(self, session, key: str, url: str, now: float) -> tuple[str, Optional[Any]]:
+        cached = self._cache.get(key)
+        cached_value = cached[1] if cached is not None else None
+        if cached is not None and now - cached[0] < self.CACHE_TTL_SECONDS.get(key, 0.0):
+            return key, cached_value
+        if key == "ETF_flows" and (local_value := self._read_local_etf_flows(key, now)) is not None:
+            return key, local_value
+        if now < self._cooldown_until.get(key, 0.0):
+            return key, cached_value
+        try:
+            return key, await self._request_macro_value(session, key, url, now, cached_value)
+        except asyncio.TimeoutError:
+            self._record_error(key, "timeout")
+        except aiohttp.ClientResponseError as exc:
+            self._record_error(key, f"http_{exc.status}")
+        except aiohttp.ClientError:
+            self._record_error(key, "client_error")
+        except (ValueError, TypeError, csv.Error):
+            self._record_error(key, "parse_error")
+        return key, None
+
+    def _read_local_etf_flows(self, key: str, now: float) -> Optional[Any]:
+        local_value = _load_local_etf_flows(self.etf_flows_path)
+        if local_value is None:
+            return None
+        try:
+            file_mtime_ms = int(self.etf_flows_path.stat().st_mtime * 1000)
+        except OSError:
+            file_mtime_ms = time.time_ns() // 1_000_000
+        self.fetched_at_ms[key] = file_mtime_ms
+        self._cache[key] = (now, local_value)
+        return local_value
+
+    async def _request_macro_value(self, session, key: str, url: str, now: float, cached_value: Any) -> Optional[Any]:
+        async with session.get(url) as response:
+            if response.status != 200:
+                if response.status == 429:
+                    self._cooldown_until[key] = now + 1800.0
+                self._record_error(key, f"http_{response.status}")
+                await response.read()
+                return cached_value
+            body = await response.read()
+        value, source_ts_ms = _parse_macro_payload_with_ts(key, url, body)
+        if value is None:
+            self._record_error(key, "unrecognized_or_empty_payload")
+            return cached_value
+        self.fetched_at_ms[key] = time.time_ns() // 1_000_000
+        if source_ts_ms is not None:
+            self.source_ts_ms[key] = source_ts_ms
+        if key in self.CACHE_TTL_SECONDS:
+            self._cache[key] = (now, value)
+        return value
 
 
 class ExternalFeeds:
@@ -356,7 +370,7 @@ def _macro_endpoints_from_env() -> dict[str, str]:
 
 def _parse_macro_payload_with_ts(key: str, url: str, body: bytes) -> tuple[Optional[Any], Optional[int]]:
     if "query1.finance.yahoo.com/v8/finance/chart/" in url:
-        return _parse_yahoo_price_with_ts(key, json.loads(body))
+        return _parse_yahoo_price_with_ts(json.loads(body))
     return _parse_macro_payload(key, url, body), None
 
 
@@ -366,7 +380,7 @@ def _parse_macro_payload(key: str, url: str, body: bytes) -> Optional[Any]:
     if key == "macro_calendar":
         return _parse_calendar(json.loads(body))
     if "query1.finance.yahoo.com/v8/finance/chart/" in url:
-        return _parse_yahoo_price(key, json.loads(body))
+        return _parse_yahoo_price_with_ts(json.loads(body))[0]
     if "fred.stlouisfed.org/graph/fredgraph.csv" in url or url.lower().endswith(".csv"):
         return _parse_last_csv_value(body.decode("utf-8-sig", errors="replace"))
     try:
@@ -375,7 +389,7 @@ def _parse_macro_payload(key: str, url: str, body: bytes) -> Optional[Any]:
         return None
 
 
-def _parse_yahoo_price_with_ts(key: str, payload: Any) -> tuple[Optional[float], Optional[int]]:
+def _parse_yahoo_price_with_ts(payload: Any) -> tuple[Optional[float], Optional[int]]:
     try:
         result = payload["chart"]["result"][0]
         meta = result["meta"]
@@ -390,10 +404,6 @@ def _parse_yahoo_price_with_ts(key: str, payload: Any) -> tuple[Optional[float],
         return _optional_float(value), ts_ms
     except (KeyError, IndexError, TypeError, AttributeError):
         return None, None
-
-
-def _parse_yahoo_price(key: str, payload: Any) -> Optional[float]:
-    return _parse_yahoo_price_with_ts(key, payload)[0]
 
 
 def _parse_last_csv_value(text: str) -> Optional[float]:

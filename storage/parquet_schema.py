@@ -37,20 +37,30 @@ FLOW = {
 }
 
 
+def _upgrade_flow_fields(frame):
+    for field, legacy in (("perp_cvd", "futures_cvd"), ("oi_usd", "oi_binance_usd")):
+        if legacy in frame.columns:
+            names = [field, legacy] if field in frame.columns else [legacy]
+            frame = frame.with_columns(pl.coalesce(names).alias(field))
+    return frame
+
+
+def _column_or_default(columns, name, dtype, ingested_ns):
+    if name in columns:
+        return pl.col(name).cast(dtype)
+    default = ingested_ns if name == "ingested_ns" else None
+    return pl.lit(default).cast(dtype).alias(name)
+
+
 def normalized(frame, schema, *, ingested_ns=0):
     if schema is FLOW:
-        for field, legacy in (("perp_cvd", "futures_cvd"), ("oi_usd", "oi_binance_usd")):
-            if legacy in frame.columns:
-                names = [field, legacy] if field in frame.columns else [legacy]
-                frame = frame.with_columns(pl.coalesce(names).alias(field))
-    result = frame.select(
-        pl.col(name).cast(dtype) if name in frame.columns else
-        (pl.lit(ingested_ns if name == "ingested_ns" else None).cast(dtype).alias(name))
-        for name, dtype in schema.items()
-    )
+        frame = _upgrade_flow_fields(frame)
+    columns = set(frame.columns)
+    result = frame.select(_column_or_default(columns, name, dtype, ingested_ns)
+                          for name, dtype in schema.items())
     if schema is FLOW:
         result = result.with_columns(
-            frame[stamp].cast(pl.Int64) if stamp in frame.columns else pl.col("ingested_ns").alias(stamp)
+            frame[stamp].cast(pl.Int64) if stamp in columns else pl.col("ingested_ns").alias(stamp)
             for stamp in FLOW_INGESTION_FIELDS.values()
         )
     return result

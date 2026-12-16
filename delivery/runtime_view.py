@@ -53,6 +53,16 @@ def _rollup_from_1m(history, symbol: str, timeframe: str, start_ms: int, end_ms:
     return rolled
 
 
+def _coin_candle_rollups(history, symbol, timeframe, end_ms, effective_end, rows, tail) -> list[dict]:
+    if timeframe not in {"5m", "15m", "1h", "4h"}:
+        return []
+    width = TIMEFRAME_MS[timeframe]
+    last_final_ts = max(rows, default=effective_end - 501 * width)
+    if last_final_ts + 2 * width > end_ms:
+        return []
+    return _rollup_from_1m(history, symbol, timeframe, last_final_ts + width, end_ms, tail)
+
+
 def _load_coin_candles(
     history, symbol: str, timeframe: str, *, end_ms: int, snapshot_ms: int, live: dict | None, tail,
 ) -> list[dict]:
@@ -68,13 +78,11 @@ def _load_coin_candles(
     tail = [row for row in tail
             if row.get("bar_status") == "final" and row["ts_ms"] + TIMEFRAME_MS["1m"] <= end_ms]
     if timeframe == "1m":
-        for row in tail:
-            rows.setdefault(row["ts_ms"], row)
-    elif timeframe in {"5m", "15m", "1h", "4h"}:
-        last_final_ts = max(rows, default=effective_end - 501 * width)
-        if last_final_ts + 2 * width <= end_ms:
-            for row in _rollup_from_1m(history, symbol, timeframe, last_final_ts + width, end_ms, tail):
-                rows.setdefault(row["ts_ms"], row)
+        additional = tail
+    else:
+        additional = _coin_candle_rollups(history, symbol, timeframe, end_ms, effective_end, rows, tail)
+    for row in additional:
+        rows.setdefault(row["ts_ms"], row)
     ordered = [{**rows[ts], "bar_status": "final"} for ts in sorted(rows)[-500:]]
     if live is not None and live["ts_ms"] not in rows and live["ts_ms"] <= end_ms < live["ts_ms"] + width:
         ordered.append({**live, "bar_status": "provisional"})
@@ -97,7 +105,10 @@ def candle_metadata(rows: list[dict], timeframe: str, now_ms: int) -> dict:
         first = min(final)
         earliest = first + max(0, (now_ms - first) // width - 500) * width
         missing = [ts for ts in range(earliest, now_ms - width + 1, width) if ts not in final]
-    completeness = "empty" if not final else "gapped" if missing else "complete"
+    if not final:
+        completeness = "empty"
+    else:
+        completeness = "gapped" if missing else "complete"
     fields = ("ts_ms", "open", "high", "low", "close", "volume", "bar_status")
     fingerprint = (timeframe, completeness, missing, [
         tuple(float(row[field]) if field in fields[1:6] else row[field] for field in fields)

@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 VST_HOST = "open-api-vst.bingx.com"
 SWAP = "/openApi/swap/v2/"
 ORDER = SWAP + "trade/order"
+POSITIONS = SWAP + "user/positions"
 ORDER_ACTIVE = {"NEW", "PENDING", "PARTIALLYFILLED"}
 ORDER_TERMINAL = {"FILLED", "CANCELLED", "EXPIRED", "FAILED", "REJECTED"}
 MUTATION_UNCERTAIN = {100410, 100500, 101481, 109500, 110500}
@@ -107,6 +108,15 @@ def records(data, *keys) -> list[dict]:
     return data
 
 
+def _legacy_fill_id(row, seen_hashes: dict[str, int] | None) -> str:
+    digest = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+    if seen_hashes is None:
+        return f"legacy-{digest}"
+    count = seen_hashes.get(digest, 0) + 1
+    seen_hashes[digest] = count
+    return f"legacy-{digest}" if count == 1 else f"legacy-{digest}-{count}"
+
+
 def trade_fill(row, orders, *, seen_hashes: dict[str, int] | None = None) -> dict | None:
     fill_id = identifier(row, "tradeID", "tradeId", "fillId", "id")
     oid = order_id(row)
@@ -118,13 +128,7 @@ def trade_fill(row, orders, *, seen_hashes: dict[str, int] | None = None) -> dic
     if not (oid and symbol and stamp and price and price > 0 and qty and qty > 0):
         return None
     if fill_id is None:
-        digest = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
-        if seen_hashes is not None:
-            count = seen_hashes.get(digest, 0) + 1
-            seen_hashes[digest] = count
-            fill_id = f"legacy-{digest}" if count == 1 else f"legacy-{digest}-{count}"
-        else:
-            fill_id = f"legacy-{digest}"
+        fill_id = _legacy_fill_id(row, seen_hashes)
     fee = numeric(row.get("fee", row.get("commission")))
     if fee is not None and fee > 0:
         logger.warning("BingX VST returned a positive fee; treating it as a debit")
@@ -377,12 +381,10 @@ class BingXVSTClient:
             if end_ms - start_ms >= 1_000:
                 start_sec = start_ms // 1_000
                 end_sec = end_ms // 1_000
-                if start_sec < end_sec:
-                    mid_end = ((start_sec + end_sec) // 2) * 1_000 + 999
-                    if start_ms <= mid_end < end_ms:
-                        left = await self._fill_history(start_ms, mid_end, orders_by_id, fill_floor_ms)
-                        right = await self._fill_history(mid_end + 1, end_ms, orders_by_id, fill_floor_ms)
-                        return left + right
+                mid_end = ((start_sec + end_sec) // 2) * 1_000 + 999
+                left = await self._fill_history(start_ms, mid_end, orders_by_id, fill_floor_ms)
+                right = await self._fill_history(mid_end + 1, end_ms, orders_by_id, fill_floor_ms)
+                return left + right
             raise VSTUnavailable(f"allFillOrders reached page limit (>=100) inside indivisible window {start_ms}..{end_ms}")
         seen_hashes: dict[str, int] = {}
         return [
@@ -418,7 +420,7 @@ class BingXVSTClient:
                 fills_by_id[fill["fill_id"]] = fill
             begin = end + 1
         fills = list(fills_by_id.values())
-        positions = [row for row in records(await self.request("GET", SWAP + "user/positions"), "positions")
+        positions = [row for row in records(await self.request("GET", POSITIONS), "positions")
                      if decimal(row.get("positionAmt"))]
         observed = now_ms()
         await repo.save_vst_snapshot(observed, positions, open_orders, len(orders), fills)
@@ -432,7 +434,7 @@ class BingXVSTClient:
         dual_side = str(mode["dualSidePosition"]).lower() == "true"
         open_orders = records(await self.request("GET", SWAP + "trade/openOrders"), "orders")
         orders_by_id = {oid: row for row in open_orders if (oid := order_id(row)) is not None}
-        positions = [row for row in records(await self.request("GET", SWAP + "user/positions"), "positions")
+        positions = [row for row in records(await self.request("GET", POSITIONS), "positions")
                      if decimal(row.get("positionAmt"))]
         return AccountView(positions, open_orders, orders_by_id, dual_side, now_ms())
 
@@ -708,7 +710,7 @@ class BingXVSTAdapter:
             if jr_exec.get("legs"):
                 return False
 
-        for jr in list(jr_trades):
+        for jr in jr_trades:
             oid = jr.get("entry_order_id")
             cid = jr.get("client_order_id")
             jr_exec = json.loads(jr.get("execution_json") or "{}")
@@ -748,7 +750,7 @@ class BingXVSTAdapter:
                 closed_ts = now_ms()
             try:
                 fresh_positions = [
-                    r for r in records(await self.client.request("GET", SWAP + "user/positions"), "positions")
+                    r for r in records(await self.client.request("GET", POSITIONS), "positions")
                     if decimal(r.get("positionAmt"))
                 ]
             except (VSTUnavailable, VSTRejected):
@@ -1279,14 +1281,17 @@ class BingXVSTAdapter:
                             exit_qty_total += o_qty
                             exit_notional_total += o_px * o_qty
                         if f_qty > 0 or o_qty > 0:
-                            if f_qty > 0 and (o_qty <= 0 or abs(f_qty - o_qty) <= max(1e-9, o_qty * 1e-4)) and all(
-                                f["fee_usdt"] is not None for f in oid_fills
-                            ):
-                                pass
-                            elif (o_fee := numeric((ord_obj or {}).get("commission", (ord_obj or {}).get("fee")))) is not None:
-                                extra_fees += -abs(o_fee) - sum(f["fee_usdt"] or 0.0 for f in oid_fills)
-                            else:
-                                exit_fee_complete = False
+                            fill_fees_cover_order = (
+                                f_qty > 0
+                                and (o_qty <= 0 or abs(f_qty - o_qty) <= max(1e-9, o_qty * 1e-4))
+                                and all(f["fee_usdt"] is not None for f in oid_fills)
+                            )
+                            if not fill_fees_cover_order:
+                                o_fee = numeric((ord_obj or {}).get("commission", (ord_obj or {}).get("fee")))
+                                if o_fee is None:
+                                    exit_fee_complete = False
+                                else:
+                                    extra_fees += -abs(o_fee) - sum(f["fee_usdt"] or 0.0 for f in oid_fills)
                         if ord_obj and (o_qty > 0 or f_qty > 0):
                             ord_ts = int(ord_obj.get("updateTime") or stamp_closed)
                             if ord_ts >= latest_ord_ts:
@@ -1561,8 +1566,10 @@ class BingXVSTAdapter:
                 await self._cancel_owned(symbol, eid)
                 return "VST_ENTRY_CANCELLING_FOR_EXIT"
             if self._can_retry_leg(market_exit, matched.get("MARKET_EXIT"), stamp):
-                reason = ("TIME_STOP" if time_expired else
-                          "VST_STOP_CROSSED" if stop_passed else "VST_STOP_NOT_CONFIRMED")
+                if time_expired:
+                    reason = "TIME_STOP"
+                else:
+                    reason = "VST_STOP_CROSSED" if stop_passed else "VST_STOP_NOT_CONFIRMED"
                 await self._close_demo_position(row, execution, position, min(position_qty, qty_remaining), reason)
                 return None
             return "VST_EXIT_UNCONFIRMED"

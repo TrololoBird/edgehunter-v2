@@ -56,8 +56,9 @@ def thin_book_metrics(bars, trade_minutes, books, *, as_of_ms=None):
     """Compute book and closed-candle diagnostics. trade_minutes is kept for older callers."""
     if as_of_ms is not None:
         bars = tuple(bar for bar in bars if bar.ts_ms + MINUTE_MS <= as_of_ms)
-    expected = (as_of_ms // MINUTE_MS * MINUTE_MS - MINUTE_MS
-                if as_of_ms is not None else bars[-1].ts_ms if bars else None)
+        expected = as_of_ms // MINUTE_MS * MINUTE_MS - MINUTE_MS
+    else:
+        expected = bars[-1].ts_ms if bars else None
     amihud = []
     lambdas = []
     window = []
@@ -169,35 +170,46 @@ def funding_history_metrics(
     ref_ms = as_of_ms if as_of_ms is not None else points[-1][0]
     window_24h = [rate for ts, rate in points if ts > ref_ms - 24 * HOUR_MS]
     cum_24h = sum(window_24h) if window_24h else None
-    streak = 0
-    last_sign = 0
-    fallback_hours = funding_hours if funding_hours is not None and 0 < funding_hours <= 8 else 8.0
-    for i in range(len(points) - 1, -1, -1):
-        stamp, rate = points[i]
-        elapsed = stamp - points[i - 1][0] if i else points[1][0] - stamp if len(points) > 1 else 0
-        hours = round(elapsed / HOUR_MS)
-        # Settlement timestamps can drift by a few milliseconds. Unknown or
-        # missing intervals break the streak instead of joining distant samples.
-        if len(points) == 1:
-            hours = fallback_hours
-        elif not (1 <= hours <= 8 and abs(elapsed - hours * HOUR_MS) <= MINUTE_MS):
-            break
-        if abs(rate) * 8 / hours < extreme_threshold:
-            break
-        sign = 1 if rate > 0 else -1
-        if last_sign == 0:
-            last_sign = sign
-        elif sign != last_sign:
-            break
-        streak += 1
-    crowded = None
-    if streak >= 3:
-        crowded = "CROWDED_SHORTS" if last_sign < 0 else "CROWDED_LONGS"
+    streak, last_sign = _funding_extreme_streak(points, extreme_threshold, funding_hours)
+    crowded = "CROWDED_SHORTS" if last_sign < 0 else "CROWDED_LONGS"
+    if streak < 3:
+        crowded = None
     return {
         "funding_cum_24h": cum_24h,
         "funding_extreme_streak": streak,
         "funding_crowded_tag": crowded,
     }
+
+
+def _settlement_interval_hr(points, index: int, fallback_hours: float) -> float | None:
+    if len(points) == 1:
+        return fallback_hours
+    if index:
+        elapsed = points[index][0] - points[index - 1][0]
+    else:
+        elapsed = points[1][0] - points[0][0]
+    hours = round(elapsed / HOUR_MS)
+    # Real settlement times can drift by milliseconds. Reject missing intervals.
+    if not (1 <= hours <= 8 and abs(elapsed - hours * HOUR_MS) <= MINUTE_MS):
+        return None
+    return hours
+
+
+def _funding_extreme_streak(points, threshold, funding_hours):
+    streak = 0
+    last_sign = 0
+    fallback_hours = funding_hours if funding_hours is not None and 0 < funding_hours <= 8 else 8.0
+    for index in range(len(points) - 1, -1, -1):
+        hours = _settlement_interval_hr(points, index, fallback_hours)
+        rate = points[index][1]
+        if hours is None or abs(rate) * 8 / hours < threshold:
+            break
+        sign = 1 if rate > 0 else -1
+        if last_sign not in {0, sign}:
+            break
+        last_sign = sign
+        streak += 1
+    return streak, last_sign
 
 
 def basis_history_metrics(
@@ -209,7 +221,9 @@ def basis_history_metrics(
         for ts, val in (samples or ())
         if (as_of_ms is None or int(ts) <= as_of_ms) and val is not None and isfinite(float(val))
     )
-    ref_ms = as_of_ms if as_of_ms is not None else (points[-1][0] if points else None)
+    ref_ms = as_of_ms
+    if ref_ms is None and points:
+        ref_ms = points[-1][0]
     vals = [
         val for ts, val in points
         if ref_ms is None or ts >= ref_ms - 86_400_000
@@ -217,7 +231,10 @@ def basis_history_metrics(
     med = median(vals) if vals else None
     p10 = percentile(vals, 0.10) if len(vals) >= 8 else None
     p90 = percentile(vals, 0.90) if len(vals) >= 8 else None
-    cur = current_basis if (current_basis is not None and isfinite(current_basis)) else (vals[-1] if vals else None)
+    if current_basis is not None and isfinite(current_basis):
+        cur = current_basis
+    else:
+        cur = vals[-1] if vals else None
     dev = (cur - med) if (cur is not None and med is not None) else None
     tag = None
     if cur is not None and len(vals) >= 8:

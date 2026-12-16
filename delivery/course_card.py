@@ -68,7 +68,9 @@ def _percent(value, *, signed=False):
         return "—"
     if abs(value) < .005:
         return "0.00%"
-    prefix = "-\u2060" if value < 0 else "+\u2060" if signed else ""
+    prefix = "+\u2060" if signed else ""
+    if value < 0:
+        prefix = "-\u2060"
     magnitude = abs(value)
     if magnitude >= 1_000_000:
         return f"{prefix}{magnitude:.4g}%"
@@ -89,7 +91,9 @@ def _pool_price(value, tick_size):
 def _money(value, *, signed=False):
     if value is None or not isfinite(value):
         return "—"
-    sign = "-\u2060" if value < 0 else "+\u2060" if signed and value > 0 else ""
+    sign = "+\u2060" if signed and value > 0 else ""
+    if value < 0:
+        sign = "-\u2060"
     amount = abs(value)
     for scale, unit, digits in ((1e9, "B", 2), (1e6, "M", 2), (1e3, "K", 1), (1, "", 2)):
         if amount >= scale or scale == 1:
@@ -282,7 +286,6 @@ def render_course_score(score: int, breakdown: dict[str, int]) -> str:
 def render_course_card(
     row,
     *,
-    anomalies=(),
     tick_size=None,
     market_price=None,
     stop_magnet=None,
@@ -476,7 +479,10 @@ def render_trade_event_reply(event, *, sibling=None):
         "TRACK_C_BE_1R": "C · БУ 1R",
         "TRAP_BE": "TRAP_BE (безубыток)",
     }
-    siblings = list(sibling) if isinstance(sibling, (list, tuple)) else ([sibling] if sibling is not None else [])
+    if isinstance(sibling, (list, tuple)):
+        siblings = list(sibling)
+    else:
+        siblings = [sibling] if sibling is not None else []
     kind = "Треки закрыты" if siblings and event["kind"] == "TRACK_CLOSED" else labels.get(event["kind"], event["kind"])
     track = event["track"]
     direction = SIDES.get(event["direction"], "—")

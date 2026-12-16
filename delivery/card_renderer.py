@@ -76,7 +76,7 @@ class CardRenderer:
         job.add_done_callback(release)
         return await asyncio.shield(job)
 
-    async def close(self) -> None:
+    def close(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     def _render_sync(self, template: str, data: Mapping[str, Any]) -> RenderedCard:
@@ -231,7 +231,12 @@ class CardRenderer:
             lower, upper = bounds
             support = zone.side == "support"
             tag = zone.structure.freshness
-            color = c["amber"] if tag == "WEAKENED" else c["muted"] if tag == "USED" else c["green" if support else "red"]
+            if tag == "WEAKENED":
+                color = c["amber"]
+            elif tag == "USED":
+                color = c["muted"]
+            else:
+                color = c["green"] if support else c["red"]
             if lower == upper:
                 ax.hlines(lower, first, len(candles), color=color, linewidth=.8, alpha=.65)
             else:

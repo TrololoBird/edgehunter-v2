@@ -123,6 +123,16 @@ def resolved_return(result):
     return track["pnl_r_net"]
 
 
+def _sufficient_coverage(pairs, eligible, active_days, coverage):
+    return (
+        pairs >= 100
+        and active_days >= 20
+        and 5 * pairs >= 4 * eligible
+        and bool(coverage["packets"])
+        and 5 * coverage["reproduced"] >= 4 * coverage["packets"]
+    )
+
+
 def compare(base, alternative, args, coverage):
     # Bootstrap UTC days rather than treating overlapping minute paths as independent.
     deltas = defaultdict(list)
@@ -140,8 +150,7 @@ def compare(base, alternative, args, coverage):
         "extra_plans": len(alternative.keys() - base.keys()), "removed_plans": len(base.keys() - alternative.keys()),
         "conclusion": "insufficient_coverage",
     }
-    if (pairs < 100 or len(deltas) < 20 or 5 * pairs < 4 * eligible
-            or not coverage["packets"] or 5 * coverage["reproduced"] < 4 * coverage["packets"]):
+    if not _sufficient_coverage(pairs, eligible, len(deltas), coverage):
         return result
     days = [(sum(deltas[day]), len(deltas[day])) for day in sorted(deltas)]
     rng = Random(2504)  # nosec B311 # Seeded research bootstrap, not used for security.
@@ -158,9 +167,7 @@ def compare(base, alternative, args, coverage):
     return result
 
 
-async def run(args):
-    anchors = read_signal_anchors(args.db)
-    history = CandleHistoryProvider(args.parquet)
+def _collect_packets(args):
     coverage = Counter()
     discrepancies = []
     plans = {}
@@ -187,27 +194,47 @@ async def run(args):
             continue
         coverage["reproduced"] += 1
         coverage["blocked_by_data"] += bool(packet["data_gaps"])
-        admitted = {item["signal_id"] for item in packet["admissions"] if item["admission_status"] == "passed"}
-        for decision in results:
-            plan = decision.plan
-            if plan is not None and plan.signal_id in admitted:
-                plans.setdefault(plan.signal_id, (plan, snapshot, packet["logic_version"], None))
-        if args.variant == "baseline" or not packet["context"]:
+        _store_admitted_plans(packet, snapshot, results, plans)
+        if args.variant != "baseline" and packet["context"]:
+            _store_research_plans(args, packet, snapshot, results, research_base, research_variant, score_counts)
+    return coverage, discrepancies, plans, research_base, research_variant, score_counts, revisions
+
+
+def _store_admitted_plans(packet, snapshot, results, plans):
+    admitted = {item["signal_id"] for item in packet["admissions"] if item["admission_status"] == "passed"}
+    for decision in results:
+        plan = decision.plan
+        if plan is not None and plan.signal_id in admitted:
+            plans.setdefault(plan.signal_id, (plan, snapshot, packet["logic_version"], None))
+
+
+def _store_research_plans(args, packet, snapshot, results, research_base, research_variant, score_counts):
+    metrics = {}
+    _, _, _, candidates = evaluate_packet(args.archive, packet, research_variant=args.variant, diagnostics=metrics)
+    _store_first_for_zone(research_base, results, snapshot, packet, {})
+    _store_first_for_zone(research_variant, candidates, snapshot, packet, metrics)
+    if args.variant == "no_score":
+        for metric in metrics.values():
+            if (score := metric.get("course_score")) is not None:
+                score_counts[score] += 1
+
+
+def _store_first_for_zone(destination, decisions, snapshot, packet, metrics):
+    stamp = packet["snapshot"]["as_of_ms"]
+    logic_version = packet["logic_version"]
+    for decision in decisions:
+        if decision.plan is None or decision.final_reason is not None:
             continue
-        metrics = {}
-        _, _, _, candidates = evaluate_packet(args.archive, packet, research_variant=args.variant, diagnostics=metrics)
-        for destination, evaluations in ((research_base, results), (research_variant, candidates)):
-            for decision in evaluations:
-                if decision.plan is None or decision.final_reason is not None:
-                    continue
-                zone_id = decision.zone.zone_id
-                if zone_id not in destination or stamp < destination[zone_id][1].as_of_ms:
-                    score = metrics.get(zone_id, {}).get("course_score") if destination is research_variant else None
-                    destination[zone_id] = decision.plan, snapshot, packet["logic_version"], score
-        if args.variant == "no_score":
-            for metric in metrics.values():
-                if (score := metric.get("course_score")) is not None:
-                    score_counts[score] += 1
+        zone_id = decision.zone.zone_id
+        if zone_id not in destination or stamp < destination[zone_id][1].as_of_ms:
+            score = metrics.get(zone_id, {}).get("course_score")
+            destination[zone_id] = decision.plan, snapshot, logic_version, score
+
+
+async def run(args):
+    anchors = read_signal_anchors(args.db)
+    history = CandleHistoryProvider(args.parquet)
+    coverage, discrepancies, plans, research_base, research_variant, score_counts, revisions = _collect_packets(args)
 
     async def outcomes(selected, *, research=False):
         trades = {}

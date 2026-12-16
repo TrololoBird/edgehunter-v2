@@ -135,13 +135,16 @@ from storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
 from strategies.diagnostics import StrategyRejectDiagnostics, pump_rejection_logger
 
 logger = logging.getLogger(__name__)
+DEFAULT_PARQUET_DIR = "data/parquet"
+MARKET_FEED_NOT_INITIALIZED = "Market feed is not initialized"
+TELEGRAM_BOT_NOT_INITIALIZED = "Telegram bot is not initialized"
 BREAKOUT_TELEGRAM_PRIORITY = {"4h": 0, "1h": 1}
 BREAKOUT_BATCH_MS = 10_000
 BREAKOUT_SYMBOL_COOLDOWN_MS = 30 * MINUTE
 
 
 class EdgeHunterApp:
-    def __init__(self, *, db_path: str | Path = DEFAULT_DB_PATH, parquet_path: str | Path = "data/parquet",
+    def __init__(self, *, db_path: str | Path = DEFAULT_DB_PATH, parquet_path: str | Path = DEFAULT_PARQUET_DIR,
                  host: str = "127.0.0.1", port: int = 8765, top_n: int = 70,
                  minute_alert_config: MinuteAlertConfig | None = None, mode: str = "all") -> None:
         self.mode = mode
@@ -251,9 +254,7 @@ class EdgeHunterApp:
         while not self._stop.is_set():
             try:
                 await factory()
-                if self._stop.is_set():
-                    return
-                if not restart_on_return:
+                if self._stop.is_set() or not restart_on_return:
                     return
                 error = RuntimeError(f"{name} завершился неожиданно")
                 self._record_error(name, error)
@@ -314,7 +315,7 @@ class EdgeHunterApp:
             state = self.pump_dump_engine.get_state(row["symbol"])
             key = row["signal_type"]
             state.cooldowns[key] = max(row["ts_ms"], state.cooldowns.get(key, 0))
-        await self.recorder.start()
+        self.recorder.start()
         self.course_archive.start()
         self.feed = MarketFeed(top_n=self.top_n, minute_alert_config=self.minute_alert_config)
         active = await self.repo.active_signals()
@@ -507,7 +508,7 @@ class EdgeHunterApp:
             logger.info("Parquet drain complete; pending_records=%d", self.recorder.pending_records)
         if self.renderer is not None:
             try:
-                await self.renderer.close()
+                self.renderer.close()
             except Exception as exc:
                 self._record_error("renderer_close", exc)
         try:
@@ -517,7 +518,7 @@ class EdgeHunterApp:
 
     async def _seed_parquet(self) -> None:
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         await self._history_ready.wait()
         seed_as_of = _exchange_now_ms()
         for symbol in self.feed.symbols:
@@ -534,7 +535,7 @@ class EdgeHunterApp:
 
     async def _hydrate_from_parquet(self) -> int:
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         root = Path(self.recorder.root)
         if not root.is_dir():
             return 0
@@ -626,7 +627,7 @@ class EdgeHunterApp:
 
     async def _prime_history(self) -> None:
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         try:
             hydrated = await self._hydrate_from_parquet()
             if hydrated:
@@ -641,6 +642,9 @@ class EdgeHunterApp:
                 await asyncio.sleep(15)
             else:
                 break
+        await self._await_core_startup_readiness()
+
+    async def _await_core_startup_readiness(self) -> None:
         started = time.monotonic()
         warned = False
         while not self._stop.is_set():
@@ -667,7 +671,7 @@ class EdgeHunterApp:
 
     async def _signal_lifecycle_loop(self) -> None:
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         while not self._stop.is_set():
             try:
                 now_ms = _exchange_now_ms()
@@ -879,7 +883,7 @@ class EdgeHunterApp:
 
     async def _archive_market_updates(self, now_ms: int) -> None:
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         core = set(self.feed.symbols)
         for sym, until in tuple(self._signal_archive_until.items()):
             if until < now_ms:
@@ -928,7 +932,7 @@ class EdgeHunterApp:
 
     async def _minute_impulses(self):
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         waves = {symbol: ImpulseWave(**state) for symbol, state in (await self.repo.load_minute_waves()).items()}
         while not self._stop.is_set():
             symbol, bar, closed, candidates, received, evaluated, atr = await self.feed.minute_events.get()
@@ -939,7 +943,7 @@ class EdgeHunterApp:
 
     async def _process_minute_event(self, waves, symbol, bar, closed, candidates, received, evaluated, atr):
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         previous = waves.get(symbol)
         if closed and previous is not None and bar.ts_ms + MINUTE <= previous.last_ms:
             return
@@ -965,8 +969,10 @@ class EdgeHunterApp:
             observed = reason is None
             episode = wave.origin_ms if wave and wave.direction == event.direction else event.ts_ms
             if observed and channel == "telegram" and not (opened and event is winner):
-                reason = ("wave_latched" if wave is not None else
-                          "wave_rearmed" if previous is not None else "wave_atr_unavailable")
+                if wave is not None:
+                    reason = "wave_latched"
+                else:
+                    reason = "wave_rearmed" if previous is not None else "wave_atr_unavailable"
             if observed and reason is None and channel == "telegram" and event.kind in TIER1_MINUTE_KINDS:
                 if self.bot is None or not self.bot.minute_alerts_enabled():
                     reason = "telegram_route_unavailable"
@@ -1013,9 +1019,9 @@ class EdgeHunterApp:
         if self.renderer is None:
             raise RuntimeError('Chart renderer is not initialized')
         if self.bot is None:
-            raise RuntimeError('Telegram bot is not initialized')
+            raise RuntimeError(TELEGRAM_BOT_NOT_INITIALIZED)
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         await self._history_ready.wait()
         while not self._stop.is_set():
             try:
@@ -1024,7 +1030,6 @@ class EdgeHunterApp:
                 eligible = tuple(symbol for symbol in self.feed.symbols
                                  if not self.feed.incomplete_signal_data(symbol, stamp))
                 for row in await self.repo.unpublished_pending_signals(since, eligible_symbols=eligible):
-                    anomalies = await self.repo.recent_card_anomalies(row["symbol"], stamp)
                     metadata = self.feed.store.asset_metadata(row["symbol"])
                     photo = None
                     snapshot = None
@@ -1051,7 +1056,7 @@ class EdgeHunterApp:
                     await self.bot.publish_trade_event(
                         row["signal_id"],
                         render_course_card(
-                            row, anomalies=anomalies, tick_size=metadata.tick_size if metadata else None,
+                            row, tick_size=metadata.tick_size if metadata else None,
                             market_price=snapshot.price if snapshot is not None else None,
                             vst_risk_usdt=self.settings.bingx_vst_risk_usdt,
                             vst_mode=self.settings.vst_mode,
@@ -1068,7 +1073,7 @@ class EdgeHunterApp:
 
     async def _deliver_trade_events(self) -> None:
         if self.bot is None:
-            raise RuntimeError('Telegram bot is not initialized')
+            raise RuntimeError(TELEGRAM_BOT_NOT_INITIALIZED)
         while not self._stop.is_set():
             await self.repo.skip_expired_ambiguous_followups(_exchange_now_ms())
             rows = await self.repo.pending_trade_events_for_telegram(self._followup_watermark_ms)
@@ -1106,12 +1111,7 @@ class EdgeHunterApp:
             if breakout_item is not None and breakout_item.get("kind") == "DISPLACED":
                 stale = True
             elif price is not None:
-                if phase.range_low is not None and price < phase.range_low:
-                    stale = True
-                elif phase.range_high is not None and price > phase.range_high:
-                    stale = True
-                elif phase.base_price is not None and phase.base_price > 0 and abs(price / phase.base_price - 1.0) >= 0.025:
-                    stale = True
+                stale = self._outside_compression(phase, price)
             if stale:
                 effective_phase = "NEUTRAL"
                 effective_pump_pct = None
@@ -1125,6 +1125,15 @@ class EdgeHunterApp:
             "continuation_long_plan": phase.continuation_long_plan,
             "pump_trade_plan": phase.pump_trade_plan,
         }
+
+    @staticmethod
+    def _outside_compression(phase, price: float) -> bool:
+        return (
+            (phase.range_low is not None and price < phase.range_low)
+            or (phase.range_high is not None and price > phase.range_high)
+            or (phase.base_price is not None and phase.base_price > 0
+                and abs(price / phase.base_price - 1.0) >= 0.025)
+        )
 
     async def _deliver_market_event(self, symbol: str, body: str, *,
                                     topic: str | None = MINUTE_ALERT_TOPIC, allow_hot: bool = False,
@@ -1254,7 +1263,7 @@ class EdgeHunterApp:
 
     def _macro_rebound_input(self, symbol, bars, now_ms, engine) -> MacroReboundInput:
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         latest = bars[-1]
         bar_close_ms = latest.ts_ms + MINUTE
         flows = tuple(self.feed.store.flow_points(symbol, as_of_ms=bar_close_ms))
@@ -1293,7 +1302,7 @@ class EdgeHunterApp:
 
     async def _macro_rebound_loop(self) -> None:
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         await self._history_ready.wait()
         if checkpoint := await self.repo.load_macro_rebound_checkpoint():
             self.macro_rebound_engine.restore(checkpoint)
@@ -1391,7 +1400,7 @@ class EdgeHunterApp:
 
     async def _evaluate_macro_rebound_outcomes(self, now_ms: int) -> None:
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         recent_ms = now_ms - 26 * 3_600_000
         check_archive = (
             self._last_macro_rebound_archive_check is None
@@ -1472,22 +1481,11 @@ class EdgeHunterApp:
 
     async def _warm_one_hot_symbol(self, symbol: str) -> None:
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         try:
             async with asyncio.timeout(45):
                 await self.feed.warm_hot_history(symbol)
-                while True:
-                    if symbol not in self.feed.hot_symbols:
-                        return
-                    stamp = _exchange_now_ms()
-                    gaps = self.feed.incomplete_signal_data(symbol, stamp, allow_hot=True)
-                    if not gaps:
-                        if symbol in self.feed.pinned_symbols:
-                            self.feed.pinned_symbols[symbol]["warmup_state"] = "READY"
-                            self.feed.pinned_symbols[symbol]["missing_fields"] = ()
-                        self.feed.enqueue_phase_close(symbol)
-                        return
-                    await asyncio.sleep(0.25)
+                await self._await_hot_symbol_ready(symbol)
         except TimeoutError:
             gaps = self.feed.incomplete_signal_data(symbol, _exchange_now_ms(), allow_hot=True)
             if symbol in self.feed.pinned_symbols:
@@ -1503,9 +1501,21 @@ class EdgeHunterApp:
         finally:
             self._warmup_tasks.pop(symbol, None)
 
+    async def _await_hot_symbol_ready(self, symbol: str) -> None:
+        while symbol in self.feed.hot_symbols:
+            stamp = _exchange_now_ms()
+            gaps = self.feed.incomplete_signal_data(symbol, stamp, allow_hot=True)
+            if not gaps:
+                if symbol in self.feed.pinned_symbols:
+                    self.feed.pinned_symbols[symbol]["warmup_state"] = "READY"
+                    self.feed.pinned_symbols[symbol]["missing_fields"] = ()
+                self.feed.enqueue_phase_close(symbol)
+                return
+            await asyncio.sleep(0.25)
+
     async def _warm_internal_triggers(self):
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         while not self._stop.is_set():
             symbol = await self._hot_warm_queue.get()
             if self.feed.hot_symbols.get(symbol, 0) <= time.monotonic():
@@ -1551,7 +1561,7 @@ class EdgeHunterApp:
         evidence = {}
         if any(state.status == "SWEEP_PENDING" for state in watches.values()):
             try:
-                await self.feed.minute_alert_oi(symbol)
+                self.feed.minute_alert_oi(symbol)
             except ValueError:
                 pass
         samples = self.feed.pump_dump_oi(symbol)
@@ -1604,7 +1614,10 @@ class EdgeHunterApp:
                 index = by_close.get(stamp) if by_close is not None else None
                 minute = minutes[index] if index is not None and stamp > state.last_ms else None
                 zone_close = zone_closes.get(stamp) if stamp > state.zone_close_ms else None
-                before_ms = minute.ts_ms if minute is not None else (zone_close.ts_ms if zone_close else stamp)
+                if minute is not None:
+                    before_ms = minute.ts_ms
+                else:
+                    before_ms = zone_close.ts_ms if zone_close else stamp
                 atr_key = state.tf, before_ms
                 if (zone_close is not None or state.sweep_atr is None) and atr_key not in atr_values:
                     atr_values[atr_key] = atr14(tuple(bar for bar in bars
@@ -1733,9 +1746,8 @@ class EdgeHunterApp:
                 if await self._deliver_market_event(
                     symbol, body, topic=topic, breakout_item=item,
                     zone_alert_keys=(key,) if isinstance(self.bot, TelegramOutbox) else (),
-                ):
-                    if not isinstance(self.bot, TelegramOutbox):
-                        await self._finish_breakout_delivery([key])
+                ) and not isinstance(self.bot, TelegramOutbox):
+                    await self._finish_breakout_delivery([key])
 
     async def _finish_breakout_delivery(self, keys: list[tuple[str, str]]) -> None:
         delivered = _exchange_now_ms()
@@ -1759,7 +1771,7 @@ class EdgeHunterApp:
 
     async def _evaluate_phase_5m(self, symbol: str, closed_at: int | None, trigger_kind: str) -> None:
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         now_ms = _exchange_now_ms()
         event_ms = closed_at if closed_at is not None else now_ms
         trigger_tf = "1m" if trigger_kind == "breakout_short" else "5m"
@@ -1828,7 +1840,7 @@ class EdgeHunterApp:
 
     async def _phase_closes(self):
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         await self._history_ready.wait()
         now_seed = _exchange_now_ms()
         for sym, st in tuple(self.pump_dump_engine.states.items()):
@@ -2070,13 +2082,13 @@ class EdgeHunterApp:
 
     async def _course_closes(self) -> None:
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         while not self._stop.is_set():
             self._schedule_strategy(await self.feed.structure_closes.get())
 
     async def _publish_hot_snapshot(self, symbol: str, now_ms: int) -> None:
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
         if snapshot.price is None or not math.isfinite(snapshot.price) or snapshot.price <= 0:
             return
@@ -2088,7 +2100,7 @@ class EdgeHunterApp:
         derivs.setdefault("as_of_ms", now_ms)
 
         oi_samples = tuple(self.feed.pump_dump_oi(symbol) or ())
-        hot_flows_init = list(self.feed.store.chart_flow_points(symbol, as_of_ms=now_ms))
+        hot_flows_init = self.feed.store.chart_flow_points(symbol, as_of_ms=now_ms)
         fresh_phase = dict(self._fresh_phase_context(symbol, snapshot.price))
         data_gaps = tuple(self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True) or ())
         walls_raw = self.coin_states.book_walls(snapshot, self.feed)
@@ -2137,8 +2149,9 @@ class EdgeHunterApp:
         _, raw_books = self.feed.diagnostic_market_inputs(symbol, now_ms, include_trades=False)
         books = {venue: dict(frame) if isinstance(frame, dict) else frame for venue, frame in raw_books.items()}
         pd_st = self.pump_dump_engine.states.get(symbol)
-        pd_meta = (
-            {
+        pd_meta = None
+        if pd_st is not None:
+            pd_meta = {
                 "tags": tuple(pd_st.tags) if pd_st.tags else (),
                 "macro_invalidation": pd_st.macro_invalidation or pd_st.last_protected_hl,
                 "local_invalidation": pd_st.local_invalidation,
@@ -2148,8 +2161,6 @@ class EdgeHunterApp:
                 "continuation_long_plan": pd_st.continuation_long_plan,
                 "pump_trade_plan": pd_st.pump_trade_plan,
             }
-            if pd_st is not None else None
-        )
         breadth = self.coin_states.core_breadth(self.feed.symbols, now_ms)
 
         def _compute_hot_payload():
@@ -2264,7 +2275,7 @@ class EdgeHunterApp:
 
     async def _data_pipeline(self) -> None:
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         next_zone_prune = 0.0
         while not self._stop.is_set():
             now_ms = _exchange_now_ms()
@@ -2607,7 +2618,7 @@ class EdgeHunterApp:
                                                              json.dumps(payload, allow_nan=False))
                 scalp = await scalp_projection(pool.fetch_all, stamp)
                 scalp_json = await asyncio.to_thread(
-                    lambda: meteorjson.dumps(scalp, option=meteorjson.OPT_NON_STR_KEYS).decode(),
+                    lambda data=scalp: meteorjson.dumps(data, option=meteorjson.OPT_NON_STR_KEYS).decode(),
                 )
                 await self.repo.publish_runtime_snapshot("system", "scalp", stamp, scalp_json)
                 rejects_json = json.dumps(self.reject_diagnostics.snapshot(as_of_ms=stamp), allow_nan=False)
@@ -2660,7 +2671,7 @@ class EdgeHunterApp:
 
     async def _persist_asset_metadata(self) -> None:
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         for symbol in self.feed.symbols:
             metadata = self.feed.store.asset_metadata(symbol)
             if metadata is None:
@@ -2674,7 +2685,7 @@ class EdgeHunterApp:
 
     async def _evaluate_pump_dump_outcomes(self, now_ms: int) -> None:
         if self.feed is None:
-            raise RuntimeError('Market feed is not initialized')
+            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         recent_ms = now_ms - 26 * 3_600_000
         check_archive = self._last_pump_archive_check is None or now_ms - self._last_pump_archive_check >= 3_600_000
         if check_archive:
@@ -2715,12 +2726,12 @@ class EdgeHunterApp:
                 except Exception as exc:
                     self._record_error("pump_dump_outcome_candles", exc, symbol=row["symbol"])
                     continue
-                args = dict(
-                    direction=row["direction"], entry_price=row["entry_price"],
-                    candles_1m=candles, ts_ms=ts_ms, horizon_ms=h_ms,
-                    sl_price=row["sl_price"], tp1_price=row["tp1_price"], legacy_window=legacy,
-                    require_entry=require_entry, cost_pct=pump_round_trip_cost_pct(row["spread_bps"]),
-                )
+                args = {
+                    "direction": row["direction"], "entry_price": row["entry_price"],
+                    "candles_1m": candles, "ts_ms": ts_ms, "horizon_ms": h_ms,
+                    "sl_price": row["sl_price"], "tp1_price": row["tp1_price"], "legacy_window": legacy,
+                    "require_entry": require_entry, "cost_pct": pump_round_trip_cost_pct(row["spread_bps"]),
+                }
                 outcome = evaluate_outcome_horizon(**args)
                 if outcome is None and ts_ms < expiry_ms:
                     outcome = HorizonOutcome(None, None, None, "CENSORED_DATA_GAP")
@@ -2870,7 +2881,7 @@ class EdgeHunterApp:
 
     async def _macro_reminders_loop(self) -> None:
         if self.bot is None:
-            raise RuntimeError('Telegram bot is not initialized')
+            raise RuntimeError(TELEGRAM_BOT_NOT_INITIALIZED)
         await self._external_first_refresh.wait()
         moscow = timezone(timedelta(hours=3))
         while not self._stop.is_set():
@@ -2951,14 +2962,14 @@ async def _run(mode: str) -> None:
 
         await serve_delivery(
             os.getenv("EDGEHUNTER_V2_DB", str(DEFAULT_DB_PATH)),
-            os.getenv("EDGEHUNTER_PARQUET_DIR", "data/parquet"),
+            os.getenv("EDGEHUNTER_PARQUET_DIR", DEFAULT_PARQUET_DIR),
             int(os.getenv("EDGEHUNTER_V2_PORT", "8765")),
         )
         return
     service = EdgeHunterApp(
         mode=mode,
         db_path=os.getenv("EDGEHUNTER_V2_DB", str(DEFAULT_DB_PATH)),
-        parquet_path=os.getenv("EDGEHUNTER_PARQUET_DIR", "data/parquet"),
+        parquet_path=os.getenv("EDGEHUNTER_PARQUET_DIR", DEFAULT_PARQUET_DIR),
         host="127.0.0.1", port=int(os.getenv("EDGEHUNTER_V2_PORT", "8765")),
         top_n=int(os.getenv("EDGEHUNTER_V2_TOP_N", "70")),
         minute_alert_config=MinuteAlertConfig(

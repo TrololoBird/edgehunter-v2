@@ -49,11 +49,17 @@ def test_public_pump_dump_evaluation_emits_ordered_shadow_levels(kind, phase, or
         assert rejected.shadow_rejections["DUMP_CONTINUATION_SHORT"]["reason"] == "vwap_break"
     initial = asdict(state)
     signal = engine.evaluate_state(state, snapshot, oi_samples=oi)
-    assert signal is not None and signal.signal_type == kind
-    assert signal.send_to_telegram and not signal.is_trade_entry
-    assert signal.pump_trade_plan and signal.pump_trade_plan["shadow"] is True
-    assert signal.rr_net is not None and signal.rr_net >= 1.8
-    assert signal.sl_price is not None and signal.tp1_price is not None and signal.tp2_price is not None
+    assert signal is not None
+    assert signal.signal_type == kind
+    assert signal.send_to_telegram
+    assert not signal.is_trade_entry
+    assert signal.pump_trade_plan
+    assert signal.pump_trade_plan["shadow"] is True
+    assert signal.rr_net is not None
+    assert signal.rr_net >= 1.8
+    assert signal.sl_price is not None
+    assert signal.tp1_price is not None
+    assert signal.tp2_price is not None
     levels = (signal.sl_price, signal.entry_price, signal.tp1_price, signal.tp2_price)
     assert levels == tuple(sorted(levels, reverse=signal.direction == "SHORT"))
     assert abs(signal.tp2_price - signal.entry_price) <= min(
@@ -80,8 +86,10 @@ def test_shadow_breakeven_moves_stop_after_favorable_excursion(direction, stop, 
                 horizon_ms=120_000, sl_price=stop, tp1_price=target)
     base = evaluate_outcome_horizon(**args)
     protected = evaluate_outcome_horizon(**args, be_after_1r=True)
-    assert base is not None and base[3] == "NO_EXIT_IN_WINDOW"
-    assert protected is not None and protected[2:4] == (0, "BE_AFTER_1R")
+    assert base is not None
+    assert base[3] == "NO_EXIT_IN_WINDOW"
+    assert protected is not None
+    assert protected[2:4] == (0, "BE_AFTER_1R")
 
 
 @pytest.mark.parametrize(("qty", "baseline_offset", "qualified"), [
@@ -103,7 +111,8 @@ def test_stair_step_pump_requires_non_shrinking_quantity_and_causal_baseline(qty
         return
     assert state.impulse_origin_price == 100
     assert state.impulse_high == 131
-    assert state.imp_vwap and state.imp_poc
+    assert state.imp_vwap
+    assert state.imp_poc
 
 
 def test_daily_poc_requires_coverage_from_confirmed_session_start():

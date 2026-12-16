@@ -20,6 +20,76 @@ from storage.parquet_schema import CANDLE_FIELDS, CANDLES, FLOW, FLOW_FIELDS, FL
 
 logger = logging.getLogger(__name__)
 _scan_fallbacks = 0
+_DAY_FILE = "day.parquet"
+_PARQUET_FILES = "*.parquet"
+
+
+def _read_market_files(files, predicate, schema):
+    global _scan_fallbacks
+    paths = sorted(files)
+    if not paths:
+        return []
+    if len(paths) > 1 and all(p.name == _DAY_FILE or p.name.startswith("stage-") for p in paths):
+        reason = "different physical schemas or missing ingested_ns"
+        try:
+            # Let the strict batch scan validate schemas instead of opening every footer twice.
+            # Old files without ingestion stamps still need the per-file normalization below.
+            scan = pl.scan_parquet(paths, missing_columns="raise", extra_columns="raise")
+            if "ingested_ns" in scan.collect_schema():
+                frame = scan.filter(predicate).collect()
+                return [] if frame.is_empty() else [normalized(frame, schema)]
+        except pl.exceptions.PolarsError as exc:
+            reason = type(exc).__name__
+        _scan_fallbacks += 1
+        logger.debug("Parquet per-segment scan fallback #%d (%s): %d files", _scan_fallbacks, reason, len(paths))
+    frames = []
+    for path in paths:
+        frame = (
+            pl.scan_parquet(path)
+            .filter(predicate)
+            .collect()
+        )
+        if frame.is_empty():
+            continue
+        ingested_ns = legacy_ingested_ns(path) if "ingested_ns" not in frame.columns else 0
+        frames.append(normalized(frame, schema, ingested_ns=ingested_ns))
+    return frames
+
+
+def _legacy_market_files(root, symbols, timeframe, first_day, last_day, start_ms, end_ms):
+    for name in symbols:
+        for path in (root / name / timeframe).glob(_PARQUET_FILES):
+            if not first_day[:7] <= path.name[:7] <= last_day[:7]:
+                continue
+            segment = SEGMENT.fullmatch(path.name)
+            if segment and (int(segment[3]) < start_ms or int(segment[2]) > end_ms):
+                continue
+            yield path
+
+
+def _read_partitioned_market_files(root_v2, first_day, last_day, predicate, schema):
+    today_utc = time.strftime("%Y-%m-%d", time.gmtime())
+    frames = []
+    closed_days: list[Path] = []
+    for folder in sorted(root_v2.glob("*")):
+        if not first_day <= folder.name <= last_day:
+            continue
+        day_file = folder / _DAY_FILE
+        if folder.name < today_utc and day_file.exists() and not any(p.name != _DAY_FILE for p in folder.glob(_PARQUET_FILES)):
+            closed_days.append(day_file)
+            continue
+        with partition_lock(day_file, shared=True):
+            try:
+                frames.extend(_read_market_files(folder.glob(_PARQUET_FILES), predicate, schema))
+            except FileNotFoundError:
+                with partition_lock(day_file, shared=True):
+                    frames.extend(_read_market_files(folder.glob(_PARQUET_FILES), predicate, schema))
+    if closed_days:
+        try:
+            frames.extend(_read_market_files(closed_days, predicate, schema))
+        except FileNotFoundError:
+            frames.extend(_read_market_files([p for p in closed_days if p.exists()], predicate, schema))
+    return frames
 
 
 def _market_rows(root: Path, symbol: str | Sequence[str], timeframe: str, start_ms: int, end_ms: int, *,
@@ -37,72 +107,16 @@ def _market_rows(root: Path, symbol: str | Sequence[str], timeframe: str, start_
     last_day = time.strftime("%Y-%m-%d", time.gmtime(end_ms / 1000))
     root_v2 = root / "candles" / timeframe if candles else root / "flow"
 
-    def read_files(files):
-        global _scan_fallbacks
-        paths = sorted(files)
-        if not paths:
-            return []
-        if len(paths) > 1 and all(p.name == "day.parquet" or p.name.startswith("stage-") for p in paths):
-            reason = "different physical schemas or missing ingested_ns"
-            try:
-                # Let the strict batch scan validate schemas instead of opening every footer twice.
-                # Old files without ingestion stamps still need the per-file normalization below.
-                scan = pl.scan_parquet(paths, missing_columns="raise", extra_columns="raise")
-                if "ingested_ns" in scan.collect_schema():
-                    frame = scan.filter(predicate).collect()
-                    return [] if frame.is_empty() else [normalized(frame, schema)]
-            except pl.exceptions.PolarsError as exc:
-                reason = type(exc).__name__
-            _scan_fallbacks += 1
-            logger.debug("Parquet per-segment scan fallback #%d (%s): %d files", _scan_fallbacks, reason, len(paths))
-        frames = []
-        for path in paths:
-            frame = (
-                pl.scan_parquet(path)
-                .filter(predicate)
-                .collect()
-            )
-            if frame.is_empty():
-                continue
-            ingested_ns = legacy_ingested_ns(path) if "ingested_ns" not in frame.columns else 0
-            frames.append(normalized(frame, schema, ingested_ns=ingested_ns))
-        return frames
-
-    def legacy_files():
-        for name in symbols:
-            for path in (root / name / timeframe).glob("*.parquet"):
-                if not first_day[:7] <= path.name[:7] <= last_day[:7]:
-                    continue
-                segment = SEGMENT.fullmatch(path.name)
-                if segment and (int(segment[3]) < start_ms or int(segment[2]) > end_ms):
-                    continue
-                yield path
+    def read_legacy():
+        paths = _legacy_market_files(root, symbols, timeframe, first_day, last_day, start_ms, end_ms)
+        return _read_market_files(paths, predicate, schema)
 
     try:
-        frames = read_files(legacy_files())
+        frames = read_legacy()
     except FileNotFoundError:
         # A legacy compactor publishes the merged file before removing inputs.
-        frames = read_files(legacy_files())
-    today_utc = time.strftime("%Y-%m-%d", time.gmtime())
-    closed_days: list[Path] = []
-    for folder in sorted(root_v2.glob("*")):
-        if not first_day <= folder.name <= last_day:
-            continue
-        day_file = folder / "day.parquet"
-        if folder.name < today_utc and day_file.exists() and not any(p.name != "day.parquet" for p in folder.glob("*.parquet")):
-            closed_days.append(day_file)
-            continue
-        with partition_lock(day_file, shared=True):
-            try:
-                frames.extend(read_files(folder.glob("*.parquet")))
-            except FileNotFoundError:
-                with partition_lock(day_file, shared=True):
-                    frames.extend(read_files(folder.glob("*.parquet")))
-    if closed_days:
-        try:
-            frames.extend(read_files(closed_days))
-        except FileNotFoundError:
-            frames.extend(read_files([p for p in closed_days if p.exists()]))
+        frames = read_legacy()
+    frames.extend(_read_partitioned_market_files(root_v2, first_day, last_day, predicate, schema))
     if not frames:
         return None
     if raw_flow and not candles:
@@ -249,7 +263,7 @@ class ParquetRecorder:
                 "in_app_compaction_enabled": self.compact_interval_s > 0,
                 "in_app_compaction_errors": self.compaction_errors}
 
-    async def start(self) -> None:
+    def start(self) -> None:
         if self._worker is None:
             self._worker = asyncio.create_task(self._run())
 
@@ -302,7 +316,7 @@ class ParquetRecorder:
 
     async def record(self, record: ParquetRecord) -> None:
         if self._worker is None:
-            await self.start()
+            self.start()
         if self._closing.is_set():
             raise RuntimeError("Parquet writer is closing")
         await self._enqueue(record)
@@ -536,7 +550,7 @@ class ParquetRecorder:
                     + self._write_partition(folder, recs[mid:], ingested_ns, retry))
         try:
             folder.mkdir(parents=True, exist_ok=True)
-            base = folder / "day.parquet"
+            base = folder / _DAY_FILE
             self._stage_seq += 1
             stage_path = folder / f"stage-{ingested_ns}-{self._stage_seq:04d}.parquet"
             with partition_lock(base):

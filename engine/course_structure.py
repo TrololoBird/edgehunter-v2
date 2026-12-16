@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from copy import replace
+from dataclasses import dataclass
 from functools import lru_cache
 from statistics import median
 
@@ -221,6 +222,12 @@ def base_profile(bars, low, high, width_ms, minutes):
     smaller, larger = sorted((timestamps, minutes), key=len)
     covered = sum(stamp in larger for stamp in smaller)
     return fallback, "body70_wicks30", 100 * covered / len(timestamps)
+
+
+def _breakout_sign(first: Candle, second: Candle, low: float, high: float) -> int:
+    if _two_bodies(first, second, high, 1):
+        return 1
+    return -1 if _two_bodies(first, second, low, -1) else 0
 
 
 def _two_bodies(a: Candle, b: Candle, boundary: float, sign: int) -> bool:
@@ -543,8 +550,7 @@ def range_levels(snapshot: MarketSnapshot, tf: str, bars: tuple[Candle, ...],
                     ranges.append(_zone(snapshot.symbol, meta, bars[ready+1:], sign))
             low, high = wick_low, wick_high
             for j in range(ready + 2, min(len(bars), ready + 73)):
-                sign = (1 if _two_bodies(bars[j-1], bars[j], high, 1) else
-                        -1 if _two_bodies(bars[j-1], bars[j], low, -1) else 0)
+                sign = _breakout_sign(bars[j-1], bars[j], low, high)
                 if not sign:
                     continue
                 full_base = bars[start : j - 1]
@@ -600,8 +606,10 @@ def reversal_levels(symbol: str, tf: str, bars: tuple[Candle, ...], pivots: tupl
             broad = [p for p in pivots[:i + 1] if endpoint.index - p.index <= 48]
             broad_trend = structural_trend(tuple(broad[:-2]))
             senior = senior_trend(bars[j].ts_ms + width) if senior_trend else 0
-            kind = ("POC" if broad_trend == sign and senior == sign else
-                    "PP_TRUE" if true_reversal and broad_trend == -sign else "PP_EARLY")
+            if broad_trend == sign and senior == sign:
+                kind = "POC"
+            else:
+                kind = "PP_TRUE" if true_reversal and broad_trend == -sign else "PP_EARLY"
             meta = StructureLevel(tf, kind, "LONG" if sign > 0 else "SHORT", wick.ts_ms,
                                   bars[j].ts_ms + width, base_low, base_high,
                                   edge, max(low, base_low), min(high, base_high), 0, 0.0, "pivot_wick",
@@ -711,7 +719,7 @@ def stop_volume_levels(symbol: str, tf: str, bars: tuple[Candle, ...],
     for j in range(55, len(bars)):
         a, b = bars[j-1:j+1]
         counts = sorted(range(4, min(20, j - 51) + 1), reverse=True,
-                        key=lambda size: sum(row.volume for row in bars[j-1-size:j-1]) / size)
+                        key=lambda size, j=j: sum(row.volume for row in bars[j-1-size:j-1]) / size)
         for count in counts:
             end = j - 1
             start = end - count
@@ -721,7 +729,7 @@ def stop_volume_levels(symbol: str, tf: str, bars: tuple[Candle, ...],
             span = high - low
             if span <= 0:
                 continue
-            sign = 1 if _two_bodies(a, b, high, 1) else -1 if _two_bodies(a, b, low, -1) else 0
+            sign = _breakout_sign(a, b, low, high)
             direction = "LONG" if sign > 0 else "SHORT"
             if not sign or (base[0].ts_ms, direction) in used:
                 continue
@@ -811,7 +819,7 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None, counts=None)
             for other in senior_timeframes(tf)
         )
 
-        def structures():
+        def structures(tf=tf, bars=bars):
             def dominant(stamp):
                 return next((trend for other in senior_timeframes(tf)
                              if (trend := historical_trend(other, stamp))), 0)
@@ -851,7 +859,8 @@ def course_levels(snapshot: MarketSnapshot, *, geometry_cache=None, counts=None)
             for z in eligible
         )
         stop_levels.extend(cached(tf, "stop_volume", (end, bars, parent_geometry, minute_revision(tf, bars)),
-                             lambda: stop_volume_levels(snapshot.symbol, tf, bars, eligible, minutes)))
+                             lambda tf=tf, bars=bars, eligible=eligible: stop_volume_levels(
+                                 snapshot.symbol, tf, bars, eligible, minutes)))
     levels.extend(retain_compact(stop_levels))
     pp_confirmations = {}
     for zone in levels:

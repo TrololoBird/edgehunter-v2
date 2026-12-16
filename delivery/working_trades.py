@@ -182,9 +182,12 @@ async def read_working_trades(pool, *, signal_id=None, source=None, limit=100, o
     for plan in plans:
         plan["markouts"] = json.loads(plan.pop("markouts_json") or "null")
         published, entered = plan["tg_published_at_ms"], plan["entered_at_ms"]
-        plan["publish_vs_entry"] = ("unknown" if published is None or entered is None else
-                                    "before_entry" if published < entered else
-                                    "after_entry" if published > entered else "same_timestamp")
+        if published is None or entered is None:
+            plan["publish_vs_entry"] = "unknown"
+        elif published < entered:
+            plan["publish_vs_entry"] = "before_entry"
+        else:
+            plan["publish_vs_entry"] = "after_entry" if published > entered else "same_timestamp"
         plan["publish_vs_entry_ms"] = published - entered if published is not None and entered is not None else None
         plan["missed_reason"] = plan["reject_reason"] if plan["state"] == "MISSED" else None
         plan["missed_reason_ru"] = REJECT_REASONS_RU.get(plan["missed_reason"], plan["missed_reason"])
@@ -225,7 +228,7 @@ def model_summary(plans, outcomes, hits):
     paired = {}
     for letter in ("a", "b"):
         reason_field, ts_field, r_field = (f"track_{letter}_{suffix}" for suffix in ("exit_reason", "exit_ts_ms", "r"))
-        track_rows = sorted((row for row in outcomes if row[r_field] is not None), key=lambda row: row[ts_field] or 0)
+        track_rows = sorted((row for row in outcomes if row[r_field] is not None), key=lambda row, field=ts_field: row[field] or 0)
         n = len(track_rows)
         reasons = Counter(row[reason_field] for row in track_rows)
         event_field = "tp1_partial" if letter == "a" else "tp1_touch"

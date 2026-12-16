@@ -75,5 +75,5 @@ for archive in "$STAGING"/*.gz; do
 done
 printf 'Online SQLite journal backup saved in %s\n' "$DST"
 STATE="$APP/data/scanner_state_v2.json"
-[ ! -f "$STATE" ] || cp -p "$STATE" "$DST/"
+[[ ! -f "$STATE" ]] || cp -p "$STATE" "$DST/"
 find /var/backups/edgehunter -mindepth 1 -maxdepth 1 -type d -mtime +7 -exec rm -rf {} +

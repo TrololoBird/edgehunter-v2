@@ -2,7 +2,8 @@
 
 from bisect import bisect_right
 import math
-from dataclasses import dataclass, replace
+from copy import replace
+from dataclasses import dataclass
 from typing import Mapping, Optional, Sequence
 
 from core.instruments import split_contract_base
@@ -10,6 +11,7 @@ from core.math_utils import round_to_tick
 from core.types import Candle
 from strategies.market_context import sampled_oi
 
+CEX_EST_LAYER_NAME = "CEX Est"
 HL_MAX_POSITION_AGE_MS = 40 * 60_000
 
 
@@ -289,7 +291,7 @@ class LiquidationMapEngine:
         )
         total_weight = sum(weight for _, weight in leverage_grid)
         if total_weight <= 0:
-            return LiquidationLayer("CEX Est", (), False, note="Нет допустимого плеча для расчётной сетки",
+            return LiquidationLayer(CEX_EST_LAYER_NAME, (), False, note="Нет допустимого плеча для расчётной сетки",
                                     reason="no_supported_leverage")
 
         if source.candles_15m is not None:
@@ -312,7 +314,7 @@ class LiquidationMapEngine:
             return None
         if source.oi_delta_usd <= 0:
             return LiquidationLayer(
-                "CEX Est", (), True, note="Нет активных расчётных корзин CEX (24ч)"
+                CEX_EST_LAYER_NAME, (), True, note="Нет активных расчётных корзин CEX (24ч)"
             )
         bins = []
         burned = 0
@@ -330,7 +332,7 @@ class LiquidationMapEngine:
                     burned += 1
                     continue
                 bins.append(LiqBin(liq_price, side, allocated, ("cex_est",), 1, cex_est_usd=allocated))
-        return LiquidationLayer("CEX Est", tuple(bins), True, burned_baskets=burned,
+        return LiquidationLayer(CEX_EST_LAYER_NAME, tuple(bins), True, burned_baskets=burned,
                                 note="Оценка распределена симметрично по сторонам; это не фактические позиции")
 
     def _cex_cumulative_24h_layer(
@@ -382,23 +384,7 @@ class LiquidationMapEngine:
                 continue
             if delta_qty > 0:
                 delta_usd = delta_qty * bar.close
-                lsr_map = source.long_short_ratios or {}
-                ratio = lsr_map.get(bar.ts_ms)
-                if ratio is None:
-                    ratio = lsr_map.get(bar_close_ms)
-                if ratio is not None and math.isfinite(ratio) and 0.0 <= ratio <= 1.0:
-                    pass
-                else:
-                    qv, tbq = bar.quote_volume, bar.taker_buy_quote
-                    if (qv is not None and math.isfinite(qv) and qv > 0
-                            and tbq is not None and math.isfinite(tbq) and 0 <= tbq <= qv):
-                        ratio = tbq / qv
-                    elif bar.close > bar.open:
-                        ratio = 0.55
-                    elif bar.close < bar.open:
-                        ratio = 0.45
-                    else:
-                        ratio = 0.50
+                ratio = _cumulative_long_share(source.long_short_ratios, bar, bar_close_ms)
                 long_share = max(0.25, min(0.75, ratio))
                 short_share = 1.0 - long_share
                 for leverage, weight in leverage_grid:
@@ -453,11 +439,11 @@ class LiquidationMapEngine:
 
         if not bins:
             return LiquidationLayer(
-                "CEX Est", (), True, burned_baskets=burned,
+                CEX_EST_LAYER_NAME, (), True, burned_baskets=burned,
                 note="Нет активных расчётных корзин CEX (24ч)",
             )
         return LiquidationLayer(
-            "CEX Est", tuple(bins), True, burned_baskets=burned,
+            CEX_EST_LAYER_NAME, tuple(bins), True, burned_baskets=burned,
             note="Накопительная 24ч оценка Binance с направленным перекосом, sweep и decay; это не фактические позиции",
         )
 
@@ -560,6 +546,24 @@ def stop_liquidation_magnet(direction, stop, atr, bins, *, min_cex_usd=10_000, m
     _, _, price, source = min(candidates)
     return {"tag": "SL_BEFORE_LIQ_MAGNET", "price": price, "source": source,
             "distance_atr": abs(stop - price) / atr}
+
+
+def _cumulative_long_share(ratios, bar: Candle, bar_close_ms: int) -> float:
+    lsr_map = ratios or {}
+    ratio = lsr_map.get(bar.ts_ms)
+    if ratio is None:
+        ratio = lsr_map.get(bar_close_ms)
+    if ratio is not None and math.isfinite(ratio) and 0.0 <= ratio <= 1.0:
+        return ratio
+    qv, tbq = bar.quote_volume, bar.taker_buy_quote
+    if (qv is not None and math.isfinite(qv) and qv > 0
+            and tbq is not None and math.isfinite(tbq) and 0 <= tbq <= qv):
+        return tbq / qv
+    if bar.close > bar.open:
+        return 0.55
+    if bar.close < bar.open:
+        return 0.45
+    return 0.50
 
 
 def _hyperliquid_coin(symbol: Optional[str]) -> tuple[Optional[str], int]:

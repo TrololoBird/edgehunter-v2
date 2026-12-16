@@ -13,6 +13,7 @@ from core.math_utils import wilder_atr
 from core.types import Candle, MarketSnapshot
 
 
+NEGATIVE_TIMESTAMP = "ts_ms не может быть отрицательным"
 TIMEFRAME_MS = {
     "1m": 60_000,
     "5m": 300_000,
@@ -162,7 +163,7 @@ class CandleRingBuffer:
         if candle.high < max(candle.open, candle.close, candle.low) or candle.low > min(candle.open, candle.close):
             raise ValueError("Некорректный диапазон свечи")
         if candle.ts_ms < 0:
-            raise ValueError("ts_ms не может быть отрицательным")
+            raise ValueError(NEGATIVE_TIMESTAMP)
         latest_idx = (self._head - 1) % self.capacity
         if self._count and candle.ts_ms < int(self._rows[latest_idx]["ts_ms"]):
             return False
@@ -188,11 +189,7 @@ class CandleRingBuffer:
         if not candles:
             return 0
         if self._count == 0:
-            added = 0
-            for candle in sorted(candles, key=lambda c: c.ts_ms):
-                if self.append(candle):
-                    added += 1
-            return added
+            return sum(self.append(candle) for candle in sorted(candles, key=lambda c: c.ts_ms))
         start = (self._head - self._count) % self.capacity
         indices = (start + np.arange(self._count)) % self.capacity
         by_ts: dict[int, Candle] = {
@@ -200,19 +197,8 @@ class CandleRingBuffer:
         }
         before = len(by_ts)
         for candle in candles:
-            values = (candle.open, candle.high, candle.low, candle.close, candle.volume)
-            if not all(math.isfinite(v) for v in values):
-                continue
-            if candle.ts_ms < 0 or candle.high < max(candle.open, candle.close, candle.low) or candle.low > min(candle.open, candle.close):
-                continue
-            existing = by_ts.get(candle.ts_ms)
-            if existing is not None and (candle.quote_volume is None or candle.taker_buy_quote is None):
-                candle = Candle(
-                    candle.ts_ms, candle.open, candle.high, candle.low, candle.close, candle.volume,
-                    candle.quote_volume if candle.quote_volume is not None else existing.quote_volume,
-                    candle.taker_buy_quote if candle.taker_buy_quote is not None else existing.taker_buy_quote,
-                )
-            by_ts[candle.ts_ms] = candle
+            if self._valid_merge_candle(candle):
+                by_ts[candle.ts_ms] = self._preserve_candle_volume(candle, by_ts.get(candle.ts_ms))
         merged = [by_ts[ts] for ts in sorted(by_ts)[-self.capacity:]]
         self._head = 0
         self._count = 0
@@ -220,6 +206,26 @@ class CandleRingBuffer:
             self.append(candle)
         self.revision += 1
         return max(0, len(by_ts) - before)
+
+    @staticmethod
+    def _valid_merge_candle(candle: Candle) -> bool:
+        values = (candle.open, candle.high, candle.low, candle.close, candle.volume)
+        return (
+            all(math.isfinite(value) for value in values)
+            and candle.ts_ms >= 0
+            and candle.high >= max(candle.open, candle.close, candle.low)
+            and candle.low <= min(candle.open, candle.close)
+        )
+
+    @staticmethod
+    def _preserve_candle_volume(candle: Candle, existing: Candle | None) -> Candle:
+        if existing is None or (candle.quote_volume is not None and candle.taker_buy_quote is not None):
+            return candle
+        return Candle(
+            candle.ts_ms, candle.open, candle.high, candle.low, candle.close, candle.volume,
+            candle.quote_volume if candle.quote_volume is not None else existing.quote_volume,
+            candle.taker_buy_quote if candle.taker_buy_quote is not None else existing.taker_buy_quote,
+        )
 
     def _row_to_candle(self, row) -> Candle:
         return Candle(
@@ -342,9 +348,7 @@ class _FlowRing:
                     if not valid[offset] and previous[valid_field]:
                         vals[offset] = float(previous[value_field])
                         valid[offset] = True
-                if not valid[3] and previous["oi_agg_valid"]:
-                    mask = int(previous["oi_venues_mask"])
-                elif not mask and previous["oi_agg_valid"]:
+                if (not valid[3] or not mask) and previous["oi_agg_valid"]:
                     mask = int(previous["oi_venues_mask"])
             elif ts_ms < int(timestamps[-1]):
                 row = np.array([(
@@ -706,7 +710,7 @@ class SnapshotStore:
         bids: Sequence[Sequence[float]], asks: Sequence[Sequence[float]],
     ) -> None:
         if ts_ms < 0:
-            raise ValueError("ts_ms не может быть отрицательным")
+            raise ValueError(NEGATIVE_TIMESTAMP)
         self.ensure_symbol(symbol)
         bid_rows = _clean_book_side(bids, reverse=True)
         ask_rows = _clean_book_side(asks, reverse=False)
@@ -751,7 +755,7 @@ class SnapshotStore:
     ) -> None:
         self.ensure_symbol(symbol)
         if ts_ms < 0:
-            raise ValueError("ts_ms не может быть отрицательным")
+            raise ValueError(NEGATIVE_TIMESTAMP)
         values = (price, funding_rate, ls_global, top_ratio)
         for value in values:
             if value is not None and not math.isfinite(value):
@@ -865,24 +869,28 @@ class SnapshotStore:
     def course_entry_flow(self, symbol: str, *, as_of_ms: int) -> dict:
         """Reconstruct event-time context from retained samples, not feed arrival times."""
         ring = self._flows.get(symbol)
-        window = TIMEFRAME_MS["15m"]
         context = {"source": "event_time_flow_buffer", "as_of_ms": as_of_ms}
         for field in ("spot_cvd", "futures_cvd", "oi_usd"):
-            sample = ring._at_or_before(field, as_of_ms, window) if ring is not None else None
-            age = as_of_ms - sample[0] if sample else None
-            max_age = 300_000 if field == "oi_usd" else FLOW_FRESH_MAX_AGE_MS
-            fresh = age is not None and age <= max_age
-            baseline = (
-                ring._at_or_before(field, as_of_ms - window, max_age)
-                if fresh and ring is not None else None
-            )
-            context[field] = {
-                "value": sample[1] if fresh else None,
-                "sample_age_ms": age,
-                "sample_status": "fresh" if fresh else "stale" if sample else "missing",
-                "delta_15m": sample[1] - baseline[1] if baseline and sample[0] > baseline[0] else None,
-            }
+            context[field] = self._course_flow_context(ring, field, as_of_ms)
         return context
+
+    @staticmethod
+    def _course_flow_context(ring, field, as_of_ms):
+        window = TIMEFRAME_MS["15m"]
+        sample = ring._at_or_before(field, as_of_ms, window) if ring is not None else None
+        if sample is None:
+            return {"value": None, "sample_age_ms": None, "sample_status": "missing", "delta_15m": None}
+        age = as_of_ms - sample[0]
+        max_age = 300_000 if field == "oi_usd" else FLOW_FRESH_MAX_AGE_MS
+        if age > max_age:
+            return {"value": None, "sample_age_ms": age, "sample_status": "stale", "delta_15m": None}
+        baseline = ring._at_or_before(field, as_of_ms - window, max_age)
+        return {
+            "value": sample[1],
+            "sample_age_ms": age,
+            "sample_status": "fresh",
+            "delta_15m": sample[1] - baseline[1] if baseline and sample[0] > baseline[0] else None,
+        }
 
     def latest_cvd(self, symbol: str, field: str, *, as_of_ms: int) -> float | None:
         ring = self._flows.get(symbol)

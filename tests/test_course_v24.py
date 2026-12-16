@@ -55,7 +55,8 @@ def test_hybrid_hvn_supplies_tp1_after_structural_candidates():
     hvns = [(level, "1h", "hvn_profile") for level in hybrid_profile_nodes(bars)]
     args = (100, 98.5, 105, 1.5, 5, 1, .001, .01, "floor")
     result = select_course_tp1(zone.structure, hvns, *args, counter_trend=False)
-    assert 101.9 <= result[0] <= 102.1 and result[1:] == ("1h", "hvn_profile")
+    assert 101.9 <= result[0] <= 102.1
+    assert result[1:] == ("1h", "hvn_profile")
     assert select_course_tp1(zone.structure, [*hvns, (101.7, "15m", "zone")],
                        *args, counter_trend=False) == (101.7, "15m", "zone")
 
@@ -106,7 +107,8 @@ def test_partial_senior_alignment_and_context_penalties_are_accounted():
                                  confirmed=False, flow=-10,
                                  indicator_confirmed=True, structural_tp1=True, context_penalties=-20)
     assert factors["htf"] == 15
-    assert factors["flow"] == -10 and factors["context_penalties"] == -20
+    assert factors["flow"] == -10
+    assert factors["context_penalties"] == -20
     assert score == sum(factors.values()) == 45
 
 

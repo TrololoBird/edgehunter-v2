@@ -43,9 +43,12 @@ def test_historic_alt_oi_preserves_qty_when_causal_price_missing():
 
     data = {"timestamp": 1_800_000, "openInterestAmount": 500.}
     point = historical_alt_oi_point(data, {1_801_000: 30., 899_000: 2.}, qty_scale=1.)
-    assert point is not None and point.oi_qty == 500 and point.oi_usd is None
+    assert point is not None
+    assert point.oi_qty == 500
+    assert point.oi_usd is None
     point = historical_alt_oi_point(data, {1_500_000: 2., 1_801_000: 30.}, qty_scale=1.)
-    assert point is not None and point.oi_usd == 1000
+    assert point is not None
+    assert point.oi_usd == 1000
 
 
 def test_cancelled_gap_repair_keeps_inflight_range_and_concurrent_extension():
@@ -178,6 +181,7 @@ def test_compactor_reports_corrupt_partition_without_removing_source(tmp_path):
     source = folder / "stage-broken.parquet"
     source.write_bytes(b"invalid parquet")
     result = compact(tmp_path, before_ms=86_400_000)
-    assert result.partitions == 0 and len(result.errors) == 1
+    assert result.partitions == 0
+    assert len(result.errors) == 1
     assert result.errors[0].partition == str(folder)
     assert source.read_bytes() == b"invalid parquet"

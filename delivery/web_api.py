@@ -68,6 +68,14 @@ from strategies.market_context import flow_confirmation
 from strategies.post_impulse import snapshot_post_impulse
 
 logger = logging.getLogger(__name__)
+PUMP_DUMP_STATE_SQL = "SELECT state_json FROM pump_dump_state WHERE symbol=?"
+DOMAIN_VALIDATION_RESPONSE = {
+    "description": "Invalid request parameter or unsupported market input",
+    "content": {"application/json": {"schema": {"anyOf": [
+        {"$ref": "#/components/schemas/HTTPValidationError"},
+        {"type": "object", "required": ["detail"], "properties": {"detail": {"type": "string"}}},
+    ]}}},
+}
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = Path(__file__).resolve().parent / "static"
@@ -105,7 +113,10 @@ def _extract_v18_and_vst(
     vst_fill_px = row.pop("vst_fill_px", None)
     vst_filled_qty = row.pop("vst_filled_qty", None)
 
-    ex = json.loads(raw_exec) if isinstance(raw_exec, str) and raw_exec else (raw_exec if isinstance(raw_exec, dict) else {})
+    if isinstance(raw_exec, str) and raw_exec:
+        ex = json.loads(raw_exec)
+    else:
+        ex = raw_exec if isinstance(raw_exec, dict) else {}
     risk_usdt: float | None = None
     if isinstance(ex.get("risk_usdt"), (int, float)) and ex["risk_usdt"] > 0:
         risk_usdt = float(ex["risk_usdt"])
@@ -220,7 +231,10 @@ def _watch_priority(decision: dict, zone: dict, price: float | None) -> tuple:
     distance = abs(level / price - 1) if level is not None and price and price > 0 else math.inf
     freshness = structure.get("freshness")
     current = freshness not in {"USED", "INVALIDATED", "EXPIRED"}
-    cohort = 0 if distance < 0.12 and current else 2 if distance > 0.15 else 1
+    if distance < 0.12 and current:
+        cohort = 0
+    else:
+        cohort = 2 if distance > 0.15 else 1
     return (cohort, _scenario_rejection_priority(decision), not current, distance,
             -(structure.get("freshness_at_ms") or structure.get("breakout_at_ms") or 0))
 
@@ -602,12 +616,10 @@ def create_app(
         tracked_set = core_set | pinned_set | radar_set | hot_set
         in_core_now = symbol in core_set if core_set else True
         tracking_status = "TRACKED" if (not core_set or symbol in tracked_set) else "EVICTED"
-        contour = (
-            "COURSE_CORE" if symbol in core_set
-            else "PINNED" if symbol in pinned_set
-            else "RADAR" if symbol in radar_set
-            else "HOT" if symbol in hot_set
-            else "OUTSIDE_CORE"
+        contour = next(
+            (label for group, label in ((core_set, "COURSE_CORE"), (pinned_set, "PINNED"),
+                                        (radar_set, "RADAR"), (hot_set, "HOT")) if symbol in group),
+            "OUTSIDE_CORE",
         )
         return in_core_now, tracking_status, contour
 
@@ -813,7 +825,7 @@ def create_app(
                     payload["price_source"] = "provisional_candle" if live_bar else "final_candle"
             payload["universe"] = {**(payload.get("universe") or {}), "symbol_contour": current_contour}
             payload["in_core"] = in_core_now
-            pd_rows = await pool.fetch_all("SELECT state_json FROM pump_dump_state WHERE symbol=?", (symbol,))
+            pd_rows = await pool.fetch_all(PUMP_DUMP_STATE_SQL, (symbol,))
             if pd_rows:
                 pd_st = json.loads(pd_rows[0]["state_json"])
                 payload["backside_short_plan"] = pd_st.get("backside_short_plan")
@@ -1085,7 +1097,11 @@ def create_app(
             coin_cache[(symbol, timeframe, direction, signal_id)] = (time.monotonic(), payload_out)
         return payload_out
 
-    @app.get("/api/chart")
+    @app.get("/api/chart", responses={
+        404: {"description": "Instrument snapshot or selected setup not found"},
+        422: DOMAIN_VALIDATION_RESPONSE,
+        503: {"description": "No valid market snapshot available"},
+    })
     async def chart(symbol: str = Query("BTCUSDT", min_length=2, max_length=40),
                     tf: str = "15m", direction: str = "LONG",
                     signal_id: str | None = Query(None, min_length=1, max_length=256)) -> dict[str, Any]:
@@ -1094,7 +1110,7 @@ def create_app(
     references_cache: dict[tuple[str, int], tuple[float, dict[str, float]]] = {}
 
     async def chart_references(payload: dict[str, Any], symbol: str) -> dict[str, Any]:
-        rows = await pool.fetch_all("SELECT state_json FROM pump_dump_state WHERE symbol=?", (symbol,))
+        rows = await pool.fetch_all(PUMP_DUMP_STATE_SQL, (symbol,))
         state = json.loads(rows[0]["state_json"]) if rows else {}
         now = _now_ms()
         result = {**payload, "zones": coalesce_chart_flips(payload.get("zones") or (), payload.get("tick_size"))}
@@ -1149,7 +1165,11 @@ def create_app(
                 result.update(daily)
         return result
 
-    @app.get("/api/coin")
+    @app.get("/api/coin", responses={
+        404: {"description": "Instrument snapshot or selected setup not found"},
+        422: DOMAIN_VALIDATION_RESPONSE,
+        503: {"description": "No valid market snapshot available"},
+    })
     async def coin(symbol: str = Query("BTCUSDT", min_length=2, max_length=40),
                    tf: str = "15m", direction: str = "LONG",
                    signal_id: str | None = Query(None, min_length=1, max_length=256)) -> dict[str, Any]:
@@ -1212,7 +1232,7 @@ def create_app(
                       "diagnostics": diagnostics, "reject_summary": diagnostics, "current_logic_version": SIGNAL_LOGIC_VERSION,
                       **await lifecycle_summary(pool, where, params)})
 
-    @app.get("/api/anomalies")
+    @app.get("/api/anomalies", responses={422: DOMAIN_VALIDATION_RESPONSE})
     async def anomalies(filter: str = "AT_ZONE", limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
         if filter not in {"AT_ZONE", "VACUUM", "ALL"}:
             raise HTTPException(422, detail="filter должен быть AT_ZONE, VACUUM или ALL")
@@ -1568,7 +1588,10 @@ def create_app(
             "as_of_ms": now_ms,
         })
 
-    @app.get("/api/liquidations/history")
+    @app.get("/api/liquidations/history", responses={
+        404: {"description": "No history for this instrument"},
+        422: DOMAIN_VALIDATION_RESPONSE,
+    })
     async def liquidation_history_view(symbol: str = "BTCUSDT") -> dict[str, Any]:
         symbol = _normalize_symbol(symbol)
         if symbol not in liquidation_history.SYMBOLS:
@@ -1597,7 +1620,10 @@ def create_app(
             "executions": executions,
         }
 
-    @app.get("/api/liquidations")
+    @app.get("/api/liquidations", responses={
+        404: {"description": "Tracked instrument snapshot not ready"},
+        422: DOMAIN_VALIDATION_RESPONSE,
+    })
     async def liquidations(symbol: str = "BTCUSDT") -> dict[str, Any]:
         symbol = _normalize_symbol(symbol)
         if not projections_only:
@@ -1626,14 +1652,14 @@ def create_app(
                                           since_ms=await statistics_since())
         return _safe({"items": items, "limit": limit, "offset": offset})
 
-    @app.get("/api/working-trades/{signal_id}")
+    @app.get("/api/working-trades/{signal_id}", responses={404: {"description": "Trade not found"}})
     async def working_trade(signal_id: str) -> dict[str, Any]:
         items = await read_working_trades(pool, signal_id=signal_id, limit=1)
         if not items:
             raise HTTPException(404, detail="Сделка не найдена")
         return _safe(items[0])
 
-    @app.get("/api/stats")
+    @app.get("/api/stats", responses={422: DOMAIN_VALIDATION_RESPONSE})
     async def stats(
         since_start: bool = False, since_ms: int | None = Query(None, ge=0),
         source: str | None = Query(None, pattern="^(candle_simulation|bingx_vst)$"),
@@ -2059,7 +2085,7 @@ async def _on_demand_coin_fallback(
     sem: asyncio.Semaphore | None = None,
 ) -> dict[str, Any] | None:
     pd_rows = await pool.fetch_all(
-        "SELECT state_json FROM pump_dump_state WHERE symbol=?", (symbol,),
+        PUMP_DUMP_STATE_SQL, (symbol,),
     )
     pd_state = json.loads(pd_rows[0]["state_json"]) if pd_rows else None
     candles = await _fetch_binance_klines(symbol, timeframe, limit=500, session=session, sem=sem)
@@ -2275,9 +2301,12 @@ def _build_scalp_projection(rows, snapshots, now_ms):
             binance_oi_usd = ((coin.get("derivatives") or {}).get("venues") or {}).get("binanceusdm", {}).get("oi_usd")
             if oi_chg is not None and binance_oi_usd is not None and (100.0 + float(oi_chg)) != 0:
                 oi_delta = float(binance_oi_usd) * float(oi_chg) / (100.0 + float(oi_chg))
+        stage = "WATCH" if watch else None
+        if setup:
+            stage = setup["state"]
         items.append({
             "symbol": coin["symbol"], "price": coin["price"], "coin_state": market, "rvol": coin.get("rvol"),
-            "setup": setup, "watch": watch, "stage": setup["state"] if setup else "WATCH" if watch else None,
+            "setup": setup, "watch": watch, "stage": stage,
             "latest_anomaly": coin.get("latest_anomaly"),
             "zone_distance_atr": distance_to_zone(coin["price"], coin.get("atr_15m"), zone) if zone else None,
             "spot_cvd": market["spot_cvd_15m"], "futures_cvd": market["futures_cvd_15m"],

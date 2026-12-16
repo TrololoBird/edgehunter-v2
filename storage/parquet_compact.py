@@ -72,7 +72,6 @@ def publish_parquet(frame: pl.DataFrame, destination: Path, *, verify: bool = Fa
         if verify and not pl.read_parquet(temp).equals(frame):
             raise RuntimeError(f"Проверка строк Parquet не прошла: {destination}")
         with temp.open("rb") as stream:
-            os.fchmod(stream.fileno(), 0o644)
             os.fsync(stream.fileno())
         temp.replace(destination)
         _sync_directory(destination.parent)
@@ -134,75 +133,84 @@ def merge_flow_day(sources: list[Path], base: Path) -> tuple[int, int]:
             if not scan.slice(offset, expected.height).collect().equals(expected):
                 raise RuntimeError(f"Compacted flow verification failed at row {offset}")
             offset += expected.height
-        output.chmod(0o644)
+        with output.open("rb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            os.fsync(stream.fileno())
         output.replace(base)
         _sync_directory(base.parent)
     return before, after
 
 
-def compact(root: Path, *, before_ms: int, stopping=None) -> CompactionResult:
-    if not root.is_dir():
-        raise FileNotFoundError(root)
+def _merge_candle_day(sources: list[Path], base: Path) -> tuple[int, int]:
+    frames = []
+    for path in sources:
+        frame = pl.read_parquet(path)
+        stamp = legacy_ingested_ns(path) if "ingested_ns" not in frame.columns else 0
+        frames.append(normalized(frame, CANDLES, ingested_ns=stamp))
+    unique = merge_rows(frames, candles=True)
+    publish_parquet(unique, base, verify=True)
+    return sum(frame.height for frame in frames), unique.height
+
+
+def _merge_partition(base: Path, parts: list[Path], *, candles: bool) -> tuple[int, int, int, int]:
+    if not parts:
+        return 0, 0, 0, 0
+    exists = base.exists()
+    sources = ([base] if exists else []) + parts
+    merge = _merge_candle_day if candles else merge_flow_day
+    before, after = merge(sources, base)
+    for path in parts:
+        path.unlink()
+    _sync_directory(base.parent)
+    return 1, len(parts) - int(not exists), before, after
+
+
+def _partition_day_is_sealed(folder: Path, before_ms: int) -> bool:
+    try:
+        day = datetime.strptime(folder.name, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    return (day.timestamp() + 86_400) * 1000 <= before_ms
+
+
+def _compaction_candidates(root: Path, before_ms: int):
     bases = {path.with_name(f"{match[1]}.parquet") for path in root.rglob("*.parquet")
              if (match := SEGMENT.fullmatch(path.name)) and int(match[3]) < before_ms}
-    partitions = removed = rows_before = rows_after = 0
-    errors: list[PartitionFailure] = []
-
-    def merge_partition(base, parts, *, candles):
-        nonlocal partitions, removed, rows_before, rows_after
-        if not parts:
-            return
-        exists = base.exists()
-        sources = ([base] if exists else []) + parts
-        if candles:
-            frames = []
-            for path in sources:
-                frame = pl.read_parquet(path)
-                frames.append(normalized(frame, CANDLES, ingested_ns=(
-                    legacy_ingested_ns(path) if "ingested_ns" not in frame.columns else 0
-                )))
-            unique = merge_rows(frames, candles=True)
-            publish_parquet(unique, base, verify=True)
-            before, after = sum(frame.height for frame in frames), unique.height
-        else:
-            before, after = merge_flow_day(sources, base)
-        for path in parts:
-            path.unlink()
-        _sync_directory(base.parent)
-        partitions += 1
-        removed += len(parts) - int(not exists)
-        rows_before += before
-        rows_after += after
-
     for base in sorted(bases):
-        if stopping is not None and stopping.is_set():
-            return CompactionResult(partitions, removed, rows_before, rows_after, tuple(errors))
-        try:
-            with partition_lock(base):
-                parts = [path for path, _, last in partition_segments(base) if last < before_ms]
-                merge_partition(base, parts, candles=base.parent.name != "flow")
-        except Exception as exc:
-            logger.exception("Parquet compaction failed for %s", base)
-            errors.append(PartitionFailure(str(base), type(exc).__name__))
+        yield base, base, base.parent.name != "flow", True
     for dataset in (root / "candles", root / "flow"):
         candles = dataset.name == "candles"
         for folder in sorted(dataset.glob("*/*" if candles else "*")):
-            if stopping is not None and stopping.is_set():
-                return CompactionResult(partitions, removed, rows_before, rows_after, tuple(errors))
-            try:
-                day = datetime.strptime(folder.name, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-            except ValueError:
-                continue
-            if (day.timestamp() + 86_400) * 1000 > before_ms:
-                continue
-            base = folder / "day.parquet"
-            try:
-                with partition_lock(base):
-                    parts = sorted(folder.glob("[0-2][0-9].parquet")) + sorted(folder.glob("stage-*.parquet"))
-                    merge_partition(base, parts, candles=candles)
-            except Exception as exc:
-                logger.exception("Parquet compaction failed for %s", folder)
-                errors.append(PartitionFailure(str(folder), type(exc).__name__))
+            if _partition_day_is_sealed(folder, before_ms):
+                yield folder / "day.parquet", folder, candles, False
+
+
+def _eligible_segments(base: Path, before_ms: int, *, legacy: bool) -> list[Path]:
+    if legacy:
+        return [path for path, _, last in partition_segments(base) if last < before_ms]
+    folder = base.parent
+    return sorted(folder.glob("[0-2][0-9].parquet")) + sorted(folder.glob("stage-*.parquet"))
+
+
+def compact(root: Path, *, before_ms: int, stopping=None) -> CompactionResult:
+    if not root.is_dir():
+        raise FileNotFoundError(root)
+    partitions = removed = rows_before = rows_after = 0
+    errors: list[PartitionFailure] = []
+    for base, context, candles, legacy in _compaction_candidates(root, before_ms):
+        if stopping is not None and stopping.is_set():
+            break
+        try:
+            with partition_lock(base):
+                parts = _eligible_segments(base, before_ms, legacy=legacy)
+                count, deleted, before, after = _merge_partition(base, parts, candles=candles)
+                partitions += count
+                removed += deleted
+                rows_before += before
+                rows_after += after
+        except Exception as exc:
+            logger.exception("Parquet compaction failed for %s", context)
+            errors.append(PartitionFailure(str(context), type(exc).__name__))
     return CompactionResult(partitions, removed, rows_before, rows_after, tuple(errors))
 
 

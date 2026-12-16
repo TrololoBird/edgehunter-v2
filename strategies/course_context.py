@@ -205,7 +205,9 @@ def _indicator_context(snapshot, tf, direction, entry, tp1=None, tp2=None, struc
     prices = [bar.close for bar in bars]
     rsi = _rsi14(prices)
     macd, histogram = _macd(prices)
-    side = 0 if direction is None else -1 if direction == "LONG" else 1
+    side = 0
+    if direction is not None:
+        side = -1 if direction == "LONG" else 1
     width = TIMEFRAME_MS[tf]
     # A pivot must precede the base and its full right confirmation window
     # must have closed by the breakout. Two pivots inside the 15m base band
@@ -299,13 +301,21 @@ def trapped_open_interest(series: tuple[tuple[int, float], ...], start: int, end
     return round(2 + 6 * min(build_strength, retained_strength)), increase, trapped
 
 
+def _higher_timeframe_score(htf_trends, sign, *, counter_trend, confirmed_counter):
+    if counter_trend:
+        return -5 if confirmed_counter else -20
+    if htf_trends and all(trend == sign for trend in htf_trends):
+        return 25
+    if sign in htf_trends:
+        return 15
+    return 10 if htf_trends and all(trend == 0 for trend in htf_trends) else 0
+
+
 def score_course(*, htf_trends: tuple[int, ...], sign: int, counter_trend: bool, confirmed_counter: bool,
                  freshness: str, kind: str, confirmed: bool, flow: int, oi_context: int = 0,
                  indicator_confirmed: bool, structural_tp1: bool, context_penalties: int = 0) -> tuple[int, dict[str, int]]:
-    htf = (-5 if confirmed_counter else -20) if counter_trend else (
-        25 if htf_trends and all(trend == sign for trend in htf_trends) else
-        15 if sign in htf_trends else 10 if htf_trends and all(trend == 0 for trend in htf_trends) else 0
-    )
+    htf = _higher_timeframe_score(htf_trends, sign, counter_trend=counter_trend,
+                                  confirmed_counter=confirmed_counter)
     if freshness == "DOUBLE_TRAP":
         structure = 15
     elif freshness == "WEAKENED":

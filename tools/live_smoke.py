@@ -123,6 +123,31 @@ def endpoint_ok(name: str, result: dict[str, Any]) -> bool:
             and not body.get("runtime_errors"))
 
 
+def _check_endpoint(name, path, services, *, health_only):
+    try:
+        result = get_json(path)
+        passed = endpoint_ok(name, result)
+        body = result.get("body")
+        if name == "health" and isinstance(body, dict):
+            passed = passed and all(
+                str(body.get(key)) == services[unit]["MainPID"]
+                for key, unit in zip(("engine_pid", "delivery_pid"), SERVICES)
+            )
+        if health_only:
+            result = _compact_health_report(result, body, passed)
+        return result, passed
+    except Exception as error:  # Report failure and return nonzero without changing service state.
+        return {"error_class": type(error).__name__}, False
+
+
+def _compact_health_report(result, body, passed):
+    fields = ("status", "lifecycle_state", "ready_core_count", "engine_pid", "delivery_pid",
+              "queue_drops_total", "engine_rss_bytes", "delivery_rss_bytes",
+              "rest_circuit_breaker_openings", "rest_poll_errors")
+    return {"http_status": result.get("http_status"), "passed": passed,
+            **({key: body.get(key) for key in fields} if isinstance(body, dict) else {})}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--health-only", action="store_true", help="check both units and live readiness only")
@@ -141,29 +166,9 @@ def main() -> None:
         ("anomalies", "/api/anomalies"), ("funnel", "/api/funnel"),
     )
     for name, path in (endpoints[:1] if args.health_only else endpoints):
-        try:
-            res = get_json(path)
-            endpoint_pass = endpoint_ok(name, res)
-            if name == "health":
-                body = res.get("body")
-                if isinstance(body, dict):
-                    endpoint_pass = endpoint_pass and all(
-                        str(body.get(key)) == services[unit]["MainPID"]
-                        for key, unit in zip(("engine_pid", "delivery_pid"), SERVICES)
-                    )
-            if args.health_only:
-                fields = ("status", "lifecycle_state", "ready_core_count", "engine_pid", "delivery_pid",
-                          "queue_drops_total", "engine_rss_bytes", "delivery_rss_bytes",
-                          "rest_circuit_breaker_openings", "rest_poll_errors")
-                body = res.get("body")
-                checks[name] = {"http_status": res.get("http_status"), "passed": endpoint_pass,
-                                **({k: body.get(k) for k in fields} if isinstance(body, dict) else {})}
-            else:
-                checks[name] = res
-            ok = endpoint_pass and ok
-        except Exception as error:  # Report failure and return nonzero without changing service state.
-            checks[name] = {"error_class": type(error).__name__}
-            ok = False
+        result, passed = _check_endpoint(name, path, services, health_only=args.health_only)
+        checks[name] = result
+        ok = passed and ok
     print(json.dumps(checks, ensure_ascii=False, indent=None if args.health_only else 2, default=str))
     if not ok:
         raise SystemExit(1)

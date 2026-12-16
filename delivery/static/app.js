@@ -11,7 +11,8 @@
   const fmt = (value, digits = 4) => value === null || value === undefined || !Number.isFinite(Number(value)) ? '—' : Number(value).toLocaleString('ru-RU', { maximumFractionDigits: digits });
   const percent = (value, digits = 2) => {
     const result = fmt(value, digits);
-    return result === '—' ? result : `${result === '-0' ? '0' : result}%`;
+    if (result === '—') return result;
+    return `${result === '-0' ? '0' : result}%`;
   };
   const dateTime = (stamp, options) => stamp == null ? '—' : new Date(stamp).toLocaleString('ru-RU', options);
   const fetchJson = async (url, options) => {
@@ -21,14 +22,16 @@
       try {
         const body = await r.json();
         if (body?.detail) detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail);
-      } catch (_) {}
+      } catch {
+        // Non-JSON error responses are still reported via their HTTP status.
+      }
       throw new Error(detail);
     }
     return r.json();
   };
   const WRAPPED_ASSETS = new Set(['PEPE', 'SHIB', 'BONK', 'FLOKI', 'LUNC', 'XEC', 'RATS', 'CAT']);
   const normalizeSymbolInput = (raw) => {
-    const clean = String(raw || '').trim().toUpperCase().replace(/[\/\-\s]/g, '').replace(/:USDT$/, '');
+    const clean = String(raw || '').trim().toUpperCase().replace(/[/\s-]/g, '').replace(/:USDT$/, '');
     if (!clean) return '';
     const base = clean.endsWith('USDT') && clean.length > 4 ? clean.slice(0, -4) : clean;
     if (base === 'MOG') return '1000000MOGUSDT';
@@ -55,15 +58,24 @@
   const setupLabel = (kind, strategy) => kind === 'RANGE' ?
     strategyLabels.ABSORPTION_BOUNCE : kind || strategyLabel(strategy);
   const planGeometry = plan => plan?.geometry ?? plan?.context_snapshot?.geometry ?? {};
-  const zoneColor = zone => zone.legacy || zone.structure?.freshness === 'USED' ? C.muted
-    : zone.side === 'support' ? C.green : C.red;
+  const zoneColor = zone => {
+    if (zone.legacy || zone.structure?.freshness === 'USED') return C.muted;
+    return zone.side === 'support' ? C.green : C.red;
+  };
 
   const venuePlural = new Intl.PluralRules('ru-RU');
   const venueCount = n => `${n} ${{ one: 'биржа', few: 'биржи' }[venuePlural.select(n)] || 'бирж'}`;
+  function priceDigits(magnitude) {
+    if (magnitude >= 1000) return 1;
+    if (magnitude >= 10) return 2;
+    if (magnitude >= 1) return 3;
+    if (magnitude === 0) return 4;
+    return Math.max(4, Math.min(12, 4 - Math.floor(Math.log10(magnitude))));
+  }
   const fmtPrice = (value) => {
     if (value === null || value === undefined || !Number.isFinite(Number(value))) return '—';
     const n = Number(value), a = Math.abs(n);
-    const digits = a >= 1000 ? 1 : a >= 10 ? 2 : a >= 1 ? 3 : a > 0 ? Math.max(4, Math.min(12, 4 - Math.floor(Math.log10(a)))) : 4;
+    const digits = priceDigits(a);
     return n.toLocaleString('ru-RU', { maximumFractionDigits: digits });
   };
   const fmtUsd = (value) => {
@@ -144,6 +156,30 @@
     TRAP_BE_EXIT: 'Выход в БУ после ловушки пробоя',
   };
   const vstReasonText = reason => vstReasonLabels[reason] ?? reason;
+  function vstReasonClass(reason) {
+    if (/TP/.test(reason)) return 'vst-ok';
+    if (/SL|NOT_CONFIRMED|FAIL|REJECT/.test(reason)) return 'vst-err';
+    return 'vst-warn';
+  }
+  function vstBadges(vst) {
+    const pills = [];
+    if (vst.owned_stop_live === true) {
+      pills.push('<span class="v18-badge vst-ok" title="Защитный SL-ордер активен на BingX VST">SL LIVE</span>');
+    } else if (vst.position_status === 'OPEN' && vst.owned_stop_live === false) {
+      pills.push('<span class="v18-badge vst-err" title="Нет подтверждённого защитного SL на BingX VST">NO SL</span>');
+    }
+    if (vst.trap_be_armed) {
+      pills.push('<span class="v18-badge vst-warn" title="2 закрытия за уровнем: TP перенесён в безубыток на ретест">TRAP_BE</span>');
+    }
+    if (Array.isArray(vst.legs) && vst.legs.length) {
+      pills.push(`<span class="v18-badge" title="Защитные и целевые ордера BingX VST">${esc(vst.legs.join('·'))}</span>`);
+    }
+    if (vst.reason) {
+      const cls = vstReasonClass(vst.reason);
+      pills.push(`<span class="v18-badge ${cls}" title="${esc(vst.reason)}">${esc(vstReasonText(vst.reason))}</span>`);
+    }
+    return pills;
+  }
   function v18BadgesHtml(flags, riskUsdt, vst, options = {}) {
     const pills = [];
     if (options.version != null) pills.push(`<span class="v18-badge ver">v${esc(options.version)}</span>`);
@@ -153,23 +189,7 @@
     if (riskUsdt != null && Number.isFinite(Number(riskUsdt)) && Number(riskUsdt) > 0) {
       pills.push(`<span class="v18-badge risk" title="Расчётный риск позиции в USDT">Риск $${fmt(Number(riskUsdt), Number(riskUsdt) >= 10 ? 0 : 1)}</span>`);
     }
-    if (vst && !options.hideVst) {
-      if (vst.owned_stop_live === true) {
-        pills.push('<span class="v18-badge vst-ok" title="Защитный SL-ордер активен на BingX VST">SL LIVE</span>');
-      } else if (vst.position_status === 'OPEN' && vst.owned_stop_live === false) {
-        pills.push('<span class="v18-badge vst-err" title="Нет подтверждённого защитного SL на BingX VST">NO SL</span>');
-      }
-      if (vst.trap_be_armed) {
-        pills.push('<span class="v18-badge vst-warn" title="2 закрытия за уровнем: TP перенесён в безубыток на ретест">TRAP_BE</span>');
-      }
-      if (Array.isArray(vst.legs) && vst.legs.length) {
-        pills.push(`<span class="v18-badge" title="Защитные и целевые ордера BingX VST">${esc(vst.legs.join('·'))}</span>`);
-      }
-      if (vst.reason) {
-        const cls = /TP/.test(vst.reason) ? 'vst-ok' : /SL|NOT_CONFIRMED|FAIL|REJECT/.test(vst.reason) ? 'vst-err' : 'vst-warn';
-        pills.push(`<span class="v18-badge ${cls}" title="${esc(vst.reason)}">${esc(vstReasonText(vst.reason))}</span>`);
-      }
-    }
+    if (vst && !options.hideVst) pills.push(...vstBadges(vst));
     return pills.length ? `<div class="v18-badges">${pills.join('')}</div>` : '';
   }
   function setWsStatus(connected) {
@@ -183,7 +203,8 @@
     const age = Number.isFinite(stamp) ? Math.max(0, Math.round((Date.now() - stamp) / 1000)) : null;
     const live = coin?.price_source === 'binance_ticker' && Number.isFinite(coin.price) && age != null && age <= 12;
     const el = $('price-status');
-    el.textContent = live ? `Цена LIVE · ${age} с` : age == null ? 'Возраст цены —' : `Цена · ${age} с`;
+    const priceAgeText = age == null ? 'Возраст цены —' : `Цена · ${age} с`;
+    el.textContent = live ? `Цена LIVE · ${age} с` : priceAgeText;
     el.className = `status-pill ${live ? 'ok' : 'warn'}`;
   }
   const feedScope = 'Точка показывает общее здоровье фида: зелёная при покрытии от 90% рынка и живом потоке.';
@@ -202,14 +223,20 @@
     if (zone.side === 'resistance' && midpoint < price) return zone.high;
     return midpoint;
   };
+  const zoneSideLabels = new Map([['support', 'SUP'], ['resistance', 'RES'], ['pivot', 'PIVOT']]);
+  function sourceTimeframe(sources) {
+    const tf = ['1w', '1d', '4h', '1h', '15m', '5m'].find(t => sources.some(s => s.endsWith(`_${t}`)));
+    if (tf) return tf;
+    if (sources.some(s => s.includes('pdh') || s.includes('pdl'))) return 'PD';
+    if (sources.some(s => s.includes('profile_poc'))) return 'POC';
+    if (sources.some(s => s.includes('session_ny'))) return 'NY';
+    if (sources.some(s => s.includes('session_london'))) return 'LDN';
+    return '';
+  }
   const formatZoneLabel = (zone) => {
-    const side = zone.side === 'support' ? 'SUP' : zone.side === 'resistance' ? 'RES' : zone.side === 'pivot' ? 'PIVOT' : 'ZONE';
+    const side = zoneSideLabels.get(zone.side) ?? 'ZONE';
     const sources = zone.sources || [];
-    const tf = zone.structure?.timeframe || ['1w','1d','4h','1h','15m','5m'].find(t => sources.some(s => s.endsWith(`_${t}`)))
-      || (sources.some(s => s.includes('pdh') || s.includes('pdl')) ? 'PD'
-        : sources.some(s => s.includes('profile_poc')) ? 'POC'
-          : sources.some(s => s.includes('session_ny')) ? 'NY'
-            : sources.some(s => s.includes('session_london')) ? 'LDN' : '');
+    const tf = zone.structure?.timeframe || sourceTimeframe(sources);
     const fvg = sources.some(s => s.toLowerCase().includes('fvg')) ? 'FVG' : '';
     const kind = {
       RANGE: 'База', POC: 'POC', FLIP_POC: 'Flip POC', STOP_VOLUME: 'Стоп-объём',
@@ -219,25 +246,28 @@
     return [side, tf, kind, fvg, watch].filter(Boolean).join(' ');
   };
   const STATS_PARAM_KEYS = ['period', 'logic_version', 'strategy_id', 'stats_tf', 'stats_symbol', 'stats_direction', 'profile_method', 'entry_mode', 'decision_policy_id'];
+  function syncStatsUrl(url) {
+    for (const key of [...STATS_PARAM_KEYS, 'scope', 'version']) url.searchParams.delete(key);
+    if (state.tab !== 'diagnostics') return;
+    const form = $('stats-filters');
+    if (!form) return;
+    const filters = new FormData(form);
+    const mapping = { period: 'period', strategy_id: 'strategy_id', tf: 'stats_tf', symbol: 'stats_symbol', direction: 'stats_direction', profile_method: 'profile_method', entry_mode: 'entry_mode' };
+    for (const [field, param] of Object.entries(mapping)) {
+      const raw = filters.get(field);
+      if (typeof raw !== 'string') continue;
+      const value = raw.trim();
+      if (value && !(field === 'period' && value === 'all')) {
+        url.searchParams.set(param, field === 'symbol' ? normalizeSymbolInput(value) : value);
+      }
+    }
+  }
   function syncUrl({ push = false } = {}) {
     const url = new URL(location.href);
     for (const key of ['tab', 'symbol', 'tf', 'direction']) url.searchParams.set(key, state[key]);
     if (state.signalId) url.searchParams.set('signal_id', state.signalId);
     else url.searchParams.delete('signal_id');
-    for (const key of [...STATS_PARAM_KEYS, 'scope', 'version']) url.searchParams.delete(key);
-    if (state.tab === 'diagnostics') {
-      const form = $('stats-filters');
-      if (form) {
-        const filters = new FormData(form);
-        const mapping = { period: 'period', strategy_id: 'strategy_id', tf: 'stats_tf', symbol: 'stats_symbol', direction: 'stats_direction', profile_method: 'profile_method', entry_mode: 'entry_mode' };
-        for (const [field, param] of Object.entries(mapping)) {
-          const val = String(filters.get(field) || '').trim();
-          if (val && !(field === 'period' && val === 'all')) {
-            url.searchParams.set(param, field === 'symbol' ? normalizeSymbolInput(val) : val);
-          }
-        }
-      }
-    }
+    syncStatsUrl(url);
     if (url.href !== location.href) {
       if (push) history.pushState(null, '', url);
       else history.replaceState(history.state, '', url);
@@ -443,7 +473,7 @@
     liquidationArchive.set(symbol, request);
     api(`liquidations/history?symbol=${encodeURIComponent(symbol)}`).then(data => {
       if (!Array.isArray(data?.frames) || !Array.isArray(data?.executions)) {
-        throw new Error('Некорректный ответ архива');
+        throw new TypeError('Некорректный ответ архива');
       }
       request.data = data;
       if (state.symbol === symbol && heatEnabled() && state.coin) {
@@ -463,22 +493,49 @@
     if (to != null) scale.setVisibleLogicalRange({ from: to - 86400 / widths[state.tf] - 5, to });
   }
 
-  function drawFlowPane(ch, data, oi, useAggOi, spot, futures) {
+  function oiPointColor(point, previous) {
+    if (!previous || previous.mask !== point.mask) return C.muted;
+    return point.value >= previous.value ? C.green : C.red;
+  }
+
+  function validLiquidation(event) {
+    return Number.isFinite(event.ts_ms) && event.notional_usd > 0 && ['long', 'short'].includes(event.side);
+  }
+
+  function liquidationBuckets(data) {
     const width = widths[data.timeframe];
     const liquidations = new Map();
     const venues = new Set();
-    const archive = liquidationArchive.get(data.symbol)?.data;
-    const events = heatEnabled() ? archive?.executions : data.liquidation?.observed_events;
-    for (const event of events || []) {
-      if (!width || !Number.isFinite(event.ts_ms) || !(event.notional_usd > 0)
-          || !['long', 'short'].includes(event.side)) continue;
-      const time = Math.floor(event.ts_ms / (width * 1000)) * width;
-      const bucket = liquidations.get(time) || { time, long: 0, short: 0 };
-      bucket[event.side] += event.notional_usd;
-      liquidations.set(time, bucket);
-      if (event.venue) venues.add(event.venue === 'binanceusdm' ? 'Binance' : event.venue);
+    if (width) {
+      const archive = liquidationArchive.get(data.symbol)?.data;
+      const events = heatEnabled() ? archive?.executions : data.liquidation?.observed_events;
+      for (const event of events || []) {
+        if (!validLiquidation(event)) continue;
+        const time = Math.floor(event.ts_ms / (width * 1000)) * width;
+        const bucket = liquidations.get(time) || { time, long: 0, short: 0 };
+        bucket[event.side] += event.notional_usd;
+        liquidations.set(time, bucket);
+        if (event.venue) venues.add(event.venue === 'binanceusdm' ? 'Binance' : event.venue);
+      }
     }
-    const sorted = [...liquidations.values()].sort((a, b) => a.time - b.time);
+    const suffix = venues.size ? ' · ' + [...venues].join(', ') : '';
+    return {
+      source: `Исполненные ликвидации${suffix}`,
+      buckets: [...liquidations.values()].sort((a, b) => a.time - b.time),
+    };
+  }
+
+  function flowWindowText(historyStart, latest, contour) {
+    if (historyStart != null) {
+      const start = dateTime(historyStart * 1000, { timeZone: 'UTC', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+      return `с ${start} UTC · до ${timeWithMinutes.format(latest * 1000)} UTC`;
+    }
+    if (state.flowMode === 'cvd' && contour !== 'COURSE_CORE') return 'История CVD на графике доступна для CORE';
+    return 'Нет данных для выбранного ряда';
+  }
+
+  function drawFlowPane(ch, data, oi, useAggOi, spot, futures) {
+    const liquidationFlow = liquidationBuckets(data);
     const cumulative = points => points.map(p => ({ time: p.time, value: p.value - points[0].value }));
     const venuesN = (data.derivatives?.oi_venues || []).length;
     const rows = {
@@ -487,10 +544,10 @@
       cvd: { source: data.source_venue === 'binanceusdm' ? 'CVD Binance · Spot / Perp' : 'CVD · Spot / Perp',
         series: [{ key: 'spot', title: 'Spot', color: C.green, points: cumulative(spot) },
           { key: 'futures', title: 'Perp', color: C.blue, points: cumulative(futures) }] },
-      liquidations: { source: `Исполненные ликвидации${venues.size ? ' · ' + [...venues].join(', ') : ''}`,
+      liquidations: { source: liquidationFlow.source,
         series: ['short', 'long'].map(side => ({ key: side, histogram: true,
           color: side === 'short' ? C.green : C.red,
-          points: sorted.filter(p => p[side]).map(p => ({ time: p.time, value: p[side] * (side === 'short' ? 1 : -1) })) })) },
+          points: liquidationFlow.buckets.filter(p => p[side]).map(p => ({ time: p.time, value: p[side] * (side === 'short' ? 1 : -1) })) })) },
     };
     const selected = rows[state.flowMode];
     const active = selected.series.filter(row => row.points.length);
@@ -504,10 +561,18 @@
     const earliest = Math.min(...active.map(row => row.points[0].time));
     const latest = Math.max(...active.map(row => row.points.at(-1).time));
     ch.historyStart = Number.isFinite(earliest) ? earliest : null;
-    $('cvd-window').textContent = ch.historyStart == null
-      ? (state.flowMode === 'cvd' && data.universe?.symbol_contour !== 'COURSE_CORE'
-          ? 'История CVD на графике доступна для CORE' : 'Нет данных для выбранного ряда')
-      : `с ${dateTime(earliest * 1000, { timeZone: 'UTC', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} UTC · до ${timeWithMinutes.format(latest * 1000)} UTC`;
+    $('cvd-window').textContent = flowWindowText(ch.historyStart, latest, data.universe?.symbol_contour);
+    replaceFlowSeries(ch, active);
+    sizeTerminalPanes(ch.price);
+  }
+
+  function zoneStrokeOpacity(collapsedRange, selected, freshness) {
+    if (collapsedRange) return selected ? '99' : '66';
+    if (selected) return 'ff';
+    return freshness === 'WEAKENED' ? '55' : 'b0';
+  }
+
+  function replaceFlowSeries(ch, active) {
     for (const [key, series] of Object.entries(ch.flowSeries || {})) {
       if (!active.some(row => row.key === key)) {
         ch.price.removeSeries(series);
@@ -523,15 +588,28 @@
       series.priceScale().applyOptions({ scaleMargins: { top: 0.16, bottom: 0.12 }, alignLabels: true, entireTextOnly: true });
       series.setData(row.points);
     }
-    sizeTerminalPanes(ch.price);
+  }
+
+  const historyLayerColors = ['55,214,198', '247,188,73'];
+
+  function historyPeaks(frames) {
+    const peaks = [1, 1];
+    for (const frame of frames) {
+      for (const bin of frame.bins) {
+        peaks[0] = Math.max(peaks[0], bin[2]);
+        peaks[1] = Math.max(peaks[1], bin[3]);
+      }
+    }
+    return peaks;
   }
 
   class CourseZonePrimitive {
+    zones = [];
+    selectedZoneId = null;
+
     constructor(chart, series) {
       this.chart = chart;
       this.series = series;
-      this.zones = [];
-      this.selectedZoneId = null;
       this.view = { zOrder: () => 'bottom', renderer: () => ({ draw: target => this.draw(target) }) };
     }
     attached(param) { this.requestUpdate = param.requestUpdate; }
@@ -543,16 +621,14 @@
       this.labelledIds = labelledIds;
       this.requestUpdate?.();
     }
-    drawHistory(ctx, size) {
-      const history = this.history;
-      if (!history?.frames.length || !this.barTimes.length) return;
+    historyTimeCoordinate() {
       const scale = this.chart.timeScale();
       const tf = this.historyTfSeconds;
       const timeOrigin = this.barTimes[0];
       const previous = this.barTimes.at(-2);
       const latest = this.barTimes.at(-1);
       const barGap = previous == null ? null : scale.timeToCoordinate(latest) - scale.timeToCoordinate(previous);
-      const coord = stamp => {
+      return stamp => {
         const seconds = stamp / 1000;
         const bar = timeOrigin + Math.floor((seconds - timeOrigin) / tf) * tf;
         const x = scale.timeToCoordinate(bar);
@@ -561,14 +637,27 @@
         if (next == null && (bar !== latest || !barGap || latest - previous !== tf)) return null;
         return x + (seconds - bar) / tf * (next == null ? barGap : next - x);
       };
-      const peaks = [1, 1];
-      for (const frame of history.frames) {
-        for (const bin of frame.bins) {
-          peaks[0] = Math.max(peaks[0], bin[2]);
-          peaks[1] = Math.max(peaks[1], bin[3]);
+    }
+    drawHistoryBin(ctx, size, [price, , fact, estimate], left, width, peaks) {
+      const y = this.series.priceToCoordinate(price);
+      if (y == null || y < 0 || y > size.height) return;
+      const boundary = this.series.priceToCoordinate(price * 1.001);
+      const height = Math.max(2, Math.min(8, Math.abs(y - (boundary ?? y))));
+      const both = this.historyLayers[0] && fact > 0 && this.historyLayers[1] && estimate > 0;
+      for (const [layer, amount] of [fact, estimate].entries()) {
+        if (this.historyLayers[layer] && amount > 0) {
+          const alpha = 0.08 + 0.68 * Math.sqrt(amount / peaks[layer]);
+          ctx.fillStyle = `rgba(${historyLayerColors[layer]},${alpha})`;
+          ctx.fillRect(left, y - height / 2 + (both && layer ? height / 2 : 0), width, both ? height / 2 : height);
         }
       }
-      const colors = ['55,214,198', '247,188,73'];
+    }
+    drawHistory(ctx, size) {
+      const history = this.history;
+      if (!history?.frames.length || !this.barTimes.length) return;
+      const coord = this.historyTimeCoordinate();
+      const timeOrigin = this.barTimes[0];
+      const peaks = historyPeaks(history.frames);
       for (const [index, frame] of history.frames.entries()) {
         const end = Math.min(frame.ts_ms + history.frame_ms, history.frames[index + 1]?.ts_ms ?? Infinity, history.end_ms);
         const rawLeft = coord(Math.max(frame.ts_ms, timeOrigin * 1000));
@@ -576,102 +665,115 @@
         if (rawLeft == null || rawRight == null) continue;
         const left = Math.max(0, rawLeft), right = Math.min(size.width, rawRight);
         if (right <= left) continue;
-        for (const [price, , fact, estimate] of frame.bins) {
-          const y = this.series.priceToCoordinate(price);
-          if (y == null || y < 0 || y > size.height) continue;
-          const boundary = this.series.priceToCoordinate(price * 1.001);
-          const height = Math.max(2, Math.min(8, Math.abs(y - (boundary ?? y))));
-          const both = this.historyLayers[0] && fact > 0 && this.historyLayers[1] && estimate > 0;
-          for (const [layer, amount] of [fact, estimate].entries()) {
-            if (!this.historyLayers[layer] || !(amount > 0)) continue;
-            const alpha = 0.08 + 0.68 * Math.sqrt(amount / peaks[layer]);
-            ctx.fillStyle = `rgba(${colors[layer]},${alpha})`;
-            ctx.fillRect(left, y - height / 2 + (both && layer ? height / 2 : 0), right - left, both ? height / 2 : height);
-          }
-        }
+        for (const bin of frame.bins) this.drawHistoryBin(ctx, size, bin, left, right - left, peaks);
       }
+    }
+    drawSecondaryZone(zone, frame, horizontal) {
+      const { context, mediaSize, occupied } = frame;
+      const { left, length, color } = horizontal;
+      const y = this.series.priceToCoordinate(zoneLinePrice(zone));
+      if (y == null || y < 0 || y > mediaSize.height || occupied.some(other => Math.abs(y - other) < 5)) return;
+      occupied.push(y);
+      context.fillStyle = color + '80';
+      context.fillRect(left, y, length, 1);
+    }
+    zoneArea(zone) {
+      const meta = zone.structure || {};
+      const collapsedRange = !zone.chartRangeEdge && meta.kind === 'RANGE' && zone.low === zone.high
+        && Number.isFinite(meta.base_low) && Number.isFinite(meta.base_high) && meta.base_high > meta.base_low;
+      const hi = this.series.priceToCoordinate(collapsedRange ? meta.base_high : zone.high);
+      const lo = this.series.priceToCoordinate(collapsedRange ? meta.base_low : zone.low);
+      if (hi == null || lo == null) return null;
+      return {
+        pixelMid: (hi + lo) / 2, top: Math.min(hi, lo), height: Math.max(1, Math.abs(hi - lo)),
+        collapsedRange, rangeBoundary: collapsedRange ? this.series.priceToCoordinate(zone.low) : null,
+      };
+    }
+    drawZoneBox(zone, frame, horizontal, area, selected) {
+      const { context, scale } = frame;
+      const { left, length, color } = horizontal;
+      const { top, height, collapsedRange, rangeBoundary } = area;
+      const meta = zone.structure || {};
+      if (!collapsedRange) {
+        context.fillStyle = color + (selected ? '33' : '1c');
+        context.fillRect(left, top, length, height);
+      }
+      // A collapsed RANGE has one working level. Its broad base is context, not an entry band.
+      context.strokeStyle = color + zoneStrokeOpacity(collapsedRange, selected, meta.freshness);
+      context.lineWidth = 1;
+      context.setLineDash(collapsedRange || meta.freshness === 'WEAKENED' ? [4, 4] : []);
+      const baseEnd = collapsedRange && Number.isFinite(meta.breakout_at_ms)
+        ? this.barTimes.find(time => time >= meta.breakout_at_ms / 1000) : null;
+      const baseRight = baseEnd == null ? null : scale.timeToCoordinate(baseEnd);
+      const boxWidth = baseRight == null ? length : Math.max(1, Math.min(length, baseRight - left));
+      context.strokeRect(left, top, boxWidth, height);
+      if (rangeBoundary != null) {
+        context.fillStyle = color + (meta.freshness === 'WEAKENED' && !selected ? '88' : 'e6');
+        context.fillRect(left, rangeBoundary, length, selected ? 2 : 1);
+      }
+    }
+    drawZoneBadge(zone, frame, horizontal, area) {
+      const { context, mediaSize, labelRows } = frame;
+      const { left, color } = horizontal;
+      const { top, height, rangeBoundary } = area;
+      if (!this.labelledIds?.has(zone.zone_id) || mediaSize.width < 76) return;
+      const label = formatZoneLabel(zone);
+      const resistance = zone.side === 'resistance';
+      const boundaryOffset = resistance ? 8 : -8;
+      const insideBox = resistance ? top + 8 : top + height - 8;
+      const preferred = rangeBoundary == null ? insideBox : rangeBoundary + boundaryOffset;
+      const anchor = Math.max(9, Math.min(mediaSize.height - 9, preferred));
+      const y = [anchor, anchor + 16, anchor - 16].find(row =>
+        row >= 9 && row <= mediaSize.height - 9 && labelRows.every(other => Math.abs(row - other) >= 15));
+      if (y == null || Math.abs(y - preferred) > 20) return;
+      labelRows.push(y);
+      context.font = '10px Inter, system-ui, sans-serif';
+      context.textBaseline = 'middle';
+      const badgeWidth = Math.min(mediaSize.width - 8, context.measureText(label).width + 10);
+      const badgeLeft = Math.min(left + 3, mediaSize.width - badgeWidth - 4);
+      context.fillStyle = 'rgba(11, 17, 27, 0.8)';
+      context.fillRect(badgeLeft, y - 7, badgeWidth, 14);
+      context.fillStyle = color;
+      context.fillText(label, badgeLeft + 5, y, badgeWidth - 10);
+    }
+    drawZonePoc(poc, frame, left, { top, height }) {
+      if (!Number.isFinite(poc)) return;
+      const y = this.series.priceToCoordinate(poc);
+      if (y != null && y > top + 3 && y < top + height - 3) {
+        const { context, mediaSize } = frame;
+        context.setLineDash([3, 3]);
+        context.beginPath();
+        context.moveTo(left, y);
+        context.lineTo(mediaSize.width, y);
+        context.stroke();
+      }
+    }
+    drawZone(zone, frame) {
+      const { scale, mediaSize, occupied } = frame;
+      const start = this.barTimes.find(time => time >= (zone.structure?.started_at_ms ?? 0) / 1000);
+      const x = start == null ? null : scale.timeToCoordinate(start);
+      if (x == null || x >= mediaSize.width) return;
+      const left = Math.max(0, x);
+      const horizontal = { left, length: mediaSize.width - left, color: zoneColor(zone) };
+      if (zone.chartSecondary) {
+        this.drawSecondaryZone(zone, frame, horizontal);
+        return;
+      }
+      const area = this.zoneArea(zone);
+      if (!area) return;
+      occupied.push(area.rangeBoundary ?? area.pixelMid);
+      const selected = this.selectedZoneId === zone.zone_id;
+      this.drawZoneBox(zone, frame, horizontal, area, selected);
+      this.drawZoneBadge(zone, frame, horizontal, area);
+      if (selected) this.drawZonePoc(zone.structure?.poc, frame, left, area);
     }
     draw(target) {
       const scale = this.chart.timeScale();
       target.useMediaCoordinateSpace(({ context, mediaSize }) => {
         context.save();
         this.drawHistory(context, mediaSize);
-        const occupied = [];
-        const labelRows = [];
-        for (const zone of this.zones) {
-          const meta = zone.structure || {};
-          const start = this.barTimes.find(time => time >= (meta.started_at_ms ?? 0) / 1000);
-          const x = start == null ? null : scale.timeToCoordinate(start);
-          if (x == null || x >= mediaSize.width) continue;
-          const selected = this.selectedZoneId === zone.zone_id;
-          const color = zoneColor(zone);
-          const left = Math.max(0, x);
-          const length = mediaSize.width - left;
-          if (zone.chartSecondary) {
-            const y = this.series.priceToCoordinate(zoneLinePrice(zone));
-            if (y == null || y < 0 || y > mediaSize.height || occupied.some(other => Math.abs(y - other) < 5)) continue;
-            occupied.push(y);
-            context.fillStyle = color + '80';
-            context.fillRect(left, y, length, 1);
-            continue;
-          }
-          const collapsedRange = !zone.chartRangeEdge && meta.kind === 'RANGE' && zone.low === zone.high
-            && Number.isFinite(meta.base_low) && Number.isFinite(meta.base_high) && meta.base_high > meta.base_low;
-          const hi = this.series.priceToCoordinate(collapsedRange ? meta.base_high : zone.high);
-          const lo = this.series.priceToCoordinate(collapsedRange ? meta.base_low : zone.low);
-          if (hi == null || lo == null) continue;
-          const top = Math.min(hi, lo);
-          const height = Math.max(1, Math.abs(hi - lo));
-          const rangeBoundary = collapsedRange ? this.series.priceToCoordinate(zone.low) : null;
-          occupied.push(rangeBoundary ?? (hi + lo) / 2);
-          if (!collapsedRange) {
-            context.fillStyle = color + (selected ? '33' : '1c');
-            context.fillRect(left, top, length, height);
-          }
-          // A collapsed RANGE has one working level. Its broad base is context, not an entry band.
-          context.strokeStyle = color + (collapsedRange ? (selected ? '99' : '66')
-            : selected ? 'ff' : meta.freshness === 'WEAKENED' ? '55' : 'b0');
-          context.lineWidth = 1;
-          context.setLineDash(collapsedRange || meta.freshness === 'WEAKENED' ? [4, 4] : []);
-          const baseEnd = collapsedRange && Number.isFinite(meta.breakout_at_ms)
-            ? this.barTimes.find(time => time >= meta.breakout_at_ms / 1000) : null;
-          const baseRight = baseEnd == null ? null : scale.timeToCoordinate(baseEnd);
-          const boxWidth = baseRight == null ? length : Math.max(1, Math.min(length, baseRight - left));
-          context.strokeRect(left, top, boxWidth, height);
-          if (rangeBoundary != null) {
-            context.fillStyle = color + (meta.freshness === 'WEAKENED' && !selected ? '88' : 'e6');
-            context.fillRect(left, rangeBoundary, length, selected ? 2 : 1);
-          }
-          if (this.labelledIds?.has(zone.zone_id) && mediaSize.width >= 76) {
-            const label = formatZoneLabel(zone);
-            const preferred = rangeBoundary != null ? rangeBoundary + (zone.side === 'resistance' ? 8 : -8)
-              : zone.side === 'resistance' ? top + 8 : top + height - 8;
-            const anchor = Math.max(9, Math.min(mediaSize.height - 9, preferred));
-            const y = [anchor, anchor + 16, anchor - 16].find(row =>
-              row >= 9 && row <= mediaSize.height - 9 && labelRows.every(other => Math.abs(row - other) >= 15));
-            if (y != null && Math.abs(y - preferred) <= 20) {
-              labelRows.push(y);
-              context.font = '10px Inter, system-ui, sans-serif';
-              context.textBaseline = 'middle';
-              const badgeWidth = Math.min(mediaSize.width - 8, context.measureText(label).width + 10);
-              const badgeLeft = Math.min(left + 3, mediaSize.width - badgeWidth - 4);
-              context.fillStyle = 'rgba(11, 17, 27, 0.8)';
-              context.fillRect(badgeLeft, y - 7, badgeWidth, 14);
-              context.fillStyle = color;
-              context.fillText(label, badgeLeft + 5, y, badgeWidth - 10);
-            }
-          }
-          if (selected && Number.isFinite(meta.poc)) {
-            const y = this.series.priceToCoordinate(meta.poc);
-            if (y != null && y > top + 3 && y < top + height - 3) {
-              context.setLineDash([3, 3]);
-              context.beginPath();
-              context.moveTo(left, y);
-              context.lineTo(mediaSize.width, y);
-              context.stroke();
-            }
-          }
-        }
+        const frame = { context, mediaSize, scale, occupied: [], labelRows: [] };
+        for (const zone of this.zones) this.drawZone(zone, frame);
         context.restore();
       });
     }
@@ -783,7 +885,7 @@
       ch.main.setData(bars);
       ch.volume.setData((data.candles || []).map(candleVolumePoint).filter(Boolean));
       ch.lastBarTime = bars.at(-1)?.time ?? -Infinity;
-      ch.lastFinalTime = (data.candles || []).filter(bar => bar.bar_status === 'final').at(-1)?.ts_ms / 1000;
+      ch.lastFinalTime = (data.candles || []).findLast(bar => bar.bar_status === 'final')?.ts_ms / 1000;
       if (!Number.isFinite(ch.lastFinalTime)) ch.lastFinalTime = -Infinity;
       const barTimes = new Set(bars.map(bar => bar.time));
       ch.barTimes = [...barTimes];
@@ -797,7 +899,8 @@
             const entry = ['ENTRY_FILLED', 'PLAN_ENTERED', 'IN_TRADE'].includes(e.kind);
             const time = ch.barTimes.findLast(value => value <= stamp);
             if (time == null || stamp >= time + width) return null;
-            const label = entry ? 'Вход' : e.reason || (e.kind === 'TP1_PARTIAL' ? 'TP1 · 50%' : e.track || 'Выход');
+            const exitLabel = e.kind === 'TP1_PARTIAL' ? 'TP1 · 50%' : e.track || 'Выход';
+            const label = entry ? 'Вход' : e.reason || exitLabel;
             const priceStr = fmtTickPrice(Number(e.price), data.tick_size);
             const dedupKey = `${time}|${source}|${label}|${priceStr}`;
             if (seen.has(dedupKey)) return null;
@@ -805,8 +908,9 @@
             const short = data.scenario_direction === 'SHORT';
             const planTf = data.selected_plan?.structure_tf || data.active_plan?.structure_tf || null;
             const tfTag = planTf && planTf !== data.timeframe ? ` (${planTf})` : '';
+            const arrow = short ? 'arrowDown' : 'arrowUp';
             return {time, position: entry && !short ? 'belowBar' : 'aboveBar',
-              shape: entry ? short ? 'arrowDown' : 'arrowUp' : 'circle',
+              shape: entry ? arrow : 'circle',
               color, text: `${source} ${label}${tfTag} ${priceStr}`};
           })
           .filter(marker => marker && barTimes.has(marker.time));
@@ -816,7 +920,8 @@
         ...tradeMarkers(data.vst_events || [], 'VST', C.purple),
       ] : [];
       ch.markers ??= LightweightCharts.createSeriesMarkers(ch.main, []);
-      ch.markers.setMarkers(markers.sort((a, b) => a.time - b.time));
+      markers.sort((a, b) => a.time - b.time);
+      ch.markers.setMarkers(markers);
       const hasOiHist = Array.isArray(data.oi_history) && data.oi_history.length > 0;
       const aggOi = dedupSeries(flows, 'oi_agg_usd', width);
       const binOi = dedupSeries(hasOiHist && data.oi_history.length > flows.length ? data.oi_history : flows, 'oi_usd', width);
@@ -825,11 +930,10 @@
       const aggMaskConsistent = aggMasks.size <= 1;
       const useAggOi = hasSpread(aggOi) && (!hasSpread(binOi) || (venuesN > 1 && aggMaskConsistent && aggOi.length >= binOi.length * 0.5));
       const oi = useAggOi ? aggOi : binOi;
-      drawFlowPane(ch, data, oi.map((point, index) => ({
-        time: point.time, value: point.value,
-        color: index === 0 || oi[index - 1].mask !== point.mask ? C.muted
-          : point.value >= oi[index - 1].value ? C.green : C.red,
-      })), useAggOi, visibleSpot, visibleFutures);
+      const oiColors = oi.map((point, index) => ({
+        time: point.time, value: point.value, color: oiPointColor(point, oi[index - 1]),
+      }));
+      drawFlowPane(ch, data, oiColors, useAggOi, visibleSpot, visibleFutures);
       drawZoneLines(data);
       if (range) scale.setVisibleLogicalRange(range);
       else if (data.symbol && !sameChart && bars.length) {
@@ -874,7 +978,8 @@
       if (isStale || isEvicted) {
         const ageSec = data.age_ms != null ? Math.round(data.age_ms / 1000) : null;
         const parts = [];
-        if (isStale) parts.push(`Снимок устарел${ageSec != null ? ` (${ageSec} с)` : ''}`);
+        const staleAge = ageSec == null ? '' : ` (${ageSec} с)`;
+        if (isStale) parts.push(`Снимок устарел${staleAge}`);
         if (isEvicted) parts.push('EVICTED (вне активного наблюдения)');
         staleBanner.textContent = `⚠ ${parts.join(' · ')} — актуальные сценарии и индикаторы заблокированы`;
         staleBanner.hidden = false;
@@ -891,9 +996,13 @@
     drawRiskContext(data, activeScenario);
     const impulse = data.post_impulse;
     $('post-impulse-panel').hidden = !impulse;
-    $('post-impulse').textContent = impulse
-      ? `Импульс ${impulse.direction === 'UP' ? 'вверх' : 'вниз'} ${percent(impulse.impulse_return * 100)} (${dateTime(impulse.impulse_ts_ms, { timeZone: 'UTC' })} UTC) · N_eff ${fmt(impulse.analog_count, 0)}${impulse.low_sample_warning ? ' (малая выборка)' : ''}`
-      : '';
+    $('post-impulse').textContent = impulse ? impulseDescription(impulse) : '';
+  }
+
+  function impulseDescription(impulse) {
+    const direction = impulse.direction === 'UP' ? 'вверх' : 'вниз';
+    const warning = impulse.low_sample_warning ? ' (малая выборка)' : '';
+    return `Импульс ${direction} ${percent(impulse.impulse_return * 100)} (${dateTime(impulse.impulse_ts_ms, { timeZone: 'UTC' })} UTC) · N_eff ${fmt(impulse.analog_count, 0)}${warning}`;
   }
 
   function refreshCountdown() {
@@ -907,16 +1016,19 @@
     $('plan-countdown').textContent = remaining ? `до входа ${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')}` : 'Окно истекло';
   }
 
+  const riskTrendGlyphs = new Map([[1, '↑'], [-1, '↓'], [0, '•']]);
+
   function drawRiskContext(data, context) {
     const plan = context?.plan;
     const samePlan = plan && context.signal_id && context.signal_id === data.scenario?.signal_id;
     const geometry = planGeometry(plan);
     const tags = data.coin_state?.context_tags || plan?.context_snapshot?.context_tags || {};
     const trend = tags.course_htf ?? data.course_htf ?? data.structure_trends ?? {};
-    const htf = ['1h', '4h', '1d'].map(tf => `${tf} ${trend[tf] === 1 ? '↑' : trend[tf] === -1 ? '↓' : trend[tf] === 0 ? '•' : 'н/д'}`).join(' / ');
+    const htf = ['1h', '4h', '1d'].map(tf => `${tf} ${riskTrendGlyphs.get(trend[tf]) ?? 'н/д'}`).join(' / ');
     const gap = plan?.entry > 0 && data.price != null ? Math.abs(data.price - plan.entry) : null;
     const atr = plan?.structure_atr || geometry.structure_atr;
-    const distance = gap == null ? '—' : `${percent(100 * gap / plan.entry)}${atr ? ` / ${fmt(gap / atr, 2)} ATR` : ''}`;
+    const atrDistance = gap != null && atr ? ` / ${fmt(gap / atr, 2)} ATR` : '';
+    const distance = gap == null ? '—' : percent(100 * gap / plan.entry) + atrDistance;
     const rows = [
       ...(plan ? [['До Entry', distance, 'blue']] : []), ['Course HTF', htf, ''],
       ['BTC 15m', tags.btc_change_15m == null ? '—' : percent(tags.btc_change_15m), ''],
@@ -1141,25 +1253,25 @@
     return pool.slice().sort((a, b) => (b.score || 0) - (a.score || 0))[0];
   }
 
+  function selectedZoneId(data, baseZoneId, baseTf) {
+    if (state.selectedZoneId) return state.selectedZoneId;
+    if (baseZoneId && (state.signalId || !baseTf || baseTf === data.timeframe)) return baseZoneId;
+    return defaultZoneForTimeframe(data)?.zone_id || baseZoneId;
+  }
+
+  function contextWithZone(base, zones) {
+    if (!base) return null;
+    if (base.zone || !base.zone_id) return base;
+    return { ...base, zone: (zones || []).find(z => z.zone_id === base.zone_id) || null };
+  }
+
   function selectedContext(data) {
     if (!data) return null;
     const base = data.scenario;
     const baseZoneId = base?.zone_id || base?.zone?.zone_id || null;
     const baseTf = base?.plan?.structure_tf || base?.zone?.structure?.timeframe || null;
-    let targetId = state.selectedZoneId || (state.signalId ? baseZoneId : null);
-    if (!targetId) {
-      if (baseZoneId && (!baseTf || baseTf === data.timeframe)) {
-        targetId = baseZoneId;
-      } else {
-        targetId = defaultZoneForTimeframe(data)?.zone_id || baseZoneId;
-      }
-    }
-    if (!targetId || targetId === baseZoneId) {
-      if (!base) return null;
-      if (base.zone || !base.zone_id) return base;
-      const linked = (data.zones || []).find(z => z.zone_id === base.zone_id) || null;
-      return { ...base, zone: linked };
-    }
+    const targetId = selectedZoneId(data, baseZoneId, baseTf);
+    if (!targetId || targetId === baseZoneId) return contextWithZone(base, data.zones);
     const dec = (data.structure_decisions || []).find(d => d.zone_id === targetId);
     const zone = (data.zones || []).find(z => z.zone_id === targetId) || null;
     if (dec) return { ...dec, zone, plan: dec.signal_id && ['PENDING', 'IN_TRADE'].includes(dec.state) ? dec.plan : null,
@@ -1177,14 +1289,57 @@
   };
   const formatZoneSource = (src) => {
     if (zoneSourceLabels[src]) return zoneSourceLabels[src];
-    const m = String(src || '').match(/^course_(pp_early|pp_true|flip_poc|poc|range|stop_volume)_(.+)$/i);
+    const m = /^course_(pp_early|pp_true|flip_poc|poc|range|stop_volume)_(.+)$/i.exec(String(src || ''));
     if (!m) return src;
     const kinds = { poc: 'POC', pp_early: 'Ранний ПП', pp_true: 'Истинный ПП', range: 'Диапазон', flip_poc: 'Flip POC', stop_volume: 'Стоп-объём' };
     return `${kinds[m[1].toLowerCase()] || m[1]} ${m[2]}`;
   };
 
+  const zoneTierBadges = new Map([
+    ['WATCH_BY_FACT', ' <span class="tag amber-text">Наблюдение</span>'],
+    ['LIMIT_READY', ' <span class="tag green">Лимит готов</span>'],
+    ['USED_RETEST', ' <span class="tag muted">Ретест</span>'],
+  ]);
+
+  function zoneSideBadge(side, direction) {
+    if (side === 'pivot') return 'amber-text';
+    if (direction === 'LONG' && side === 'support') return 'green';
+    if (direction !== 'LONG' && side === 'resistance') return 'red';
+    return 'muted';
+  }
+
+  function zoneDistance(zone, price) {
+    if (!Number.isFinite(price) || price <= 0) return '—';
+    if (price >= zone.low && price <= zone.high) return 'В ЗОНЕ';
+    const gap = Math.min(Math.abs(price - zone.low), Math.abs(price - zone.high));
+    return `${fmt(gap / price * 100, 2)}%`;
+  }
+
+  function zoneDetailTag(text) {
+    return text ? ` <span class="tag">· ${esc(text)}</span>` : '';
+  }
+
+  function zoneListRow(zone, activeId, tier, price, tickSize) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    const selected = Boolean(activeId && zone.zone_id === activeId);
+    row.className = `zone-row${selected ? ' selected' : ''}`;
+    row.dataset.zoneId = zone.zone_id;
+    row.setAttribute('aria-pressed', String(selected));
+    row.style.cursor = 'pointer';
+    if (selected) row.style.borderLeft = `3px solid ${C.blue}`;
+    const side = zoneSideBadge(zone.side, state.direction);
+    const tierBadge = zoneTierBadges.get(tier) ?? '';
+    const distance = zoneDistance(zone, price);
+    const source = zoneDetailTag((zone.sources || []).map(formatZoneSource).filter(Boolean).join(' · '));
+    const metadata = zoneDetailTag([freshnessLabel(zone.structure?.freshness), zone.legacy ? 'Архив' : '', zone.display_role_conflict ? 'Конфликт ролей' : '', ...(zone.tags || [])].filter(Boolean).join(' · '));
+    const range = `${fmtTickPrice(zone.low, tickSize)} – ${fmtTickPrice(zone.high, tickSize)}`;
+    row.innerHTML = `<span class="zone-main"><span class="tag ${side}">${esc(formatZoneLabel(zone))}</span>${tierBadge} <span class="price-range">${range}</span> <span class="tag">· ${esc(distance)}</span>${source}${metadata}</span><span class="muted">×${esc(zone.touches)}</span>`;
+    return row.outerHTML;
+  }
+
   function drawZoneList(data) {
-    const lastPrice = data.price ?? NaN;
+    const lastPrice = data.price ?? Number.NaN;
     const tierMap = new Map();
     for (const dec of data.structure_decisions || []) {
       if (dec.zone_id && dec.zone_tier) tierMap.set(dec.zone_id, dec.zone_tier);
@@ -1194,35 +1349,8 @@
       ? allVisible
       : allVisible.filter(zone => tierMap.get(zone.zone_id) === state.zoneTierFilter);
     $('zone-count').textContent = `${zones.length} зон`;
-    const targetSide = state.direction === 'LONG' ? 'support' : 'resistance';
     const activeId = state.selectedZoneId || selectedContext(data)?.zone_id || data.scenario?.zone_id || data.scenario?.zone?.zone_id || null;
-    const rows = zones.map(zone => {
-      const row = document.createElement('button');
-      row.type = 'button';
-      const isSelected = Boolean(activeId && zone.zone_id === activeId);
-      const tier = tierMap.get(zone.zone_id);
-      const tierBadge = tier === 'WATCH_BY_FACT'
-        ? '<span class="tag amber-text">Наблюдение</span>'
-        : tier === 'LIMIT_READY'
-          ? '<span class="tag green">Лимит готов</span>'
-          : tier === 'USED_RETEST'
-            ? '<span class="tag muted">Ретест</span>'
-            : '';
-      row.className = `zone-row${isSelected ? ' selected' : ''}`;
-      row.setAttribute('data-zone-id', zone.zone_id);
-      row.setAttribute('aria-pressed', String(isSelected));
-      row.style.cursor = 'pointer';
-      if (isSelected) row.style.borderLeft = `3px solid ${C.blue}`;
-      const sideBadge = zone.side === 'pivot' ? 'amber-text' : zone.side === targetSide ? (state.direction === 'LONG' ? 'green' : 'red') : 'muted';
-      const inZone = Number.isFinite(lastPrice) && lastPrice >= zone.low && lastPrice <= zone.high;
-      const distPct = Number.isFinite(lastPrice) && lastPrice > 0
-        ? (inZone ? 'В ЗОНЕ' : `${fmt(Math.min(Math.abs(lastPrice - zone.low), Math.abs(lastPrice - zone.high)) / lastPrice * 100, 2)}%`)
-        : '—';
-      const sourcesText = (zone.sources || []).map(formatZoneSource).filter(Boolean).join(' · ');
-      const metaText = [freshnessLabel(zone.structure?.freshness), zone.legacy ? 'Архив' : '', zone.display_role_conflict ? 'Конфликт ролей' : '', ...(zone.tags || [])].filter(Boolean).join(' · ');
-      row.innerHTML = `<span class="zone-main"><span class="tag ${sideBadge}">${esc(formatZoneLabel(zone))}</span>${tierBadge ? ` ${tierBadge}` : ''} <span class="price-range">${fmtTickPrice(zone.low, data.tick_size)} – ${fmtTickPrice(zone.high, data.tick_size)}</span> <span class="tag">· ${esc(distPct)}</span>${sourcesText ? ` <span class="tag">· ${esc(sourcesText)}</span>` : ''}${metaText ? ` <span class="tag">· ${esc(metaText)}</span>` : ''}</span><span class="muted">×${esc(zone.touches)}</span>`;
-      return row.outerHTML;
-    });
+    const rows = zones.map(zone => zoneListRow(zone, activeId, tierMap.get(zone.zone_id), lastPrice, data.tick_size));
     const listEl = $('zones-list');
     updateHtml(listEl, rows.length ? rows.join('') : '<div class="empty">Нет зон по выбранному фильтру</div>');
     if (!listEl.dataset.boundZoneClick) {
@@ -1230,7 +1358,7 @@
       listEl.addEventListener('click', (ev) => {
         const row = ev.target.closest('[data-zone-id]');
         if (!row || !state.coin) return;
-        state.selectedZoneId = row.getAttribute('data-zone-id');
+        state.selectedZoneId = row.dataset.zoneId;
         const active = selectedContext(state.coin);
         drawZoneList(state.coin);
         drawZoneLines(state.coin);
@@ -1393,8 +1521,11 @@
       const bases = [...shown.values()].filter(z => !z.chartRangeEdge && z.structure?.kind === 'RANGE'
         && Number.isFinite(z.structure.volume_poc) && z.structure.volume_poc >= z.structure.base_low
         && z.structure.volume_poc <= z.structure.base_high);
-      const base = bases.find(z => z.zone_id === linkedId)
-        ?? bases.sort((a, b) => distance(a) - distance(b))[0];
+      let base = bases.find(z => z.zone_id === linkedId);
+      if (!base) {
+        bases.sort((a, b) => distance(a) - distance(b));
+        base = bases[0];
+      }
       if (base) nativeLine(base.structure.volume_poc, `POC базы ${base.structure.timeframe}`,
         C.amber, LightweightCharts.LineStyle.Dashed);
       const mergedPoc = daily > 0 && data.imp_poc > 0 && Math.abs(data.imp_poc / daily - 1) < 0.0015;
@@ -1531,7 +1662,7 @@
         updateHtml(strip, '<span class="badge">Загрузка</span><span>Загрузка сценария…</span>');
         return;
       }
-      const nonCore = coinData && coinData.in_core === false && !(coinData.structure_decisions || []).length;
+      const nonCore = coinData?.in_core === false && !(coinData.structure_decisions || []).length;
       const badgeCls = scenario?.zone_tier === 'WATCH_BY_FACT' || scenario?.freshness === 'WEAKENED' ? 'amber' : '';
       const badgeTxt = scenario?.zone_tier === 'WATCH_BY_FACT' ? 'WATCH' : scenario?.freshness === 'WEAKENED' ? 'WATCH' : nonCore ? 'Non-CORE' : 'Нет плана';
       updateHtml(strip, `<span class="badge ${badgeCls}">${badgeTxt}</span>`);
@@ -1593,7 +1724,7 @@
     const scoreText = courseScoreText(geometry.course_score ?? scenario?.course_score,
       geometry.score_breakdown ?? scenario?.score_breakdown);
     const scoreHtml = scoreText ? `<div class="muted">${esc(scoreText)}</div>` : '';
-    const nonCore = coinData && coinData.in_core === false && !(coinData.structure_decisions || []).length;
+    const nonCore = coinData?.in_core === false && !(coinData.structure_decisions || []).length;
     const context = [zoneHeader, direction, setupLabel(plan?.setup_kind, plan?.strategy_id), fresh, tradeState(scenario?.state)].filter(Boolean);
     $('scenario-state').textContent = (coinPending && !plan && !scenario) ? 'Загрузка…' : plan ? context.join(' · ') : zoneHeader ? `${zoneHeader} · ${nonCore ? 'Вне CORE' : 'Нет плана'}` : nonCore ? 'Вне CORE' : 'Нет валидного плана';
     $('scenario-state').className = `badge ${fresh === 'WATCH' || scenario?.zone_tier === 'WATCH_BY_FACT' ? 'amber' : plan ? direction === 'LONG' ? 'green' : 'red' : ''}`;
@@ -1807,7 +1938,83 @@
 
   function table(headers, rows, htmlCols = new Set()) {
     if (!rows.length) return '<div class="empty">Пока нет данных</div>';
-    return `<table><thead><tr>${headers.map(h => `<th>${esc(h[0])}</th>`).join('')}</tr></thead><tbody>${rows.map(row => `<tr>${headers.map(([label,key]) => `<td data-label="${esc(label)}">${htmlCols.has(key) ? (row[key] ?? '—') : esc(row[key])}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+    const headings = headers.map(([label]) => `<th>${esc(label)}</th>`).join('');
+    const body = rows.map(row => tableRow(headers, row, htmlCols)).join('');
+    return `<table><thead><tr>${headings}</tr></thead><tbody>${body}</tbody></table>`;
+  }
+
+  function tableRow(headers, row, htmlCols) {
+    const cells = headers.map(([label, key]) => {
+      const content = htmlCols.has(key) ? (row[key] ?? '—') : esc(row[key]);
+      return `<td data-label="${esc(label)}">${content}</td>`;
+    }).join('');
+    return `<tr>${cells}</tr>`;
+  }
+
+  function rejectionChips(rejections, maxCount) {
+    return (rejections || []).slice(0, maxCount).map(rejection =>
+      `<span class="reject-chip"><b>${esc(rejection.code)}</b>: ${fmt(rejection.count, 0)} — ${esc(rejection.reason_ru || '')}</span>`
+    ).join('');
+  }
+
+  function funnelDiagnostics(data) {
+    const d = data.diagnostics || {};
+    const top = rejectionChips(d.top_rejections, 6);
+    const windowLabel = d.window_ms ? `${Math.round(d.window_ms / 60000)} мин` : '—';
+    const active = ['FORMING', 'PENDING', 'IN_TRADE'].reduce((count, stage) => count + (data.stage_counts?.[stage] || 0), 0);
+    const metricItems = [
+      ['Оценок с повторами', fmt(d.evaluations, 0)],
+      ['Уникальных зон', fmt(d.unique_zones?.evaluated, 0)],
+      ['Совпадений', fmt(d.matched, 0)],
+      ['Отклонено', fmt(d.rejected, 0)],
+      ['Активных в БД за всё время', fmt(active, 0)],
+    ];
+    const rejectionList = top ? `<div class="reject-chips">${top}</div>` : '';
+    const lifecycle = metricsGrid(lifecycleMetrics(data.lifecycle_counts));
+    return `<div class="panel-head"><h1>Воронка и диагностика сигналов</h1><span class="muted">Окно оценок: ${windowLabel}</span></div><div class="stats-grid">${metricsGrid(metricItems)}</div>${rejectionList}<div class="stats-grid">${lifecycle}</div>`;
+  }
+
+  function funnelSignalCard(signal) {
+    const link = planLink({ symbol: signal.symbol, signal_id: signal.signal_id, direction: signal.direction, tf: signal.setup?.structure_tf });
+    const kind = esc([setupLabel(signal.setup?.setup_kind, signal.strategy_id), signal.setup?.structure_tf].filter(Boolean).join(' · '));
+    const side = signal.direction === 'LONG' ? 'green' : 'red';
+    const badges = v18BadgesHtml(signal.v18_flags, signal.risk_usdt, signal.vst);
+    const entry = fmtPrice(signal.entry_fill_px ?? signal.entry_price);
+    const reason = esc(signal.reject_reason_ru || new Date(signal.formed_at_ms).toLocaleTimeString('ru-RU'));
+    return `<div class="signal-card"><strong>${link} · ${kind} <span class="${side}">${esc(signal.direction || '')}</span></strong>${badges}<span class="price-range">${entry} / SL ${fmtPrice(signal.sl_price)} / TP1 ${fmtPrice(signal.tp1_price)} / TP2 ${fmtPrice(signal.tp2_price)} (${fmt(signal.fill_rr_net ?? signal.rr_net, 2)}R)</span><span class="muted">${reason}</span>${timelineLink(signal.signal_id)}</div>`;
+  }
+
+  function funnelStage(stage, rows, total) {
+    const section = document.createElement('article');
+    section.className = 'stage';
+    const cards = rows.length ? rows.slice(0, 20).map(funnelSignalCard).join('') : '<div class="empty">Нет сигналов в выборке</div>';
+    section.innerHTML = `<h2>${esc(stage)} <span class="badge">${fmt(total || 0, 0)}</span></h2>${cards}`;
+    const shown = Math.min(20, rows.length);
+    if (Number.isSafeInteger(total) && total > shown) {
+      const capped = document.createElement('small');
+      capped.className = 'muted';
+      capped.textContent = `Показано ${shown} из ${total}`;
+      section.append(capped);
+    }
+    return section;
+  }
+
+  function renderFunnel(data) {
+    $('funnel-diagnostics').innerHTML = funnelDiagnostics(data);
+    const totals = data.stage_counts || {};
+    const stages = $('funnel-content');
+    const nextStages = Object.entries(data.stages || {}).map(([stage, rows]) => funnelStage(stage, rows, totals[stage]));
+    const html = nextStages.map(section => section.outerHTML).join('');
+    if (stages.renderedHtml === html) return;
+    const openDetails = new Map([...stages.querySelectorAll('details[open]')].map(item => [item.dataset.tradeId, item]));
+    for (const section of nextStages) {
+      for (const detail of section.querySelectorAll('details[data-trade-id]')) {
+        const previous = openDetails.get(detail.dataset.tradeId);
+        if (previous) detail.replaceWith(previous);
+      }
+    }
+    stages.replaceChildren(...nextStages);
+    stages.renderedHtml = html;
   }
 
   let funnelRequest = 0;
@@ -1821,38 +2028,7 @@
     try {
       const data = await api('funnel', {signal: controller.signal});
       if (!current()) return;
-      const d = data.diagnostics || {};
-      const topRej = (d.top_rejections || []).slice(0, 6).map(r => `<span class="reject-chip"><b>${esc(r.code)}</b>: ${fmt(r.count, 0)} — ${esc(r.reason_ru || '')}</span>`).join('');
-      $('funnel-diagnostics').innerHTML = `<div class="panel-head"><h1>Воронка и диагностика сигналов</h1><span class="muted">Окно оценок: ${d.window_ms ? `${Math.round(d.window_ms/60000)} мин` : '—'}</span></div><div class="stats-grid"><div class="metric-card"><small>Оценок с повторами</small><strong>${fmt(d.evaluations, 0)}</strong></div><div class="metric-card"><small>Уникальных зон</small><strong>${fmt(d.unique_zones?.evaluated, 0)}</strong></div><div class="metric-card"><small>Совпадений</small><strong>${fmt(d.matched, 0)}</strong></div><div class="metric-card"><small>Отклонено</small><strong>${fmt(d.rejected, 0)}</strong></div><div class="metric-card"><small>Активных в БД за всё время</small><strong>${fmt(['FORMING', 'PENDING', 'IN_TRADE'].reduce((count, stage) => count + (data.stage_counts?.[stage] || 0), 0), 0)}</strong></div></div>${topRej ? `<div class="reject-chips">${topRej}</div>` : ''}`;
-      $('funnel-diagnostics').insertAdjacentHTML('beforeend',
-        `<div class="stats-grid">${metricsGrid(lifecycleMetrics(data.lifecycle_counts))}</div>`);
-      const totals = data.stage_counts || {};
-      const stages = $('funnel-content');
-      const openDetails = new Map([...stages.querySelectorAll('details[open]')].map(item => [item.dataset.tradeId, item]));
-      const nextStages = Object.entries(data.stages || {}).map(([stage, rows]) => {
-        const section = document.createElement('article'); section.className = 'stage';
-        section.innerHTML = `<h2>${esc(stage)} <span class="badge">${fmt(totals[stage] || 0, 0)}</span></h2>${rows.length ? rows.slice(0, 20).map(x => `<div class="signal-card"><strong>${planLink({ symbol: x.symbol, signal_id: x.signal_id, direction: x.direction, tf: x.setup?.structure_tf })} · ${esc([setupLabel(x.setup?.setup_kind, x.strategy_id), x.setup?.structure_tf].filter(Boolean).join(' · '))} <span class="${x.direction === 'LONG' ? 'green' : 'red'}">${esc(x.direction || '')}</span></strong>${v18BadgesHtml(x.v18_flags, x.risk_usdt, x.vst)}<span class="price-range">${fmtPrice(x.entry_fill_px ?? x.entry_price)} / SL ${fmtPrice(x.sl_price)} / TP1 ${fmtPrice(x.tp1_price)} / TP2 ${fmtPrice(x.tp2_price)} (${fmt(x.fill_rr_net ?? x.rr_net, 2)}R)</span><span class="muted">${esc(x.reject_reason_ru || new Date(x.formed_at_ms).toLocaleTimeString('ru-RU'))}</span>${timelineLink(x.signal_id)}</div>`).join('') : '<div class="empty">Нет сигналов в выборке</div>'}`;
-        const shown = Math.min(20, rows.length);
-        const total = totals[stage];
-        if (Number.isSafeInteger(total) && total > shown) {
-          const capped = document.createElement('small');
-          capped.className = 'muted';
-          capped.textContent = `Показано ${shown} из ${total}`;
-          section.append(capped);
-        }
-        return section;
-      });
-      const html = nextStages.map(section => section.outerHTML).join('');
-      if (stages.renderedHtml !== html) {
-        for (const section of nextStages) {
-          for (const detail of section.querySelectorAll('details[data-trade-id]')) {
-            const old = openDetails.get(detail.dataset.tradeId);
-            if (old) detail.replaceWith(old);
-          }
-        }
-        stages.replaceChildren(...nextStages);
-        stages.renderedHtml = html;
-      }
+      renderFunnel(data);
     } catch (error) {
       if (!current() || error.name === 'AbortError') return;
       updateHtml($('funnel-content'), `<div class="empty red">Не удалось загрузить воронку: ${esc(error.message)}</div>`);
@@ -2581,7 +2757,7 @@
   $('zone-tier-filter')?.addEventListener('click', (ev) => {
     const btn = ev.target.closest('[data-zone-tier]');
     if (!btn) return;
-    state.zoneTierFilter = btn.getAttribute('data-zone-tier') || 'all';
+    state.zoneTierFilter = btn.dataset.zoneTier || 'all';
     for (const child of $('zone-tier-filter').querySelectorAll('[data-zone-tier]')) {
       child.setAttribute('aria-pressed', String(child === btn));
     }

@@ -9,9 +9,10 @@ import signal
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
-from dataclasses import replace
+from copy import replace
 from datetime import datetime, timedelta, timezone
 from html import escape
+from socket import socket
 
 import uvicorn
 
@@ -43,9 +44,8 @@ class TelegramDelivery:
         bot.command_handlers.update({"coin4h": self.coin4h, "liq": self.liquidations})
 
     async def _render(self, template, payload):
-        async with asyncio.timeout(8.0):
-            async with self.render_slots:
-                return (await self.renderer.render(template, payload)).png
+        async with asyncio.timeout(8.0), self.render_slots:
+            return (await self.renderer.render(template, payload)).png
 
     async def coin4h(self, symbol):
         symbol = _normalize_symbol(symbol)
@@ -97,7 +97,7 @@ class TelegramDelivery:
                 stamp - 600_000, eligible_symbols=tuple(ready), exclude_signal_ids=tuple(retry_after),
             ):
                 try:
-                    await self._publish(row, ready[row["symbol"]], stamp)
+                    await self._publish(row, ready[row["symbol"]])
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -146,7 +146,7 @@ class TelegramDelivery:
             snapshot = replace(snapshot, **{f"candles_{tf}": bars})
         return snapshot
 
-    async def _publish(self, row, coin, stamp):
+    async def _publish(self, row, coin):
         symbol, setup = row["symbol"], row["setup"]
         tf = setup["structure_tf"]
         snapshot = await self._load_card_snapshot(symbol, tf, coin)
@@ -162,14 +162,13 @@ class TelegramDelivery:
         if latest is None or latest["state"] not in {"PENDING", "IN_TRADE"} or latest["tg_root_msg_id"]:
             return
         latest["setup"] = json.loads(latest["setup_json"] or "{}")
-        anomalies = await self.repo.recent_card_anomalies(symbol, stamp)
         magnet = (coin.get("stop_liquidation_magnets") or {}).get(latest["signal_id"])
         if magnet is None:
             magnet = stop_liquidation_magnet(latest["direction"], latest["sl_price"],
                                              latest["setup"].get("structure_atr"),
                                              (coin.get("liquidation") or {}).get("bins", ()))
         vst_risk = self.runtime_config.bingx_vst_risk_usdt if self.runtime_config is not None else None
-        text = render_course_card(latest, anomalies=anomalies, tick_size=coin["tick_size"],
+        text = render_course_card(latest, tick_size=coin["tick_size"],
                                   market_price=coin["price"], stop_magnet=magnet,
                                   vst_risk_usdt=vst_risk,
                                   vst_mode=self.runtime_config.vst_mode if self.runtime_config else None,
@@ -277,6 +276,17 @@ async def serve_with_workers(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+class _DeliveryServer(uvicorn.Server):
+    def __init__(self, config: uvicorn.Config, stop_event: asyncio.Event) -> None:
+        super().__init__(config)
+        self._stop_event = stop_event
+
+    async def startup(self, sockets: list[socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        if self.started and not self._stop_event.is_set():
+            sd_notify("READY=1")
+
+
 async def serve_delivery(db_path, parquet_path, port):
     settings = load_runtime_config()
     repo = SQLiteRepo(db_path)
@@ -284,16 +294,16 @@ async def serve_delivery(db_path, parquet_path, port):
     renderer = CardRenderer(workers=4)
     app = create_app(db_path=db_path, parquet_dir=parquet_path,
                      initialize_db=False, projections_only=True)
-    server = uvicorn.Server(uvicorn.Config(
+    stop_event = asyncio.Event()
+    server = _DeliveryServer(uvicorn.Config(
         app, host="127.0.0.1", port=port,
         ws="websockets",
         ws_max_queue=32, ws_max_size=1_048_576,
         ws_ping_interval=20.0, ws_ping_timeout=20.0,
-    ))
+    ), stop_event)
     server.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
     loop = asyncio.get_running_loop()
     installed_signals: list[signal.Signals] = []
-    stop_event = asyncio.Event()
 
     def stop():
         stop_event.set()
@@ -303,7 +313,7 @@ async def serve_delivery(db_path, parquet_path, port):
         try:
             loop.add_signal_handler(sig, stop)
             installed_signals.append(sig)
-        except (NotImplementedError, RuntimeError):
+        except RuntimeError:
             pass
     bot = None
     try:
@@ -338,24 +348,15 @@ async def serve_delivery(db_path, parquet_path, port):
                 "state": "starting" if name in workers else "disabled", "restarts": 0,
             }
 
-        async def notify_when_started():
-            while not server.started and not stop_event.is_set():
-                await asyncio.sleep(0.05)
-            if server.started and not stop_event.is_set():
-                sd_notify("READY=1")
-
-        ready_task = asyncio.create_task(notify_when_started())
         try:
             await serve_with_workers(server.serve, workers, stop_event, app.state.delivery_workers)
         finally:
             sd_notify("STOPPING=1")
-            ready_task.cancel()
-            await asyncio.gather(ready_task, return_exceptions=True)
     finally:
         for sig in installed_signals:
             loop.remove_signal_handler(sig)
         if bot is not None:
             await bot.close()
-        await renderer.close()
+        renderer.close()
         await pool.close()
         await repo.close()

@@ -6,7 +6,8 @@ import hashlib
 import json
 import logging
 import math
-from dataclasses import asdict, dataclass, field, fields, replace
+from copy import replace
+from dataclasses import asdict, dataclass, field, fields
 from typing import Callable, Any, NamedTuple, Optional, Sequence
 
 import numpy as np
@@ -447,33 +448,38 @@ def volume_profile_poc(bars: Sequence[Candle], start_ms: int = 0) -> float | Non
     return low + (bins.index(max(bins)) + 0.5) * width
 
 
+def _session_volume_poc(snapshot, start, end, *, current, listing_at_ms):
+    coverage = 0.0
+    for tf in ("1m", "15m", "1h"):
+        width = TIMEFRAME_MS[tf]
+        first = start
+        if current and listing_at_ms is not None and start <= listing_at_ms < end:
+            first = listing_at_ms // width * width
+        count = (end - first) // width
+        if not count:
+            continue
+        bars = {bar.ts_ms: bar for bar in (getattr(snapshot, f"candles_{tf}") or ())
+                if first <= bar.ts_ms and bar.ts_ms + width <= end and (bar.ts_ms - first) % width == 0
+                and bar.quote_volume is not None and math.isfinite(bar.quote_volume) and bar.quote_volume >= 0}
+        share = 100.0 * len(bars) / count
+        coverage = max(coverage, share)
+        threshold = 80 if current else 100
+        if share >= threshold and min(bars) <= first + width:
+            poc = volume_profile_poc(tuple(bars.values()))
+            if poc is not None:
+                return poc, share
+    return None, coverage
+
+
 def daily_volume_reference(snapshot: MarketSnapshot, *, listing_at_ms: int | None = None) -> dict[str, float]:
     day = TIMEFRAME_MS["1d"]
     today = snapshot.as_of_ms // day * day
     result: dict[str, float] = {}
     for start, end, key in ((today - day, today, "ppoc_1d"), (today, snapshot.as_of_ms, "dpoc_1d")):
         current = key == "dpoc_1d"
-        coverage = 0.0
-        for tf in ("1m", "15m", "1h"):
-            width = TIMEFRAME_MS[tf]
-            first = start
-            if current and listing_at_ms is not None and start <= listing_at_ms < end:
-                first = listing_at_ms // width * width
-            count = (end - first) // width
-            if not count:
-                continue
-            bars = {bar.ts_ms: bar for bar in (getattr(snapshot, f"candles_{tf}") or ())
-                    if first <= bar.ts_ms and bar.ts_ms + width <= end and (bar.ts_ms - first) % width == 0
-                    and bar.quote_volume is not None and math.isfinite(bar.quote_volume) and bar.quote_volume >= 0}
-            share = 100.0 * len(bars) / count
-            coverage = max(coverage, share)
-            threshold = 80 if current else 100
-            if share >= threshold and min(bars) <= first + width:
-                poc = volume_profile_poc(tuple(bars.values()))
-                if poc is not None:
-                    result[key] = poc
-                    coverage = share
-                    break
+        poc, coverage = _session_volume_poc(snapshot, start, end, current=current, listing_at_ms=listing_at_ms)
+        if poc is not None:
+            result[key] = poc
         if current:
             result["session_coverage_pct"] = coverage
     return result
@@ -514,10 +520,12 @@ def compute_pump_dump_features(
     last_15m = closed_15m[-1] if closed_15m else None
     last_5m = closed_5m[-1] if closed_5m else None
 
-    price_last = float(
-        snapshot.price if snapshot.price and snapshot.price > 0
-        else (last_5m.close if last_5m else (last_15m.close if last_15m else 0.0))
-    )
+    if snapshot.price and snapshot.price > 0:
+        price_last = float(snapshot.price)
+    elif last_5m:
+        price_last = float(last_5m.close)
+    else:
+        price_last = float(last_15m.close) if last_15m else 0.0
     bid1 = float(snapshot.bids[0][0]) if snapshot.bids else None
     ask1 = float(snapshot.asks[0][0]) if snapshot.asks else None
     spread_bps = (
@@ -557,10 +565,10 @@ def compute_pump_dump_features(
     oi_ts = oi_as_of_ms if oi_as_of_ms is not None else as_of_ms
     oi_coin, oi_15m, oi_1h, oi_4h = quantity_oi_deltas(oi_samples, oi_ts)
     oi_30m = _oi_change_window(oi_samples, oi_ts, 1_800_000)
-    oi_usd = (
-        oi_coin * price_last if oi_coin is not None and price_last > 0
-        else (float(derivatives["oi_usd"]) if derivatives and derivatives.get("oi_usd") else None)
-    )
+    if oi_coin is not None and price_last > 0:
+        oi_usd = oi_coin * price_last
+    else:
+        oi_usd = float(derivatives["oi_usd"]) if derivatives and derivatives.get("oi_usd") else None
 
     funding = funding_provenance(
         derivatives, as_of_ms=as_of_ms,
@@ -734,7 +742,7 @@ class PumpDumpEngine:
             derivatives=derivatives, oi_samples=oi_samples, oi_as_of_ms=oi_as_of_ms,
             config=self.config, bid_depth_history=st.bid_depth_history,
         )
-        return self._evaluate_bse_5m(st, feat, breakout_price=breakout_price)
+        return self._evaluate_bse_5m(st, feat)
 
     def evaluate_5m(
         self,
@@ -830,8 +838,6 @@ class PumpDumpEngine:
         self,
         st: SymbolPumpDumpState,
         feat: PumpDumpFeatures,
-        *,
-        breakout_price: Optional[float] = None,
     ) -> Optional[PumpDumpSignal]:
         bar = feat.last_closed_5m
         if bar is None or bar.ts_ms <= st.last_5m_bar_ts_ms:
@@ -1236,11 +1242,12 @@ class PumpDumpEngine:
         base = st.base_price or entry
         pump_pct = ((st.impulse_high or entry) / base - 1.0) * 100.0 if base > 0 else 0.0
         vwap_dist = ((entry - st.imp_vwap) / st.imp_vwap * 100.0) if st.imp_vwap and st.imp_vwap > 0 else None
-        bar_close = (
-            feat.last_closed_5m.ts_ms + TIMEFRAME_MS["5m"]
-            if signal_type == "BSE_SHORT" and feat.last_closed_5m is not None
-            else (feat.last_closed_15m.ts_ms + TIMEFRAME_MS["15m"] if feat.last_closed_15m is not None else feat.as_of_ms)
-        )
+        if signal_type == "BSE_SHORT" and feat.last_closed_5m is not None:
+            bar_close = feat.last_closed_5m.ts_ms + TIMEFRAME_MS["5m"]
+        elif feat.last_closed_15m is not None:
+            bar_close = feat.last_closed_15m.ts_ms + TIMEFRAME_MS["15m"]
+        else:
+            bar_close = feat.as_of_ms
         return PumpDumpSignal(
             signal_id=f"{feat.symbol}:{signal_type}:{feat.as_of_ms}",
             ts_ms=feat.as_of_ms,
@@ -1459,5 +1466,6 @@ def evaluate_outcome_horizon(
     mae = ((lo - entry_price) if long else (entry_price - hi)) / entry_price * 100
     ret = (exit_px - entry_price) / entry_price * (100 if long else -100)
     net = ret - cost_pct * 100 if cost_pct is not None else None
-    window_ret = (window[-1].close / entry_price - 1) * (100 if long else -100) if complete else None
+    return_scale = 100 if long else -100
+    window_ret = (window[-1].close / entry_price - 1) * return_scale if complete else None
     return HorizonOutcome(mfe, mae, ret, tag, net, ambiguous, window_ret)

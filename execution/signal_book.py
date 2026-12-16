@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import math
-from dataclasses import dataclass, field, replace
+from copy import replace
+from dataclasses import dataclass, field
 from typing import Any, Optional, Sequence
 
 from core.types import BE_EXIT_REASONS, OUTCOME_POLICY_ID, Candle, SignalPlan, course_exit_policy
@@ -331,9 +332,10 @@ class SignalBook:
                                 entry_touch = path[index][0]
                             path = path[index:] if index is not None else ()
                     if plan.entry_mode == "limit":
-                        closest = candle.open if reason and reason.startswith("MISSED_OPEN_") else (
-                            candle.low if long_side else candle.high
-                        )
+                        if reason and reason.startswith("MISSED_OPEN_"):
+                            closest = candle.open
+                        else:
+                            closest = candle.low if long_side else candle.high
                         gap = sign * (closest - plan.entry)
                         min_gap = gap if min_gap is None else min(min_gap, gap)
                     if reason:
@@ -348,8 +350,12 @@ class SignalBook:
                         )
                         return
                     if hit_entry:
-                        entered = (candle.ts_ms if (entry_at_open or at_open) else
-                                   entry_touch if entry_touch is not None and cursor <= entry_touch < close else close)
+                        if entry_at_open or at_open:
+                            entered = candle.ts_ms
+                        elif entry_touch is not None and cursor <= entry_touch < close:
+                            entered = entry_touch
+                        else:
+                            entered = close
                         entry_at_open = at_open or entry_at_open or entered == cursor
                         self._open_replayed_trade(
                             plan, entered, fill, ttl,
@@ -357,9 +363,11 @@ class SignalBook:
                             funding_history=funding_history,
                         )
                         kwargs = {"entry_fill_px": fill} if plan.setup_kind else {}
+                        entry_reference = "agg_trade" if entry_touch is not None else "minute_range"
+                        if at_open:
+                            entry_reference = "minute_open"
                         details = {
-                            "entry_reference": "minute_open" if at_open else
-                            "agg_trade" if entry_touch is not None else "minute_range",
+                            "entry_reference": entry_reference,
                             "entry_plan_age_ms": entered - _activation_ms(row),
                             "entry_context": "price_only",
                             "entry_at_open": entry_at_open,
@@ -585,9 +593,11 @@ class SignalBook:
         for target, price in targets:
             if target in trade.touched_targets or stopped_all_on_bar:
                 continue
-            first = (next((instant for instant, touch in trade_path
-                           if instant <= active_end and sign * (touch - price) >= 0), None)
-                     if trade_path else close_ts if sign * (extreme - price) >= 0 else None)
+            if trade_path:
+                first = next((instant for instant, touch in trade_path
+                              if instant <= active_end and sign * (touch - price) >= 0), None)
+            else:
+                first = close_ts if sign * (extreme - price) >= 0 else None
             if first is not None:
                 trade.touched_targets.add(target)
                 events.append({"kind": "TP_TOUCHED", "track": target, "event_ts_ms": first, "price": price})

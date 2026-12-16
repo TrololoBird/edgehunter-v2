@@ -30,7 +30,7 @@ if ! command -v uv >/dev/null; then
   export PATH="$HOME/.local/bin:$PATH"
 fi
 # the edgehunter user runs uv below and cannot enter root's home
-[ "$(command -v uv)" = /usr/local/bin/uv ] || install -m 755 "$(command -v uv)" /usr/local/bin/uv
+[[ "$(command -v uv)" = /usr/local/bin/uv ]] || install -m 755 "$(command -v uv)" /usr/local/bin/uv
 cd "$APP"
 uv python install 3.14
 chmod -R a+rX /opt/uv-python

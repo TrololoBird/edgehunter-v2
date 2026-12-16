@@ -89,7 +89,7 @@ def alert_oi_deltas(history, stamp, current):
     result = []
     for horizon, tolerance in ((300_000, 150_000), (900_000, 300_000), (3_600_000, 300_000)):
         target = stamp - horizon
-        ts, qty = min(points, key=lambda point: abs(point[0] - target))
+        ts, qty = min(points, key=lambda point, cutoff=target: abs(point[0] - cutoff))
         if abs(ts - target) > tolerance:
             raise ValueError("неполная история OI")
         result.append((current / qty - 1) * 100)
@@ -111,21 +111,22 @@ def assign_trade_shards(previous: dict[str, dict[str, str]], desired: dict[str, 
     else:
         # Reuse vacancies in changed shards before modifying an intact subscription.
         for key in sorted(planned, key=lambda key: planned[key] == previous[key]):
-            while unassigned and len(planned[key]) < TRADE_SHARD_SIZE:
-                symbol = unassigned.popleft()
-                planned[key][symbol] = desired[symbol]
+            _fill_trade_shard(planned[key], unassigned, desired)
         index = 0
         while unassigned:
             key = f"{prefix}:{index}"
             index += 1
-            if key in planned:
-                continue
-            planned[key] = {}
-            while unassigned and len(planned[key]) < TRADE_SHARD_SIZE:
-                symbol = unassigned.popleft()
-                planned[key][symbol] = desired[symbol]
+            if key not in planned:
+                planned[key] = {}
+                _fill_trade_shard(planned[key], unassigned, desired)
 
     return {key: members for key, members in planned.items() if members}
+
+
+def _fill_trade_shard(members: dict[str, str], unassigned: deque[str], desired: dict[str, str]) -> None:
+    while unassigned and len(members) < TRADE_SHARD_SIZE:
+        symbol = unassigned.popleft()
+        members[symbol] = desired[symbol]
 
 
 @dataclass(frozen=True, slots=True)
@@ -694,11 +695,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 if close_ms < as_of_ms:
                     candles.append(candle)
                 elif install and timeframe in TIMEFRAME_MS:
-                    if provisional_as_of_ms is not None and close_ms < provisional_as_of_ms:
-                        continue
-                    previous = self._live_candles.get((symbol, timeframe))
-                    if previous is None or previous.ts_ms < candle.ts_ms:
-                        self._live_candles[(symbol, timeframe)] = candle
+                    self._install_provisional_kline(symbol, timeframe, candle, close_ms, provisional_as_of_ms)
             except (IndexError, TypeError, ValueError, OverflowError) as exc:
                 self._invalid_candles += 1
                 logger.warning("Skipping invalid CCXT candle %s %s: %s", symbol, timeframe, exc)
@@ -706,6 +703,14 @@ class MarketFeed(UniverseManager, GapRecovery):
             self.store.merge_candles(symbol, timeframe, candles)
 
         return candles
+
+    def _install_provisional_kline(self, symbol, timeframe, candle, close_ms, provisional_as_of_ms):
+        if provisional_as_of_ms is not None and close_ms < provisional_as_of_ms:
+            return
+        key = symbol, timeframe
+        previous = self._live_candles.get(key)
+        if previous is None or previous.ts_ms < candle.ts_ms:
+            self._live_candles[key] = candle
 
     def pump_dump_oi(self, symbol: str) -> tuple[tuple[int, float], ...]:
         return tuple(sorted(self._binance_oi_qty.get(symbol, {}).items()))
@@ -739,7 +744,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 self._append_binance_oi_qty(symbol, stamp, qty)
             return stamp, qty
 
-    async def minute_alert_oi(self, symbol) -> WatchOI:
+    def minute_alert_oi(self, symbol) -> WatchOI:
         now = now_ms()
         stamp, qty = self._alert_live_oi.get(symbol, (0, None))
         deltas = None
@@ -1957,6 +1962,16 @@ class MarketFeed(UniverseManager, GapRecovery):
         live_delta = sum(delta for minute, delta in pending.items() if minute >= cutoff)
         self._cvd_seed_cutoffs[symbol] = cutoff
         self.store.reset_cvd(symbol, "futures_cvd")
+        cumulative, written = self._append_futures_cvd_history(symbol, bars, as_of_ms)
+        if written:
+            self._futures_cvd[symbol] = cumulative + live_delta
+            self._cvd_reseed_after.pop(key, None)
+            if live_delta:
+                self.store.append_flow(symbol, as_of_ms, spot_cvd=None,
+                                       futures_cvd=self._futures_cvd[symbol], oi_usd=None)
+        return written
+
+    def _append_futures_cvd_history(self, symbol: str, bars: tuple[Candle, ...], as_of_ms: int) -> tuple[float, int]:
         cumulative = 0.0
         written = 0
         for candle in bars:
@@ -1971,13 +1986,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 self.store.append_flow(symbol, close_ts_ms, spot_cvd=None,
                                        futures_cvd=cumulative, oi_usd=None)
                 written += 1
-        if written:
-            self._futures_cvd[symbol] = cumulative + live_delta
-            self._cvd_reseed_after.pop(key, None)
-            if live_delta != 0.0:
-                self.store.append_flow(symbol, as_of_ms, spot_cvd=None,
-                                       futures_cvd=self._futures_cvd[symbol], oi_usd=None)
-        return written
+        return cumulative, written
 
     def _start_task(self, coroutine):
         task = asyncio.create_task(coroutine)
@@ -2383,16 +2392,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             funding = number(row.get("r"))
             mark, index = number(row.get("p")), number(row.get("i"))
             if mark is not None and index is not None and mark > 0 and index > 0:
-                self._mark_index[name] = (stamp, mark, index)
-                basis = (mark - index) / index
-                history = self._mark_index_basis_history.get(name)
-                if history is None:
-                    history = self._mark_index_basis_history[name] = deque(maxlen=26 * 60)
-                if not history or stamp // 60_000 > history[-1][0] // 60_000:
-                    history.append((stamp, basis))
-                self.store.set_flow_aux(
-                    name, ts_ms=stamp, mark_price=mark, basis_pct=basis * 100.0,
-                )
+                self._store_mark_basis(name, stamp, mark, index)
             if funding is not None:
                 old = self.store.latest_market(name) or (0, None, None, None, None)
                 self.store.set_market_values(
@@ -2400,6 +2400,16 @@ class MarketFeed(UniverseManager, GapRecovery):
                     price=None, update_last=False,
                     funding_rate=funding, ls_global=old[3], top_ratio=old[4],
                 )
+
+    def _store_mark_basis(self, name, stamp, mark, index):
+        self._mark_index[name] = (stamp, mark, index)
+        basis = (mark - index) / index
+        history = self._mark_index_basis_history.get(name)
+        if history is None:
+            history = self._mark_index_basis_history[name] = deque(maxlen=26 * 60)
+        if not history or stamp // 60_000 > history[-1][0] // 60_000:
+            history.append((stamp, basis))
+        self.store.set_flow_aux(name, ts_ms=stamp, mark_price=mark, basis_pct=basis * 100.0)
 
     def _liquidations(self, venue, rows, names):
         for event in self.transport.new_liquidations(venue, rows):
@@ -2800,11 +2810,11 @@ class MarketFeed(UniverseManager, GapRecovery):
                         stream.update_trade_members(key, members)
                         self._trade_shards[key] = members, stream, task
                     continue
-                options = dict(
-                    shard_keys=(key,),
-                    on_connected=self._picows_connected, on_disconnected=self._picows_disconnected,
-                    on_data_frame=self._picows_data_frame, chunk_size=TRADE_SHARD_SIZE,
-                )
+                options = {
+                    "shard_keys": (key,),
+                    "on_connected": self._picows_connected, "on_disconnected": self._picows_disconnected,
+                    "on_data_frame": self._picows_data_frame, "chunk_size": TRADE_SHARD_SIZE,
+                }
                 stream: BinanceFuturesHotStream | BinanceSpotTradesStream
                 if venue == BINANCE:
                     stream = BinanceFuturesHotStream(tuple(members), on_agg_trade=self._on_picows_futures_trade,
@@ -2991,7 +3001,10 @@ class MarketFeed(UniverseManager, GapRecovery):
                             start(venue, "liquidations", client.watch_liquidations_for_symbols, (chunk,),
                                   lambda rows, v=venue, n=names: self._liquidations(v, rows, n))
                     if client.has.get("watchTickers"):
-                        chunk_size = len(symbols) if venue == "hyperliquid" else (10 if venue == "bybit" else 25)
+                        if venue == "hyperliquid":
+                            chunk_size = len(symbols)
+                        else:
+                            chunk_size = 10 if venue == "bybit" else 25
                         chunks = _symbol_chunks(symbols, max(1, chunk_size))
                         logger.info("WS batched watch_tickers venue=%s chunks=%d symbols=%d",
                                     venue, len(chunks), len(symbols))
@@ -3008,13 +3021,10 @@ class MarketFeed(UniverseManager, GapRecovery):
                         for chunk in chunks:
                             start(venue, "ticker", client.watch_tickers, (chunk,), put_tickers)
                     # Canary subscriptions bound the cost of four secondary feeds; prioritize anchors.
-                    anchor_order = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
+                    anchor_rank = {"BTCUSDT": 0, "ETHUSDT": 1, "SOLUSDT": 2}
                     ordered_syms = sorted(
                         symbols,
-                        key=lambda s: (
-                            0 if names[s] in anchor_order else 1,
-                            anchor_order.index(names[s]) if names[s] in anchor_order else 0,
-                        ),
+                        key=lambda s, rank=anchor_rank, symbol_names=names: rank.get(symbol_names[s], 3),
                     )
                     self._start_secondary(start, venue, client, ordered_syms[:3], names)
             if bingx_specs:
@@ -3065,14 +3075,16 @@ class MarketFeed(UniverseManager, GapRecovery):
                 direct_keys.append(key)
 
             self._direct_streams = (firehose, global_stream, futures_depth, macro_klines)
-            jobs.append(self._start_task(firehose.run()))
-            jobs.append(self._start_task(global_stream.run()))
-            jobs.append(self._start_task(futures_depth.run()))
-            jobs.append(self._start_task(macro_klines.run()))
-            jobs.append(self._start_task(self._hot_refresh_loop()))
-            jobs.append(self._start_task(self._refresh_public_context()))
-            jobs.append(self._start_task(self._refresh_hyperliquid_public_info()))
-            jobs.append(self._start_task(self._run_radar_minutes()))
+            jobs.extend(self._start_task(run()) for run in (
+                firehose.run,
+                global_stream.run,
+                futures_depth.run,
+                macro_klines.run,
+                self._hot_refresh_loop,
+                self._refresh_public_context,
+                self._refresh_hyperliquid_public_info,
+                self._run_radar_minutes,
+            ))
             await self._stop.wait()
         finally:
             for key in direct_keys:

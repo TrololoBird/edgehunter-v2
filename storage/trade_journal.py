@@ -145,7 +145,8 @@ def sync_model(db, signal_id, *, state_event=True, details=None):
             "EXPIRED": "EXPIRED", "INVALIDATED": "INVALIDATED", "OUTCOME": "POSITION_CLOSED",
             "NO_FILL_CLOSED": "NO_FILL_CLOSED"}.get(row["state"])
     if kind:
-        price = row["entry_fill_px"] if kind == "ENTRY_FILLED" else row["binance_ref_px"] if kind == "PLAN_ADMITTED" else None
+        price_column = {"ENTRY_FILLED": "entry_fill_px", "PLAN_ADMITTED": "binance_ref_px"}.get(kind)
+        price = row[price_column] if price_column else None
         write_events(db, signal_id, MODEL, ({"kind": kind, "event_ts_ms": row["updated_at_ms"],
                                              "price": price, "reason": row["reason"], "details": details},))
 

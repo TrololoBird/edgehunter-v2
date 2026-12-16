@@ -136,7 +136,9 @@ def pending_deadline_ms(
         formed = datetime.fromtimestamp(formed_at_ms / 1000, tz=timezone.utc)
         next_day = (formed + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
         return int(next_day.timestamp() * 1000)
-    bars = ttl_bars if ttl_bars is not None else (4 if retest_or_scalp else 12)
+    bars = ttl_bars
+    if bars is None:
+        bars = 4 if retest_or_scalp else 12
     if bars < 1:
         raise ValueError("ttl_bars должен быть положительным")
     return formed_at_ms + bars * timeframe_ms

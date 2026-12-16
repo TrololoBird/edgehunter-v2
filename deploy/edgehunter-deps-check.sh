@@ -44,10 +44,10 @@ PY
 CUR=$(.venv/bin/python -c "import ccxt;print(ccxt.__version__)")
 NEW=$(.venv/bin/python -m pip index versions ccxt 2>/dev/null | head -1 | grep -oP "\(\K[^)]+" || true)
 MSG="🛠 Зависимости: ccxt $CUR (последняя ${NEW:-неизвестно})"
-if [ -n "$NEW" ] && [ "$CUR" != "$NEW" ]; then
+if [[ -n "$NEW" ]] && [[ "$CUR" != "$NEW" ]]; then
   MSG="$MSG — требуется обновление ccxt"
 fi
-if [ -n "$OUT" ]; then
+if [[ -n "$OUT" ]]; then
   MSG="$MSG
 Обновления, совместимые с requirements.txt:
 $OUT"
@@ -57,7 +57,7 @@ else
 fi
 .venv/bin/python -m pip check
 printf '%s\n' "$MSG"
-[ "${1:-}" != "--check-only" ] || exit 0
+[[ "${1:-}" != "--check-only" ]] || exit 0
 set -a
 . /etc/edgehunter.env
 set +a

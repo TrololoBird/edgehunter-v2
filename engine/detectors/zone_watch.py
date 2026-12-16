@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 import math
-from dataclasses import dataclass, replace
+from copy import replace
+from dataclasses import dataclass
 from statistics import median
 from core.math_utils import modified_zscore, round_to_tick
 from core.types import Candle
@@ -174,7 +175,7 @@ def observe_breakout(
                 and (close_ms == observed_ms or bar is None)):
             return _expire_sweep(state, observed_ms), None
         return state, None
-    direction = ("LONG" if sign > 0 else "SHORT") if kind == "RECLAIMED" else ("SHORT" if sign > 0 else "LONG")
+    direction = "LONG" if (sign > 0) == (kind == "RECLAIMED") else "SHORT"
     extreme_val = state.sweep_extreme
     if zone_broken and zone_close is not None:
         bar_extreme = zone_close.low if sign > 0 else zone_close.high
