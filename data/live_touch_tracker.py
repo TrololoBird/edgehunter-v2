@@ -121,6 +121,15 @@ def needs_intraminute_order(row, candle):
     entry, sl, tp1, tp2 = levels
     fill = row.get("entry_fill_px") or entry
     cost = row.get("cost_pct") or 0
-    if row["direction"] == "LONG":
-        return candle.high >= min(tp1, tp2) and candle.low <= max(sl, fill * (1 + cost))
-    return candle.low <= max(tp1, tp2) and candle.high >= min(sl, fill * (1 - cost))
+    sign = 1 if row["direction"] == "LONG" else -1
+    best, worst = (candle.high, candle.low) if sign > 0 else (candle.low, candle.high)
+    be = fill * (1 + sign * cost)
+    target = min(tp1, tp2) if sign > 0 else max(tp1, tp2)
+    if sign * (best - target) >= 0 and (sign * (worst - sl) <= 0 or sign * (worst - be) <= 0):
+        return True
+    if row.get("state") != "IN_TRADE":
+        return False
+    one_r = fill + sign * abs(fill - sl)
+    # For Track C the +1R trigger can occur before either configured target.
+    return (sign * (candle.open - one_r) < 0 <= sign * (best - one_r)
+            and sign * (worst - be) <= 0 < sign * (candle.close - be))
