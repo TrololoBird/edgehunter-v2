@@ -603,7 +603,9 @@ class SignalBook:
             )
         )
         active_end = (max(track.outcome.exit_ts_ms for track in trade.tracks.values()) if closed else close_ts)
-        targets = (("TP1", trade.plan.tp1),) if trade.plan.tp1 == trade.plan.tp2 else (("TP1", trade.plan.tp1), ("TP2", trade.plan.tp2))
+        targets = [("TP1", trade.plan.tp1)]
+        if trade.plan.tp1 != trade.plan.tp2 and not (trade.plan.setup_kind and trade.plan.tp1_full):
+            targets.append(("TP2", trade.plan.tp2))
         for target, price in targets:
             if target in trade.touched_targets or stopped_all_on_bar:
                 continue
