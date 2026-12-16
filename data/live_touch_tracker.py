@@ -97,8 +97,19 @@ class ActiveTradeTouchTracker:
             minutes.popitem(last=False)
 
     def path(self, symbol, candle):
-        trades = self._by_symbol.get(symbol, {}).get(candle.ts_ms, {})
-        return validated_path(candle, trades.values()) if len(trades) <= _PATH_LIMIT else ()
+        minutes = self._by_symbol.get(symbol, {})
+        start = candle.ts_ms
+        trades = minutes.get(start, {})
+        if not trades or len(trades) > _PATH_LIMIT:
+            return ()
+        first, last = min(trades), max(trades)
+        before = minutes.get(start - MINUTE_MS, {}).get(first - 1)
+        after = minutes.get(start + MINUTE_MS, {}).get(last + 1)
+        if before is None or after is None:
+            return ()
+        # A consistent OHLC can still come from a truncated WebSocket minute.
+        # Require adjoining aggregate IDs observed on either side of the minute.
+        return validated_path(candle, trades.values())
 
 
 def may_touch_plan(row, candle):

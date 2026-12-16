@@ -163,3 +163,33 @@ def test_historical_path_gate_requests_trade_order_for_one_r_and_be(side, sign):
     assert needs_intraminute_order(row, minute)
     assert not needs_intraminute_order(row, candle(60_000, 101, 101.9, 99.5, 101))
     assert not needs_intraminute_order(row, candle(60_000, 101, 102.5, 100.2, 101))
+
+
+@pytest.mark.parametrize("missing", [None, "start", "end", "between"])
+def test_live_trade_path_requires_both_binance_minute_boundaries(missing):
+    from data.live_touch_tracker import ActiveTradeTouchTracker
+
+    start = 60_000
+    candle = Candle(start, 100, 110, 95, 105, 25)
+    # The omitted prefix still matches the OHLC and has sequential IDs.
+    # Its first crossing changes from TP1 (108) to the limit entry (99).
+    trades = [(start - 500, 99, 100), (start + 100, 100, 100), (start + 200, 101, 109),
+              (start + 300, 102, 100), (start + 400, 103, 98), (start + 500, 104, 110),
+              (start + 600, 105, 95), (start + 700, 106, 105), (start + 60_100, 107, 105)]
+    if missing == "start":
+        trades = trades[3:]
+    elif missing == "end":
+        trades = trades[:-1]
+    elif missing == "between":
+        trades = [trades[0], *trades[3:]]
+    tracker = ActiveTradeTouchTracker()
+    tracker.activate("TESTUSDT")
+    for trade in trades:
+        tracker.observe("TESTUSDT", *trade)
+    path = tracker.path("TESTUSDT", candle)
+    if missing is not None:
+        assert path == ()
+    else:
+        assert [price for _, price in path] == [100, 109, 100, 98, 110, 95, 105]
+        first = next(price for _, price in path if price >= 108 or price <= 99)
+        assert first == 109
