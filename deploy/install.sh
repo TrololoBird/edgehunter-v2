@@ -26,7 +26,7 @@ chown -R "$USER_NAME":"$USER_NAME" "$APP"
 #    uv's default is root's home, which the edgehunter user cannot read (the venv step failed with Permission denied)
 export UV_PYTHON_INSTALL_DIR=/opt/uv-python
 if ! command -v uv >/dev/null; then
-  curl -LsSf https://astral.sh/uv/install.sh | sh
+  curl --proto '=https' --proto-redir '=https' -LsSf https://astral.sh/uv/install.sh | sh
   export PATH="$HOME/.local/bin:$PATH"
 fi
 # the edgehunter user runs uv below and cannot enter root's home
