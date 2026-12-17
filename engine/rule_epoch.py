@@ -11,7 +11,7 @@ def rule_fingerprint(parameters: dict) -> str:
     paths.extend(root / name for name in (
         "engine/analyzer.py", "engine/course_structure.py", "engine/levels.py",
         "engine/microstructure.py", "engine/market_diagnostics.py", "engine/volume_profile.py", "engine/coin_state.py",
-        "storage/repos/signals.py", "execution/bingx_vst_adapter.py",
+        "storage/repos/signals.py", "execution/bingx_vst_executor.py",
         "core/types.py", "execution/outcome_diagnostics.py", "execution/signal_book.py", "core/math_utils.py", "app.py",
     ))
     digest = hashlib.sha256(json.dumps(parameters, sort_keys=True).encode())

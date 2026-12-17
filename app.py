@@ -106,7 +106,13 @@ from engine.microstructure import (
     quantity_oi_deltas,
     same_breakout_level,
 )
-from execution.bingx_vst_adapter import BingXVSTAdapter, BingXVSTClient, VSTRejected, VSTUnavailable
+from execution.bingx_vst_executor import (
+    BingXVSTClient,
+    BingXVSTError,
+    BingXVSTExecutor,
+    BingXVSTUnavailable,
+    OrderIntent,
+)
 from execution.signal_book import (
     SignalBook, course_markouts, expire_pending_data_gap, signal_pending_deadline, signal_replay_window,
 )
@@ -179,6 +185,7 @@ class EdgeHunterApp:
         vst_credentials = bool(self.settings.bingx_api_key and self.settings.bingx_api_secret)
         self._course_readiness_skips: dict[str, Counter[str]] = {tf: Counter() for tf in ("15m", "1h", "4h")}
         self._vst_client: BingXVSTClient | None = None
+        self._vst_intent_queue: asyncio.Queue[OrderIntent] = asyncio.Queue(maxsize=256)
         self._vst_status = {
             "enabled": self.settings.bingx_vst_enabled and vst_credentials,
             "configured_enabled": self.settings.bingx_vst_enabled,
@@ -850,8 +857,39 @@ class EdgeHunterApp:
             row = await self.repo.get_signal(plan.signal_id)
             if row is not None:
                 self._watch_course_entry(row)
+                self._enqueue_vst_intent(plan, as_of_ms)
             self._vst_pending.set()
         return reason
+
+    def _enqueue_vst_intent(self, plan: Any, as_of_ms: int) -> None:
+        if self.settings.vst_mode != "active":
+            return
+        entry_mode = getattr(plan, "entry_mode", "limit")
+        order_type = "MARKET" if entry_mode == "next_open" else "LIMIT"
+        tf = getattr(plan, "structure_tf", "15m")
+        is_counter = bool(getattr(plan, "counter_trend", False))
+        risk_mult = 0.5 if (tf == "15m" or is_counter) else 1.0
+        ttl_ms = 180_000 if order_type == "MARKET" else getattr(plan, "expiry_ms", 0) or (as_of_ms + 6 * TIMEFRAME_MS.get(tf, TIMEFRAME_MS["15m"]))
+        expires_at = as_of_ms + 180_000 if order_type == "MARKET" else ttl_ms
+        intent = OrderIntent(
+            intent_id=f"vst:{plan.signal_id}",
+            signal_id=plan.signal_id,
+            symbol=plan.symbol,
+            direction=plan.direction,
+            timeframe=tf,
+            order_type=order_type,
+            entry_price=float(plan.entry_price),
+            sl_price=float(plan.sl_price),
+            tp1_price=float(plan.tp1_price),
+            tp2_price=float(plan.tp2_price) if getattr(plan, "tp2_price", None) else None,
+            risk_multiplier=risk_mult,
+            created_at_ms=as_of_ms,
+            expires_at_ms=int(expires_at),
+        )
+        try:
+            self._vst_intent_queue.put_nowait(intent)
+        except asyncio.QueueFull:
+            logger.warning("BingX VST intent queue full; dropping %s", intent.intent_id)
 
     def _watch_course_entry(self, row):
         if row.get("admitted_at_ms") is not None and row.get("entry_price"):
@@ -2705,35 +2743,37 @@ class EdgeHunterApp:
         key, secret = self.settings.bingx_api_key, self.settings.bingx_api_secret
         if not (key and secret):
             raise RuntimeError("BingX demo mode is active without credentials")
-        watermark = await self.repo.get_or_init_vst_watermark(_exchange_now_ms())
-        async with BingXVSTClient(key, secret) as client:
-            self._vst_client = client
-            adapter = BingXVSTAdapter(
-                client, self.repo, self.settings, self._vst_status,
-                signal_data_complete=lambda symbol: not self._core_data_gaps(symbol),
-                observed_entry_touch=self.feed.trade_touches.entry_touch,
-                closed_candles=lambda symbol, tf, as_of_ms: self.feed.store.candles(
-                    symbol, tf, as_of_ms=as_of_ms, max_items=60, require_taker_buy_quote=False,
-                ),
-            )
-            await self._reconcile_demo_until_stopped(adapter, watermark)
+        client = BingXVSTClient(key, secret)
+        self._vst_client = client
+        executor = BingXVSTExecutor(client, self.db_path, self.settings, self._vst_status)
+        try:
+            await executor.start()
+            await self._run_vst_executor_until_stopped(executor)
+        finally:
+            await executor.stop()
+            self._vst_client = None
 
-    async def _reconcile_demo_until_stopped(self, adapter: BingXVSTAdapter, watermark: int) -> None:
+    async def _run_vst_executor_until_stopped(self, executor: BingXVSTExecutor) -> None:
+        last_reconcile = 0.0
         while not self._stop.is_set():
+            try:
+                while not self._vst_intent_queue.empty():
+                    intent = self._vst_intent_queue.get_nowait()
+                    await executor.submit_intent(intent)
+                if time.monotonic() - last_reconcile >= 45.0:
+                    await executor.reconcile()
+                    last_reconcile = time.monotonic()
+            except (BingXVSTError, BingXVSTUnavailable) as exc:
+                if self._vst_status.get("last_error") != str(exc):
+                    logger.warning("BingX VST executor error: %s", exc)
+                self._vst_status.update(authenticated=False, submission_enabled=False, last_error=str(exc))
+                await asyncio.sleep(15)
+                continue
             self._vst_pending.clear()
             try:
-                await adapter.step(watermark)
-            except (VSTRejected, VSTUnavailable) as exc:
-                if self._vst_status.get("last_error") != str(exc):
-                    logger.warning("BingX VST reconcile: %s", exc)
-                self._vst_status.update(authenticated=False, submission_enabled=False, last_error=str(exc))
-                await asyncio.sleep(20)
-            else:
-                if not self._vst_pending.is_set():
-                    try:
-                        await asyncio.wait_for(self._vst_pending.wait(), timeout=3)
-                    except TimeoutError:
-                        pass
+                await asyncio.wait_for(self._vst_pending.wait(), timeout=5.0)
+            except TimeoutError:
+                pass
 
     def _health_integrations(self) -> dict[str, Any]:
         self._refresh_integration_status()
