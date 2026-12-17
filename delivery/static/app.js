@@ -693,6 +693,17 @@
         collapsedRange, rangeBoundary: collapsedRange ? this.series.priceToCoordinate(zone.low) : null,
       };
     }
+    historicalBaseEnd(meta) {
+      if (!Number.isFinite(meta.breakout_at_ms)) return null;
+      if (meta.setup_origin !== 'atr_envelope') return meta.breakout_at_ms;
+      // For this producer only, contacts is the number of contiguous base bars.
+      // Confirmed time includes the impulse and a follow-through bar, neither part of the base.
+      const width = (widths[meta.timeframe] ?? 0) * 1000;
+      if (!width || !Number.isSafeInteger(meta.started_at_ms)
+        || !Number.isSafeInteger(meta.contacts) || meta.contacts < 1) return null;
+      const end = meta.started_at_ms + meta.contacts * width;
+      return end + 2 * width === meta.breakout_at_ms ? end : null;
+    }
     drawZoneBox(zone, frame, horizontal, area, selected) {
       const { context, scale } = frame;
       const { left, length, color } = horizontal;
@@ -706,11 +717,11 @@
       context.strokeStyle = color + zoneStrokeOpacity(collapsedRange, selected, meta.freshness);
       context.lineWidth = 1;
       context.setLineDash(collapsedRange || meta.freshness === 'WEAKENED' ? [4, 4] : []);
-      const baseEnd = collapsedRange && Number.isFinite(meta.breakout_at_ms)
-        ? this.barTimes.find(time => time >= meta.breakout_at_ms / 1000) : null;
-      const baseRight = baseEnd == null ? null : scale.timeToCoordinate(baseEnd);
-      const boxWidth = baseRight == null ? length : Math.max(1, Math.min(length, baseRight - left));
-      context.strokeRect(left, top, boxWidth, height);
+      const baseEnd = collapsedRange ? this.historicalBaseEnd(meta) : null;
+      const boundaryBar = baseEnd == null ? null : this.barTimes.find(time => time >= baseEnd / 1000);
+      const baseRight = boundaryBar == null ? null : scale.timeToCoordinate(boundaryBar);
+      const boxWidth = collapsedRange ? Math.min(length, (baseRight ?? left) - left) : length;
+      if (boxWidth > 0) context.strokeRect(left, top, boxWidth, height);
       if (rangeBoundary != null) {
         context.fillStyle = color + (meta.freshness === 'WEAKENED' && !selected ? '88' : 'e6');
         context.fillRect(left, rangeBoundary, length, selected ? 2 : 1);
