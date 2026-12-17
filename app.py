@@ -172,6 +172,7 @@ class EdgeHunterApp:
         self._repair_slots: dict[str, int] = {}
         self._unique_gap_slots: Counter[str] = Counter()
         self._course_global_gaps: Counter[str] = Counter()
+        self._hydrated_candle_ts: dict[tuple[str, str], set[int]] = {}
         self.feed: Optional[MarketFeed] = None
         self.bot: Optional[TelegramBot] = None
         self.integrations: dict[str, Any] = {}
@@ -530,17 +531,23 @@ class EdgeHunterApp:
             raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         await self._history_ready.wait()
         seed_as_of = _exchange_now_ms()
-        for symbol in self.feed.symbols:
-            for timeframe in ("1m", "5m", "15m", "1h", "4h", "1d", "1w"):
-                rows = self.feed.store.candles(symbol, timeframe, as_of_ms=seed_as_of)
-                if rows:
-                    await self.recorder.record_candles(symbol, timeframe, rows)
-            flows = [
-                point for point in self.feed.store.flow_points(symbol, as_of_ms=seed_as_of)
-                if point.ts_ms % 60_000 != 0
-            ]
-            if flows:
-                await self.recorder.record_flow_points(symbol, flows)
+        try:
+            for symbol in self.feed.symbols:
+                for timeframe in ("1m", "5m", "15m", "1h", "4h", "1d", "1w"):
+                    rows = self.feed.store.candles(symbol, timeframe, as_of_ms=seed_as_of)
+                    hydrated = self._hydrated_candle_ts.pop((symbol, timeframe), None)
+                    if hydrated:
+                        rows = tuple(bar for bar in rows if bar.ts_ms not in hydrated)
+                    if rows:
+                        await self.recorder.record_candles(symbol, timeframe, rows)
+                flows = [
+                    point for point in self.feed.store.flow_points(symbol, as_of_ms=seed_as_of)
+                    if point.ts_ms % 60_000 != 0
+                ]
+                if flows:
+                    await self.recorder.record_flow_points(symbol, flows)
+        finally:
+            self._hydrated_candle_ts.clear()
 
     async def _hydrate_from_parquet(self) -> int:
         if self.feed is None:
@@ -601,9 +608,15 @@ class EdgeHunterApp:
                     symbol, timeframe, as_of_ms=_exchange_now_ms(),
                     require_taker_buy_quote=False,
                 )}
-                return self.feed.store.merge_candles(
-                    symbol, timeframe, [candle for candle in rows if candle.ts_ms not in live],
-                )
+                archive_only = [candle for candle in rows if candle.ts_ms not in live]
+                if not archive_only:
+                    return 0
+                merged = self.feed.store.merge_candles(symbol, timeframe, archive_only)
+                if merged:
+                    self._hydrated_candle_ts.setdefault((symbol, timeframe), set()).update(
+                        candle.ts_ms for candle in archive_only
+                    )
+                return merged
 
             if timeframe in {"1d", "1w"}:
                 # Read sparse timeframes by date instead of reopening every date
