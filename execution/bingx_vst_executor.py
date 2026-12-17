@@ -88,6 +88,7 @@ class BingXVSTUnavailable(RuntimeError):
 
 
 class OrderState:
+    QUEUED = "QUEUED"
     PENDING_SUBMIT = "PENDING_SUBMIT"
     SUBMITTED = "SUBMITTED"
     WORKING = "WORKING"
@@ -99,10 +100,14 @@ class OrderState:
     EMERGENCY_CLOSED = "EMERGENCY_CLOSED"
 
     TERMINAL = frozenset({CLOSED, CANCELLED, EXPIRED, REJECTED, EMERGENCY_CLOSED})
-    ACTIVE = frozenset({PENDING_SUBMIT, SUBMITTED, WORKING, FILLED})
+    ACTIVE = frozenset({QUEUED, PENDING_SUBMIT, SUBMITTED, WORKING, FILLED})
 
 
 _VALID_ORDER_TRANSITIONS: dict[str, frozenset[str]] = {
+    OrderState.QUEUED: frozenset({
+        OrderState.SUBMITTED, OrderState.WORKING, OrderState.FILLED,
+        OrderState.REJECTED, OrderState.EXPIRED, OrderState.CANCELLED,
+    }),
     OrderState.PENDING_SUBMIT: frozenset({
         OrderState.SUBMITTED, OrderState.WORKING, OrderState.FILLED,
         OrderState.REJECTED, OrderState.EXPIRED, OrderState.CANCELLED,
@@ -122,6 +127,54 @@ _VALID_ORDER_TRANSITIONS: dict[str, frozenset[str]] = {
     OrderState.REJECTED: frozenset(),
     OrderState.EMERGENCY_CLOSED: frozenset(),
 }
+
+
+def resolve_position_direction(position: Mapping[str, Any], managed: Mapping[str, Any] | None = None) -> str:
+    """Resolve effective LONG/SHORT direction safely in both hedge and one-way (BOTH) modes."""
+    if managed is not None:
+        m_dir = str(managed.get("direction") or "").upper()
+        if m_dir in ("LONG", "SHORT"):
+            return m_dir
+    pos_side = str(position.get("positionSide") or "").upper()
+    if pos_side in ("LONG", "SHORT"):
+        return pos_side
+    amt = float(position.get("positionAmt") or 0.0)
+    return "LONG" if amt >= 0 else "SHORT"
+
+
+def close_side_for_direction(direction: str) -> str:
+    if direction == "LONG":
+        return "SELL"
+    if direction == "SHORT":
+        return "BUY"
+    raise ValueError(f"Expected LONG or SHORT direction for close side, got {direction!r}")
+
+
+def infer_close_reason(
+    *,
+    direction: str,
+    sl_price: float,
+    tp1_price: float,
+    close_order_type: str = "",
+    close_price: float | None = None,
+) -> str:
+    otype = close_order_type.upper()
+    if "STOP" in otype:
+        return "VST_EXIT_SL"
+    if "TAKE_PROFIT" in otype:
+        return "VST_EXIT_TP"
+    if close_price is not None and math.isfinite(close_price) and close_price > 0:
+        if direction == "LONG":
+            if close_price <= sl_price * 1.003:
+                return "VST_EXIT_SL"
+            if close_price >= tp1_price * 0.997:
+                return "VST_EXIT_TP"
+        else:
+            if close_price >= sl_price * 0.997:
+                return "VST_EXIT_SL"
+            if close_price <= tp1_price * 1.003:
+                return "VST_EXIT_TP"
+    return "VST_EXIT_CLOSED"
 
 
 def validate_order_transition(current: str, target: str) -> None:
@@ -357,6 +410,9 @@ class BingXVSTClient:
     @property
     def server_offset_ms(self) -> int:
         return self._server_offset_ms
+
+    def now_ms(self) -> int:
+        return int(time.time() * 1000) + self._server_offset_ms
 
     @property
     def dual_side_position(self) -> bool:
@@ -618,7 +674,7 @@ class BingXVSTClient:
         contract: ContractSpec,
         client_order_id: str,
     ) -> dict[str, Any]:
-        close_side = "SELL" if direction == "LONG" else "BUY"
+        close_side = close_side_for_direction(direction)
         pos_side = direction if self._dual_side_position else "BOTH"
         params: dict[str, Any] = {
             "symbol": exchange_symbol,
@@ -646,7 +702,7 @@ class BingXVSTClient:
         contract: ContractSpec,
         client_order_id: str,
     ) -> dict[str, Any]:
-        close_side = "SELL" if direction == "LONG" else "BUY"
+        close_side = close_side_for_direction(direction)
         pos_side = direction if self._dual_side_position else "BOTH"
         params: dict[str, Any] = {
             "symbol": exchange_symbol,
@@ -679,6 +735,31 @@ class BingXVSTClient:
             {"symbol": exchange_symbol}, signed=True, urgent=True,
         )
         return data if isinstance(data, dict) else {}
+
+    async def get_order(
+        self, exchange_symbol: str, *, order_id: str | None = None, client_order_id: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"symbol": exchange_symbol}
+        if order_id:
+            params["orderId"] = order_id
+        if client_order_id:
+            params["clientOrderId"] = client_order_id
+        data = await self.request("GET", "/openApi/swap/v2/trade/order", params, signed=True, urgent=False)
+        if isinstance(data, dict) and isinstance(data.get("order"), dict):
+            return dict(data["order"])
+        return dict(data) if isinstance(data, dict) else {}
+
+    async def get_fill_orders(self, exchange_symbol: str, *, start_ts_ms: int | None = None) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"symbol": exchange_symbol, "limit": 50}
+        if start_ts_ms is not None and start_ts_ms > 0:
+            params["startTs"] = int(start_ts_ms)
+        data = await self.request("GET", "/openApi/swap/v2/trade/allFillOrders", params, signed=True, urgent=False)
+        rows = data.get("fill_orders") if isinstance(data, dict) else data
+        target = exchange_symbol.upper()
+        return [
+            r for r in (rows or [])
+            if isinstance(r, dict) and str(r.get("symbol", "")).upper() == target
+        ]
 
     async def create_listen_key(self) -> str:
         data = await self.request("POST", "/openApi/user/auth/userDataStream", signed=True, urgent=True)
@@ -736,20 +817,27 @@ class BingXVSTPrivateWS:
                 backoff = min(30.0, backoff * 2.0)
 
     async def _consume_stream(self, ws_url: str, listen_key: str) -> None:
-        keepalive_task = asyncio.create_task(self._keepalive_loop(listen_key))
+        keepalive_task: asyncio.Task[Any] | None = None
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.ws_connect(ws_url, heartbeat=20.0, autoping=False) as ws:
                     self.connected = True
+                    awaiting_pong = False
+                    keepalive_task = asyncio.create_task(self._keepalive_loop(listen_key, ws))
                     logger.info("BingX VST Private WS connected")
                     while not self._stop.is_set():
                         try:
-                            msg = await asyncio.wait_for(ws.receive(), timeout=30.0)
+                            msg = await asyncio.wait_for(ws.receive(), timeout=15.0 if awaiting_pong else 30.0)
                         except TimeoutError:
+                            if awaiting_pong:
+                                logger.warning("BingX VST Private WS Pong timeout — forcing reconnect")
+                                break
+                            awaiting_pong = True
                             await ws.send_str("Ping")
                             continue
                         if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                             break
+                        awaiting_pong = False
                         if msg.type == aiohttp.WSMsgType.BINARY:
                             try:
                                 text = gzip.decompress(msg.data).decode("utf-8")
@@ -786,10 +874,11 @@ class BingXVSTPrivateWS:
                                 await res
         finally:
             self.connected = False
-            keepalive_task.cancel()
-            await asyncio.gather(keepalive_task, return_exceptions=True)
+            if keepalive_task is not None:
+                keepalive_task.cancel()
+                await asyncio.gather(keepalive_task, return_exceptions=True)
 
-    async def _keepalive_loop(self, listen_key: str) -> None:
+    async def _keepalive_loop(self, listen_key: str, ws: aiohttp.ClientWebSocketResponse) -> None:
         while not self._stop.is_set():
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=25 * 60.0)
@@ -799,7 +888,9 @@ class BingXVSTPrivateWS:
             try:
                 await self._client.keepalive_listen_key(listen_key)
             except Exception as exc:
-                logger.warning("BingX VST listenKey keepalive failed: %s", exc)
+                logger.warning("BingX VST listenKey keepalive failed (%s) — closing WS to reconnect with fresh key", exc)
+                await ws.close()
+                return
 
 
 _VST_EXECUTOR_SCHEMA = """
@@ -822,6 +913,7 @@ CREATE TABLE IF NOT EXISTS vst_orders (
     tp1_price REAL NOT NULL,
     tp2_price REAL,
     risk_usdt REAL NOT NULL,
+    risk_multiplier REAL NOT NULL DEFAULT 1.0,
     realized_pnl_usdt REAL,
     reason TEXT,
     created_at_ms INTEGER NOT NULL,
@@ -861,6 +953,49 @@ CREATE TABLE IF NOT EXISTS vst_fills_v2 (
 """
 
 
+def ensure_vst_schema(db_path: str | Path) -> None:
+    conn = sqlite3.connect(Path(db_path), timeout=30.0)
+    try:
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.executescript(_VST_EXECUTOR_SCHEMA)
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(vst_orders)").fetchall()}
+        if "risk_multiplier" not in cols:
+            conn.execute("ALTER TABLE vst_orders ADD COLUMN risk_multiplier REAL NOT NULL DEFAULT 1.0")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def persist_queued_intent(db_path: str | Path, intent: OrderIntent) -> bool:
+    """Persist an immutable OrderIntent into vst_orders (QUEUED) — completely independent of SignalBook."""
+    ensure_vst_schema(db_path)
+    now_ms = intent.created_at_ms or int(time.time() * 1000)
+    client_oid = make_client_order_id("eh", intent.intent_id)
+    ex_sym = to_bingx_symbol(intent.symbol)
+    conn = sqlite3.connect(Path(db_path), timeout=30.0)
+    try:
+        conn.execute("PRAGMA busy_timeout=15000")
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO vst_orders (
+                   intent_id, signal_id, symbol, exchange_symbol, direction, timeframe,
+                   order_type, state, client_order_id, qty, entry_price, sl_price,
+                   tp1_price, tp2_price, risk_usdt, risk_multiplier,
+                   created_at_ms, updated_at_ms, expires_at_ms
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                intent.intent_id, intent.signal_id, intent.symbol.upper(), ex_sym,
+                intent.direction.upper(), intent.timeframe, intent.order_type.upper(),
+                OrderState.QUEUED, client_oid, 0.0, intent.entry_price,
+                intent.sl_price, intent.tp1_price, intent.tp2_price, 0.0,
+                intent.risk_multiplier, now_ms, now_ms, intent.expires_at_ms,
+            ),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
 class BingXVSTExecutor:
     """Autonomous order executor owning vst_orders and vst_positions — zero SignalBook coupling."""
 
@@ -898,8 +1033,7 @@ class BingXVSTExecutor:
         return conn
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(_VST_EXECUTOR_SCHEMA)
+        ensure_vst_schema(self.db_path)
 
     def _lock_for(self, symbol: str) -> asyncio.Lock:
         return self._symbol_locks.setdefault(symbol.upper(), asyncio.Lock())
@@ -921,19 +1055,52 @@ class BingXVSTExecutor:
             self._ws_task = None
         await self.client.close()
 
+    async def process_queued_intents(self) -> int:
+        """Drain all persisted QUEUED intents from vst_orders (survives restarts without reading signals)."""
+        rows = await asyncio.to_thread(self._queued_orders_sync)
+        processed = 0
+        for row in rows:
+            intent = OrderIntent(
+                intent_id=str(row["intent_id"]),
+                signal_id=str(row["signal_id"]),
+                symbol=str(row["symbol"]),
+                direction=str(row["direction"]),
+                timeframe=str(row["timeframe"]),
+                order_type=str(row["order_type"]),
+                entry_price=float(row["entry_price"]),
+                sl_price=float(row["sl_price"]),
+                tp1_price=float(row["tp1_price"]),
+                tp2_price=float(row["tp2_price"]) if row["tp2_price"] is not None else None,
+                risk_multiplier=float(row.get("risk_multiplier") or 1.0),
+                created_at_ms=int(row["created_at_ms"]),
+                expires_at_ms=int(row["expires_at_ms"]),
+            )
+            await self.submit_intent(intent)
+            processed += 1
+        return processed
+
     async def submit_intent(self, intent: OrderIntent) -> tuple[bool, str]:
         """Accept an immutable OrderIntent once and execute atomically with SL/TP on BingX VST."""
         if self.settings.vst_mode != "active":
             return False, "VST_PAUSED"
         if self.settings.bingx_vst_symbol_allowlist and intent.symbol not in self.settings.bingx_vst_symbol_allowlist:
+            await asyncio.to_thread(
+                self._update_order_state_sync, intent.intent_id, OrderState.REJECTED,
+                reason="VST_SYMBOL_NOT_ALLOWED",
+            )
             return False, "VST_SYMBOL_NOT_ALLOWED"
 
-        now_ms = int(time.time() * 1000)
+        now_ms = self.client.now_ms()
         if intent.expires_at_ms > 0 and now_ms > intent.expires_at_ms:
+            await asyncio.to_thread(
+                self._update_order_state_sync, intent.intent_id, OrderState.EXPIRED,
+                reason="VST_ENTRY_WINDOW_EXPIRED",
+            )
             return False, "VST_ENTRY_WINDOW_EXPIRED"
 
         async with self._lock_for(intent.symbol):
-            if await asyncio.to_thread(self._intent_exists_sync, intent.intent_id):
+            existing_state = await asyncio.to_thread(self._intent_state_sync, intent.intent_id)
+            if existing_state is not None and existing_state != OrderState.QUEUED:
                 return False, "VST_DUPLICATE_INTENT"
 
             contract = self.client.get_cached_contract(intent.symbol)
@@ -941,6 +1108,10 @@ class BingXVSTExecutor:
                 await self.client.refresh_contracts()
                 contract = self.client.get_cached_contract(intent.symbol)
             if contract is None:
+                await asyncio.to_thread(
+                    self._update_order_state_sync, intent.intent_id, OrderState.REJECTED,
+                    reason="VST_CONTRACT_UNAVAILABLE",
+                )
                 return False, "VST_CONTRACT_UNAVAILABLE"
 
             # Fresh exchange check (never stale submit_view)
@@ -949,15 +1120,27 @@ class BingXVSTExecutor:
 
             same_side_count = sum(
                 1 for p in positions
-                if str(p.get("positionSide", "")).upper() == intent.direction
+                if resolve_position_direction(p) == intent.direction
             )
             if self.settings.bingx_vst_max_same_side > 0 and same_side_count >= self.settings.bingx_vst_max_same_side:
+                await asyncio.to_thread(
+                    self._update_order_state_sync, intent.intent_id, OrderState.REJECTED,
+                    reason="VST_MAX_SAME_SIDE_LIMIT",
+                )
                 return False, "VST_MAX_SAME_SIDE_LIMIT"
 
             ex_sym = contract.exchange_symbol
             if any(str(p.get("symbol", "")).upper() == ex_sym for p in positions):
+                await asyncio.to_thread(
+                    self._update_order_state_sync, intent.intent_id, OrderState.REJECTED,
+                    reason="VST_SYMBOL_BUSY",
+                )
                 return False, "VST_SYMBOL_BUSY"
             if any(str(o.get("symbol", "")).upper() == ex_sym for o in open_orders):
+                await asyncio.to_thread(
+                    self._update_order_state_sync, intent.intent_id, OrderState.REJECTED,
+                    reason="VST_SYMBOL_BUSY",
+                )
                 return False, "VST_SYMBOL_BUSY"
 
             bid, ask, mark = await self.client.get_ticker_price(ex_sym)
@@ -980,11 +1163,15 @@ class BingXVSTExecutor:
                 )
             except ValueError as exc:
                 logger.info("BingX VST sizing rejected %s: %s", intent.symbol, exc)
+                await asyncio.to_thread(
+                    self._update_order_state_sync, intent.intent_id, OrderState.REJECTED,
+                    reason="VST_GEOMETRY_OR_SIZE_REJECTED",
+                )
                 return False, "VST_GEOMETRY_OR_SIZE_REJECTED"
 
             client_oid = make_client_order_id("eh", intent.intent_id)
             await asyncio.to_thread(
-                self._insert_order_sync, intent, contract, sizing, client_oid, now_ms,
+                self._upsert_submitted_order_sync, intent, contract, sizing, client_oid, now_ms,
             )
 
             try:
@@ -1029,21 +1216,117 @@ class BingXVSTExecutor:
             return True, ex_order_id or client_oid
 
     async def reconcile(self) -> dict[str, Any]:
-        """Lightweight safety-net reconcile against fresh BingX VST positions & open orders."""
-        now_ms = int(time.time() * 1000)
+        """Full FSM reconcile against fresh BingX VST positions, open orders, and fills."""
+        now_ms = self.client.now_ms()
         if time.monotonic() - self.client._last_time_sync_mono >= 300.0:
             await self.client.sync_server_time()
 
         positions = await self.client.get_positions()
         open_orders = await self.client.get_open_orders()
 
+        pos_by_sym: dict[str, dict[str, Any]] = {}
+        for pos in positions:
+            ex_sym = str(pos.get("symbol", "")).upper()
+            if abs(float(pos.get("positionAmt") or 0.0)) > 0:
+                pos_by_sym[ex_sym] = pos
+
         orders_by_sym: dict[str, list[dict[str, Any]]] = {}
         for o in open_orders:
             orders_by_sym.setdefault(str(o.get("symbol", "")).upper(), []).append(o)
 
         active_db_orders = await asyncio.to_thread(self._active_orders_sync)
-        managed_by_sym = {row["exchange_symbol"]: row for row in active_db_orders}
 
+        # Step A: Reconcile SUBMITTED / WORKING orders against openOrders, positions, and get_order
+        for row in active_db_orders:
+            if row["state"] not in (OrderState.SUBMITTED, OrderState.WORKING):
+                continue
+            ex_sym = str(row["exchange_symbol"]).upper()
+            sym_open = orders_by_sym.get(ex_sym, [])
+            still_open = any(
+                (row["exchange_order_id"] and str(o.get("orderId") or "") == str(row["exchange_order_id"]))
+                or (row["client_order_id"] and str(o.get("clientOrderId") or "") == str(row["client_order_id"]))
+                for o in sym_open
+            )
+            if still_open:
+                if row["state"] == OrderState.WORKING and row["expires_at_ms"] > 0 and now_ms > row["expires_at_ms"]:
+                    async with self._lock_for(row["symbol"]):
+                        try:
+                            await self.client.cancel_order(
+                                ex_sym,
+                                order_id=row["exchange_order_id"],
+                                client_order_id=row["client_order_id"],
+                            )
+                        except BingXVSTError:
+                            pass
+                        await asyncio.to_thread(
+                            self._update_order_state_sync, row["intent_id"], OrderState.EXPIRED,
+                            reason="VST_ENTRY_EXPIRED",
+                        )
+                        row["state"] = OrderState.EXPIRED
+                continue
+
+            # Not in openOrders anymore -> check exchange order status & live position before expiring!
+            live_pos = pos_by_sym.get(ex_sym)
+            order_info: dict[str, Any] = {}
+            try:
+                if row["exchange_order_id"] or row["client_order_id"]:
+                    order_info = await self.client.get_order(
+                        ex_sym,
+                        order_id=row["exchange_order_id"],
+                        client_order_id=row["client_order_id"],
+                    )
+            except (BingXVSTError, BingXVSTUnavailable):
+                order_info = {}
+
+            ex_status = str(order_info.get("status") or "").upper()
+            if ex_status == "FILLED" or live_pos is not None:
+                filled_qty = float(order_info.get("executedQty") or (abs(float(live_pos["positionAmt"])) if live_pos else row["qty"]) or 0.0)
+                avg_px = float(order_info.get("avgPrice") or (float(live_pos.get("avgPrice") or 0.0) if live_pos else 0.0) or 0.0) or None
+                await asyncio.to_thread(
+                    self._update_order_state_sync,
+                    row["intent_id"],
+                    OrderState.FILLED,
+                    filled_qty=filled_qty,
+                    avg_fill_price=avg_px,
+                )
+                row["state"] = OrderState.FILLED
+                logger.info("BingX VST reconcile recovered WORKING->FILLED for %s intent=%s qty=%s avgPx=%s",
+                            ex_sym, row["intent_id"], filled_qty, avg_px)
+            elif ex_status in ("CANCELED", "CANCELLED"):
+                await asyncio.to_thread(
+                    self._update_order_state_sync, row["intent_id"], OrderState.CANCELLED,
+                    reason="VST_ENTRY_CANCELLED",
+                )
+                row["state"] = OrderState.CANCELLED
+            elif ex_status == "EXPIRED" or (row["expires_at_ms"] > 0 and now_ms > row["expires_at_ms"]):
+                await asyncio.to_thread(
+                    self._update_order_state_sync, row["intent_id"], OrderState.EXPIRED,
+                    reason="VST_ENTRY_EXPIRED",
+                )
+                row["state"] = OrderState.EXPIRED
+            elif ex_status == "REJECTED":
+                await asyncio.to_thread(
+                    self._update_order_state_sync, row["intent_id"], OrderState.REJECTED,
+                    reason="VST_ENTRY_REJECTED",
+                )
+                row["state"] = OrderState.REJECTED
+
+        # Step B: Reconcile FILLED orders whose exchange position is now flat -> CLOSED (with fills)
+        for row in active_db_orders:
+            if row["state"] != OrderState.FILLED:
+                continue
+            ex_sym = str(row["exchange_symbol"]).upper()
+            if ex_sym in pos_by_sym:
+                continue
+            await self._finalize_closed_order(row, ex_sym)
+            row["state"] = OrderState.CLOSED
+
+        # Step C: Protect active managed positions & log unmanaged/legacy orphans once
+        managed_by_sym = {
+            str(row["exchange_symbol"]).upper(): row
+            for row in active_db_orders
+            if row["state"] in (OrderState.SUBMITTED, OrderState.WORKING, OrderState.FILLED)
+        }
         for pos in positions:
             ex_sym = str(pos.get("symbol", "")).upper()
             sym = from_bingx_symbol(ex_sym)
@@ -1065,26 +1348,9 @@ class BingXVSTExecutor:
                     )
                 continue
 
-            # Managed position missing SL -> immediately protect or emergency close!
             if not has_sl:
-                await self._protect_or_emergency_close(sym, ex_sym, pos_side, qty, managed)
-
-        # Cancel expired WORKING limit orders
-        for row in active_db_orders:
-            if row["state"] == OrderState.WORKING and row["expires_at_ms"] > 0 and now_ms > row["expires_at_ms"]:
-                async with self._lock_for(row["symbol"]):
-                    try:
-                        await self.client.cancel_order(
-                            row["exchange_symbol"],
-                            order_id=row["exchange_order_id"],
-                            client_order_id=row["client_order_id"],
-                        )
-                    except BingXVSTError:
-                        pass
-                    await asyncio.to_thread(
-                        self._update_order_state_sync, row["intent_id"], OrderState.EXPIRED,
-                        reason="VST_ENTRY_EXPIRED",
-                    )
+                effective_dir = resolve_position_direction(pos, managed)
+                await self._protect_or_emergency_close(sym, ex_sym, effective_dir, qty, managed)
 
         await asyncio.to_thread(self._sync_positions_table_sync, positions, orders_by_sym, managed_by_sym, now_ms)
         self.status.update(
@@ -1102,12 +1368,67 @@ class BingXVSTExecutor:
             "ws_connected": self._private_ws.connected,
         }
 
+    async def _finalize_closed_order(self, row: dict[str, Any], ex_sym: str) -> None:
+        close_side = close_side_for_direction(str(row["direction"]))
+        fills: list[dict[str, Any]] = []
+        try:
+            fills = await self.client.get_fill_orders(ex_sym, start_ts_ms=int(row["created_at_ms"]))
+        except (BingXVSTError, BingXVSTUnavailable) as exc:
+            logger.warning("BingX VST get_fill_orders failed for %s: %s", ex_sym, exc)
+
+        closing_fills = [
+            f for f in fills
+            if str(f.get("side") or "").upper() == close_side
+        ]
+        total_pnl = 0.0
+        last_close_px: float | None = None
+        last_order_type = ""
+        for f in closing_fills:
+            oid = str(f.get("orderId") or "")
+            tid = str(f.get("tradeId") or "") or None
+            px = float(f.get("price") or 0.0)
+            qty = float(f.get("qty") or f.get("volume") or 0.0)
+            pnl = float(f.get("realizedPNL") or f.get("realizedPnl") or 0.0)
+            comm = float(f.get("commission") or 0.0)
+            ts = int(f.get("filledTm") or f.get("time") or self.client.now_ms())
+            last_order_type = str(f.get("orderType") or f.get("type") or last_order_type)
+            if px > 0:
+                last_close_px = px
+            total_pnl += pnl
+            if px > 0 and qty > 0:
+                await asyncio.to_thread(
+                    self._record_fill_sync,
+                    fill_dedup_key(order_id=oid, fill_ts_ms=ts, price=px, qty=qty, side=close_side, trade_id=tid),
+                    row["intent_id"], oid, row["symbol"], close_side, px, qty, pnl, comm, ts,
+                )
+
+        reason = infer_close_reason(
+            direction=str(row["direction"]),
+            sl_price=float(row["sl_price"]),
+            tp1_price=float(row["tp1_price"]),
+            close_order_type=last_order_type,
+            close_price=last_close_px,
+        )
+        await asyncio.to_thread(
+            self._update_order_state_sync,
+            row["intent_id"],
+            OrderState.CLOSED,
+            realized_pnl_usdt=total_pnl if closing_fills else None,
+            reason=reason,
+        )
+        logger.info("BingX VST reconcile closed %s intent=%s reason=%s pnl=%.4f",
+                    ex_sym, row["intent_id"], reason, total_pnl)
+
     async def _protect_or_emergency_close(
         self, symbol: str, ex_sym: str, direction: str, qty: float, managed: dict[str, Any],
     ) -> None:
         async with self._lock_for(symbol):
             contract = self.client.get_cached_contract(symbol)
             if contract is None:
+                await self.client.refresh_contracts()
+                contract = self.client.get_cached_contract(symbol)
+            if contract is None:
+                logger.critical("BingX VST contract %s unavailable during SL protection — cannot protect!", symbol)
                 return
             sl_price = float(managed["sl_price"])
             sl_cid = make_client_order_id("sl", f"{managed['intent_id']}:{int(time.time())}")
@@ -1148,6 +1469,8 @@ class BingXVSTExecutor:
         ex_order_id = str(order.get("i") or "")
         client_oid = str(order.get("c") or "")
         status = str(order.get("X") or "").upper()
+        order_type = str(order.get("o") or "").upper()
+        reduce_only = bool(order.get("R"))
         filled_qty = float(order.get("z") or 0.0)
         avg_price = float(order.get("ap") or order.get("L") or 0.0)
         realized_pnl = float(order.get("rp") or 0.0)
@@ -1158,35 +1481,82 @@ class BingXVSTExecutor:
 
         await asyncio.to_thread(
             self._apply_ws_order_sync,
-            ex_order_id, client_oid, ex_sym, side, status,
+            ex_order_id, client_oid, ex_sym, side, order_type, reduce_only, status,
             filled_qty, avg_price, realized_pnl, commission, fill_ts_ms,
         )
 
     async def _handle_ws_account_update(self, payload: dict[str, Any]) -> None:
         self.status["last_ws_account_ms"] = int(time.time() * 1000)
 
-    def _intent_exists_sync(self, intent_id: str) -> bool:
+    def _intent_state_sync(self, intent_id: str) -> str | None:
         with self._connect() as conn:
-            row = conn.execute("SELECT 1 FROM vst_orders WHERE intent_id=?", (intent_id,)).fetchone()
-            return row is not None
+            row = conn.execute("SELECT state FROM vst_orders WHERE intent_id=?", (intent_id,)).fetchone()
+            return str(row["state"]) if row is not None else None
 
-    def _insert_order_sync(
+    def _queued_orders_sync(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM vst_orders WHERE state=? ORDER BY created_at_ms ASC",
+                (OrderState.QUEUED,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def _upsert_submitted_order_sync(
         self, intent: OrderIntent, contract: ContractSpec, sizing: OrderSizing, client_oid: str, now_ms: int,
     ) -> None:
         with self._connect() as conn:
+            existing = conn.execute("SELECT state FROM vst_orders WHERE intent_id=?", (intent.intent_id,)).fetchone()
+            if existing is not None:
+                validate_order_transition(str(existing["state"]), OrderState.SUBMITTED)
+                conn.execute(
+                    """UPDATE vst_orders
+                       SET state=?, exchange_symbol=?, client_order_id=?, qty=?, entry_price=?,
+                           sl_price=?, tp1_price=?, tp2_price=?, risk_usdt=?, risk_multiplier=?,
+                           updated_at_ms=?, expires_at_ms=?
+                       WHERE intent_id=?""",
+                    (
+                        OrderState.SUBMITTED, contract.exchange_symbol, client_oid, sizing.qty,
+                        sizing.entry_price, sizing.sl_price, sizing.tp1_price, intent.tp2_price,
+                        sizing.effective_risk_usdt, intent.risk_multiplier, now_ms, intent.expires_at_ms,
+                        intent.intent_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO vst_orders (
+                           intent_id, signal_id, symbol, exchange_symbol, direction, timeframe,
+                           order_type, state, client_order_id, qty, entry_price, sl_price,
+                           tp1_price, tp2_price, risk_usdt, risk_multiplier,
+                           created_at_ms, updated_at_ms, expires_at_ms
+                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        intent.intent_id, intent.signal_id, intent.symbol, contract.exchange_symbol,
+                        intent.direction, intent.timeframe, intent.order_type.upper(),
+                        OrderState.SUBMITTED, client_oid, sizing.qty, sizing.entry_price,
+                        sizing.sl_price, sizing.tp1_price, intent.tp2_price, sizing.effective_risk_usdt,
+                        intent.risk_multiplier, now_ms, now_ms, intent.expires_at_ms,
+                    ),
+                )
+
+    def _record_fill_sync(
+        self,
+        dedup_key: str,
+        intent_id: str | None,
+        order_id: str,
+        symbol: str,
+        side: str,
+        price: float,
+        qty: float,
+        realized_pnl: float,
+        commission: float,
+        fill_ts_ms: int,
+    ) -> None:
+        with self._connect() as conn:
             conn.execute(
-                """INSERT INTO vst_orders (
-                       intent_id, signal_id, symbol, exchange_symbol, direction, timeframe,
-                       order_type, state, client_order_id, qty, entry_price, sl_price,
-                       tp1_price, tp2_price, risk_usdt, created_at_ms, updated_at_ms, expires_at_ms
-                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    intent.intent_id, intent.signal_id, intent.symbol, contract.exchange_symbol,
-                    intent.direction, intent.timeframe, intent.order_type.upper(),
-                    OrderState.SUBMITTED, client_oid, sizing.qty, sizing.entry_price,
-                    sizing.sl_price, sizing.tp1_price, intent.tp2_price, sizing.effective_risk_usdt,
-                    now_ms, now_ms, intent.expires_at_ms,
-                ),
+                """INSERT OR IGNORE INTO vst_fills_v2
+                   (dedup_key, intent_id, order_id, symbol, side, price, qty, realized_pnl, commission, fill_ts_ms)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (dedup_key, intent_id, order_id, symbol, side, price, qty, realized_pnl, commission, fill_ts_ms),
             )
 
     def _update_order_state_sync(
@@ -1233,6 +1603,8 @@ class BingXVSTExecutor:
         client_oid: str,
         ex_sym: str,
         side: str,
+        order_type: str,
+        reduce_only: bool,
         status: str,
         filled_qty: float,
         avg_price: float,
@@ -1246,6 +1618,23 @@ class BingXVSTExecutor:
                 "SELECT * FROM vst_orders WHERE exchange_order_id=? OR client_order_id=?",
                 (ex_order_id, client_oid),
             ).fetchone()
+            is_child_close = False
+            if row is None and ex_sym:
+                # Match child SL / TP / reduceOnly close orders against an active FILLED order on the same symbol.
+                candidate = conn.execute(
+                    "SELECT * FROM vst_orders WHERE exchange_symbol=? AND state=? ORDER BY updated_at_ms DESC LIMIT 1",
+                    (ex_sym, OrderState.FILLED),
+                ).fetchone()
+                if candidate is not None:
+                    expected_close_side = close_side_for_direction(str(candidate["direction"]))
+                    if (
+                        order_type in ("STOP_MARKET", "TAKE_PROFIT_MARKET", "STOP", "TAKE_PROFIT")
+                        or reduce_only
+                        or side == expected_close_side
+                    ):
+                        row = candidate
+                        is_child_close = True
+
             intent_id = row["intent_id"] if row else None
             if status == "FILLED" and filled_qty > 0 and avg_price > 0:
                 dkey = fill_dedup_key(
@@ -1264,6 +1653,31 @@ class BingXVSTExecutor:
                 )
             if row is None:
                 return
+
+            if is_child_close:
+                if status == "FILLED":
+                    reason = infer_close_reason(
+                        direction=str(row["direction"]),
+                        sl_price=float(row["sl_price"]),
+                        tp1_price=float(row["tp1_price"]),
+                        close_order_type=order_type,
+                        close_price=avg_price if avg_price > 0 else None,
+                    )
+                    try:
+                        validate_order_transition(str(row["state"]), OrderState.CLOSED)
+                    except ValueError:
+                        return
+                    conn.execute(
+                        """UPDATE vst_orders
+                           SET state=?,
+                               realized_pnl_usdt=COALESCE(realized_pnl_usdt, 0.0) + ?,
+                               reason=?,
+                               updated_at_ms=?
+                           WHERE intent_id=?""",
+                        (OrderState.CLOSED, realized_pnl, reason, now_ms, intent_id),
+                    )
+                return
+
             mapped = {
                 "NEW": OrderState.WORKING,
                 "PARTIALLY_FILLED": OrderState.WORKING,

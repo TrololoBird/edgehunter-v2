@@ -109,6 +109,7 @@ from execution.bingx_vst_executor import (
     BingXVSTExecutor,
     BingXVSTUnavailable,
     OrderIntent,
+    persist_queued_intent,
 )
 from execution.signal_book import (
     SignalBook, course_markouts, expire_pending_data_gap, signal_pending_deadline, signal_replay_window,
@@ -348,19 +349,19 @@ class ExecutionAndHealthMixin:
             row = await self.repo.get_signal(plan.signal_id)
             if row is not None:
                 self._watch_course_entry(row)
-                self._enqueue_vst_intent(plan, as_of_ms)
+                await self._enqueue_vst_intent(plan, as_of_ms)
             self._vst_pending.set()
         return reason
 
-    def _enqueue_vst_intent(self, plan: Any, as_of_ms: int) -> None:
+    async def _enqueue_vst_intent(self, plan: Any, as_of_ms: int) -> None:
         if self.settings.vst_mode != "active":
             return
         entry_mode = getattr(plan, "entry_mode", "limit")
         order_type = "MARKET" if entry_mode == "next_open" else "LIMIT"
         tf = getattr(plan, "structure_tf", "15m")
-        is_counter = bool(getattr(plan, "counter_trend", False))
+        is_counter = bool(getattr(plan, "tp1_full", False))
         risk_mult = 0.5 if (tf == "15m" or is_counter) else 1.0
-        ttl_ms = 180_000 if order_type == "MARKET" else getattr(plan, "expiry_ms", 0) or (as_of_ms + 6 * TIMEFRAME_MS.get(tf, TIMEFRAME_MS["15m"]))
+        ttl_ms = 180_000 if order_type == "MARKET" else (as_of_ms + 6 * TIMEFRAME_MS.get(tf, TIMEFRAME_MS["15m"]))
         expires_at = as_of_ms + 180_000 if order_type == "MARKET" else ttl_ms
         intent = OrderIntent(
             intent_id=f"vst:{plan.signal_id}",
@@ -377,10 +378,7 @@ class ExecutionAndHealthMixin:
             created_at_ms=as_of_ms,
             expires_at_ms=int(expires_at),
         )
-        try:
-            self._vst_intent_queue.put_nowait(intent)
-        except asyncio.QueueFull:
-            logger.warning("BingX VST intent queue full; dropping %s", intent.intent_id)
+        await asyncio.to_thread(persist_queued_intent, self.db_path, intent)
 
     def _watch_course_entry(self, row):
         if row.get("admitted_at_ms") is not None and row.get("entry_price"):
@@ -667,9 +665,7 @@ class ExecutionAndHealthMixin:
         last_reconcile = 0.0
         while not self._stop.is_set():
             try:
-                while not self._vst_intent_queue.empty():
-                    intent = self._vst_intent_queue.get_nowait()
-                    await executor.submit_intent(intent)
+                await executor.process_queued_intents()
                 if time.monotonic() - last_reconcile >= 45.0:
                     await executor.reconcile()
                     last_reconcile = time.monotonic()

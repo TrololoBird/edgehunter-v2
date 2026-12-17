@@ -339,10 +339,7 @@ class MicrostructureRepository:
                        WHERE config_hash NOT IN (?, ?)
                           OR (
                               COALESCE(json_extract(state_json, '$.phase'), 'NEUTRAL') != 'NEUTRAL'
-                              AND MAX(
-                                  COALESCE(json_extract(state_json, '$.last_bar_ts_ms'), 0),
-                                  COALESCE(json_extract(state_json, '$.last_5m_bar_ts_ms'), 0)
-                              ) < ?
+                              AND COALESCE(json_extract(state_json, '$.last_bar_ts_ms'), 0) < ?
                           )""",
                     (config_hash, legacy_config_hash or config_hash, int(cutoff_ms)),
                 )
@@ -419,7 +416,6 @@ class MicrostructureRepository:
                 context_json = _json_value({
                     "outcome_method": outcome_method,
                     "plan": plan,
-                    "local_hl_5m": signal.local_hl_5m,
                     "spot_cvd_status": signal.spot_cvd_status,
                     "funding_source": signal.funding_source,
                     "binance_funding_8h": signal.funding_8h_norm,

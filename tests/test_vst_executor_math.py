@@ -9,8 +9,11 @@ from execution.bingx_vst_executor import (
     OrderState,
     assert_vst_rest_url,
     assert_vst_ws_url,
+    close_side_for_direction,
     compute_order_sizing,
     fill_dedup_key,
+    infer_close_reason,
+    resolve_position_direction,
     round_price,
     round_qty,
     validate_order_transition,
@@ -92,6 +95,8 @@ def test_sizing_short_geometry_and_min_qty() -> None:
 
 
 def test_order_fsm_transitions() -> None:
+    validate_order_transition(OrderState.QUEUED, OrderState.SUBMITTED)
+    validate_order_transition(OrderState.QUEUED, OrderState.EXPIRED)
     validate_order_transition(OrderState.PENDING_SUBMIT, OrderState.SUBMITTED)
     validate_order_transition(OrderState.SUBMITTED, OrderState.WORKING)
     validate_order_transition(OrderState.WORKING, OrderState.FILLED)
@@ -101,6 +106,31 @@ def test_order_fsm_transitions() -> None:
         validate_order_transition(OrderState.CLOSED, OrderState.WORKING)
     with pytest.raises(ValueError):
         validate_order_transition(OrderState.REJECTED, OrderState.FILLED)
+
+
+def test_one_way_both_direction_and_close_side() -> None:
+    # One-way BOTH with positive amt -> LONG -> close SELL
+    d_long = resolve_position_direction({"positionSide": "BOTH", "positionAmt": "15.5"})
+    assert d_long == "LONG"
+    assert close_side_for_direction(d_long) == "SELL"
+
+    # One-way BOTH with negative amt -> SHORT -> close BUY
+    d_short = resolve_position_direction({"positionSide": "BOTH", "positionAmt": "-15.5"})
+    assert d_short == "SHORT"
+    assert close_side_for_direction(d_short) == "BUY"
+
+    # Managed order direction takes precedence over BOTH
+    d_managed = resolve_position_direction({"positionSide": "BOTH", "positionAmt": "10"}, {"direction": "SHORT"})
+    assert d_managed == "SHORT"
+    assert close_side_for_direction(d_managed) == "BUY"
+
+
+def test_infer_close_reason_sl_tp_and_fallback() -> None:
+    assert infer_close_reason(direction="LONG", sl_price=95.0, tp1_price=110.0, close_order_type="STOP_MARKET") == "VST_EXIT_SL"
+    assert infer_close_reason(direction="LONG", sl_price=95.0, tp1_price=110.0, close_order_type="TAKE_PROFIT_MARKET") == "VST_EXIT_TP"
+    assert infer_close_reason(direction="SHORT", sl_price=105.0, tp1_price=90.0, close_price=105.1) == "VST_EXIT_SL"
+    assert infer_close_reason(direction="SHORT", sl_price=105.0, tp1_price=90.0, close_price=89.9) == "VST_EXIT_TP"
+    assert infer_close_reason(direction="LONG", sl_price=95.0, tp1_price=110.0, close_price=102.0) == "VST_EXIT_CLOSED"
 
 
 def test_fill_dedup_key_deterministic() -> None:
