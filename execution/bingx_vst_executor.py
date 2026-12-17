@@ -1024,6 +1024,7 @@ def ensure_vst_schema(db_path: str | Path) -> None:
     conn = sqlite3.connect(Path(db_path), timeout=30.0)
     try:
         conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(_VST_EXECUTOR_SCHEMA)
         cols = {row[1] for row in conn.execute("PRAGMA table_info(vst_orders)").fetchall()}
         if "risk_multiplier" not in cols:
@@ -1044,6 +1045,7 @@ def persist_queued_intent(db_path: str | Path, intent: OrderIntent) -> bool:
     conn = sqlite3.connect(Path(db_path), timeout=30.0)
     try:
         conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA synchronous=NORMAL")
         cur = conn.execute(
             """INSERT OR IGNORE INTO vst_orders (
                    intent_id, signal_id, symbol, exchange_symbol, direction, timeframe,
@@ -1100,6 +1102,7 @@ class BingXVSTExecutor:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
     def _init_schema(self) -> None:

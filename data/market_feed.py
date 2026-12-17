@@ -2125,6 +2125,16 @@ class MarketFeed(UniverseManager, GapRecovery):
             except asyncio.CancelledError:
                 self._stream_keys.discard(key)
                 raise
+            except TimeoutError:
+                if kind == "liquidations":
+                    # Quiet market without liquidations is normal; CCXT Pro keepAlive owns socket health.
+                    continue
+                self._stream_errors += 1
+                self._reconnects += 1
+                self._stream_keys.discard(key)
+                logger.warning("CCXT %s %s failed (TimeoutError): no update in %.0fs", venue, kind, watch_timeout_s)
+                await asyncio.sleep(delay * jitter_uniform(.85, 1.15))
+                delay = min(30, delay * 2)
             except Exception as exc:
                 self._stream_errors += 1
                 self._reconnects += 1
@@ -3100,14 +3110,15 @@ class MarketFeed(UniverseManager, GapRecovery):
                         for chunk in chunks:
                             start(venue, "liquidations", client.watch_liquidations_for_symbols, (chunk,),
                                   lambda rows, v=venue, n=names: self._liquidations(v, rows, n))
-                    if client.has.get("watchTickers"):
-                        if venue == "hyperliquid":
-                            chunk_size = len(symbols)
-                        else:
-                            chunk_size = 10 if venue == "bybit" else 25
-                        chunks = _symbol_chunks(symbols, max(1, chunk_size))
-                        logger.info("WS batched watch_tickers venue=%s chunks=%d symbols=%d",
-                                    venue, len(chunks), len(symbols))
+                    # Canary subscriptions bound the cost of secondary CCXT Pro feeds; prioritize anchors.
+                    anchor_rank = {"BTCUSDT": 0, "ETHUSDT": 1, "SOLUSDT": 2}
+                    ordered_syms = sorted(
+                        symbols,
+                        key=lambda s, rank=anchor_rank, symbol_names=names: rank.get(symbol_names[s], 3),
+                    )
+                    canary_syms = ordered_syms[:3]
+                    if client.has.get("watchTickers") and canary_syms:
+                        logger.info("WS canary watch_tickers venue=%s symbols=%d", venue, len(canary_syms))
                         def put_tickers(rows, v=venue, n=names):
                             if isinstance(rows, dict):
                                 if "symbol" in rows:
@@ -3118,15 +3129,8 @@ class MarketFeed(UniverseManager, GapRecovery):
                                     for sym, item in rows.items():
                                         if sym in n:
                                             self._secondary_market[v, n[sym], "ticker"] = item
-                        for chunk in chunks:
-                            start(venue, "ticker", client.watch_tickers, (chunk,), put_tickers)
-                    # Canary subscriptions bound the cost of four secondary feeds; prioritize anchors.
-                    anchor_rank = {"BTCUSDT": 0, "ETHUSDT": 1, "SOLUSDT": 2}
-                    ordered_syms = sorted(
-                        symbols,
-                        key=lambda s, rank=anchor_rank, symbol_names=names: rank.get(symbol_names[s], 3),
-                    )
-                    self._start_secondary(start, venue, client, ordered_syms[:3], names)
+                        start(venue, "ticker", client.watch_tickers, (canary_syms,), put_tickers)
+                    self._start_secondary(start, venue, client, canary_syms, names)
             if bingx_specs:
                 jobs.append(self._start_task(self._run_bingx_generation(
                     self.transport.clients["bingx"], bingx_specs, spawn,

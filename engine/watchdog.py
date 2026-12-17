@@ -8,7 +8,7 @@ from pathlib import Path
 from engine.loop_lag import WINDOW_SECONDS
 
 logger = logging.getLogger(__name__)
-MINUTE_BOUNDARY_GRACE_MS = 3_000
+MINUTE_BOUNDARY_GRACE_MS = 6_000
 
 
 def _wal_bytes(db_path) -> int:
