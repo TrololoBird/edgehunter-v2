@@ -164,13 +164,13 @@ def _compute_analysis_stage1(
         data_gaps=data_gaps,
         hl_wallet_coverage=hl_wallet_coverage,
     )
-    # The limit-entry embargo applies only to market-moving USD calendar events.
+    # Course v26: macro embargo applies only to High-impact USD events in a tight [-10m, +15m] window.
     macro_window = any(
         isinstance(row, dict)
         and row.get("currency") == "USD"
-        and row.get("impact") in ("High", "Medium")
+        and row.get("impact") == "High"
         and isinstance(row.get("ts_ms"), (int, float))
-        and -30 * 60_000 <= row["ts_ms"] - snapshot_with_zones.as_of_ms <= 30 * 60_000
+        and -10 * 60_000 <= row["ts_ms"] - snapshot_with_zones.as_of_ms <= 15 * 60_000
         for row in macro_events
     )
     weekend, cme_closed = cme_weekend(snapshot_with_zones.as_of_ms)

@@ -28,8 +28,8 @@ from strategies.course_context import (
     trapped_open_interest,
 )
 
-SIGNAL_LOGIC_VERSION = 25
-DECISION_POLICY_ID = "course_v25_w4"
+SIGNAL_LOGIC_VERSION = 26
+DECISION_POLICY_ID = "course_v26"
 TRADE_TFS = ("15m", "1h", "4h")
 MTF_OF = {"15m": "5m", "1h": "15m", "4h": "1h"}
 ENTRY_DIST_ATR_LIMIT = {"15m": 2.0, "1h": 4.0, "4h": 5.0}
@@ -616,37 +616,14 @@ def _nested_geometry(zone, levels, sign, atr, tick, fraction, entry, stop, tp2, 
     return result
 
 
-def beyond_tp1_progress_limit(price, entry, tp1, sign: int, *, ratio: str | Decimal = Decimal("0.35")) -> bool:
+def beyond_tp1_progress_limit(price, entry, tp1, sign: int, *, ratio: str | Decimal = Decimal("0.50")) -> bool:
     price, entry, tp1 = (Decimal(str(value)) for value in (price, entry, tp1))
     return sign * (price - entry) > Decimal(str(ratio)) * sign * (tp1 - entry)
 
 
-def _post_breakout_extreme(minutes, structural_bars, *, breakout_ms: int, as_of_ms: int,
-                           width_ms: int, sign: int) -> float | None:
-    minute_ms = TIMEFRAME_MS["1m"]
-    by_open = {
-        bar.ts_ms: value for bar in minutes
-        if breakout_ms <= bar.ts_ms <= as_of_ms - minute_ms and bar.ts_ms % minute_ms == 0
-        and math.isfinite(value := (bar.high if sign > 0 else bar.low))
-    }
-    values = list(by_open.values())
-    for bar in structural_bars:
-        if not breakout_ms <= bar.ts_ms <= as_of_ms - width_ms:
-            continue
-        # Prefer complete minute evidence; a closed structure bar can cover a missing minute.
-        if any(stamp not in by_open for stamp in range(bar.ts_ms, bar.ts_ms + width_ms, minute_ms)):
-            value = bar.high if sign > 0 else bar.low
-            if math.isfinite(value):
-                values.append(value)
-    return (max if sign > 0 else min)(values, default=None)
-
-
-def _limit_price_rejection(plan, price, sign, extreme_price):
-    if beyond_tp1_progress_limit(price, plan.entry, plan.tp1, sign):
-        return "COURSE_TOO_CLOSE_TO_TP1"
-    if extreme_price is not None and math.isfinite(extreme_price) and (
-        sign * (extreme_price - plan.tp1) >= 0 or beyond_tp1_progress_limit(extreme_price, plan.entry, plan.tp1, sign)
-    ):
+def _limit_price_rejection(plan, price, sign, extreme_price=None):
+    # Course v26: evaluate current live price progress toward TP1 (no permanent historical retro-ban).
+    if beyond_tp1_progress_limit(price, plan.entry, plan.tp1, sign, ratio=Decimal("0.50")):
         return "COURSE_TOO_CLOSE_TO_TP1"
     return None
 
@@ -1028,6 +1005,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             metrics.update(risk_pct=100 * risk / entry, risk_atr=risk / atr,
                            rr_gross=sign * (tp2 - entry) / risk, rr_net=rr)
             nested["enclosing_htf_zone"] = {**enc, "applied": True, "risk_pct": metrics["risk_pct"], "rr_net": rr}
+        if mode == "limit":
+            primary_reject = limit_entry_rejection(meta, entry, atr, sign, bars, freshness, evaluation_price)
+            if primary_reject is not None:
+                return None, primary_reject
         if mode == "limit" and meta.kind not in refinement_kinds and (refined := nested.get("mtf_refined_entry")):
             ref_entry = refined["entry"]
             ref_stop = min((refined["sl"], stop), key=lambda px: sign * px)
@@ -1284,20 +1265,20 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             return "COURSE_ADVERSE_FLUSH"
         funding_24h = regime.get("funding_24h")
         move_24h, funding_8h = regime.get("move_24h_pct"), regime.get("binance_funding_8h", regime.get("funding_8h"))
+        is_1h_funding = regime.get("funding_interval_h", regime.get("funding_hours")) == 1
         regime_codes = (
-            ("PHASE", regime.get("phase") in {"IGNITION", "EXPANSION", "SHAKEOUT", "CLIMAX",
-                                            "DUMP_START", "DUMP", "PUMP_QUALIFIED", "DUMP_QUALIFIED"}),
-            ("MOVE_24H", move_24h is not None and abs(move_24h) >= 30),
-            ("FUNDING_INTERVAL", regime.get("funding_interval_h", regime.get("funding_hours")) == 1),
-            ("FUNDING_8H", funding_8h is not None and abs(funding_8h) >= 0.0008),
-            ("FUNDING_24H", funding_24h is not None and abs(funding_24h) >= 0.004),
+            ("PHASE", regime.get("phase") in {"EXPANSION", "CLIMAX", "DUMP_START", "DUMP"}),
+            ("MOVE_24H", move_24h is not None and abs(move_24h) >= 35),
+            ("FUNDING_INTERVAL", is_1h_funding and funding_8h is not None and sign * funding_8h >= 0.0008),
+            ("FUNDING_8H", funding_8h is not None and sign * funding_8h >= 0.0010),
+            ("FUNDING_24H", funding_24h is not None and sign * funding_24h >= 0.0045),
         )
         if any(active for _, active in regime_codes):
             codes.extend(f"COURSE_REGIME_{name}" for name, active in regime_codes if active)
             return "COURSE_PUMP_DUMP_REGIME"
         if freshness == "USED":
             return "COURSE_USED_LEVEL"
-        if freshness == "WEAKENED" and (not confirmed_watch or mode != "next_open"):
+        if freshness == "WEAKENED" and mode == "next_open" and not confirmed_watch:
             return "COURSE_WATCH_CONFIRMATION"
         if plan is None:
             return bar_reason
@@ -1311,15 +1292,9 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 return "COURSE_RANGE_TOO_FAR"
             if distance > entry_limit:
                 return "COURSE_ENTRY_TOO_FAR"
-        extreme_price = None
-        if mode == "limit":
-            extreme_price = _post_breakout_extreme(
-                snapshot.candles_1m or (), bars, breakout_ms=meta.breakout_at_ms,
-                as_of_ms=snapshot.as_of_ms, width_ms=TIMEFRAME_MS[tf], sign=sign,
-            )
         reason = price_admission(
             snapshot, plan, min_rr=(metrics.get("geometry") or {}).get("min_target_r"),
-            extreme_price=extreme_price,
+            extreme_price=None,
         )
         if reason:
             metrics["decision_price"] = snapshot.price
@@ -1336,7 +1311,10 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
             if limit_gated and cache is None:
                 decisions.append(CourseDecision(zone, None, None, (), "COURSE_NO_15M_ANCHOR", "not_evaluated"))
                 continue
-            evaluation_price = bars_15m[-1].close if limit_gated else price
+            # Course v26: use live tick/quote price for 1h/4h limits instead of stale 15m close.
+            evaluation_price = price if (price is not None and math.isfinite(price) and price > 0) else (
+                bars_15m[-1].close if limit_gated and bars_15m else None
+            )
             if evaluation_price is None or not math.isfinite(evaluation_price) or evaluation_price <= 0:
                 evaluation_price = grouped[tf][-1].close if grouped[tf] else zone.structure.poc
             plan, bar_reason = evaluate(zone, evaluation_price, closed_anchor=limit_gated)

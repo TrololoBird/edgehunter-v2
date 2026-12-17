@@ -344,9 +344,9 @@ def _approach_before_touch(approach_extreme, swing, favorable):
 def zone_freshness(meta: StructureLevel, bars: tuple[Candle, ...], sign: int) -> tuple[str, int | None]:
     """Classify closed-bar reactions using distance measured toward the favorable side."""
     near, far = sorted((sign * meta.value_low, sign * meta.value_high), reverse=True)
-    core_near = near - 0.15 * max(0.0, near - far)
+    core_near = near - 0.35 * max(0.0, near - far)
     outer = sign * structure_bounds(meta)[0 if sign > 0 else 1]
-    min_reaction = max(0.0, (near - outer) * 1.5)
+    min_reaction = max(0.0, (near - outer) * 2.0)
     state, swing, approach_extreme = "FRESH", None, near
     state_at = None
     width = TIMEFRAME_MS[meta.timeframe]

@@ -71,7 +71,7 @@ def _replay_limits(row: dict[str, Any]) -> tuple[int, int]:
     tf_name = meta["structure_tf"]
     tf = TIMEFRAME_MS[tf_name]
     if meta["entry_mode"] == "next_open":
-        expiry = active_from + MINUTE_MS
+        expiry = active_from + 3 * MINUTE_MS
     else:
         expiry = active_from + min(4 * tf, 12 * TIMEFRAME_MS["1h"])
     ttl = TRADE_TTL_BY_TF.get(tf_name, 48 * tf)

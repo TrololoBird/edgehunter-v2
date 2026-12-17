@@ -325,7 +325,7 @@ def trapped_open_interest(series: tuple[tuple[int, float], ...], start: int, end
 
 def _higher_timeframe_score(htf_trends, sign, *, counter_trend, confirmed_counter):
     if counter_trend:
-        return -5 if confirmed_counter else -20
+        return -4 if confirmed_counter else -8
     if htf_trends and all(trend == sign for trend in htf_trends):
         return 25
     if sign in htf_trends:
@@ -341,9 +341,9 @@ def score_course(*, htf_trends: tuple[int, ...], sign: int, counter_trend: bool,
     if freshness == "DOUBLE_TRAP":
         structure = 15
     elif freshness == "WEAKENED":
-        structure = 5 if confirmed else -10
+        structure = 8 if confirmed else 0
     elif kind == "PP_EARLY":
-        structure = 8 if confirmed else -10
+        structure = 8 if confirmed else -5
     else:
         structure = 15 if freshness == "FRESH" else 0
     breakdown = {
