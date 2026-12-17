@@ -714,6 +714,10 @@ class CourseBarDecisions:
             self.by_symbol[symbol] = (closed_15m, decisions)
         return decisions
 
+    def prune(self, active_symbols: set[str] | frozenset[str]) -> None:
+        for symbol in [sym for sym in self.by_symbol if sym not in active_symbols]:
+            self.by_symbol.pop(symbol, None)
+
 
 def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[str, int], *,
                      diagnostics: dict | None = None, phase_context: dict | None = None,

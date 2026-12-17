@@ -2569,8 +2569,9 @@ class EdgeHunterApp:
                 )
                 if readiness["lifecycle_state"] == "READY":
                     freeze_warm_objects()
-                if now_mono - last_trim_mono >= 1800.0:
-                    malloc_trim()
+                if now_mono - last_trim_mono >= 300.0:
+                    await asyncio.to_thread(malloc_trim)
+                    self._course_bar_decisions.prune(set(self.feed.symbols) | set(self.feed.hot_symbols))
                     last_trim_mono = now_mono
                 if now_mono - last_wal_check_mono >= 60.0:
                     try:

@@ -115,7 +115,7 @@ def gc_pause_max_ms(*, reset: bool = False) -> float:
     return value
 
 
-def freeze_warm_objects(*, threshold0: int = 50_000) -> bool:
+def freeze_warm_objects(*, threshold0: int = 5_000) -> bool:
     """Freeze long-lived warmup allocations and raise gen0 threshold once."""
     global _gc_frozen
     if _gc_frozen:

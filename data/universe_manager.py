@@ -214,6 +214,9 @@ class UniverseManager:
                 continue
             if now - self._outside_universe_since.setdefault(symbol, now) > 7200:
                 self.evict_symbol(symbol)
+        seen_cutoff_ms = now_ms() - 7_200_000
+        for key in [key for key, ts in self._minute_seen.items() if ts < seen_cutoff_ms]:
+            self._minute_seen.pop(key, None)
 
     def evict_symbol(self, symbol):
         lock = self._alert_oi_locks.get(symbol)
@@ -224,7 +227,7 @@ class UniverseManager:
         self.store.evict_symbol(symbol)
         for cache in self._symbol_caches():
             cache.pop(symbol, None)
-        for cache in (self._live_candles, self._direct_live_candles, self._live_bucket_aggs):
+        for cache in (self._live_candles, self._direct_live_candles, self._live_bucket_aggs, self._minute_seen):
             for key in [key for key in cache if key[0] == symbol]:
                 cache.pop(key)
         for key in [key for key in self._secondary_market if key[1] == symbol]:
