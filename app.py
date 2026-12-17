@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import logging
 import os
 import re
 import signal
-import time
-from collections import Counter, deque
+from collections import Counter
 from dataclasses import asdict
 from importlib.util import find_spec
 from pathlib import Path
@@ -22,7 +20,7 @@ os.environ.setdefault("_RJEM_MALLOC_CONF", "dirty_decay_ms:500,muzzy_decay_ms:0"
 
 from config import VST_BASE_URL, load_runtime_config
 from core.retry_delay import jitter_uniform
-from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
+from data.external_feeds import ExternalFeeds, MacroFeed
 from data.feed_values import now_ms as _exchange_now_ms
 from data.market_feed import MarketFeed
 from delivery.outbox import TelegramOutbox
@@ -32,7 +30,6 @@ from engine.detectors.macro_rebound import MacroReboundEngine
 from engine.levels import LevelEngine
 from engine.loop_lag import LoopLag
 from engine.microstructure import (
-    ImpulseWave,
     MinuteAlertConfig,
     PumpDumpConfig,
     PumpDumpEngine,

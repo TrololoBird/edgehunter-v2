@@ -12,7 +12,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import asynccontextmanager, suppress
-from dataclasses import asdict, is_dataclass, replace
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 from urllib.parse import urlencode
@@ -37,19 +37,17 @@ from delivery.working_trades import (
 )
 from data.external_feeds import MACRO_SOURCES
 from data.feed_values import now_ms as _shared_now_ms, set_clock_offset_ms
-from engine.coin_state import CoinStates, build_coin_state, liquidity_pools
-from engine.course_structure import STRUCTURE_TFS
-from engine.levels import LevelEngine, coalesce_chart_flips
+from engine.coin_state import CoinStates
+from engine.levels import coalesce_chart_flips
 from engine.detectors.pump_dump import daily_volume_reference
 from engine.liq_map import (
     LiquidationMapEngine, cex_input_from_binance_quantity, last_binance_oi_delta_usd, stop_liquidation_magnet,
 )
-from engine.market_diagnostics import primary_book_checklist, trajectory_metrics
+from engine.market_diagnostics import trajectory_metrics
 from engine.detectors.macro_rebound import MACRO_REBOUND_HORIZONS
 from engine.detectors.pump_dump import pump_round_trip_cost_pct
 from engine.microstructure import (
     OUTCOME_HORIZONS,
-    detect_market_anomalies,
     outcome_window,
 )
 from execution.episode_stats import episode_statistics
@@ -57,15 +55,11 @@ from execution.signal_book import OUTCOME_POLICY_ID
 from execution.signal_book import _replay_limits
 from snapshot.store import TIMEFRAME_MS
 from storage.repos import liquidation_history
-from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
-from strategies.course import DECISION_POLICY_ID, SIGNAL_LOGIC_VERSION, course_decisions, net_reward_risk
+from strategies.course import DECISION_POLICY_ID, SIGNAL_LOGIC_VERSION, net_reward_risk
 from strategies.course_context import session_tag_utc
 from strategies.course_context import cme_weekend
-from strategies.course import STRATEGIES as COURSE_STRATEGIES
-from strategies.course_context import course_admission_context, indicator_context, market_indicator_context
 from strategies.fsm import REJECT_REASONS_RU
 from strategies.market_context import flow_confirmation
-from strategies.post_impulse import snapshot_post_impulse
 
 logger = logging.getLogger(__name__)
 PUMP_DUMP_STATE_SQL = "SELECT state_json FROM pump_dump_state WHERE symbol=?"
@@ -542,9 +536,7 @@ def create_app(
                       "as_of_ms": projection["as_of_ms"] if projection else None,
                       "freshness": projection["freshness"] if projection else {}})
 
-    level_cache: dict[tuple[Any, ...], Any] = {}
     coin_cache: dict[tuple[str, str, str, str | None], tuple[float, dict[str, Any]]] = {}
-    on_demand_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
     def _live_contour_status(health_snap: Mapping[str, Any], symbol: str) -> tuple[bool, str, str]:
         uni = health_snap.get("universe") or {}
@@ -1568,14 +1560,9 @@ def create_app(
         except Exception:
             app.state.ws_clients.discard(websocket)
             raise
-        previous_messages = -1
-        previous_candle = None
         previous_context_ms = 0
         try:
             while True:
-                feed_obj = app.state.feed
-                stats = _feed_stats(feed_obj)
-                count = stats.get("ws_messages", 0)
                 now_ms = _now_ms()
                 payload: dict[str, Any] = {"type": "heartbeat", "as_of_ms": now_ms,
                                            "market_data_ok": False,

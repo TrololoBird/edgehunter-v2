@@ -27,7 +27,7 @@ from engine.sd_notify import sd_notify, watchdog_loop
 from delivery.outbox import dispatch_outbox
 from delivery.runtime_view import _rollup_from_1m, read_snapshot, recent_snapshot_cutoff
 from delivery.tg_bot import TelegramBot
-from delivery.web_api import ReadOnlySQLitePool, _fetch_binance_klines, _normalize_symbol, create_app
+from delivery.web_api import ReadOnlySQLitePool, _normalize_symbol, create_app
 from snapshot.history_provider import CandleHistoryProvider
 from snapshot.store import TIMEFRAME_MS
 from storage.sqlite_repo import SQLiteRepo

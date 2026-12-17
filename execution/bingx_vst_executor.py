@@ -22,7 +22,7 @@ import logging
 import math
 import sqlite3
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -483,7 +483,8 @@ class BingXVSTClient:
         retries: int = 3,
     ) -> Any:
         await self.open()
-        assert self._session is not None
+        if self._session is None:
+            raise BingXVSTUnavailable("VST HTTP session was not initialized")
         url_base = f"{self._base_url}{path}"
         assert_vst_rest_url(url_base)
         headers = {"X-BX-APIKEY": self._api_key} if signed else {}

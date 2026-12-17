@@ -1,12 +1,11 @@
 import asyncio
 import json
 import sqlite3
-from dataclasses import asdict, replace
+from dataclasses import replace
 
 import pytest
 
 from core.types import Candle, MarketSnapshot
-from data.market_feed import MarketFeed
 from engine.detectors.macro_rebound import MacroReboundEngine, MacroReboundInput
 from engine.detectors.pump_dump import PumpDumpEngine, SymbolPumpDumpState
 from engine.market_diagnostics import thin_book_metrics

@@ -1,4 +1,3 @@
-from typing import Any, TYPE_CHECKING
 """SQLite signals repository operations."""
 
 import asyncio
@@ -6,7 +5,7 @@ import json
 import sqlite3
 import time
 from dataclasses import asdict
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from core.types import OUTCOME_POLICY_ID, SignalPlan, Zone
 from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
 from snapshot.store import TIMEFRAME_MS

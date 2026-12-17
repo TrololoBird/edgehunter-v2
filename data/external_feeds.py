@@ -25,10 +25,10 @@ except ImportError:  # Python < 3.11
 
 import aiohttp
 
-logger = logging.getLogger(__name__)
-
 from data.feed_values import now_ms as _exchange_now_ms
 from engine.liq_map import HyperliquidPosition
+
+logger = logging.getLogger(__name__)
 
 
 MACRO_KEYS = ("US10Y", "DXY", "USDJPY", "Gold", "Oil", "Nasdaq", "SPY", "VIX", "ETF_flows", "macro_calendar")

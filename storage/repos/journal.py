@@ -1,10 +1,9 @@
-from typing import Any, TYPE_CHECKING
 """SQLite journal repository operations."""
 
 import asyncio
 import json
 import time
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from storage import trade_journal
 
 

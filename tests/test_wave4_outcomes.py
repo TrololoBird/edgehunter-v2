@@ -3,13 +3,11 @@ import sqlite3
 from dataclasses import replace
 
 import pytest
-from fastapi.testclient import TestClient
 
 from core.types import Candle, SignalPlan, Zone
-from delivery.web_api import create_app
 from engine.detectors.pump_dump import evaluate_outcome_horizon
 from engine.market_diagnostics import trajectory_metrics
-from execution.signal_book import SignalBook, course_markouts, funding_carry, signal_replay_window
+from execution.signal_book import SignalBook, funding_carry, signal_replay_window
 
 
 def test_model_cannot_fill_before_admission_and_censors_after_entry_gap(repo):

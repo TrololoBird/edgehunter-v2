@@ -1,11 +1,10 @@
-from typing import Any, TYPE_CHECKING
 """SQLite microstructure repository operations."""
 
 import asyncio
 import json
 import time
 from dataclasses import asdict
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from core.types import AnomalyEvent
 from engine.detectors.minute_impulse import TIER1_MINUTE_KINDS
 from engine.detectors.pump_dump import HorizonOutcome, OUTCOME_HORIZONS, SHADOW_SIGNAL_TYPES

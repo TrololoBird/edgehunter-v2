@@ -1,11 +1,10 @@
-from typing import Any, TYPE_CHECKING
 """SQLite vst repository operations."""
 
 import asyncio
 import hashlib
 import json
 import math
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from storage import trade_journal
 from storage.repos.json_values import _finite_json
 from strategies.course import SIGNAL_LOGIC_VERSION

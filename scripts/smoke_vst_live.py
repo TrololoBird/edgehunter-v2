@@ -121,9 +121,11 @@ async def main() -> None:
                 created_at_ms=now_ms,
                 expires_at_ms=now_ms + 180_000,
             )
-            assert persist_queued_intent(db_path, intent)
+            if not persist_queued_intent(db_path, intent):
+                raise RuntimeError("Demo intent was not persisted")
             processed = await executor.process_queued_intents()
-            assert processed == 1
+            if processed != 1:
+                raise RuntimeError(f"Expected one processed demo intent, got {processed}")
             await asyncio.sleep(1.5)
 
             pos_open = await client.get_positions(ex_sym)
@@ -157,7 +159,7 @@ async def main() -> None:
             if db_order["state"] != "CLOSED":
                 raise RuntimeError(f"Expected vst_orders.state == 'CLOSED', got {db_order['state']}")
             if not db_fills:
-                raise RuntimeError(f"Expected at least 1 fill recorded in vst_fills_v2, got 0")
+                raise RuntimeError("Expected at least 1 fill recorded in vst_fills_v2, got 0")
 
             print(f"[TEST B] PASS: intent={intent.intent_id} entry_oid={db_order['exchange_order_id']} state={db_order['state']} reason={db_order['reason']} fills={len(db_fills)}")
             results["market_executor_test"] = {

@@ -2,43 +2,23 @@
 
 from __future__ import annotations
 
-import argparse
 import asyncio
-import contextlib
 import json
 import logging
-import math
-import os
-import re
-import signal
-import time
 from bisect import bisect_right
-from collections import Counter, deque
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta, timezone
-from html import escape
-from importlib.util import find_spec
 from pathlib import Path
-from statistics import median
 from types import SimpleNamespace
-from typing import Any, Optional
-
-import meteorjson
+from typing import Any
 
 
 
-from config import TOPICS, VST_BASE_URL, load_runtime_config
-from core.retry_delay import jitter_uniform
-from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFeed
-from data.ccxt_transport import IncompleteTradePagination
+
 from data.feed_values import now_ms as _exchange_now_ms
-from data.live_touch_tracker import may_touch_plan, needs_intraminute_order, validated_path
-from data.market_feed import MarketFeed, put_drop_oldest
 from delivery.course_card import (
-    course_delivery_metadata, hide_course_followup, render_course_card, render_trade_event_reply,
     terminal_link, with_market_context,
 )
-from delivery.outbox import TelegramOutbox, dispatch_outbox
+from delivery.outbox import TelegramOutbox
 from delivery.minute_card import (
     render_macro_rebound_card,
     render_market_dump_batch,
@@ -48,11 +28,11 @@ from delivery.minute_card import (
     render_zone_breakout_card,
     zone_breakout_batches,
 )
-from delivery.tg_bot import MINUTE_ALERT_TOPIC, TelegramBot
-from engine.coin_state import CoinStates, build_coin_state
+from delivery.tg_bot import MINUTE_ALERT_TOPIC
+from engine.coin_state import build_coin_state
 from engine.course_structure import atr14, closed_series, structure_bounds
 from engine.detectors.pump_dump import (
-    HorizonOutcome, SHADOW_SIGNAL_TYPES, daily_volume_reference, evaluate_outcome_horizon,
+    HorizonOutcome, SHADOW_SIGNAL_TYPES, evaluate_outcome_horizon,
     phase_oi_retry_can_replay, pump_round_trip_cost_pct,
 )
 from engine.detectors.macro_rebound import (
@@ -63,20 +43,7 @@ from engine.detectors.macro_rebound import (
     rebound_catchup_minutes,
     rebound_catchup_start,
 )
-from engine.loop_lag import WINDOW_SECONDS, LoopLag
-from engine.liq_map import LiquidationMapEngine, _causal_oi_at, cex_input_from_binance_quantity
-from engine.sd_notify import (
-    freeze_warm_objects,
-    gc_pause_max_ms,
-    install_gc_pause_tracker,
-    malloc_trim,
-    read_cgroup_memory_events,
-    read_fd_count,
-    sd_notify,
-    setup_nonblocking_logging,
-    watchdog_loop,
-)
-from engine.market_diagnostics import primary_book_checklist, thin_book_metrics
+from engine.market_diagnostics import thin_book_metrics
 from engine.microstructure import (
     ALERT_PRIORITY,
     BREAKOUT_WATCH_TFS,
@@ -86,9 +53,6 @@ from engine.microstructure import (
     OUTCOME_HORIZONS,
     TERMINAL_ZONE_STATES,
     ImpulseWave,
-    MinuteAlertConfig,
-    PumpDumpConfig,
-    PumpDumpEngine,
     SymbolPumpDumpState,
     ZoneWatch,
     breakout_evidence,
@@ -103,39 +67,13 @@ from engine.microstructure import (
     quantity_oi_deltas,
     same_breakout_level,
 )
-from execution.bingx_vst_executor import (
-    BingXVSTClient,
-    BingXVSTError,
-    BingXVSTExecutor,
-    BingXVSTUnavailable,
-    OrderIntent,
-)
-from execution.signal_book import (
-    SignalBook, course_markouts, expire_pending_data_gap, signal_pending_deadline, signal_replay_window,
-)
-from strategies.course import COURSE_ADMITTED_KINDS, SIGNAL_LOGIC_VERSION, CourseBarDecisions
-from snapshot.store import TIMEFRAME_MS, FlowPoint
-from storage.repos.liquidation_history import SYMBOLS as LIQUIDATION_HISTORY_SYMBOLS
-from storage.repos.runtime import CoinAnalysisSnapshot
-from engine.levels import LevelEngine
+from snapshot.store import TIMEFRAME_MS
 from engine.analyzer import (
-    _DetachedCoinStatesView,
-    _DetachedFeedView,
-    _DetachedStoreView,
     _shallow_derivatives,
-    analyze_market,
 )
-from snapshot.history_provider import CandleHistoryProvider
-from storage.course_decision_archive import CourseDecisionArchive
 from storage.parquet_recorder import (
-    ParquetRecorder,
     read_closed_candles,
-    read_closed_candles_many,
-    read_flow,
-    read_flow_many,
 )
-from storage.sqlite_repo import DEFAULT_DB_PATH, SQLiteRepo
-from strategies.diagnostics import StrategyRejectDiagnostics, pump_rejection_logger
 
 logger = logging.getLogger(__name__)
 DEFAULT_PARQUET_DIR = "data/parquet"
@@ -1120,4 +1058,3 @@ class DetectorPipelineMixin:
                     await self.repo.record_pump_dump_outcome(
                         row["signal_id"], label, now_ms, row["entry_price"], outcome, variants=variants,
                     )
-
