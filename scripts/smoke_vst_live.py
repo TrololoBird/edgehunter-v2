@@ -116,6 +116,7 @@ async def main() -> None:
                 entry_price=mark,
                 sl_price=mkt_sl,
                 tp1_price=mkt_tp,
+                target_price=mkt_tp,
                 risk_multiplier=0.5,
                 created_at_ms=now_ms,
                 expires_at_ms=now_ms + 180_000,
@@ -155,6 +156,8 @@ async def main() -> None:
                 raise RuntimeError(f"Leftover state after TEST B close: pos={rem_pos} ord={rem_ord}")
             if db_order["state"] != "CLOSED":
                 raise RuntimeError(f"Expected vst_orders.state == 'CLOSED', got {db_order['state']}")
+            if not db_fills:
+                raise RuntimeError(f"Expected at least 1 fill recorded in vst_fills_v2, got 0")
 
             print(f"[TEST B] PASS: intent={intent.intent_id} entry_oid={db_order['exchange_order_id']} state={db_order['state']} reason={db_order['reason']} fills={len(db_fills)}")
             results["market_executor_test"] = {

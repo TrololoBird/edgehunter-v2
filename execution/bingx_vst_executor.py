@@ -209,9 +209,14 @@ class OrderIntent:
     sl_price: float
     tp1_price: float
     tp2_price: float | None = None
+    target_price: float | None = None
     risk_multiplier: float = 1.0
     created_at_ms: int = 0
     expires_at_ms: int = 0
+
+    @property
+    def effective_target_price(self) -> float:
+        return float(self.target_price) if self.target_price is not None else float(self.tp1_price)
 
 
 @dataclass(frozen=True, slots=True)
@@ -693,6 +698,35 @@ class BingXVSTClient:
             return dict(data["order"])
         return dict(data) if isinstance(data, dict) else {}
 
+    async def place_take_profit_market(
+        self,
+        *,
+        exchange_symbol: str,
+        direction: str,
+        qty: float,
+        stop_price: float,
+        contract: ContractSpec,
+        client_order_id: str,
+    ) -> dict[str, Any]:
+        close_side = close_side_for_direction(direction)
+        pos_side = direction if self._dual_side_position else "BOTH"
+        params: dict[str, Any] = {
+            "symbol": exchange_symbol,
+            "side": close_side,
+            "positionSide": pos_side,
+            "type": "TAKE_PROFIT_MARKET",
+            "quantity": format_decimal(qty, contract.quantity_precision),
+            "stopPrice": format_decimal(stop_price, contract.price_precision),
+            "workingType": "MARK_PRICE",
+            "clientOrderId": client_order_id,
+        }
+        if not self._dual_side_position:
+            params["reduceOnly"] = "true"
+        data = await self.request("POST", "/openApi/swap/v2/trade/order", params, signed=True, urgent=True)
+        if isinstance(data, dict) and isinstance(data.get("order"), dict):
+            return dict(data["order"])
+        return dict(data) if isinstance(data, dict) else {}
+
     async def close_position_market(
         self,
         *,
@@ -912,6 +946,7 @@ CREATE TABLE IF NOT EXISTS vst_orders (
     sl_price REAL NOT NULL,
     tp1_price REAL NOT NULL,
     tp2_price REAL,
+    target_price REAL,
     risk_usdt REAL NOT NULL,
     risk_multiplier REAL NOT NULL DEFAULT 1.0,
     realized_pnl_usdt REAL,
@@ -961,6 +996,8 @@ def ensure_vst_schema(db_path: str | Path) -> None:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(vst_orders)").fetchall()}
         if "risk_multiplier" not in cols:
             conn.execute("ALTER TABLE vst_orders ADD COLUMN risk_multiplier REAL NOT NULL DEFAULT 1.0")
+        if "target_price" not in cols:
+            conn.execute("ALTER TABLE vst_orders ADD COLUMN target_price REAL")
         conn.commit()
     finally:
         conn.close()
@@ -979,14 +1016,15 @@ def persist_queued_intent(db_path: str | Path, intent: OrderIntent) -> bool:
             """INSERT OR IGNORE INTO vst_orders (
                    intent_id, signal_id, symbol, exchange_symbol, direction, timeframe,
                    order_type, state, client_order_id, qty, entry_price, sl_price,
-                   tp1_price, tp2_price, risk_usdt, risk_multiplier,
+                   tp1_price, tp2_price, target_price, risk_usdt, risk_multiplier,
                    created_at_ms, updated_at_ms, expires_at_ms
-               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 intent.intent_id, intent.signal_id, intent.symbol.upper(), ex_sym,
                 intent.direction.upper(), intent.timeframe, intent.order_type.upper(),
                 OrderState.QUEUED, client_oid, 0.0, intent.entry_price,
-                intent.sl_price, intent.tp1_price, intent.tp2_price, 0.0,
+                intent.sl_price, intent.tp1_price, intent.tp2_price,
+                intent.effective_target_price, 0.0,
                 intent.risk_multiplier, now_ms, now_ms, intent.expires_at_ms,
             ),
         )
@@ -1071,6 +1109,7 @@ class BingXVSTExecutor:
                 sl_price=float(row["sl_price"]),
                 tp1_price=float(row["tp1_price"]),
                 tp2_price=float(row["tp2_price"]) if row["tp2_price"] is not None else None,
+                target_price=float(row["target_price"]) if row.get("target_price") is not None else float(row["tp1_price"]),
                 risk_multiplier=float(row.get("risk_multiplier") or 1.0),
                 created_at_ms=int(row["created_at_ms"]),
                 expires_at_ms=int(row["expires_at_ms"]),
@@ -1153,7 +1192,7 @@ class BingXVSTExecutor:
                     direction=intent.direction,
                     entry_price=ref_entry,
                     sl_price=intent.sl_price,
-                    tp1_price=intent.tp1_price,
+                    tp1_price=intent.effective_target_price,
                     risk_usdt=self.settings.bingx_vst_risk_usdt,
                     risk_multiplier=intent.risk_multiplier,
                     contract=contract,
@@ -1208,12 +1247,76 @@ class BingXVSTExecutor:
                 filled_qty=exec_qty,
                 avg_fill_price=avg_px,
             )
+            if new_state == OrderState.FILLED:
+                filled_qty_eff = exec_qty if exec_qty > 0 else sizing.qty
+                await self._ensure_filled_protection(
+                    intent=intent,
+                    ex_sym=ex_sym,
+                    qty=filled_qty_eff,
+                    sl_price=sizing.sl_price,
+                    tp_price=sizing.tp1_price,
+                    contract=contract,
+                )
             logger.info(
                 "BingX VST order placed %s %s %s qty=%s entry=%s sl=%s tp=%s orderId=%s state=%s",
                 intent.symbol, intent.direction, intent.order_type, sizing.qty,
                 sizing.entry_price, sizing.sl_price, sizing.tp1_price, ex_order_id, new_state,
             )
             return True, ex_order_id or client_oid
+
+    async def _ensure_filled_protection(
+        self,
+        *,
+        intent: OrderIntent,
+        ex_sym: str,
+        qty: float,
+        sl_price: float,
+        tp_price: float,
+        contract: ContractSpec,
+    ) -> None:
+        """Verify atomic SL/TP child orders materialized after immediate fill; place if missing."""
+        try:
+            sym_orders = await self.client.get_open_orders(ex_sym)
+        except (BingXVSTError, BingXVSTUnavailable):
+            sym_orders = []
+        has_sl = any(str(o.get("type", "")).upper() in ("STOP_MARKET", "STOP") for o in sym_orders)
+        has_tp = any(str(o.get("type", "")).upper() in ("TAKE_PROFIT_MARKET", "TAKE_PROFIT") for o in sym_orders)
+        if not has_sl:
+            try:
+                await self.client.place_stop_market(
+                    exchange_symbol=ex_sym,
+                    direction=intent.direction,
+                    qty=qty,
+                    stop_price=sl_price,
+                    contract=contract,
+                    client_order_id=make_client_order_id("sl", f"{intent.intent_id}:init"),
+                )
+            except (BingXVSTError, BingXVSTUnavailable) as exc:
+                logger.error("BingX VST post-fill SL failed for %s (%s) — emergency closing!", ex_sym, exc)
+                await self.client.close_position_market(
+                    exchange_symbol=ex_sym,
+                    direction=intent.direction,
+                    qty=qty,
+                    contract=contract,
+                    client_order_id=make_client_order_id("emg", f"{intent.intent_id}:init"),
+                )
+                await asyncio.to_thread(
+                    self._update_order_state_sync, intent.intent_id, OrderState.EMERGENCY_CLOSED,
+                    reason="VST_STOP_NOT_CONFIRMED",
+                )
+                return
+        if not has_tp and tp_price > 0:
+            try:
+                await self.client.place_take_profit_market(
+                    exchange_symbol=ex_sym,
+                    direction=intent.direction,
+                    qty=qty,
+                    stop_price=tp_price,
+                    contract=contract,
+                    client_order_id=make_client_order_id("tp", f"{intent.intent_id}:init"),
+                )
+            except (BingXVSTError, BingXVSTUnavailable) as exc:
+                logger.warning("BingX VST post-fill TP failed for %s: %s", ex_sym, exc)
 
     async def reconcile(self) -> dict[str, Any]:
         """Full FSM reconcile against fresh BingX VST positions, open orders, and fills."""
@@ -1369,6 +1472,19 @@ class BingXVSTExecutor:
         }
 
     async def _finalize_closed_order(self, row: dict[str, Any], ex_sym: str) -> None:
+        # Cancel any leftover reduceOnly SL/TP orders on the now-flat symbol.
+        try:
+            leftover = await self.client.get_open_orders(ex_sym)
+            for o in leftover:
+                otype = str(o.get("type") or "").upper()
+                if otype in ("STOP_MARKET", "STOP", "TAKE_PROFIT_MARKET", "TAKE_PROFIT"):
+                    try:
+                        await self.client.cancel_order(ex_sym, order_id=str(o.get("orderId") or ""))
+                    except (BingXVSTError, BingXVSTUnavailable):
+                        pass
+        except (BingXVSTError, BingXVSTUnavailable):
+            pass
+
         close_side = close_side_for_direction(str(row["direction"]))
         fills: list[dict[str, Any]] = []
         try:
@@ -1405,7 +1521,7 @@ class BingXVSTExecutor:
         reason = infer_close_reason(
             direction=str(row["direction"]),
             sl_price=float(row["sl_price"]),
-            tp1_price=float(row["tp1_price"]),
+            tp1_price=float(row.get("target_price") or row["tp1_price"]),
             close_order_type=last_order_type,
             close_price=last_close_px,
         )
@@ -1511,14 +1627,14 @@ class BingXVSTExecutor:
                 conn.execute(
                     """UPDATE vst_orders
                        SET state=?, exchange_symbol=?, client_order_id=?, qty=?, entry_price=?,
-                           sl_price=?, tp1_price=?, tp2_price=?, risk_usdt=?, risk_multiplier=?,
+                           sl_price=?, tp1_price=?, tp2_price=?, target_price=?, risk_usdt=?, risk_multiplier=?,
                            updated_at_ms=?, expires_at_ms=?
                        WHERE intent_id=?""",
                     (
                         OrderState.SUBMITTED, contract.exchange_symbol, client_oid, sizing.qty,
-                        sizing.entry_price, sizing.sl_price, sizing.tp1_price, intent.tp2_price,
-                        sizing.effective_risk_usdt, intent.risk_multiplier, now_ms, intent.expires_at_ms,
-                        intent.intent_id,
+                        sizing.entry_price, sizing.sl_price, intent.tp1_price, intent.tp2_price,
+                        sizing.tp1_price, sizing.effective_risk_usdt, intent.risk_multiplier,
+                        now_ms, intent.expires_at_ms, intent.intent_id,
                     ),
                 )
             else:
@@ -1526,15 +1642,15 @@ class BingXVSTExecutor:
                     """INSERT INTO vst_orders (
                            intent_id, signal_id, symbol, exchange_symbol, direction, timeframe,
                            order_type, state, client_order_id, qty, entry_price, sl_price,
-                           tp1_price, tp2_price, risk_usdt, risk_multiplier,
+                           tp1_price, tp2_price, target_price, risk_usdt, risk_multiplier,
                            created_at_ms, updated_at_ms, expires_at_ms
-                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         intent.intent_id, intent.signal_id, intent.symbol, contract.exchange_symbol,
                         intent.direction, intent.timeframe, intent.order_type.upper(),
                         OrderState.SUBMITTED, client_oid, sizing.qty, sizing.entry_price,
-                        sizing.sl_price, sizing.tp1_price, intent.tp2_price, sizing.effective_risk_usdt,
-                        intent.risk_multiplier, now_ms, now_ms, intent.expires_at_ms,
+                        sizing.sl_price, intent.tp1_price, intent.tp2_price, sizing.tp1_price,
+                        sizing.effective_risk_usdt, intent.risk_multiplier, now_ms, now_ms, intent.expires_at_ms,
                     ),
                 )
 
@@ -1656,10 +1772,11 @@ class BingXVSTExecutor:
 
             if is_child_close:
                 if status == "FILLED":
+                    target_px = float(row["target_price"]) if row["target_price"] is not None else float(row["tp1_price"])
                     reason = infer_close_reason(
                         direction=str(row["direction"]),
                         sl_price=float(row["sl_price"]),
-                        tp1_price=float(row["tp1_price"]),
+                        tp1_price=target_px,
                         close_order_type=order_type,
                         close_price=avg_price if avg_price > 0 else None,
                     )

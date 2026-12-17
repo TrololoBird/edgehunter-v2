@@ -356,13 +356,27 @@ class ExecutionAndHealthMixin:
     async def _enqueue_vst_intent(self, plan: Any, as_of_ms: int) -> None:
         if self.settings.vst_mode != "active":
             return
+        from core.trading_rules import order_expiry_ms, resolve_target_price
+        from strategies.course import check_live_entry_gate
+        live_price = None
+        if self.feed is not None and hasattr(self.feed, "store"):
+            market = self.feed.store.latest_market(plan.symbol)
+            if market is not None and len(market) > 1:
+                live_price = market[1]
+        if live_price is not None:
+            gate_reject = check_live_entry_gate(plan, live_price, getattr(plan, "structure_atr", None))
+            if gate_reject is not None:
+                logger.info("Skipping VST OrderIntent for %s: live entry gate %s", plan.symbol, gate_reject)
+                return
         entry_mode = getattr(plan, "entry_mode", "limit")
         order_type = "MARKET" if entry_mode == "next_open" else "LIMIT"
         tf = getattr(plan, "structure_tf", "15m")
         is_counter = bool(getattr(plan, "tp1_full", False))
         risk_mult = 0.5 if (tf == "15m" or is_counter) else 1.0
-        ttl_ms = 180_000 if order_type == "MARKET" else (as_of_ms + 6 * TIMEFRAME_MS.get(tf, TIMEFRAME_MS["15m"]))
-        expires_at = as_of_ms + 180_000 if order_type == "MARKET" else ttl_ms
+        expires_at = order_expiry_ms(as_of_ms, tf, entry_mode)
+        tp1_val = float(plan.tp1)
+        tp2_val = float(plan.tp2) if getattr(plan, "tp2", None) else None
+        target_val = resolve_target_price(tp1_price=tp1_val, tp2_price=tp2_val, tp1_full=is_counter) or tp1_val
         intent = OrderIntent(
             intent_id=f"vst:{plan.signal_id}",
             signal_id=plan.signal_id,
@@ -372,8 +386,9 @@ class ExecutionAndHealthMixin:
             order_type=order_type,
             entry_price=float(plan.entry),
             sl_price=float(plan.sl),
-            tp1_price=float(plan.tp1),
-            tp2_price=float(plan.tp2) if getattr(plan, "tp2", None) else None,
+            tp1_price=tp1_val,
+            tp2_price=tp2_val,
+            target_price=float(target_val),
             risk_multiplier=risk_mult,
             created_at_ms=as_of_ms,
             expires_at_ms=int(expires_at),

@@ -6,6 +6,7 @@ from copy import replace
 from dataclasses import dataclass
 from statistics import median
 from core.math_utils import modified_zscore, round_to_tick
+from core.trading_rules import INVALIDATION_CONSECUTIVE_CLOSES, is_close_beyond_outer
 from core.types import Candle
 from snapshot.store import TIMEFRAME_MS
 from engine.detectors.minute_impulse import MINUTE
@@ -71,6 +72,7 @@ class ZoneWatch:
     outer_boundary: float | None = None
     sweep_oi_start: float | None = None
     sweep_start_ms: int | None = None
+    consecutive_beyond: int = 0
 
 
 def _sweep_deadline(tf: str, sweep_close_ms: int) -> int:
@@ -149,11 +151,12 @@ def _closed_zone_displacement(state, zone_close, close_ms, atr, sign):
     invalidation = state.outer_boundary if state.outer_boundary is not None else state.boundary
     displacement_atr = atr or state.sweep_atr
     distance = sign * (invalidation - zone_close.close) if zone_close is not None else 0.0
-    minimum = .25 * displacement_atr if displacement_atr else 0.0
-    broken = (zone_close is not None and close_ms > state.zone_close_ms and minimum > 0
-              and (distance >= minimum or math.isclose(distance, minimum, rel_tol=1e-12)))
-    if close_ms > state.zone_close_ms:
-        state = replace(state, zone_close_ms=close_ms)
+    broken = False
+    if zone_close is not None and close_ms > state.zone_close_ms:
+        beyond = is_close_beyond_outer(zone_close.close, invalidation, sign)
+        count = state.consecutive_beyond + 1 if beyond else 0
+        state = replace(state, zone_close_ms=close_ms, consecutive_beyond=count)
+        broken = count >= INVALIDATION_CONSECUTIVE_CLOSES
     return state, broken, distance, displacement_atr
 
 

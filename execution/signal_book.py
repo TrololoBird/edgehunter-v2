@@ -9,6 +9,7 @@ from copy import replace
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Protocol, Sequence
 
+from core.trading_rules import INVALIDATION_CONSECUTIVE_CLOSES, is_close_beyond_outer, order_expiry_ms
 from core.types import BE_EXIT_REASONS, OUTCOME_POLICY_ID, Candle, SignalPlan, course_exit_policy
 from snapshot.store import TIMEFRAME_MS
 from strategies.course import min_target_net_r
@@ -53,7 +54,7 @@ def _plan_setup(row: dict[str, Any]) -> dict[str, Any]:
         if isinstance(atr, (int, float)) and math.isfinite(atr) and atr > 0:
             fields["structure_atr"] = atr
     policy = (setup.get("geometry") or {}).get("exit_policy")
-    if isinstance(policy, dict) and policy.get("mode") in {"tp1_full", "split_50_50"}:
+    if isinstance(policy, dict) and policy.get("mode") in {"tp1_full", "tp2_full"}:
         fields["exit_policy"] = course_exit_policy(policy["mode"] == "tp1_full")
     if "counter_trend" not in fields:
         context = setup.get("context_snapshot") or {}
@@ -70,10 +71,7 @@ def _replay_limits(row: dict[str, Any]) -> tuple[int, int]:
     active_from = (_activation_ms(row) + MINUTE_MS - 1) // MINUTE_MS * MINUTE_MS
     tf_name = meta["structure_tf"]
     tf = TIMEFRAME_MS[tf_name]
-    if meta["entry_mode"] == "next_open":
-        expiry = active_from + 3 * MINUTE_MS
-    else:
-        expiry = active_from + min(4 * tf, 12 * TIMEFRAME_MS["1h"])
+    expiry = order_expiry_ms(active_from, tf_name, meta["entry_mode"])
     ttl = TRADE_TTL_BY_TF.get(tf_name, 48 * tf)
     return expiry, ttl
 
@@ -706,203 +704,79 @@ class SignalBook:
             return
         if trade.invalidated_at_ms is None:
             SignalBook._check_structure_invalidation(trade, candle.close, close_ts)
-        if not trade.trap_breakeven:
-            SignalBook._update_trap_arm(trade, candle.close, close_ts)
         trade.origin_open = None
 
     @staticmethod
     def _check_structure_invalidation(trade: _Trade, close: float, close_ts: int) -> None:
-        plan, sign, opened = trade.plan, trade.direction_sign, trade.origin_open
-        boundary = plan.invalidation_low if sign > 0 else plan.invalidation_high
-        if opened is None or boundary is None:
-            return
-        outside = max(opened, close) < boundary if sign > 0 else min(opened, close) > boundary
-        trade.adverse_bodies = trade.adverse_bodies + 1 if outside else 0
-        if trade.adverse_bodies >= 2:
-            trade.invalidated_at_ms = close_ts
-
-    @staticmethod
-    def _update_trap_arm(trade: _Trade, close: float, close_ts: int) -> None:
         plan, sign = trade.plan, trade.direction_sign
-        protected = trade.entry
-        if plan.setup_kind == "RANGE":
-            boundary = plan.invalidation_low if sign > 0 else plan.invalidation_high
-            if boundary is not None:
-                protected = boundary
-        if sign * (close - protected) < 0:
-            trade.trap_adverse_closes += 1
-            if trade.trap_adverse_closes >= 2:
-                trade.trap_breakeven = True
-                trade.trap_armed_at_ms = close_ts
-        else:
-            trade.trap_adverse_closes = 0
+        boundary = plan.invalidation_low if sign > 0 else plan.invalidation_high
+        if boundary is None:
+            return
+        outside = is_close_beyond_outer(close, boundary, sign)
+        trade.adverse_bodies = trade.adverse_bodies + 1 if outside else 0
+        if trade.adverse_bodies >= INVALIDATION_CONSECUTIVE_CLOSES:
+            trade.invalidated_at_ms = close_ts
 
     def _advance_track(self, trade: _Trade, track: _Track, candle: Candle, ts_ms: int, *, ordered: bool = False) -> None:
         plan, sign = trade.plan, trade.direction_sign
-        sl, tp1, tp2 = plan.sl, plan.tp1, plan.tp2
-        if sl is None or tp1 is None or tp2 is None:
+        sl = plan.sl
+        target = plan.target_price
+        if sl is None or target is None:
             raise RuntimeError('Model trade is missing its stop or target prices')
+        target_reason = "TP1" if plan.tp1_full else "TP2"
         stop_touched = candle.low <= sl if sign > 0 else candle.high >= sl
-        tp1_touched = candle.high >= tp1 if sign > 0 else candle.low <= tp1
-        tp2_touched = candle.high >= tp2 if sign > 0 else candle.low <= tp2
+        target_touched = candle.high >= target if sign > 0 else candle.low <= target
+        uses_be = track.track_type in {"TRACK_A_BE", "TRACK_C_BE_1R"}
+        one_r_distance = abs(trade.entry - sl) if track.track_type == "TRACK_C_BE_1R" else trade.risk_pct * trade.entry
+        one_r_price = trade.entry + sign * one_r_distance
+        one_r_touched = candle.high >= one_r_price if sign > 0 else candle.low <= one_r_price
+        active_stop = trade.be_price if uses_be and track.be_armed else sl
 
-        if plan.tp1_full and plan.setup_kind:
-            one_r_distance = abs(trade.entry - sl) if track.track_type == "TRACK_C_BE_1R" else trade.risk_pct * trade.entry
-            one_r_price = trade.entry + sign * one_r_distance
-            one_r_touched = candle.high >= one_r_price if sign > 0 else candle.low <= one_r_price
-            uses_be = track.track_type in {"TRACK_A_BE", "TRACK_C_BE_1R"}
-            active_stop = trade.be_price if uses_be and track.be_armed else sl
-            if sign * (candle.open - active_stop) <= 0:
-                reason = "BE" if active_stop == trade.be_price else "SL"
-                self._finish_leg(trade, track, track.remaining, candle.open, reason, ts_ms)
-                return
-            if sign * (candle.open - tp1) >= 0:
-                self._finish_leg(trade, track, track.remaining, tp1, "TP1", ts_ms)
-                return
-            if sign * ((candle.low if sign > 0 else candle.high) - active_stop) <= 0 and tp1_touched:
-                track.ambiguous = True
-            if trade.trap_breakeven and trade.trap_armed_at_ms is not None and trade.trap_armed_at_ms < ts_ms:
-                retest_be = candle.high >= trade.be_price if sign > 0 else candle.low <= trade.be_price
-                if not stop_touched and retest_be and not track.be_armed:
-                    self._finish_leg(trade, track, track.remaining, trade.be_price, "TRAP_BE_EXIT", ts_ms)
-                    return
-            if uses_be and not track.be_armed:
-                if stop_touched:
-                    self._finish_leg(trade, track, track.remaining, sl, "SL", ts_ms)
-                    return
-                if one_r_touched:
-                    track.be_armed = True
-                    if (not ordered
-                            and sign * ((candle.low if sign > 0 else candle.high) - trade.be_price) <= 0):
-                        track.ambiguous |= tp1_touched or (
-                            sign * (candle.open - one_r_price) < 0 and sign * (candle.close - trade.be_price) > 0
-                        )
-                        self._finish_leg(trade, track, track.remaining, trade.be_price, "BE", ts_ms)
-                        return
-                    if tp1_touched:
-                        self._finish_leg(trade, track, track.remaining, tp1, "TP1", ts_ms)
-                        return
-                elif tp1_touched:
-                    self._finish_leg(trade, track, track.remaining, tp1, "TP1", ts_ms)
-                    return
-            elif uses_be and track.be_armed:
-                be_touched = candle.low <= trade.be_price if sign > 0 else candle.high >= trade.be_price
-                if be_touched:
-                    self._finish_leg(trade, track, track.remaining, trade.be_price, "BE", ts_ms)
-                    return
-                if tp1_touched:
-                    self._finish_leg(trade, track, track.remaining, tp1, "TP1", ts_ms)
-                    return
-            else:
-                if stop_touched:
-                    self._finish_leg(trade, track, track.remaining, sl, "SL", ts_ms)
-                    return
-                if tp1_touched:
-                    self._finish_leg(trade, track, track.remaining, tp1, "TP1", ts_ms)
-                    return
-            if ts_ms >= trade.deadline_ms:
-                self._finish_leg(trade, track, track.remaining, candle.close, "TIME_STOP", ts_ms)
+        if sign * (candle.open - active_stop) <= 0:
+            reason = "BE" if active_stop == trade.be_price else "SL"
+            self._finish_leg(trade, track, track.remaining, candle.open, reason, ts_ms)
             return
-
-        if plan.setup_kind:
-            active_stop = trade.be_price if track.track_type in {"TRACK_A_BE", "TRACK_C_BE_1R"} and track.tp1_seen else sl
-            target = tp1 if track.track_type == "TRACK_A_BE" and not track.tp1_seen else tp2
-            if sign * (candle.open - active_stop) <= 0:
-                reason = "BE" if active_stop == trade.be_price else "SL"
-                self._finish_leg(trade, track, track.remaining, candle.open, reason, ts_ms)
-                return
-            open_through_target = sign * (candle.open - target) >= 0
-            if sign * ((candle.low if sign > 0 else candle.high) - active_stop) <= 0 and (
-                sign * ((candle.high if sign > 0 else candle.low) - target) >= 0
-            ) and not open_through_target:
-                track.ambiguous = True
-            if open_through_target and target == tp2:
-                self._finish_leg(trade, track, track.remaining, tp2, "TP2", ts_ms)
-                return
-            if plan.setup_kind == "RANGE" and trade.invalidated_at_ms is not None and trade.invalidated_at_ms < ts_ms:
-                if not stop_touched and candle.low <= trade.be_price <= candle.high and not tp1_touched:
-                    self._finish_leg(trade, track, track.remaining, trade.be_price, "STRUCTURE_BE", ts_ms)
-                    return
-            if trade.trap_breakeven and trade.trap_armed_at_ms is not None and trade.trap_armed_at_ms < ts_ms:
-                retest_be = candle.high >= trade.be_price if sign > 0 else candle.low <= trade.be_price
-                if not stop_touched and retest_be and not track.tp1_seen:
-                    self._finish_leg(trade, track, track.remaining, trade.be_price, "TRAP_BE_EXIT", ts_ms)
-                    return
-
-        if track.track_type == "TRACK_C_BE_1R":
-            one_r_price = trade.entry + sign * abs(trade.entry - sl)
-            one_r_touched = candle.high >= one_r_price if sign > 0 else candle.low <= one_r_price
-            if not track.tp1_seen:
-                if stop_touched:
-                    self._finish_leg(trade, track, 1.0, sl, "SL", ts_ms)
-                    return
-                if one_r_touched:
-                    track.tp1_seen = True
-                    be_touched = candle.low <= trade.be_price if sign > 0 else candle.high >= trade.be_price
-                    if not ordered and be_touched:
-                        track.ambiguous |= tp2_touched or (
-                            sign * (candle.open - one_r_price) < 0 and sign * (candle.close - trade.be_price) > 0
-                        )
-                        self._finish_leg(trade, track, track.remaining, trade.be_price, "BE", ts_ms)
-                        return
-                    if tp2_touched:
-                        self._finish_leg(trade, track, 1.0, tp2, "TP2", ts_ms)
-                        return
-                elif tp2_touched:
-                    self._finish_leg(trade, track, 1.0, tp2, "TP2", ts_ms)
-                    return
-            else:
-                be_touched = candle.low <= trade.be_price if sign > 0 else candle.high >= trade.be_price
-                if be_touched:
-                    self._finish_leg(trade, track, 1.0, trade.be_price, "BE", ts_ms)
-                    return
-                if tp2_touched:
-                    self._finish_leg(trade, track, 1.0, tp2, "TP2", ts_ms)
-                    return
-            if ts_ms >= trade.deadline_ms:
-                self._finish_leg(trade, track, track.remaining, candle.close, "TIME_STOP", ts_ms)
+        if sign * (candle.open - target) >= 0:
+            self._finish_leg(trade, track, track.remaining, target, target_reason, ts_ms)
             return
+        if sign * ((candle.low if sign > 0 else candle.high) - active_stop) <= 0 and target_touched:
+            track.ambiguous = True
 
-        if not track.tp1_seen:
-            if stop_touched and not (plan.setup_kind and track.track_type == "TRACK_A_BE" and open_through_target):
-                self._finish_leg(trade, track, 1.0, sl, "SL", ts_ms)
+        if uses_be and not track.be_armed:
+            if stop_touched:
+                self._finish_leg(trade, track, track.remaining, sl, "SL", ts_ms)
                 return
-            if tp1_touched:
-                if plan.setup_kind and tp1 == tp2:
-                    self._finish_leg(trade, track, 1.0, tp2, "TP2", ts_ms)
-                    return
+            if one_r_touched:
+                track.be_armed = True
                 track.tp1_seen = True
-                if track.track_type == "TRACK_A_BE":
-                    self._finish_leg(trade, track, 0.5, tp1, "TP1", ts_ms, terminal=False)
-                    track.remaining = 0.5
-                    be_touched = candle.low <= trade.be_price if sign > 0 else candle.high >= trade.be_price
-                    if be_touched:
-                        if plan.setup_kind and not open_through_target:
-                            track.ambiguous = True
-                        self._finish_leg(trade, track, track.remaining, trade.be_price, "BE", ts_ms)
-                        return
-                    if tp2_touched:
-                        self._finish_leg(trade, track, track.remaining, tp2, "TP2", ts_ms)
-                        return
-                elif tp2_touched:
-                    self._finish_leg(trade, track, 1.0, tp2, "TP2", ts_ms)
-                    return
-        else:
-            if track.track_type == "TRACK_A_BE":
-                be_touched = candle.low <= trade.be_price if sign > 0 else candle.high >= trade.be_price
-                if be_touched:
+                if (not ordered
+                        and sign * ((candle.low if sign > 0 else candle.high) - trade.be_price) <= 0):
+                    track.ambiguous |= target_touched or (
+                        sign * (candle.open - one_r_price) < 0 and sign * (candle.close - trade.be_price) > 0
+                    )
                     self._finish_leg(trade, track, track.remaining, trade.be_price, "BE", ts_ms)
                     return
-                if tp2_touched:
-                    self._finish_leg(trade, track, track.remaining, tp2, "TP2", ts_ms)
+                if target_touched:
+                    self._finish_leg(trade, track, track.remaining, target, target_reason, ts_ms)
                     return
-            else:
-                if stop_touched:
-                    self._finish_leg(trade, track, 1.0, sl, "SL", ts_ms)
-                    return
-                if tp2_touched:
-                    self._finish_leg(trade, track, 1.0, tp2, "TP2", ts_ms)
-                    return
+            elif target_touched:
+                self._finish_leg(trade, track, track.remaining, target, target_reason, ts_ms)
+                return
+        elif uses_be and track.be_armed:
+            be_touched = candle.low <= trade.be_price if sign > 0 else candle.high >= trade.be_price
+            if be_touched:
+                self._finish_leg(trade, track, track.remaining, trade.be_price, "BE", ts_ms)
+                return
+            if target_touched:
+                self._finish_leg(trade, track, track.remaining, target, target_reason, ts_ms)
+                return
+        else:
+            if stop_touched:
+                self._finish_leg(trade, track, track.remaining, sl, "SL", ts_ms)
+                return
+            if target_touched:
+                self._finish_leg(trade, track, track.remaining, target, target_reason, ts_ms)
+                return
 
         if ts_ms >= trade.deadline_ms:
             self._finish_leg(trade, track, track.remaining, candle.close, "TIME_STOP", ts_ms)

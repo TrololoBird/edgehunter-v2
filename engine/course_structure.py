@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from statistics import median
 
+from core.trading_rules import two_consecutive_closes_beyond
 from core.types import Candle, MarketSnapshot, StructureLevel, Zone
 from snapshot.store import TIMEFRAME_MS
 
@@ -384,7 +385,7 @@ def _inside_zone_side(bars, outer, sign):
 
 
 def _closed_beyond_zone(bars, index, outer, sign):
-    return index and sign * (bars[index - 1].close - outer) < 0 and sign * (bars[index].close - outer) < 0
+    return bool(index) and two_consecutive_closes_beyond(bars[index - 1].close, bars[index].close, outer, sign)
 
 
 def _zone(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign: int) -> Zone:
