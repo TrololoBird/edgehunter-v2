@@ -416,50 +416,6 @@ class VstRepository:
     async def get_vst_order(self, signal_id: str) -> Optional[dict[str, Any]]:
         return await asyncio.to_thread(self._get_one_sync, "vst_demo_orders", "signal_id", signal_id)
 
-    async def record_vst_order_response(
-        self, signal_id: str, *, order_id: Optional[str], state: str,
-        response: dict[str, Any], submission: bool = False,
-    ) -> None:
-        await self._run_write(self._save_vst_order_response, signal_id, order_id, state, response, submission)
-
-    def _save_vst_order_response(self, signal_id, order_id, state, response, submission) -> None:
-        column = "submission_json" if submission else "completion_json"
-        order = response.get("order")
-        if not isinstance(order, dict):
-            order = response
-        price = _positive_number(order.get("avgPrice")) or _positive_number(order.get("fillPrice"))
-        quantity = _positive_number(order.get("executedQty"))
-        with self._connection() as conn:
-            conn.execute(
-                f"""UPDATE vst_demo_orders SET
-                        order_id=COALESCE(?,order_id), state=?, {column}=?,
-                        fill_price=CASE WHEN ? IS NOT NULL AND filled_qty IS NOT NULL AND ? < filled_qty
-                                        THEN fill_price ELSE COALESCE(?,fill_price) END,
-                        filled_qty=CASE WHEN ? IS NULL THEN filled_qty
-                                        ELSE MAX(COALESCE(filled_qty,0),?) END
-                    WHERE signal_id=? AND state IN ('SUBMITTING','OPEN')""",  # nosec B608 # Assignment columns are allowlisted; all values are bound.
-                (order_id, state, json.dumps(response, ensure_ascii=False),
-                 quantity, quantity, price, quantity, quantity, signal_id),
-            )
-
-    async def claim_vst_checks(self, *, now_ms: int) -> list[dict[str, Any]]:
-        return await self._run_write(self._claim_vst_checks_sync, now_ms)
-
-    def _claim_vst_checks_sync(self, now_ms: int) -> list[dict[str, Any]]:
-        with self._connection() as conn:
-            rows = [dict(row) for row in conn.execute(
-                """SELECT o.*, s.state AS signal_state
-                   FROM vst_demo_orders o JOIN signals s USING(signal_id)
-                   WHERE o.state IN ('SUBMITTING','OPEN') AND o.next_check_at_ms <= ?
-                   ORDER BY o.next_check_at_ms, o.signal_id LIMIT 10""",
-                (now_ms,),
-            )]
-            conn.executemany(
-                "UPDATE vst_demo_orders SET next_check_at_ms=? WHERE signal_id=?",
-                [(now_ms + 60_000, row["signal_id"]) for row in rows],
-            )
-            return rows
-
     async def record_vst_execution(
         self, signal_id: str, *, order_id: Optional[str], fill_px: Optional[float],
         slippage_bps: Optional[float], pnl_usdt: Optional[float],

@@ -259,7 +259,7 @@ class WatchdogAlertMonitor:
         openings = health.get("rest_circuit_breaker_openings") or {}
         tripped = []
         for venue, count in openings.items():
-            prev = self._last_breaker_openings.get(venue, count)
+            prev = self._last_breaker_openings.get(venue, 0)
             if count > prev:
                 tripped.append(f"{venue} (+{count - prev})")
             self._last_breaker_openings[venue] = count

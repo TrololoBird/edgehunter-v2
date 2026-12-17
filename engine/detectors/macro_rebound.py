@@ -689,23 +689,25 @@ class MacroReboundEngine:
     def _route_candidate(self, inp, st, bar, lead_payload):
         delta_cvd_spot = lead_payload["delta_cvd_spot"]
         oi_bounce_chg_pct = lead_payload["oi_bounce_chg_pct"]
+        reclaim_ratio = lead_payload.get("reclaim_ratio", 0.0)
         cfg = self.config
-        # Hard filter for SHORT_COVER_ONLY
+        # Short-cover-only bounce: emit diagnostic event once without burning the armed episode
         if (delta_cvd_spot is not None and delta_cvd_spot <= 0.0
                 and oi_bounce_chg_pct is not None and oi_bounce_chg_pct <= cfg.short_cover_oi_drop_pct):
-            self._enter_cooldown(inp, st)
             events = self.flush_pending(inp.bar_close_ms)
+            if reclaim_ratio >= 1.0:
+                self._reset_armed(st)
             events.append(self._build_event(
                 subtype="SHORT_COVER_ONLY", send_to_telegram=False, lead=lead_payload,
             ))
             return events
 
         # Gate B mandatory positive spot CVD + 1 of 2 confirmations
-        if delta_cvd_spot is None or delta_cvd_spot <= 0.0:
+        if delta_cvd_spot is None or delta_cvd_spot <= 0.0 or not self._confirmation_b(inp, bar, lead_payload):
+            if reclaim_ratio >= 1.0:
+                self._reset_armed(st)
             return self.flush_pending(inp.bar_close_ms)
 
-        if not self._confirmation_b(inp, bar, lead_payload):
-            return self.flush_pending(inp.bar_close_ms)
         self._enter_cooldown(inp, st)
         events = self.flush_pending(inp.bar_close_ms)
         events.extend(self._finalize_confirmed(lead_payload))

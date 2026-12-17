@@ -294,7 +294,7 @@ async def serve_delivery(db_path, parquet_path, port):
     pool = ReadOnlySQLitePool(db_path, size=2)
     renderer = CardRenderer(workers=4)
     app = create_app(db_path=db_path, parquet_dir=parquet_path,
-                     initialize_db=False, projections_only=True)
+                     initialize_db=True)
     stop_event = asyncio.Event()
     server = _DeliveryServer(uvicorn.Config(
         app, host="127.0.0.1", port=port,

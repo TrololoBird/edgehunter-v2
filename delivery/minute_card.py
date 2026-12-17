@@ -352,8 +352,6 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
         else:
             header = f"🔻 <b>{symbol} · Самостоятельный слив 15m · Наблюдение</b>"
             action_line = "Самостоятельный 15m-слив без предшествующего пампа"
-    elif sig_type == "BSE_SHORT":
-        header = f"🔻 <b>{symbol} · BSE-SHORT · SHADOW · наблюдение</b>"
     elif sig_type == "MARKET_DUMP_BREAKDOWN":
         header = f"🔻 <b>{symbol} · Самостоятельный слив 15m · Наблюдение</b>"
         action_line = "Самостоятельный пробой вниз на закрытии 15m"
@@ -401,7 +399,6 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
     ]
     mss_lvl = getattr(pd_sig, "macro_invalidation", None) or getattr(pd_sig, "mss_level", None)
     local_lvl = getattr(pd_sig, "local_invalidation", None)
-    hl_5m = getattr(pd_sig, "local_hl_5m", None) or (getattr(state, "local_hl_5m", None) if state is not None else None)
     def _valid_plan(candidate):
         return (
             candidate
@@ -415,15 +412,8 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
     if sig_type != "DUMP_START":
         plan = (
             _valid_plan(getattr(pd_sig, "pump_trade_plan", None))
-            or _valid_plan(getattr(pd_sig, "backside_short_plan", None))
             or _valid_plan(getattr(state, "pump_trade_plan", None))
-            or _valid_plan(getattr(state, "backside_short_plan", None))
         )
-    if sig_type == "BSE_SHORT" and plan and plan.get("shadow") is True:
-        entry, stop, target = (plan.get(key) for key in ("entry_price", "sl_price", "tp1_price"))
-        if all(isinstance(value, (int, float)) and isfinite(value) and value > 0
-               for value in (entry, stop, target)):
-            lines.append(f"Виртуальные уровни · Entry {_px(entry)} · SL {_px(stop)} · TP {_px(target)}")
     if sig_type == "IGNITION":
         base_lvl = getattr(state, "base_price", None) if state is not None else mss_lvl
         high_lvl = getattr(state, "impulse_high", None) if state is not None else None

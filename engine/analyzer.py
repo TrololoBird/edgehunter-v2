@@ -336,8 +336,6 @@ def _build_coin_snapshot_payload(
             "oi": has_oi,
         },
         "universe": {"symbol_contour": state.universe},
-        "backside_short_plan": (phase_copy or {}).get("backside_short_plan"),
-        "continuation_long_plan": (phase_copy or {}).get("continuation_long_plan"),
         "pump_trade_plan": (phase_copy or {}).get("pump_trade_plan"),
     }
     market["coin_state"] = {
@@ -345,9 +343,6 @@ def _build_coin_snapshot_payload(
         **({
             "macro_invalidation": phase_copy.get("macro_invalidation"),
             "local_invalidation": phase_copy.get("local_invalidation"),
-            "local_hl_5m": phase_copy.get("local_hl_5m"),
-            "backside_short_plan": phase_copy.get("backside_short_plan"),
-            "continuation_long_plan": phase_copy.get("continuation_long_plan"),
             "pump_trade_plan": phase_copy.get("pump_trade_plan"),
         } if isinstance(phase_copy, dict) else {}),
     }

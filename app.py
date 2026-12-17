@@ -289,7 +289,6 @@ class EdgeHunterApp:
         fingerprint = await asyncio.to_thread(rule_fingerprint, {
             "course_stop_buffer_fraction": self.settings.course_stop_buffer_fraction,
             "course_adverse_flush_oi_pct": self.settings.course_adverse_flush_oi_pct,
-            "reversal_short_oi_gate": self.settings.reversal_short_oi_gate,
             "pump": self.pump_dump_engine.config.config_hash,
             "risk_usdt": self.settings.bingx_vst_risk_usdt,
             "minute": asdict(self.minute_alert_config),
@@ -345,35 +344,10 @@ class EdgeHunterApp:
                 self.promote_to_core_hot(symbol, reason=f"phase:{st.phase}")
             elif st.phase in {"COMPRESSION", "SHAKEOUT", "DUMP_START"} and now_start_ms - st.last_bar_ts_ms < 60 * 60_000:
                 self.promote_to_core_hot(symbol, reason=f"radar_phase:{st.phase}", score=1.0)
-        if self.mode == "engine" and self.settings.telegram_chat_id and self.settings.telegram_token:
-
+        if self.settings.telegram_chat_id and self.settings.telegram_token:
             self.bot = TelegramOutbox(chat_id=self.settings.telegram_chat_id,
                                       topic_ids=self.settings.telegram_topic_ids, repository=self.repo,
                                       send_minute_alerts_to_main=self.settings.send_minute_alerts_to_main)
-        if self.mode == "all":
-            import uvicorn
-
-            from delivery.card_renderer import CardRenderer
-            from delivery.web_api import create_app
-
-            self.renderer = CardRenderer(workers=2)
-            self.bot = self._make_telegram()
-            self._refresh_integration_status()
-            web = create_app(db_path=self.db_path, parquet_dir=self.parquet_path, feed=self.feed, external_snapshot=self.external_snapshot,
-                             initialize_db=False, reject_diagnostics=self.reject_diagnostics,
-                             runtime_errors=self._runtime_errors, integrations=self.integrations,
-                             pump_dump_engine=self.pump_dump_engine, archive_status=self.recorder.status,
-                             coin_states=self.coin_states)
-            self.web_app = web
-            config = uvicorn.Config(
-                web, host=self.host, port=self.port,
-                ws="websockets",
-                log_level=os.getenv("EDGEHUNTER_LOG_LEVEL", "info"),
-                ws_max_queue=32, ws_max_size=1_048_576,
-                ws_ping_interval=20.0, ws_ping_timeout=20.0,
-            )
-            self.server = uvicorn.Server(config)
-            self.server.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
         self._tasks = [
             self._start_supervised(self._loop_lag.run_with_stall_diagnostics, "v2-loop-lag"),
             self._start_supervised(self._publish_runtime_system, "v2-runtime-system"),
@@ -395,19 +369,8 @@ class EdgeHunterApp:
             self._start_supervised(self._external_refresh_loop, "v2-external-feeds"),
             self._start_supervised(self._diagnose_outcomes, "v2-outcome-diagnostics"),
         ]
-        if self.server is not None:
-            self._tasks.append(self._start_supervised(self.server.serve, "v2-web", fatal=True))
         if self.bot is not None:
             self._tasks.append(self._start_supervised(self._major_moves_loop, "v2-major-moves"))
-            if self.mode == "all":
-                self._tasks.append(self._start_supervised(self._macro_reminders_loop, "v2-macro-reminders"))
-                self._tasks.append(self._start_supervised(
-                    lambda: dispatch_outbox(self.bot, self.repo, self.settings), "v2-telegram-outbox",
-                ))
-                self._tasks.append(self._start_supervised(self.bot.run, "v2-telegram"))
-                self._tasks.append(self._start_supervised(self._deliver_strategy_signals, "v2-signal-delivery"))
-                if self.settings.telegram_trade_followup_enabled:
-                    self._tasks.append(self._start_supervised(self._deliver_trade_events, "v2-trade-followup"))
         self._tasks.append(self._start_supervised(self._vst_snapshot_retention_loop, "v2-vst-snapshot-retention"))
         if self._vst_status["enabled"] and self.settings.vst_mode == "active":
             self._tasks.append(self._start_supervised(self._bingx_vst_loop, "v2-bingx-vst"))
@@ -1031,11 +994,6 @@ class EdgeHunterApp:
                 self.coin_states.note_minute_impulse(symbol, event, evaluated)
             if event.kind in {"WATCH", "BREAKOUT", "CREEPING_PUMP", "CREEPING_DUMP"}:
                 self.promote_to_core_hot(symbol, reason=f"minute:{event.kind}")
-            if closed and observed and event.kind == "BREAKOUT" and event.direction == "SHORT":
-                pd_st = self.pump_dump_engine.states.get(symbol)
-                if (pd_st is not None and pd_st.phase in {"PUMP_QUALIFIED", "EXPANSION", "PREP", "SHAKEOUT", "CLIMAX"}
-                        and pd_st.local_hl_5m is not None and bar.close < pd_st.local_hl_5m):
-                    self.feed.enqueue_phase_close((symbol, bar.ts_ms + MINUTE, "breakout_short"))
             if symbol in self.feed.symbols:
                 self._schedule_strategy(symbol)
             if channel == "internal_trigger":
@@ -1151,9 +1109,6 @@ class EdgeHunterApp:
             "pump_pct": effective_pump_pct,
             "macro_invalidation": phase.macro_invalidation or phase.last_protected_hl,
             "local_invalidation": phase.local_invalidation,
-            "local_hl_5m": phase.local_hl_5m,
-            "backside_short_plan": phase.backside_short_plan,
-            "continuation_long_plan": phase.continuation_long_plan,
             "pump_trade_plan": phase.pump_trade_plan,
         }
 
@@ -1829,97 +1784,16 @@ class EdgeHunterApp:
         return not (low <= 0 or ((current.close - low) / low < 0.08 and avg_range > 0
                                  and (current.close - current.open) < 2.5 * avg_range))
 
-    def _phase_5m_worth_evaluating(self, state, symbol, event_ms, trigger_kind):
-        if state.phase == "DUMP" and state.backside_short_plan is None:
-            return False
-        if state.phase in {"NEUTRAL", "COMPRESSION"}:
-            return trigger_kind == "5m" and self._potential_5m_ignition(symbol, event_ms)
-        return state.phase in {"PUMP_QUALIFIED", "DUMP"}
-
-    async def _evaluate_phase_5m(self, symbol: str, closed_at: int | None, trigger_kind: str) -> None:
-        if self.feed is None:
-            raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
-        now_ms = _exchange_now_ms()
-        event_ms = closed_at if closed_at is not None else now_ms
-        trigger_tf = "1m" if trigger_kind == "breakout_short" else "5m"
-        trigger_bar = self.feed.store.latest_candle(
-            symbol, trigger_tf, as_of_ms=event_ms, require_taker_buy_quote=False,
-        )
-        if trigger_bar is None or (closed_at is not None and trigger_bar.ts_ms + TIMEFRAME_MS[trigger_tf] != closed_at):
-            return
-        state = self.pump_dump_engine.get_state(symbol)
-        if not self._phase_5m_worth_evaluating(state, symbol, event_ms, trigger_kind):
-            return
-        if self.feed.incomplete_signal_data(symbol, now_ms, allow_hot=True):
-            return
-        if trigger_bar.close <= 0:
-            return
-        snapshot = replace(self.feed.store.build_snapshot(symbol, as_of_ms=event_ms),
-                           price=trigger_bar.close, price_ts_ms=event_ms)
-        previous_phase = state.phase
-        previous_state = asdict(state)
-        working_state = SymbolPumpDumpState.from_dict(asdict(state))
-        samples = tuple(self.feed.pump_dump_oi(symbol))
-        liqs = tuple(self.feed.store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms))
-        derivs = _shallow_derivatives(self.feed.phase_derivatives(symbol, event_ms))
-        spot_flow = tuple(self.feed.pump_dump_spot_flow(symbol))
-        pd_sig = await asyncio.to_thread(
-            self.pump_dump_engine.evaluate_5m_state,
-            working_state, snapshot, spot_flow, liqs,
-            derivatives=derivs, oi_samples=samples, oi_as_of_ms=event_ms,
-        )
-        state = working_state
-        updated = asdict(state)
-        if pd_sig is not None or updated != previous_state:
-            await self.repo.save_pump_dump_state(
-                pd_sig, updated, self.pump_dump_engine.config.config_hash, delivery_status="NOT_QUEUED",
-            )
-            self.pump_dump_engine.states[symbol] = state
-        self._update_hot_phase(symbol, previous_phase, state.phase)
-        await self._deliver_phase_5m_signal(self.feed, symbol, pd_sig, state, now_ms)
-
-    async def _deliver_phase_5m_signal(self, feed, symbol, pd_sig, state, now_ms):
-        if (pd_sig is not None and pd_sig.send_to_telegram and self.bot is not None
-                and now_ms - pd_sig.ts_ms < self.minute_alert_config.delivery_ttl_ms
-                and not feed.incomplete_signal_data(symbol, now_ms, allow_hot=True)):
-            meta = feed.store.asset_metadata(symbol)
-            await self._deliver_market_event(
-                symbol,
-                render_pump_dump_card(pd_sig, state, tick_size=meta.tick_size if meta else None),
-                topic=self.bot.zone_alert_topic(),
-                allow_hot=True, phase_signal_id=pd_sig.signal_id, show_oi=False,
-            )
-
     async def _phase_closes(self):
         if self.feed is None:
             raise RuntimeError(MARKET_FEED_NOT_INITIALIZED)
         await self._history_ready.wait()
-        now_seed = _exchange_now_ms()
-        for sym, st in tuple(self.pump_dump_engine.states.items()):
-            needs_seed = st.phase == "EXPANSION" and (
-                st.local_invalidation is None
-                or (st.range_low is None and st.base_price is not None
-                    and st.macro_invalidation is not None and st.macro_invalidation > st.base_price)
-            )
-            if needs_seed:
-                bars_15m = self.feed.store.candles(sym, "15m", as_of_ms=now_seed, require_taker_buy_quote=False)
-                working = SymbolPumpDumpState.from_dict(asdict(st))
-                if self.pump_dump_engine.seed_local_invalidation(working, bars_15m, self.pump_dump_engine.config):
-                    await self.repo.save_pump_dump_state(
-                        None, asdict(working), self.pump_dump_engine.config.config_hash, delivery_status="NOT_QUEUED",
-                    )
-                    self.pump_dump_engine.states[sym] = working
         for symbol in self.feed.symbols:
             self.feed.enqueue_phase_close(symbol)
         while not self._stop.is_set():
             item = await self.feed.phase_closes.get()
             self.feed.phase_closes.task_done()
             if isinstance(item, tuple) and len(item) == 3 and isinstance(item[2], str):
-                try:
-                    await self._evaluate_phase_5m(item[0], item[1], item[2])
-                except Exception as exc:
-                    self._record_error("pump_dump_5m_eval", exc, symbol=item[0])
-                await asyncio.sleep(0)
                 continue
             symbol, closed_at = item[:2] if isinstance(item, tuple) else (item, None)
             is_oi_retry = isinstance(item, tuple) and len(item) == 3
@@ -1976,14 +1850,6 @@ class EdgeHunterApp:
                     previous = oi_pending[1]
                     state = SymbolPumpDumpState.from_dict(previous)
                 elif anchor is not None and state.last_bar_ts_ms >= anchor - width:
-                    if state.phase == "EXPANSION" and state.local_invalidation is None:
-                        working = SymbolPumpDumpState.from_dict(asdict(state))
-                        if self.pump_dump_engine.seed_local_invalidation(working, bars, self.pump_dump_engine.config):
-                            await self.repo.save_pump_dump_state(
-                                None, asdict(working), self.pump_dump_engine.config.config_hash,
-                                delivery_status="NOT_QUEUED",
-                            )
-                            self.pump_dump_engine.states[symbol] = working
                     continue
                 liqs = tuple(self.feed.store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms))
                 # Ordinary closes use event time; an explicit OI retry advances the snapshot above.
@@ -2210,10 +2076,7 @@ class EdgeHunterApp:
                 "tags": tuple(pd_st.tags) if pd_st.tags else (),
                 "macro_invalidation": pd_st.macro_invalidation or pd_st.last_protected_hl,
                 "local_invalidation": pd_st.local_invalidation,
-                "local_hl_5m": pd_st.local_hl_5m,
                 "local_invalidation_ts_ms": pd_st.local_invalidation_ts_ms,
-                "backside_short_plan": pd_st.backside_short_plan,
-                "continuation_long_plan": pd_st.continuation_long_plan,
                 "pump_trade_plan": pd_st.pump_trade_plan,
             }
         breadth = self.coin_states.core_breadth(self.feed.symbols, now_ms)
@@ -2304,8 +2167,6 @@ class EdgeHunterApp:
                     "oi": derivs.get("oi_usd") is not None or bool(oi_samples),
                 },
                 "universe": {"symbol_contour": state.universe},
-                "backside_short_plan": pd_meta["backside_short_plan"] if pd_meta is not None else None,
-                "continuation_long_plan": pd_meta["continuation_long_plan"] if pd_meta is not None else None,
                 "pump_trade_plan": pd_meta["pump_trade_plan"] if pd_meta is not None else None,
             }
             market["coin_state"] = {
@@ -2313,10 +2174,7 @@ class EdgeHunterApp:
                 **({
                     "macro_invalidation": pd_meta["macro_invalidation"],
                     "local_invalidation": pd_meta["local_invalidation"],
-                    "local_hl_5m": pd_meta["local_hl_5m"],
                     "local_invalidation_ts_ms": pd_meta["local_invalidation_ts_ms"],
-                    "backside_short_plan": pd_meta["backside_short_plan"],
-                    "continuation_long_plan": pd_meta["continuation_long_plan"],
                     "pump_trade_plan": pd_meta["pump_trade_plan"],
                 } if pd_meta is not None else {}),
             }
@@ -2573,12 +2431,12 @@ class EdgeHunterApp:
                     await asyncio.to_thread(malloc_trim)
                     self._course_bar_decisions.prune(set(self.feed.symbols) | set(self.feed.hot_symbols))
                     last_trim_mono = now_mono
-                if now_mono - last_wal_check_mono >= 60.0:
+                if now_mono - last_wal_check_mono >= 300.0:
                     try:
-                        last_wal_noop = await self.repo.wal_checkpoint_noop()
+                        last_wal_noop = await self.repo.wal_checkpoint("PASSIVE")
                     except Exception as exc:
                         last_wal_noop = None
-                        self._record_error("wal_checkpoint_noop", exc, as_of_ms=stamp)
+                        self._record_error("wal_checkpoint_passive", exc, as_of_ms=stamp)
                     last_wal_check_mono = now_mono
                 if stamp - audit.get("as_of_ms", 0) >= 180_000:
                     previous_audit = audit
@@ -2752,7 +2610,7 @@ class EdgeHunterApp:
     def _pump_outcome_variants(row, label, outcome, args):
         if outcome.failure_tag == "CENSORED_DATA_GAP":
             return {}
-        if row["signal_type"] not in SHADOW_SIGNAL_TYPES and row["signal_type"] != "BSE_SHORT":
+        if row["signal_type"] not in SHADOW_SIGNAL_TYPES:
             return {}
         distances = row["vwap_dist_pct"]
         variants = {}
@@ -3062,7 +2920,7 @@ def main() -> None:
     log_listener = setup_nonblocking_logging(os.getenv("EDGEHUNTER_LOG_LEVEL", "info"))
     try:
         parser = argparse.ArgumentParser()
-        parser.add_argument("--mode", choices=("all", "engine", "delivery"), default="all")
+        parser.add_argument("--mode", choices=("engine", "delivery"), default="engine")
         mode = parser.parse_args().mode
         try:
             import uvloop

@@ -1,11 +1,23 @@
 {
-  "include": ["core"],
+  "include": [
+    "app.py",
+    "config.py",
+    "core",
+    "data",
+    "delivery",
+    "engine",
+    "execution",
+    "snapshot",
+    "storage",
+    "strategies"
+  ],
   "exclude": [
     ".venv",
-    "data",
+    "data/parquet",
     "models",
     "research",
     "docs",
+    "audit",
     "history_cache",
     "pretrain_rows"
   ],
