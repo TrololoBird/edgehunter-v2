@@ -2697,17 +2697,23 @@ class EdgeHunterApp:
                 snapshot.symbol, "1m", as_of_ms=snapshot.as_of_ms,
                 max_items=5, require_taker_buy_quote=False,
             )
-            payload = meteorjson.loads(payload_json)
-            payload["final_candles_1m"] = [
+            cutoff = snapshot.as_of_ms // MINUTE * MINUTE - 5 * MINUTE
+            final_1m = [
                 {
                     "ts_ms": bar.ts_ms, "open": bar.open, "high": bar.high,
                     "low": bar.low, "close": bar.close, "volume": bar.volume,
                     "quote_volume": bar.quote_volume, "taker_buy_quote": bar.taker_buy_quote,
                     "bar_status": "final",
                 }
-                for bar in minutes if bar.ts_ms >= snapshot.as_of_ms // MINUTE * MINUTE - 5 * MINUTE
+                for bar in minutes if bar.ts_ms >= cutoff
             ]
-            payload_json = meteorjson.dumps(payload).decode("utf-8")
+
+            def _attach_final_1m(raw: str = payload_json, rows: list[dict[str, Any]] = final_1m) -> str:
+                payload = meteorjson.loads(raw)
+                payload["final_candles_1m"] = rows
+                return meteorjson.dumps(payload).decode("utf-8")
+
+            payload_json = await asyncio.to_thread(_attach_final_1m)
             if snapshot.symbol in LIQUIDATION_HISTORY_SYMBOLS:
                 events = store.liquidation_points(snapshot.symbol, as_of_ms=snapshot.as_of_ms)
         await self.repo.publish_runtime_snapshot(
