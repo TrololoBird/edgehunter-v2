@@ -32,7 +32,7 @@ def test_pump_dump_config_invariants():
 
 
 def test_course_threshold_invariants():
-    assert SIGNAL_LOGIC_VERSION == 25
+    assert SIGNAL_LOGIC_VERSION == 26
     assert TARGET_NET_R >= 2.0
     for tf in TRADE_TFS:
         assert 0 < MIN_STOP_ATR < MAX_STOP_ATR_BY_TF[tf]

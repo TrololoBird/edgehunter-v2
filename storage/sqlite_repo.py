@@ -295,8 +295,10 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             yield connection
 
     async def initialize(self) -> None:
-        """Create the six-table schema and enable WAL mode."""
+        """Create the schema (including VST v2 tables) and enable WAL mode."""
         await self._run_write(self._initialize_sync)
+        from execution.bingx_vst_executor import ensure_vst_schema
+        await asyncio.to_thread(ensure_vst_schema, self.db_path)
 
     async def _run_write(self, operation: Any, *args: Any) -> Any:
         """Serialize this repository's writes while keeping SQLite off the event loop."""

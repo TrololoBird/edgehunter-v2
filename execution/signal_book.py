@@ -535,8 +535,6 @@ class SignalBook:
         events = []
         sign = trade.direction_sign
         extreme = candle.high if sign > 0 else candle.low
-        first_tp1 = None
-        saw_tp1_a = trade.tracks["TRACK_A_BE"].tp1_seen
         if trade_path:
             sl = trade.plan.sl
             sl_hit = False
@@ -554,8 +552,6 @@ class SignalBook:
                         self._update_excursions(trade, tick)
                 for track in open_tracks:
                     self._advance_track(trade, track, tick, instant, ordered=True)
-                    if track.track_type == "TRACK_A_BE" and not saw_tp1_a and track.tp1_seen and first_tp1 is None:
-                        first_tp1 = instant
             open_tracks = [t for t in trade.tracks.values() if t.outcome is None]
             if open_tracks:
                 close_tick = Candle(close_ts, candle.close, candle.close, candle.close, candle.close, 0.0)
@@ -570,10 +566,6 @@ class SignalBook:
             for track in trade.tracks.values():
                 if track.track_type not in was_open:
                     continue
-                if track.track_type == "TRACK_A_BE" and not saw_tp1_a and track.tp1_seen:
-                    events.append({"kind": "TP1_PARTIAL", "track": track.track_type,
-                                   "event_ts_ms": first_tp1 if first_tp1 is not None else close_ts,
-                                   "price": trade.plan.tp1, "details": {"fraction": 0.5, "ambiguous": track.ambiguous}})
                 if track.outcome is not None:
                     outcome = track.outcome
                     events.append({"kind": "TRACK_CLOSED", "track": track.track_type, "event_ts_ms": outcome.exit_ts_ms,
@@ -583,12 +575,7 @@ class SignalBook:
             for track in trade.tracks.values():
                 if track.outcome is not None:
                     continue
-                saw_tp1 = track.tp1_seen
                 self._advance_track(trade, track, candle, close_ts)
-                if track.track_type == "TRACK_A_BE" and not saw_tp1 and track.tp1_seen:
-                    events.append({"kind": "TP1_PARTIAL", "track": track.track_type,
-                                   "event_ts_ms": close_ts,
-                                   "price": trade.plan.tp1, "details": {"fraction": 0.5, "ambiguous": track.ambiguous}})
                 if track.outcome is not None:
                     outcome = track.outcome
                     events.append({"kind": "TRACK_CLOSED", "track": track.track_type, "event_ts_ms": outcome.exit_ts_ms,
@@ -623,13 +610,14 @@ class SignalBook:
             c = trade.tracks["TRACK_C_BE_1R"].outcome
             if a is None or b is None:
                 raise RuntimeError('Closed model trade is missing an A or B outcome')
+            expected_tp = "TP1" if trade.plan.tp1_full else "TP2"
             result = {
                 "signal_id": signal_id,
                 "track_a": a,
                 "track_b": b,
                 "track_c": c,
                 "delta_r": b.pnl_r_net - a.pnl_r_net,
-                "be_whipsaw_flag": a.exit_reason == "BE" and b.exit_reason == "TP2",
+                "be_whipsaw_flag": a.exit_reason == "BE" and b.exit_reason == expected_tp,
             }
             if self.repository is not None:
                 outcomes = await self._repository_outcomes(trade, trade.tracks)

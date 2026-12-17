@@ -83,31 +83,6 @@ def _has_mtf_break_confirm(zone: Zone, levels: list[Zone], close_ms: int) -> boo
     return False
 
 
-def _structural_stop_anchor(zone: Zone, levels: list[Zone], sign: int, entry: float, boundary: float) -> tuple[float, str]:
-    meta = zone.structure
-    if meta is None:
-        return boundary, "structure"
-    mtf_tf = MTF_OF.get(meta.timeframe)
-    default_source = meta.setup_origin or "structure"
-    if not mtf_tf or entry <= 0:
-        return boundary, default_source
-    candidates: list[tuple[float, float]] = []
-    for other in levels:
-        om = other.structure
-        if (other.zone_id == zone.zone_id or not other.is_active or om is None
-                or om.timeframe != mtf_tf or om.direction != meta.direction
-                or om.kind != "STOP_VOLUME"):
-            continue
-        outer = structure_bounds(om)[0 if sign > 0 else 1]
-        dist = sign * (boundary - outer)
-        if 0.0 <= dist <= 0.05 * entry:
-            candidates.append((dist, outer))
-    if candidates:
-        _, outer = min(candidates, key=lambda item: item[0])
-        return outer, "tf_minus_1_stop_volume"
-    return boundary, default_source
-
-
 def _is_counter_trend(tf: str, htf: list[dict], trends: dict[str, int], direction: str) -> bool:
     if any(item.get("direction") and item["direction"] != direction for item in htf):
         return True
@@ -496,34 +471,6 @@ def _stop_buffer(meta, fraction, bars, entry):
     return min(0.02 * entry, max(0.01 * entry, raw))
 
 
-def _nearest_stacked_base(peers, boundary, sign, atr):
-    stacked = []
-    for other in peers:
-        base = other.structure
-        facing = base.base_high if sign > 0 else base.base_low
-        if 0 <= sign * (boundary - facing) <= 1.5 * atr:
-            stacked.append((abs(boundary - facing), other.zone_id, base))
-    return min(stacked) if stacked else None
-
-
-def _nearest_enclosing_senior_zone(zone, levels, sign, boundary, stop):
-    meta = zone.structure
-    tf = meta.timeframe
-    enclosing = []
-    for other in levels:
-        base = other.structure
-        if (other.zone_id == zone.zone_id or not other.is_active or base is None
-                or base.kind not in STRATEGIES or base.direction != meta.direction
-                or TF_RANK[base.timeframe] <= TF_RANK[tf]):
-            continue
-        if not base.base_low <= stop <= base.base_high:
-            continue
-        outer = structure_bounds(base)[0 if sign > 0 else 1]
-        if sign * (boundary - outer) > 0:
-            enclosing.append((abs(outer - stop), other.zone_id, base, outer))
-    return min(enclosing) if enclosing else None
-
-
 def _other_timeframe_candidates(meta, peers, sign, entry, atr, tick):
     matches = []
     refined = []
@@ -543,38 +490,6 @@ def _other_timeframe_candidates(meta, peers, sign, entry, atr, tick):
                 and meta.value_low <= base.poc <= meta.value_high and sign * (entry - base.poc) > 0):
             refined.append(other)
     return matches, refined
-
-
-def _stacked_stop_geometry(stacked, sign, atr, tick, fraction, entry, stop, tp2, cost, rounding):
-    if stacked is None:
-        return None
-    distance, zone_id, base = stacked
-    outer = structure_bounds(base)[0 if sign > 0 else 1]
-    buffer = min(0.05 * entry, min(fraction, 0.15) * (base.base_high - base.base_low))
-    protected = round_to_tick(outer - sign * buffer, tick, rounding)
-    if not (protected > 0 and sign * (stop - protected) > 0):
-        return None
-    return {
-        "zone_id": zone_id, "sl": protected, "boundary": outer, "distance_atr": distance / atr,
-        "poc": base.poc, "short_stop_warning": True,
-        "risk_pct": 100 * sign * (entry - protected) / entry,
-        "rr_net": net_reward_risk(entry, protected, tp2, sign, cost),
-    }
-
-
-def _senior_stop_geometry(enclosing, sign, tick, fraction, entry, stop, tp2, cost, rounding):
-    if enclosing is None:
-        return None
-    _, htf_zone_id, htf_base, htf_outer = enclosing
-    htf_buf = _stop_buffer(htf_base, fraction, (), entry)
-    htf_protected = round_to_tick(htf_outer - sign * htf_buf, tick, rounding)
-    if not (htf_protected > 0 and sign * (stop - htf_protected) > 0):
-        return None
-    return {
-        "zone_id": htf_zone_id, "sl": htf_protected, "boundary": htf_outer,
-        "tf": htf_base.timeframe, "risk_pct": 100 * sign * (entry - htf_protected) / entry,
-        "rr_net": net_reward_risk(entry, htf_protected, tp2, sign, cost),
-    }
 
 
 def _refined_mtf_entry(refined, meta, sign, boundary, tick, fraction, entry, stop, tp2, cost, rounding):
@@ -601,12 +516,6 @@ def _nested_geometry(zone, levels, sign, atr, tick, fraction, entry, stop, tp2, 
              and other.structure is not None and other.structure.kind in STRATEGIES
              and other.structure.direction == meta.direction and other.structure.freshness in {"FRESH", "DOUBLE_TRAP"}]
     result = {}
-    stacked = _nearest_stacked_base(peers, boundary, sign, atr)
-    if geometry := _stacked_stop_geometry(stacked, sign, atr, tick, fraction, entry, stop, tp2, cost, rounding):
-        result["base_on_base"] = geometry
-    enclosing = _nearest_enclosing_senior_zone(zone, levels, sign, boundary, stop)
-    if geometry := _senior_stop_geometry(enclosing, sign, tick, fraction, entry, stop, tp2, cost, rounding):
-        result["enclosing_htf_zone"] = geometry
     matches, refined = _other_timeframe_candidates(meta, peers, sign, entry, atr, tick)
     if matches:
         other = min(matches, key=lambda item: (abs(item.structure.poc - meta.poc), item.zone_id))
@@ -693,20 +602,6 @@ def flush_blocks_entry(mode: str, price_z: bool, btc: bool) -> bool:
     return mode == "next_open" and (btc or price_z)
 
 
-def pre_base_swing_extreme(bars, started_at_ms, entry, boundary, atr, sign):
-    prior = tuple(bar for bar in bars if bar.ts_ms < started_at_ms)[-12:]
-    candidates = []
-    for i in range(1, len(prior) - 1):
-        wing = prior[i - 1:i + 2]
-        values = [bar.low if sign > 0 else bar.high for bar in wing]
-        extreme = values[1]
-        if (sign * extreme < min(sign * values[0], sign * values[2])
-                and 0 < sign * (boundary - extreme) <= 1.5 * atr
-                and abs(extreme - entry) <= .025 * entry):
-            candidates.append(extreme)
-    return min(candidates, key=lambda value: sign * value, default=None)
-
-
 class CourseBarDecisions:
     """Closed-bar profile nodes shared by repeat evaluations of a symbol."""
 
@@ -745,7 +640,8 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
     grouped = {tf: closed_series(snapshot, tf) for tf in TRADE_TFS}
     atrs = {tf: atr14(bars) for tf, bars in grouped.items()}
     tick, price = snapshot.tick_size, snapshot.price
-    daily = snapshot.live_candle_1d
+    closed_1d = closed_series(snapshot, "1d")
+    daily = closed_1d[-1] if closed_1d else None
     decisions = []
     regime = phase_context or {}
     weekend_now, _ = cme_weekend(snapshot.as_of_ms)
@@ -793,25 +689,6 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                     cache[tf] = record
             profiles[tf] = record[1]
         return profiles[tf]
-
-    def limit_entry_rejection(meta, entry, atr, sign, bars, freshness, evaluation_price):
-        distance = abs(evaluation_price - entry)
-        entry_limit = ENTRY_DIST_ATR_LIMIT[meta.timeframe] * atr
-        if meta.kind == "RANGE" and distance > min(entry_limit, (meta.base_high - meta.base_low) * range_fraction):
-            return "COURSE_RANGE_TOO_FAR"
-        elif meta.kind != "RANGE" and distance > entry_limit:
-            return "COURSE_ENTRY_TOO_FAR"
-        if sign * (evaluation_price - entry) <= 0:
-            return "COURSE_LEVEL_CROSSED"
-        if freshness != "DOUBLE_TRAP":
-            if distance < 0.35 * atr:
-                return "COURSE_PRE_LEVEL_CONSOLIDATION"
-            if len(bars) >= 3:
-                recent3 = bars[-3:]
-                corridor = max(b.high for b in recent3) - min(b.low for b in recent3)
-                if corridor <= 1.0 * atr and all(abs(b.close - entry) < 0.75 * atr for b in recent3):
-                    return "COURSE_PRE_LEVEL_CONSOLIDATION"
-        return None
 
     def entry_mode(zone, bars, atr):
         meta = zone.structure
@@ -862,8 +739,11 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         oi_context, build, trapped = trapped_open_interest(
             oi_quantities, meta.started_at_ms, zone.confirmed_at or meta.breakout_at_ms, stamp,
         )
+        flow_data_incomplete = bar_futures is None or (snapshot.has_spot_market is True and bar_spot is None)
+        oi_data_incomplete = build is None and trapped is None
         metrics.update(flow_perp_ratio=flow_ratio, quote_vol_15m=turnover, base_oi_build_pct=build,
-                       trapped_oi_ratio=trapped, oi_context=oi_context)
+                       trapped_oi_ratio=trapped, oi_context=oi_context,
+                       flow_data_incomplete=flow_data_incomplete, oi_data_incomplete=oi_data_incomplete)
         if not tick or tick <= 0 or not math.isfinite(tick) or not atr:
             return None, "DATA_DEGRADED"
         if _estimated_cost(snapshot, "limit") is None:
@@ -978,17 +858,12 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
         weekend_formed = cme_weekend(meta.started_at_ms)[0] and cme_weekend(meta.breakout_at_ms)[0]
         weekend_cme_warning = (tf in {"15m", "1h"} and weekend_now) or weekend_formed
         nested = _nested_geometry(zone, levels, sign, atr, tick, buffer_fraction, entry, stop, tp2, cost)
-        if mode == "limit":
-            primary_reject = limit_entry_rejection(meta, entry, atr, sign, bars, freshness, evaluation_price)
-            if primary_reject is not None:
-                return None, primary_reject
         if mode == "limit" and meta.kind not in refinement_kinds and (refined := nested.get("mtf_refined_entry")):
             ref_entry = refined["entry"]
             ref_stop = min((refined["sl"], stop), key=lambda px: sign * px)
             ref_risk = sign * (ref_entry - ref_stop)
             ref_reward = sign * (tp2 - ref_entry)
-            if (limit_entry_rejection(meta, ref_entry, atr, sign, bars, freshness, evaluation_price) is None
-                    and min(ref_entry, ref_stop) > 0 and ref_risk > 0 and ref_reward > 0
+            if (min(ref_entry, ref_stop) > 0 and ref_risk > 0 and ref_reward > 0
                     and max(MIN_STOP_ATR * atr, MIN_STOP_PCT[tf] * ref_entry) <= ref_risk <= min(max_stop_atr * atr, MAX_STOP_PCT[tf] * ref_entry)
                     and abs(tp2 - ref_entry) / ref_entry <= TP2_MAX_FRACTION[tf]
                     and abs(tp2 - ref_entry) <= TP2_MAX_ATR[tf] * atr):
@@ -1237,6 +1112,8 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                        **{f"adverse_{label}": active for label, active in flags.items()})
         if flush_blocks_entry(mode, flags["price_z"], flags["btc"]):
             return "COURSE_ADVERSE_FLUSH"
+        if phase_context is None:
+            return "COURSE_PHASE_CONTEXT_MISSING"
         funding_24h = regime.get("funding_24h")
         move_24h, funding_8h = regime.get("move_24h_pct"), regime.get("binance_funding_8h", regime.get("funding_8h"))
         is_1h_funding = regime.get("funding_interval_h", regime.get("funding_hours")) == 1

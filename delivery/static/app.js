@@ -152,8 +152,6 @@
     VST_ENTRY_EXPIRED: 'Вход истёк',
     VST_ENTRY_CANCELLED: 'Ордер отменён',
     VST_MAX_SAME_SIDE_LIMIT: 'Лимит позиций в одну сторону',
-    TRAP_BE_ARMED: 'Ловушка пробоя → TP в БУ',
-    TRAP_BE_EXIT: 'Выход в БУ после ловушки пробоя',
   };
   const vstReasonText = reason => vstReasonLabels[reason] ?? reason;
   function vstReasonClass(reason) {
@@ -237,13 +235,12 @@
     const side = zoneSideLabels.get(zone.side) ?? 'ZONE';
     const sources = zone.sources || [];
     const tf = zone.structure?.timeframe || sourceTimeframe(sources);
-    const fvg = sources.some(s => s.toLowerCase().includes('fvg')) ? 'FVG' : '';
     const kind = {
       RANGE: 'База', POC: 'POC', FLIP_POC: 'Flip POC', STOP_VOLUME: 'Стоп-объём',
       PP_TRUE: 'Истинный ПП', PP_EARLY: 'Ранний ПП',
     }[zone.structure?.kind];
     const watch = zone.structure?.freshness === 'WEAKENED' ? '(набл.)' : '';
-    return [side, tf, kind, fvg, watch].filter(Boolean).join(' ');
+    return [side, tf, kind, watch].filter(Boolean).join(' ');
   };
   const STATS_PARAM_KEYS = ['period', 'logic_version', 'strategy_id', 'stats_tf', 'stats_symbol', 'stats_direction', 'profile_method', 'entry_mode', 'decision_policy_id'];
   function syncStatsUrl(url) {

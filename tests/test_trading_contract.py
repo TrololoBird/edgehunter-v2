@@ -17,11 +17,15 @@ from core.trading_rules import (
 from core.types import Candle, MarketSnapshot, SignalPlan, StructureLevel, Zone, course_exit_policy
 from engine.detectors.zone_watch import ZoneWatch, observe_breakout
 from execution.bingx_vst_executor import (
+    BingXVSTClient,
+    BingXVSTExecutor,
     OrderIntent,
     OrderState,
     close_side_for_direction,
     infer_close_reason,
+    persist_queued_intent,
     resolve_position_direction,
+    validate_live_quote_for_intent,
     validate_order_transition,
 )
 from execution.signal_book import signal_pending_deadline
@@ -183,9 +187,13 @@ def test_evaluate_determinism_across_different_live_prices() -> None:
 
     diag_a: dict = {}
     diag_b: dict = {}
-    dec_a = course_decisions(base_snap, [zone, opp_zone], {"1h": 1, "4h": 1, "1d": 1}, diagnostics=diag_a)
+    dec_a = course_decisions(
+        base_snap, [zone, opp_zone], {"1h": 1, "4h": 1, "1d": 1},
+        diagnostics=diag_a, phase_context={},
+    )
     dec_b = course_decisions(
-        replace(base_snap, price=104.5), [zone, opp_zone], {"1h": 1, "4h": 1, "1d": 1}, diagnostics=diag_b,
+        replace(base_snap, price=104.5), [zone, opp_zone], {"1h": 1, "4h": 1, "1d": 1},
+        diagnostics=diag_b, phase_context={},
     )
 
     ga = diag_a[zone.zone_id]["geometry"]
@@ -254,7 +262,7 @@ def test_weakened_without_confirmed_watch_returns_course_watch_confirmation() ->
         bids=((101.99, 1000.0),),
         asks=((102.01, 1000.0),),
     )
-    decisions = course_decisions(snap, [zone], {"1h": 1, "4h": 1, "1d": 1})
+    decisions = course_decisions(snap, [zone], {"1h": 1, "4h": 1, "1d": 1}, phase_context={})
     assert len(decisions) == 1
     assert decisions[0].final_reason == "COURSE_WATCH_CONFIRMATION"
     assert decisions[0].plan is None
@@ -406,3 +414,106 @@ def test_live_entry_gate_checks_crossed_consolidation_and_chase() -> None:
     assert check_live_entry_gate(next_open_plan, 100.2, 2.0) is None
     assert STRATEGIES["PP_EARLY"] == "BREAKOUT_RETEST"
     assert STRATEGIES["PP_TRUE"] == "BREAKOUT_RETEST"
+
+
+def test_vst_live_quote_guard_limit_crossed_and_market_zero_mark() -> None:
+    limit_long = OrderIntent(
+        intent_id="i:lim:long", signal_id="s1", symbol="BTCUSDT",
+        direction="LONG", timeframe="1h", order_type="LIMIT",
+        entry_price=100.0, sl_price=95.0, tp1_price=110.0, target_price=110.0,
+    )
+    # Mark <= entry -> crossed -> rejected
+    reason, _, _ = validate_live_quote_for_intent(limit_long, 99.8, 100.0, 99.9)
+    assert reason == "VST_LIMIT_PRICE_CROSSED"
+    # Mark > entry -> valid
+    reason, ref_entry, _ = validate_live_quote_for_intent(limit_long, 101.9, 102.1, 102.0)
+    assert reason is None
+    assert ref_entry == 100.0
+
+    # Market order with mark == 0 or missing spread -> fail-closed
+    mkt = OrderIntent(
+        intent_id="i:mkt", signal_id="s2", symbol="BTCUSDT",
+        direction="SHORT", timeframe="15m", order_type="MARKET",
+        entry_price=100.0, sl_price=105.0, tp1_price=90.0, target_price=90.0,
+    )
+    assert validate_live_quote_for_intent(mkt, 0.0, 0.0, 0.0)[0] == "VST_QUOTE_UNAVAILABLE"
+    assert validate_live_quote_for_intent(mkt, 0.0, 100.0, 100.0)[0] == "VST_QUOTE_UNAVAILABLE"
+    reason_ok, mkt_ref, spread = validate_live_quote_for_intent(mkt, 99.9, 100.1, 100.0)
+    assert reason_ok is None
+    assert mkt_ref == 100.0
+    assert spread > 0
+
+
+def test_fsm_stale_transition_is_idempotent_noop(tmp_path) -> None:
+    from config import RuntimeConfig
+    db_path = tmp_path / "fsm_race.db"
+    intent = OrderIntent(
+        intent_id="i:race", signal_id="s:race", symbol="BTCUSDT",
+        direction="LONG", timeframe="1h", order_type="LIMIT",
+        entry_price=100.0, sl_price=95.0, tp1_price=110.0, target_price=110.0,
+        created_at_ms=1000, expires_at_ms=5000,
+    )
+    assert persist_queued_intent(db_path, intent)
+    settings = RuntimeConfig(bingx_vst_enabled=False, bingx_vst_risk_usdt=10.0)
+    executor = BingXVSTExecutor(BingXVSTClient("", ""), db_path, settings)
+    assert executor._update_order_state_sync(intent.intent_id, OrderState.WORKING)
+    assert executor._update_order_state_sync(intent.intent_id, OrderState.FILLED)
+    assert executor._update_order_state_sync(intent.intent_id, OrderState.CLOSED)
+    # Stale reconcile attempt after WS already closed -> idempotent no-op, no ValueError
+    assert executor._update_order_state_sync(intent.intent_id, OrderState.EXPIRED, ignore_stale=True) is False
+    assert executor._intent_state_sync(intent.intent_id) == OrderState.CLOSED
+
+
+def test_phase_context_none_is_fail_closed_and_wick_trap_uses_closed_1d() -> None:
+    tf = "1h"
+    width = TIMEFRAME_MS[tf]
+    start_ms = 1_700_000_000_000
+    closes = [100.0 + (i % 5) * 0.2 for i in range(40)]
+    closes[-1] = 102.0
+    bars_1h = _make_bars(closes, tf="1h", start_ms=start_ms, spread=0.8)
+    as_of_ms = bars_1h[-1].ts_ms + width
+    bars_15m = _make_bars([102.0] * 40, tf="15m", start_ms=as_of_ms - 40 * TIMEFRAME_MS["15m"], spread=0.3)
+    closed_1d = _make_bars([105.0, 104.0, 103.0], tf="1d", start_ms=as_of_ms - 4 * TIMEFRAME_MS["1d"], spread=1.0)
+    meta = StructureLevel(
+        kind="POC", timeframe="1h", direction="LONG", poc=100.0,
+        value_low=99.6, value_high=100.4, base_low=99.2, base_high=100.8,
+        started_at_ms=bars_1h[10].ts_ms, breakout_at_ms=bars_1h[20].ts_ms + width,
+        contacts=2, volume_share=0.5, profile_method="fixed_ohlcv_profile",
+        freshness="FRESH",
+    )
+    zone = Zone(
+        zone_id="z:ctx:1h", symbol="TESTUSDT", low=99.6, high=100.4, side="support",
+        score=7.0, sources=("course_poc_1h",), tags=(), touches=0,
+        extreme_ts=meta.started_at_ms, confirmed_at=meta.breakout_at_ms,
+        is_active=True, structure_confirmed_at=meta.breakout_at_ms, structure=meta,
+    )
+    opp_meta = StructureLevel(
+        kind="POC", timeframe="1h", direction="SHORT", poc=110.0,
+        value_low=109.5, value_high=110.5, base_low=109.0, base_high=111.0,
+        started_at_ms=bars_1h[5].ts_ms, breakout_at_ms=bars_1h[15].ts_ms + width,
+        contacts=2, volume_share=0.5, profile_method="fixed_ohlcv_profile", freshness="FRESH",
+    )
+    opp_zone = Zone(
+        zone_id="z:ctx:opp", symbol="TESTUSDT", low=109.5, high=110.5, side="resistance",
+        score=7.0, sources=("course_poc_1h",), tags=(), touches=0,
+        extreme_ts=opp_meta.started_at_ms, confirmed_at=opp_meta.breakout_at_ms,
+        is_active=True, structure_confirmed_at=opp_meta.breakout_at_ms, structure=opp_meta,
+    )
+    snap = MarketSnapshot(
+        symbol="TESTUSDT", as_of_ms=as_of_ms, price=102.0, price_ts_ms=as_of_ms,
+        tick_size=0.01, candles_15m=bars_15m, candles_1h=bars_1h, candles_1d=closed_1d,
+        bids=((101.99, 1000.0),), asks=((102.01, 1000.0),),
+        live_candle_1d=Candle(as_of_ms, 105.0, 106.0, 98.0, 101.0, 1000.0),
+    )
+    # 1) phase_context=None -> fail-closed COURSE_PHASE_CONTEXT_MISSING
+    decs_none = course_decisions(snap, [zone, opp_zone], {"1h": 1, "4h": 1, "1d": 1}, phase_context=None)
+    assert any(d.zone.zone_id == zone.zone_id and d.final_reason == "COURSE_PHASE_CONTEXT_MISSING" for d in decs_none)
+
+    # 2) wick_trap_1d is invariant to mutable live_candle_1d (uses closed_1d only)
+    diag1: dict = {}
+    diag2: dict = {}
+    course_decisions(snap, [zone, opp_zone], {"1h": 1, "4h": 1, "1d": 1}, diagnostics=diag1, phase_context={})
+    snap_alt_live = replace(snap, live_candle_1d=Candle(as_of_ms, 98.0, 106.0, 97.0, 105.0, 1000.0))
+    course_decisions(snap_alt_live, [zone, opp_zone], {"1h": 1, "4h": 1, "1d": 1}, diagnostics=diag2, phase_context={})
+    assert diag1[zone.zone_id]["course_score"] == diag2[zone.zone_id]["course_score"]
+    assert diag1[zone.zone_id]["geometry"].get("wick_trap_1d") == diag2[zone.zone_id]["geometry"].get("wick_trap_1d")

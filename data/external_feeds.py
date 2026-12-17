@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 import csv
 import io
 import json
+import logging
 import math
 import os
 import time
@@ -23,6 +24,8 @@ except ImportError:  # Python < 3.11
     tomllib = None  # type: ignore[assignment]
 
 import aiohttp
+
+logger = logging.getLogger(__name__)
 
 from data.feed_values import now_ms as _exchange_now_ms
 from engine.liq_map import HyperliquidPosition
@@ -237,6 +240,7 @@ class MacroFeed(_SessionOwner):
         self.error_count += 1
         self.errors_by_source[key] += 1
         self.last_error_by_source[key] = reason
+        logger.warning("Macro feed error source=%s reason=%s", key, reason)
 
     async def fetch(self) -> dict[str, Optional[Any]]:
         result: dict[str, Optional[Any]] = dict.fromkeys(MACRO_KEYS)

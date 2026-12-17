@@ -445,7 +445,9 @@ def create_app(
 
     def fill_rr(row, setup):
         price = row["entry_fill_px"]
-        target = row["tp1_price"] if (setup or {}).get("counter_trend") else row["tp2_price"]
+        policy = ((setup or {}).get("geometry") or {}).get("exit_policy") or {}
+        tp1_full = policy.get("mode") == "tp1_full" or bool((setup or {}).get("counter_trend"))
+        target = row["tp1_price"] if tp1_full else row["tp2_price"]
         if not price or price <= 0 or not target or not row["sl_price"] or row["cost_pct"] is None:
             return None
         sign = 1 if row["direction"] == "LONG" else -1

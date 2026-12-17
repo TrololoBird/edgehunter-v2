@@ -32,6 +32,7 @@ class SignalRepository(Protocol):
 
 REJECT_REASONS_RU: dict[str, str] = {
     "COURSE_PUMP_DUMP_REGIME": "Активная фаза пампа/дампа или перегретый фандинг",
+    "COURSE_PHASE_CONTEXT_MISSING": "Нет актуального контекста фазы/фандинга — вход заблокирован (fail-closed)",
     "COURSE_DUPLICATE_LEVEL": "Похожий уровень по этому сетапу уже опубликован в текущем окне",
     "MISSED_OPEN_PAST_SL": "Открытие минутной свечи на стопе или за ним",
     "MISSED_OPEN_PAST_TP1": "Открытие минутной свечи на TP1 или за ним",

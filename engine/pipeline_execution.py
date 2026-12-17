@@ -334,6 +334,16 @@ class ExecutionAndHealthMixin:
     async def _admit_course(self, zone, plan, as_of_ms, context):
         if self._core_data_gaps(plan.symbol):
             return "DATA_DEGRADED"
+        from strategies.course import check_live_entry_gate
+        live_price = None
+        if self.feed is not None and hasattr(self.feed, "store"):
+            market = self.feed.store.latest_market(plan.symbol)
+            if market is not None and len(market) > 1:
+                live_price = market[1]
+        if live_price is not None:
+            gate_reject = check_live_entry_gate(plan, live_price, getattr(plan, "structure_atr", None))
+            if gate_reject is not None:
+                return gate_reject
         available = self._vst_client.cached_contract_available(plan.symbol) if self._vst_client else None
         def admission_context():
             resolved = context() if callable(context) else context
@@ -357,17 +367,10 @@ class ExecutionAndHealthMixin:
         if self.settings.vst_mode != "active":
             return
         from core.trading_rules import order_expiry_ms, resolve_target_price
-        from strategies.course import check_live_entry_gate
-        live_price = None
-        if self.feed is not None and hasattr(self.feed, "store"):
-            market = self.feed.store.latest_market(plan.symbol)
-            if market is not None and len(market) > 1:
-                live_price = market[1]
-        if live_price is not None:
-            gate_reject = check_live_entry_gate(plan, live_price, getattr(plan, "structure_atr", None))
-            if gate_reject is not None:
-                logger.info("Skipping VST OrderIntent for %s: live entry gate %s", plan.symbol, gate_reject)
-                return
+        if plan.entry is None or plan.sl is None or plan.tp1 is None:
+            logger.warning("Skipping VST OrderIntent for %s: incomplete plan levels (entry=%s sl=%s tp1=%s)",
+                           plan.symbol, plan.entry, plan.sl, plan.tp1)
+            return
         entry_mode = getattr(plan, "entry_mode", "limit")
         order_type = "MARKET" if entry_mode == "next_open" else "LIMIT"
         tf = getattr(plan, "structure_tf", "15m")
@@ -375,8 +378,11 @@ class ExecutionAndHealthMixin:
         risk_mult = 0.5 if (tf == "15m" or is_counter) else 1.0
         expires_at = order_expiry_ms(as_of_ms, tf, entry_mode)
         tp1_val = float(plan.tp1)
-        tp2_val = float(plan.tp2) if getattr(plan, "tp2", None) else None
-        target_val = resolve_target_price(tp1_price=tp1_val, tp2_price=tp2_val, tp1_full=is_counter) or tp1_val
+        tp2_val = float(plan.tp2) if getattr(plan, "tp2", None) is not None else None
+        target_val = resolve_target_price(tp1_price=tp1_val, tp2_price=tp2_val, tp1_full=is_counter)
+        if target_val is None:
+            logger.warning("Skipping VST OrderIntent for %s: resolved target_price is None", plan.symbol)
+            return
         intent = OrderIntent(
             intent_id=f"vst:{plan.signal_id}",
             signal_id=plan.signal_id,
@@ -690,6 +696,12 @@ class ExecutionAndHealthMixin:
                 self._vst_status.update(authenticated=False, submission_enabled=False, last_error=str(exc))
                 await asyncio.sleep(15)
                 continue
+            except Exception as exc:
+                logger.exception("Unexpected error in BingX VST executor loop: %s", exc)
+                self._record_error("bingx_vst_executor", exc)
+                self._vst_status["last_error"] = f"{type(exc).__name__}: {str(exc)[:180]}"
+                await asyncio.sleep(5)
+                continue
             self._vst_pending.clear()
             try:
                 await asyncio.wait_for(self._vst_pending.wait(), timeout=5.0)
@@ -744,6 +756,7 @@ class ExecutionAndHealthMixin:
             },
             "bingx_vst": self._vst_status,
             "macro": {
+                "macro_feed_ok": self.external_feeds.macro.error_count == 0 and bool(available_macro),
                 "configured_sources": list(DEFAULT_MACRO_ENDPOINTS),
                 "available_metrics": available_macro,
                 "unavailable_metrics": [key for key in DEFAULT_MACRO_ENDPOINTS if key not in available_macro],
