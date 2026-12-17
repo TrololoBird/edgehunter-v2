@@ -275,7 +275,8 @@ def create_app(
 
     repository = SQLiteRepo(db_path)
     coin_states = coin_states if coin_states is not None else CoinStates()
-    pool = ReadOnlySQLitePool(db_path, size=2)
+    pool = ReadOnlySQLitePool(db_path, size=4)
+    parquet_sem = asyncio.Semaphore(2)
     started = time.monotonic()
     parquet_root = Path(parquet_dir if parquet_dir is not None else os.getenv("EDGEHUNTER_PARQUET_DIR", "data/parquet"))
     history = CandleHistoryProvider(parquet_root)
@@ -325,6 +326,7 @@ def create_app(
         app.state.scalp_cache = None
         app.state.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5.0))
         app.state.on_demand_sem = asyncio.Semaphore(2)
+        app.state.parquet_sem = parquet_sem
         app.state.on_demand_inflight = {}
         try:
             app.state.health_journal = await pool.pragma("PRAGMA journal_mode")
@@ -677,7 +679,12 @@ def create_app(
             if inflight.get(key) is task and task.done():
                 inflight.pop(key, None)
 
-    async def make_coin(symbol: str, timeframe: str, direction: str, signal_id: str | None = None) -> dict[str, Any]:
+    async def _fetch_pump_state(symbol: str) -> dict[str, Any]:
+        rows = await pool.fetch_all(PUMP_DUMP_STATE_SQL, (symbol,))
+        return json.loads(rows[0]["state_json"]) if rows else {}
+
+    async def make_coin(symbol: str, timeframe: str, direction: str, signal_id: str | None = None, *,
+                        pump_state: dict[str, Any] | None = None) -> dict[str, Any]:
         symbol = _normalize_symbol(symbol)
         if timeframe not in TIMEFRAME_MS:
             raise HTTPException(422, detail="Неизвестный таймфрейм")
@@ -706,7 +713,7 @@ def create_app(
                 )
                 if not linked_rows:
                     raise HTTPException(404, detail="Связанный сетап не найден для этой пары")
-            payload = await coin_view(pool, history, symbol, timeframe, now_ms=now_cur)
+            payload = await coin_view(pool, history, symbol, timeframe, now_ms=now_cur, parquet_sem=parquet_sem)
             if payload is None:
                 linked = _scalp_setup(linked_rows[0]) if linked_rows else None
                 selected = {"scenario": linked, "scenario_direction": linked["direction"] if linked else direction}
@@ -841,9 +848,8 @@ def create_app(
                     payload["price_source"] = "provisional_candle" if live_bar else "final_candle"
             payload["universe"] = {**(payload.get("universe") or {}), "symbol_contour": current_contour}
             payload["in_core"] = in_core_now
-            pd_rows = await pool.fetch_all(PUMP_DUMP_STATE_SQL, (symbol,))
-            if pd_rows:
-                pd_st = json.loads(pd_rows[0]["state_json"])
+            pd_st = pump_state if pump_state is not None else await _fetch_pump_state(symbol)
+            if pd_st:
                 payload["backside_short_plan"] = pd_st.get("backside_short_plan")
                 payload["continuation_long_plan"] = pd_st.get("continuation_long_plan")
                 payload["pump_trade_plan"] = pd_st.get("pump_trade_plan") or pd_st.get("backside_short_plan") or pd_st.get("continuation_long_plan")
@@ -1125,9 +1131,9 @@ def create_app(
 
     references_cache: dict[tuple[str, int], tuple[float, dict[str, float]]] = {}
 
-    async def chart_references(payload: dict[str, Any], symbol: str) -> dict[str, Any]:
-        rows = await pool.fetch_all(PUMP_DUMP_STATE_SQL, (symbol,))
-        state = json.loads(rows[0]["state_json"]) if rows else {}
+    async def chart_references(payload: dict[str, Any], symbol: str, *,
+                               pump_state: dict[str, Any] | None = None) -> dict[str, Any]:
+        state = pump_state if pump_state is not None else await _fetch_pump_state(symbol)
         now = _now_ms()
         result = {**payload, "zones": coalesce_chart_flips(payload.get("zones") or (), payload.get("tick_size"))}
         if (state.get("phase") not in {"NEUTRAL", "COMPRESSION", None}
@@ -1145,7 +1151,8 @@ def create_app(
             btc_tags = (btc.get("coin_state") or {}).get("context_tags") or {}
             btc_move = btc_tags.get("btc_change_15m")
             if btc_move is None and symbol != "BTCUSDT":
-                minute = await asyncio.to_thread(history.candles, "BTCUSDT", "1m", as_of_ms=now, max_items=16)
+                async with parquet_sem:
+                    minute = await asyncio.to_thread(history.candles, "BTCUSDT", "1m", as_of_ms=now, max_items=16)
                 if len(minute) == 16 and minute[-1].ts_ms - minute[0].ts_ms == 900_000 and minute[0].close > 0:
                     btc_move = (minute[-1].close / minute[0].close - 1) * 100
             tags["btc_change_15m"] = btc_move
@@ -1161,9 +1168,10 @@ def create_app(
             if cached_ref and time.monotonic() - cached_ref[0] < 90:
                 daily = cached_ref[1]
             else:
-                daily = await asyncio.to_thread(
-                    load_daily_reference, history, symbol, now, result["timeframe"], result.get("candles") or (),
-                )
+                async with parquet_sem:
+                    daily = await asyncio.to_thread(
+                        load_daily_reference, history, symbol, now, result["timeframe"], result.get("candles") or (),
+                    )
                 if not daily.get("ppoc_1d") and not result.get("in_core") and result["timeframe"] != "15m":
                     fetched = await _fetch_binance_klines(
                         symbol, "15m", session=app.state.http_session, sem=app.state.on_demand_sem,
@@ -1205,9 +1213,15 @@ def create_app(
                 context = json.loads(event.pop("context_json") or "{}") or {}
                 event["plan"] = context.get("plan")
                 event["local_hl_5m"] = context.get("local_hl_5m")
-                payload = await make_coin(norm_symbol, tf, direction, None)
-                return {**await chart_references(payload, norm_symbol), "selected_pump_event": event}
-        return await chart_references(await make_coin(norm_symbol, tf, direction, signal_id), norm_symbol)
+                pump_state = await _fetch_pump_state(norm_symbol)
+                payload = await make_coin(norm_symbol, tf, direction, None, pump_state=pump_state)
+                return {**await chart_references(payload, norm_symbol, pump_state=pump_state), "selected_pump_event": event}
+        pump_state = await _fetch_pump_state(norm_symbol)
+        return await chart_references(
+            await make_coin(norm_symbol, tf, direction, signal_id, pump_state=pump_state),
+            norm_symbol,
+            pump_state=pump_state,
+        )
 
     @app.get("/api/funnel")
     async def funnel(

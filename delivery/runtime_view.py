@@ -212,7 +212,8 @@ def load_daily_reference(history, symbol: str, now_ms: int, timeframe: str, cand
     return daily_volume_reference(MarketSnapshot(symbol, now_ms, **series))
 
 
-async def coin_view(pool, history, symbol, timeframe, *, now_ms: int | None = None):
+async def coin_view(pool, history, symbol, timeframe, *, now_ms: int | None = None,
+                    parquet_sem: asyncio.Semaphore | None = None):
     payload = await read_snapshot(pool, "coin", symbol)
     if payload is None:
         return None
@@ -220,19 +221,34 @@ async def coin_view(pool, history, symbol, timeframe, *, now_ms: int | None = No
     candle_end_ms = now_ms if now_ms is not None else stamp
     live = payload.pop("live_candles", {}).get(timeframe)
     tail = payload.pop("final_candles_1m", ())
-    rows = await asyncio.to_thread(
-        _load_coin_candles, history, symbol, timeframe,
-        end_ms=candle_end_ms, snapshot_ms=stamp, live=live, tail=tail,
-    )
+    if parquet_sem is not None:
+        async with parquet_sem:
+            rows = await asyncio.to_thread(
+                _load_coin_candles, history, symbol, timeframe,
+                end_ms=candle_end_ms, snapshot_ms=stamp, live=live, tail=tail,
+            )
+    else:
+        rows = await asyncio.to_thread(
+            _load_coin_candles, history, symbol, timeframe,
+            end_ms=candle_end_ms, snapshot_ms=stamp, live=live, tail=tail,
+        )
     width = TIMEFRAME_MS[timeframe]
     live_flows = payload.get("flows", ())
     flow_archive_error: str | None = None
     if rows:
-        flows, flow_archive_error = await asyncio.to_thread(
-            _load_coin_flows, history, symbol, timeframe,
-            start_ms=(rows[0]["ts_ms"] if payload.get("in_core") else candle_end_ms - 500 * width),
-            end_ms=rows[-1]["ts_ms"] + width, live_flows=live_flows,
-        )
+        if parquet_sem is not None:
+            async with parquet_sem:
+                flows, flow_archive_error = await asyncio.to_thread(
+                    _load_coin_flows, history, symbol, timeframe,
+                    start_ms=(rows[0]["ts_ms"] if payload.get("in_core") else candle_end_ms - 500 * width),
+                    end_ms=rows[-1]["ts_ms"] + width, live_flows=live_flows,
+                )
+        else:
+            flows, flow_archive_error = await asyncio.to_thread(
+                _load_coin_flows, history, symbol, timeframe,
+                start_ms=(rows[0]["ts_ms"] if payload.get("in_core") else candle_end_ms - 500 * width),
+                end_ms=rows[-1]["ts_ms"] + width, live_flows=live_flows,
+            )
     else:
         flows = live_flows
     checklist = dict(payload.get("checklist") or {})
