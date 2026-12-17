@@ -214,7 +214,8 @@ def observe_breakout(
         oi_qty=oi_qty, cvd_anomaly=cvd_anomaly,
     )
     if zone_broken and zone_close is not None:
-        candidate = "DISPLACED", zone_close.close, close_ms, None, distance / displacement_atr
+        disp_ratio = (distance / displacement_atr) if (displacement_atr and displacement_atr > 0) else None
+        candidate = "DISPLACED", zone_close.close, close_ms, None, disp_ratio
     if candidate is None:
         return _close_unconfirmed_sweep(state, observed_ms, close_ms, bar), None
     kind, price, stamp, reclaim_bars, reclaim_displacement_atr = candidate
