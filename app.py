@@ -2205,67 +2205,86 @@ class EdgeHunterApp:
                 pending = dict.fromkeys(self.feed.symbols if scheduled else ())
                 if scheduled:
                     self._last_analyzed = time.monotonic()
-                while pending or self._priority_symbols:
-                    if self._priority_symbols:
-                        symbol = next(iter(self._priority_symbols))
-                        del self._priority_symbols[symbol]
-                    else:
-                        symbol = next(iter(pending))
-                    pending.pop(symbol, None)
-                    if symbol not in self.feed.symbols:
-                        continue
-                    now_ms = _exchange_now_ms()
-                    try:
-                        snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=now_ms)
-                        fresh_phase = self._fresh_phase_context(symbol, snapshot.price)
-                        result = await analyze_market(snapshot, self.feed, self.external_snapshot,
-                            self.repo,
-                            phase_context={**fresh_phase,
-                                           "stop_buffer_fraction": self.settings.course_stop_buffer_fraction,
-                                           "adverse_flush_oi_pct": self.settings.course_adverse_flush_oi_pct,
-                                           **self.feed.pump_regime(symbol)},
-                            admit_course=self._admit_course, retire_pending=self._retire_course_pending,
-                            coin_states=self.coin_states, level_engine=self._level_engine,
-                            publish_snapshot=self._publish_coin_snapshot,
-                            bar_decisions=self._course_bar_decisions,
-                            archive_decisions=self.course_archive.submit if self.course_archive.enabled else None)
-                        gaps = result.get("course_data_gaps", ())
-                        self._course_global_gaps.update(gaps)
-                        if "1m" in gaps:
-                            slot = snapshot.as_of_ms // 60_000
-                            if self._gap_slots.get(symbol) != slot:
-                                self._gap_slots[symbol] = slot
-                                self._unique_gap_slots["symbol_minutes"] += 1
-                                if snapshot.as_of_ms % 60_000 < 10_000:
-                                    self._unique_gap_slots["first_seen_in_first_10s"] += 1
-                            if self._repair_slots.get(symbol) != slot and "history_warmup" not in gaps:
-                                missing = self.feed.store.find_candle_gaps(
-                                    symbol, "1m", as_of_ms=snapshot.as_of_ms, lookback_bars=14,
-                                )
-                                # Allow the just-closed bar to arrive before scheduling REST repair.
-                                due = [(start, end) for start, end in missing if end <= snapshot.as_of_ms - 10_000
-                                       or start < (slot - 1) * 60_000]
-                                if due:
-                                    self._repair_slots[symbol] = slot
-                                    self._unique_gap_slots["repair_requests"] += 1
-                                    self.feed.request_minute_repair(symbol, due[0][0], due[-1][1])
-                        for tf in result.get("course_affected_tfs", ()):
-                            self._course_readiness_skips[tf].update(gaps)
-                        strategy_counts = result.get("strategy_results_by_strategy", {})
-                        self.reject_diagnostics.record(
-                            snapshot.as_of_ms, strategy_counts,
-                            result.get("degraded_fields_by_strategy", {}),
-                            result.get("structure_decisions", ()),
-                            result.get("course_structure_counts"),
-                        )
-                    except Exception as exc:
-                        self._record_error("strategy_evaluation", exc, symbol=symbol, as_of_ms=now_ms)
-                        continue
-                    try:
-                        await self._update_zone_watches(snapshot, result["structure_levels"])
-                    except Exception as exc:
-                        self._record_error("breakout_watch", exc, symbol=symbol, as_of_ms=now_ms)
-                    await asyncio.sleep(0.01)
+                batch: list[str] = []
+                seen_batch: set[str] = set()
+                while self._priority_symbols:
+                    sym = next(iter(self._priority_symbols))
+                    del self._priority_symbols[sym]
+                    if sym in self.feed.symbols and sym not in seen_batch:
+                        seen_batch.add(sym)
+                        batch.append(sym)
+                for sym in pending:
+                    if sym in self.feed.symbols and sym not in seen_batch:
+                        seen_batch.add(sym)
+                        batch.append(sym)
+                sem = asyncio.Semaphore(8)
+
+                async def _process_symbol(symbol: str) -> None:
+                    assert self.feed is not None
+                    async with sem:
+                        if self._stop.is_set():
+                            return
+                        sym_now_ms = _exchange_now_ms()
+                        try:
+                            snapshot = self.feed.store.build_snapshot(symbol, as_of_ms=sym_now_ms)
+                            fresh_phase = self._fresh_phase_context(symbol, snapshot.price)
+                            result = await analyze_market(
+                                snapshot, self.feed, self.external_snapshot, self.repo,
+                                phase_context={**fresh_phase,
+                                               "stop_buffer_fraction": self.settings.course_stop_buffer_fraction,
+                                               "adverse_flush_oi_pct": self.settings.course_adverse_flush_oi_pct,
+                                               **self.feed.pump_regime(symbol)},
+                                admit_course=self._admit_course, retire_pending=self._retire_course_pending,
+                                coin_states=self.coin_states, level_engine=self._level_engine,
+                                publish_snapshot=self._publish_coin_snapshot,
+                                bar_decisions=self._course_bar_decisions,
+                                archive_decisions=self.course_archive.submit if self.course_archive.enabled else None,
+                            )
+                            gaps = result.get("course_data_gaps", ())
+                            self._course_global_gaps.update(gaps)
+                            if "1m" in gaps:
+                                slot = snapshot.as_of_ms // 60_000
+                                if self._gap_slots.get(symbol) != slot:
+                                    self._gap_slots[symbol] = slot
+                                    self._unique_gap_slots["symbol_minutes"] += 1
+                                    if snapshot.as_of_ms % 60_000 < 10_000:
+                                        self._unique_gap_slots["first_seen_in_first_10s"] += 1
+                                if self._repair_slots.get(symbol) != slot and "history_warmup" not in gaps:
+                                    missing = self.feed.store.find_candle_gaps(
+                                        symbol, "1m", as_of_ms=snapshot.as_of_ms, lookback_bars=14,
+                                    )
+                                    due = [(start, end) for start, end in missing if end <= snapshot.as_of_ms - 10_000
+                                           or start < (slot - 1) * 60_000]
+                                    if due:
+                                        self._repair_slots[symbol] = slot
+                                        self._unique_gap_slots["repair_requests"] += 1
+                                        self.feed.request_minute_repair(symbol, due[0][0], due[-1][1])
+                            if "history_warmup" not in gaps:
+                                for gap_tf in ("5m", "15m", "1h", "4h"):
+                                    if gap_tf in gaps:
+                                        for g_start, g_end in self.feed.store.find_candle_gaps(
+                                            symbol, gap_tf, as_of_ms=snapshot.as_of_ms, lookback_bars=24,
+                                        ):
+                                            self.feed.request_candle_repair(symbol, gap_tf, g_start, g_end)
+                            for tf in result.get("course_affected_tfs", ()):
+                                self._course_readiness_skips[tf].update(gaps)
+                            strategy_counts = result.get("strategy_results_by_strategy", {})
+                            self.reject_diagnostics.record(
+                                snapshot.as_of_ms, strategy_counts,
+                                result.get("degraded_fields_by_strategy", {}),
+                                result.get("structure_decisions", ()),
+                                result.get("course_structure_counts"),
+                            )
+                        except Exception as exc:
+                            self._record_error("strategy_evaluation", exc, symbol=symbol, as_of_ms=sym_now_ms)
+                            return
+                        try:
+                            await self._update_zone_watches(snapshot, result["structure_levels"])
+                        except Exception as exc:
+                            self._record_error("breakout_watch", exc, symbol=symbol, as_of_ms=sym_now_ms)
+
+                if batch:
+                    await asyncio.gather(*(_process_symbol(sym) for sym in batch))
                 if scheduled:
                     try:
                         await self._evaluate_pump_dump_outcomes(now_ms)

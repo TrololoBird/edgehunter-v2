@@ -132,18 +132,6 @@ class TelegramDelivery:
         if rolled:
             bars = self._merge_closed_candles(bars, rolled, width, as_of_ms)
             snapshot = replace(snapshot, **{f"candles_{tf}": bars})
-            if closed_series(snapshot, tf, lookback=90):
-                return snapshot
-        # Parquet flushes lag newly closed 1h/4h bars by seconds right at bar close or restart.
-        await asyncio.sleep(1.5)
-        retried = await asyncio.to_thread(self.history.candles, symbol, tf, as_of_ms=as_of_ms, max_items=100)
-        snapshot = replace(snapshot, **{f"candles_{tf}": retried or bars})
-        if closed_series(snapshot, tf, lookback=90):
-            return snapshot
-        fetched = await _fetch_binance_klines(symbol, tf, limit=100)
-        if fetched:
-            bars = self._merge_closed_candles(retried or bars, fetched, width, as_of_ms)
-            snapshot = replace(snapshot, **{f"candles_{tf}": bars})
         return snapshot
 
     async def _publish(self, row, coin):
@@ -291,10 +279,11 @@ class _DeliveryServer(uvicorn.Server):
 async def serve_delivery(db_path, parquet_path, port):
     settings = load_runtime_config()
     repo = SQLiteRepo(db_path)
+    await repo.initialize()
     pool = ReadOnlySQLitePool(db_path, size=2)
     renderer = CardRenderer(workers=4)
     app = create_app(db_path=db_path, parquet_dir=parquet_path,
-                     initialize_db=True)
+                     initialize_db=False)
     stop_event = asyncio.Event()
     server = _DeliveryServer(uvicorn.Config(
         app, host="127.0.0.1", port=port,

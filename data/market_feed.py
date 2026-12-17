@@ -1178,6 +1178,12 @@ class MarketFeed(UniverseManager, GapRecovery):
             ):
                 self._queue_macro_gap(symbol, tf, g_start, g_end)
 
+    def request_candle_repair(self, symbol: str, timeframe: str, start_ms: int, end_ms: int) -> None:
+        if timeframe == "1m":
+            self.request_minute_repair(symbol, start_ms, end_ms)
+        elif timeframe in ("5m", "15m", "1h", "4h", "1d", "1w"):
+            self._queue_macro_gap(symbol, timeframe, start_ms, end_ms)
+
     def _prime_history_limit(self, symbol: str, tf: str, stamp: int, limit: int) -> int | None:
         width = TIMEFRAME_MS[tf]
         existing = self.store.candles(symbol, tf, as_of_ms=stamp, max_items=limit, require_taker_buy_quote=False)
@@ -1942,7 +1948,10 @@ class MarketFeed(UniverseManager, GapRecovery):
         if timeframe == "1m":
             self._publish_minute_rollups(symbol, candle)
         else:
-            self._publish_structure_close(symbol, timeframe, ts + TIMEFRAME_MS[timeframe])
+            close_ms = ts + TIMEFRAME_MS[timeframe]
+            if timeframe == "15m":
+                self.enqueue_phase_close((symbol, close_ms))
+            self._publish_structure_close(symbol, timeframe, close_ms)
 
     def _publish_minute_rollups(self, symbol: str, candle: Candle) -> None:
         rolled = self.store.rollup_from_1m(symbol, candle)
@@ -1954,8 +1963,6 @@ class MarketFeed(UniverseManager, GapRecovery):
                 self._live_candles.pop((symbol, tf), None)
             if tf == "15m":
                 self.enqueue_phase_close((symbol, close_ms))
-            elif tf == "5m":
-                self.enqueue_phase_close((symbol, close_ms, "5m"))
         if rolled:
             self._put_event("structure_closes", self.structure_closes, symbol)
 
@@ -2098,10 +2105,10 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     async def _watch(self, venue, kind, key, method, args, consume):
         delay = 1.0
+        watch_timeout_s = 300.0 if kind == "liquidations" else 90.0
         while not self._stop.is_set():
             try:
-                # Sparse liquidation subscriptions can wait indefinitely for a trade.
-                result = await method(*args)
+                result = await asyncio.wait_for(method(*args), timeout=watch_timeout_s)
                 self._stream_keys.add(key)
                 stamp = now_ms()
                 if kind == "trades":
@@ -2213,7 +2220,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._messages += 1
         if row.get("x") is True:
             symbol, timeframe = row.get("s"), row.get("i")
-            if symbol and timeframe in ("1d", "1w"):
+            if symbol and timeframe in ("5m", "15m", "1h", "4h", "1d", "1w"):
                 stamp = int(row["t"])
                 width = TIMEFRAME_MS[timeframe]
                 previous = self.store.latest_candle(symbol, timeframe, as_of_ms=stamp, require_taker_buy_quote=False)
@@ -2232,6 +2239,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         if previous is not None and agg_id <= previous:
             return False
         if previous is not None and agg_id != previous + 1:
+            # Mark a local discontinuity and schedule minute re-anchoring without wiping RAM CVD history.
             self._cvd_reseed_after[key] = (stamp // MINUTE_MS + 1) * MINUTE_MS
             self.minute_counts[f"agg_trade_gap:{venue}"] += 1
             previous_stamp = self._trade_cursors.get(key, (stamp, None))[0]
@@ -2239,18 +2247,6 @@ class MarketFeed(UniverseManager, GapRecovery):
             for minute in tuple(buckets):
                 if minute >= previous_stamp // MINUTE_MS * MINUTE_MS:
                     del buckets[minute]
-            if venue == BINANCE:
-                self._cvd_seed_cutoffs.pop(symbol, None)
-                self._futures_cvd.pop(symbol, None)
-                self._unseeded_trade_minutes.pop(symbol, None)
-                self.store.reset_cvd(symbol, "futures_cvd")
-            else:
-                self._spot_seed_cutoffs.pop(symbol, None)
-                self._spot_cvd.pop(symbol, None)
-                self._spot_turnover.pop(symbol, None)
-                self._spot_flow.pop(symbol, None)
-                self._unseeded_spot_minutes.pop(symbol, None)
-                self.store.reset_cvd(symbol, "spot_cvd")
         self._agg_trade_ids[key] = agg_id
         self._agg_trade_waiting.discard(key)
         return True
@@ -3167,7 +3163,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 on_connected=lambda k: self._picows_connected(k),
                 on_disconnected=self._picows_disconnected,
                 on_data_frame=self._picows_data_frame,
-                chunk_size=90,
+                chunk_size=30,
             )
             for key in macro_klines.shard_keys:
                 self._scheduled_stream_keys.add(key)

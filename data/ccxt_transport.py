@@ -612,9 +612,9 @@ class MultiExchangeTransport:
 
     @staticmethod
     def _is_rest_network_failure(exc: Exception) -> bool:
-        return isinstance(exc, NetworkError) or (
-            isinstance(exc, TimeoutError) and not isinstance(exc, RestStageTimeout)
-        )
+        if isinstance(exc, RestStageTimeout):
+            return exc.stage in ("http", "network")
+        return isinstance(exc, (NetworkError, TimeoutError))
 
     async def binance_klines(self, symbol: str, timeframe: str, limit: int,
                              *, interactive: bool = False, start_ms: int | None = None,

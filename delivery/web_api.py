@@ -607,6 +607,12 @@ def create_app(
         symbol = _normalize_symbol(symbol)
         if timeframe not in TIMEFRAME_MS:
             raise HTTPException(422, detail="Неизвестный таймфрейм")
+        health_clock = await read_snapshot(pool, "system", "health") or {}
+        clock_off = health_clock.get("clock_offset_ms")
+        if clock_off is None:
+            clock_off = (health_clock.get("market_coverage") or {}).get("clock_offset_ms")
+        if clock_off is not None:
+            set_clock_offset_ms(clock_off)
         ttl_s = 30.0 if timeframe in {"1h", "4h", "1d", "1w"} else 10.0
         now_cur = _now_ms()
         width = TIMEFRAME_MS[timeframe]
@@ -633,19 +639,7 @@ def create_app(
                 raise HTTPException(404, detail="Связанный сетап не найден для этой пары")
         payload = await coin_view(pool, history, symbol, timeframe, now_ms=now_cur, parquet_sem=parquet_sem)
         if payload is None:
-            linked = _scalp_setup(linked_rows[0]) if linked_rows else None
-            selected = {"scenario": linked, "scenario_direction": linked["direction"] if linked else direction}
-            cached = on_demand_cache.get((symbol, timeframe))
-            if cached is not None and started < cached[0] and cached[1].get("bar_completeness") == "complete":
-                return {**cached[1], **selected}
-            fallback = await _singleflight_fallback(symbol, timeframe, direction)
-            if fallback is None:
-                raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
-            if len(on_demand_cache) >= 128:
-                on_demand_cache.clear()
-            if fallback.get("bar_completeness") == "complete":
-                on_demand_cache[(symbol, timeframe)] = (min(started + 45.0, close_deadline), fallback)
-            return {**fallback, **selected}
+            raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
         history_zones = await pool.fetch_all("""
             SELECT zone_id,low_price AS low,high_price AS high,side,score,sources_json,
                    confirmed_at,structure_json FROM zones

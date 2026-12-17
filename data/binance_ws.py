@@ -506,19 +506,26 @@ class BinanceFuturesDepthStream(BinanceShardedWS):
         self._on_depth20(symbol, ts_ms, bids, asks)
 
 
+NATIVE_KLINE_TIMEFRAMES = ("5m", "15m", "1h", "4h", "1d", "1w")
+
+
 class BinanceMacroKlinesStream(BinanceShardedWS):
-    """Direct sharded picows client for Binance USD-M 1d & 1w klines."""
+    """Direct sharded picows client for Binance USD-M native klines (5m, 15m, 1h, 4h, 1d, 1w)."""
 
     def __init__(self, symbols: Sequence[str], *, on_kline: Callable[[dict, int | None], None],
-                 chunk_size: int = 90, **kw) -> None:
+                 timeframes: Sequence[str] = NATIVE_KLINE_TIMEFRAMES,
+                 chunk_size: int = 30, **kw) -> None:
         self.symbols = tuple(dict.fromkeys(s.upper() for s in symbols if s))
+        self.timeframes = tuple(timeframes)
         self._on_kline = on_kline
         self._seen_closed: dict[tuple[str, str], int] = {}
-        super().__init__(self.symbols, market="futures", stream_prefix="binanceusdm:macro_klines",
-                         chunk_size=chunk_size, max_chunk_size=95, **kw)
+        max_symbols = max(1, 200 // max(1, len(self.timeframes)))
+        effective_chunk = min(chunk_size, max_symbols)
+        super().__init__(self.symbols, market="futures", stream_prefix="binanceusdm:native_klines",
+                         chunk_size=effective_chunk, max_chunk_size=max_symbols, **kw)
 
     def _build_params(self, shard: Sequence[str]) -> list[str]:
-        return [f"{sym.lower()}@kline_{tf}" for sym in shard for tf in ("1d", "1w")]
+        return [f"{sym.lower()}@kline_{tf}" for sym in shard for tf in self.timeframes]
 
     def _dispatch_message(self, shard_key: str, msg: object) -> None:
         data = msg.get("data") if isinstance(msg, dict) and "data" in msg else msg
@@ -536,6 +543,9 @@ class BinanceMacroKlinesStream(BinanceShardedWS):
         if row.get("x") is True:
             self._seen_closed[key] = ts
         self.messages += 1
+
+
+BinanceNativeKlinesStream = BinanceMacroKlinesStream
 
 
 class BinanceSpotTradesStream(BinanceShardedWS):
