@@ -22,7 +22,7 @@ echo 'OK JS and shell syntax'
 import importlib.metadata, os, pathlib, sqlite3, subprocess, time, tomllib
 import app
 from config import VST_BASE_URL, load_runtime_config
-from execution.bingx_vst_adapter import assert_vst_endpoint
+from execution.bingx_vst_executor import assert_vst_rest_url as assert_vst_endpoint
 assert callable(app.main)
 assert_vst_endpoint(VST_BASE_URL)
 for name in ("ccxt", "polars", "picows"):

@@ -1,5 +1,6 @@
 """Telegram market notifications crossing the process boundary."""
 
+import aiohttp
 import asyncio
 import base64
 import json
@@ -161,11 +162,19 @@ async def _dispatch_claim(bot, repo, settings, row) -> None:
         logger.warning("Telegram outbox permanent failure for row %s: %s", row["id"], type(exc).__name__)
     except TelegramRetryAfter as exc:
         await _reschedule_claim(repo, row, ttl_ms, exc.seconds)
+    except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+        attempts = int(row.get("attempts") or 0)
+        backoff_s = min(30.0, 2.0 * (2 ** min(attempts, 4)))
+        logger.warning(
+            "Telegram outbox transient error for row %s (attempt=%d, retry=%.1fs): %s",
+            row["id"], attempts, backoff_s, type(exc).__name__,
+        )
+        await _reschedule_claim(repo, row, ttl_ms, backoff_s)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        await repo.finish_delivery(row["id"], "AMBIGUOUS")
-        logger.warning("Telegram outbox result ambiguous for row %s: %s", row["id"], type(exc).__name__)
+        await repo.finish_delivery(row["id"], "FAILED")
+        logger.warning("Telegram outbox unexpected error for row %s: %s", row["id"], type(exc).__name__)
     else:
         if followup_ids:
             await _finish_followup(repo, row, result)

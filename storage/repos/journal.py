@@ -3,12 +3,15 @@
 import asyncio
 import json
 import time
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from storage import trade_journal
 
 
 
 class JournalRepository:
+
+    if TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Any: ...
     async def activate_rules(self, fingerprint: str, now_ms: int) -> int:
         def write():
             with self._connection() as db:

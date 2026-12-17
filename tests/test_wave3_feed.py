@@ -27,17 +27,6 @@ def test_closed_minute_rollup_rejects_duplicates_and_uses_same_ohlcv_as_ui():
     assert core == Candle(**chart) == Candle(0, 10, 15, 9, 14.5, 10, 110, 55)
 
 
-def test_late_oi_cannot_replace_advanced_5m_state():
-    from dataclasses import asdict
-    from engine.detectors.pump_dump import SymbolPumpDumpState, phase_oi_retry_can_replay
-
-    initial = SymbolPumpDumpState("TESTUSDT", last_5m_bar_ts_ms=300_000)
-    newer = SymbolPumpDumpState("TESTUSDT", last_5m_bar_ts_ms=600_000, cooldowns={"BSE_SHORT": 620_000})
-    assert phase_oi_retry_can_replay(initial, asdict(initial))
-    assert not phase_oi_retry_can_replay(newer, asdict(initial))
-    assert newer.cooldowns["BSE_SHORT"] == 620_000
-
-
 def test_historic_alt_oi_preserves_qty_when_causal_price_missing():
     from data.market_feed import historical_alt_oi_point
 

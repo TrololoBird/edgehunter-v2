@@ -28,10 +28,8 @@
 .event-feed{max-height:420px;overflow:auto}
 .event-feed th{position:sticky;top:0;background:var(--card)}
 #anomaly-content td:nth-child(5),#pump-dump-content td:nth-child(5),#pump-dump-content td:last-child{white-space:normal}
-#screener-content,#pump-dump-content{max-height:68vh;overflow:auto}
-#screener-content th,#pump-dump-content th,.scalp-desktop th{position:sticky;top:0;background:var(--card);z-index:1}
-#screener-content td:nth-child(12){white-space:normal;max-width:30ch}
-#screener-content td:nth-child(13){min-width:94px}
+#pump-dump-content{max-height:68vh;overflow:auto}
+#pump-dump-content th,.scalp-desktop th{position:sticky;top:0;background:var(--card);z-index:1}
 .scalp-desktop{max-height:72vh;overflow:auto}
 .scalp-desktop td:nth-child(5){white-space:normal;max-width:30ch}
 #scenario-state.badge{border-radius:8px;line-height:1.4;white-space:normal}
@@ -41,8 +39,6 @@
   .chart-panel .panel-head{display:grid;gap:8px}
   .chart-panel .toolbar{justify-content:flex-start}
   .chart-grid,.bottom-grid{grid-template-columns:minmax(0,1fr)}
-  #screener-content td:nth-child(12){overflow-wrap:anywhere}
-  #screener-content details{text-align:right}
   .tabs{gap:2px;padding:7px 6px}
   .tabs button{padding:7px 6px;font-size:11px}
 }
@@ -109,7 +105,6 @@
   color: var(--red);
   text-align: center;
 }
-.screener-error { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .scalp-filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
 .scalp-filters label { display: grid; gap: 4px; color: var(--muted); font-size: 11px; }
 .scalp-filters input, .scalp-filters select { min-width: 0; }

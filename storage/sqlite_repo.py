@@ -295,8 +295,10 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             yield connection
 
     async def initialize(self) -> None:
-        """Create the six-table schema and enable WAL mode."""
+        """Create the schema (including VST v2 tables) and enable WAL mode."""
         await self._run_write(self._initialize_sync)
+        from execution.bingx_vst_executor import ensure_vst_schema
+        await asyncio.to_thread(ensure_vst_schema, self.db_path)
 
     async def _run_write(self, operation: Any, *args: Any) -> Any:
         """Serialize this repository's writes while keeping SQLite off the event loop."""
@@ -821,7 +823,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             SELECT s.signal_id, s.symbol, s.zone_id, z.low_price, z.high_price,
                    s.entered_at_ms
             FROM signals s JOIN zones z USING(zone_id)
-            WHERE s.strategy_id IN ('SFP_REVERSAL','TREND_BREAKOUT')
+            WHERE s.strategy_id IN ('BREAKOUT_RETEST','SFP_REVERSAL','TREND_BREAKOUT')
               AND s.entered_at_ms IS NOT NULL
         """)
         trade_journal.backfill_model(connection)

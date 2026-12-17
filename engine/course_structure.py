@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from statistics import median
 
+from core.trading_rules import two_consecutive_closes_beyond
 from core.types import Candle, MarketSnapshot, StructureLevel, Zone
 from snapshot.store import TIMEFRAME_MS
 
@@ -344,9 +345,9 @@ def _approach_before_touch(approach_extreme, swing, favorable):
 def zone_freshness(meta: StructureLevel, bars: tuple[Candle, ...], sign: int) -> tuple[str, int | None]:
     """Classify closed-bar reactions using distance measured toward the favorable side."""
     near, far = sorted((sign * meta.value_low, sign * meta.value_high), reverse=True)
-    core_near = near - 0.15 * max(0.0, near - far)
+    core_near = near - 0.35 * max(0.0, near - far)
     outer = sign * structure_bounds(meta)[0 if sign > 0 else 1]
-    min_reaction = max(0.0, (near - outer) * 1.5)
+    min_reaction = max(0.0, (near - outer) * 2.0)
     state, swing, approach_extreme = "FRESH", None, near
     state_at = None
     width = TIMEFRAME_MS[meta.timeframe]
@@ -384,7 +385,7 @@ def _inside_zone_side(bars, outer, sign):
 
 
 def _closed_beyond_zone(bars, index, outer, sign):
-    return index and sign * (bars[index - 1].close - outer) < 0 and sign * (bars[index].close - outer) < 0
+    return bool(index) and two_consecutive_closes_beyond(bars[index - 1].close, bars[index].close, outer, sign)
 
 
 def _zone(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign: int) -> Zone:
@@ -439,7 +440,7 @@ def _refine_poc_flip(symbol, mirror, post, sign, swing, original):
 def _poc_zones(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign: int,
                history: tuple[Candle, ...] = ()) -> list[Zone]:
     parent = _zone(symbol, meta, bars, sign)
-    broken_at = parent.structure.invalidated_at_ms
+    broken_at = parent.structure.invalidated_at_ms if parent.structure is not None else None
     if broken_at is None:
         return [parent]
     post = tuple(bar for bar in bars if bar.ts_ms >= broken_at)

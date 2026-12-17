@@ -211,9 +211,6 @@ class PumpDumpSignal:
     send_to_telegram: bool = False
     macro_invalidation: Optional[float] = None
     local_invalidation: Optional[float] = None
-    local_hl_5m: Optional[float] = None
-    backside_short_plan: Optional[dict[str, Any]] = None
-    continuation_long_plan: Optional[dict[str, Any]] = None
     pump_trade_plan: Optional[dict[str, Any]] = None
     drawdown_from_high_pct: Optional[float] = None
 
@@ -261,11 +258,7 @@ class SymbolPumpDumpState:
     last_basis: Optional[float] = None
     dump_bars: int = 0
     last_dump_signal_id: Optional[str] = None
-    local_hl_5m: Optional[float] = None
-    last_5m_bar_ts_ms: int = 0
     drawdown_from_high_pct: Optional[float] = None
-    backside_short_plan: Optional[dict[str, Any]] = None
-    continuation_long_plan: Optional[dict[str, Any]] = None
     pump_trade_plan: Optional[dict[str, Any]] = None
     cooldowns: dict[str, int] = field(default_factory=dict)
     shadow_rejections: dict[str, dict[str, str | int]] = field(default_factory=dict)
@@ -290,8 +283,7 @@ class SymbolPumpDumpState:
 
 
 def phase_oi_retry_can_replay(current: SymbolPumpDumpState, baseline: dict) -> bool:
-    return (current.last_5m_bar_ts_ms == baseline.get("last_5m_bar_ts_ms", 0)
-            and current.cooldowns == baseline.get("cooldowns", {}))
+    return current.cooldowns == baseline.get("cooldowns", {})
 
 
 def _closed_bars(candles: Optional[Sequence[Candle]], tf_ms: int, as_of_ms: int) -> list[Candle]:
@@ -772,39 +764,6 @@ class PumpDumpEngine:
             derivatives=derivatives, oi_samples=oi_samples, oi_as_of_ms=oi_as_of_ms,
         )
 
-    def evaluate_5m_state(
-        self,
-        st: SymbolPumpDumpState,
-        snapshot: MarketSnapshot,
-        spot_flow: Sequence[tuple[int, float, float]] = (),
-        liquidations: Sequence[LiquidationPoint] = (),
-        *,
-        derivatives: Optional[dict[str, Any]] = None,
-        oi_samples: Sequence[tuple[int, float]] = (),
-        oi_as_of_ms: Optional[int] = None,
-    ) -> Optional[PumpDumpSignal]:
-        feat = compute_pump_dump_features(
-            snapshot, spot_flow, liquidations,
-            derivatives=derivatives, oi_samples=oi_samples, oi_as_of_ms=oi_as_of_ms,
-            config=self.config, bid_depth_history=st.bid_depth_history,
-        )
-        return self._evaluate_bse_5m(st, feat)
-
-    def evaluate_5m(
-        self,
-        snapshot: MarketSnapshot,
-        spot_flow: Sequence[tuple[int, float, float]] = (),
-        liquidations: Sequence[LiquidationPoint] = (),
-        *,
-        derivatives: Optional[dict[str, Any]] = None,
-        oi_samples: Sequence[tuple[int, float]] = (),
-        oi_as_of_ms: Optional[int] = None,
-    ) -> Optional[PumpDumpSignal]:
-        return self.evaluate_5m_state(
-            self.get_state(snapshot.symbol), snapshot, spot_flow, liquidations,
-            derivatives=derivatives, oi_samples=oi_samples, oi_as_of_ms=oi_as_of_ms,
-        )
-
     def _qualify_pump(self, st: SymbolPumpDumpState, feat: PumpDumpFeatures) -> bool:
         """Section 5.2 Pump Qualification: 1h-12h expansion, Vol_1h spike, and perp dominance."""
         cfg = self.config
@@ -885,20 +844,6 @@ class PumpDumpEngine:
                 st.bse_lh_ts_ms = None
             if feat.basis_pct is not None:
                 st.bse_peak_basis = max(st.bse_peak_basis, feat.basis_pct) if st.bse_peak_basis is not None else feat.basis_pct
-
-    def _evaluate_bse_5m(
-        self,
-        st: SymbolPumpDumpState,
-        feat: PumpDumpFeatures,
-    ) -> Optional[PumpDumpSignal]:
-        bar = feat.last_closed_5m
-        if bar is None or bar.ts_ms <= st.last_5m_bar_ts_ms:
-            return None
-        st.last_5m_bar_ts_ms = bar.ts_ms
-        st.last_close = bar.close
-        if st.phase == "NEUTRAL":
-            self._qualify_pump(st, feat)
-        return None
 
     def _evaluate_15m(self, st: SymbolPumpDumpState, feat: PumpDumpFeatures) -> Optional[PumpDumpSignal]:
         bar = feat.last_closed_15m
@@ -1241,7 +1186,7 @@ class PumpDumpEngine:
         # Share the delivery cooldowns, but do not overwrite the current BSE geometry.
         context = replace(
             st, phase="EXPANSION", base_price=st.observation_base, impulse_high=high,
-            imp_vwap=st.observation_vwap, imp_poc=st.observation_poc, bse_l1=None, local_hl_5m=None,
+            imp_vwap=st.observation_vwap, imp_poc=st.observation_poc, bse_l1=None,
             drawdown_from_high_pct=(high - feat.price_last) / high * 100 if high else None,
         )
         return self._emit(context, feat, kind, direction, previous, len(rules), rules)
@@ -1251,16 +1196,12 @@ class PumpDumpEngine:
         for sym, st in self.states.items():
             if st.phase == "NEUTRAL":
                 continue
-            last_ts = max(st.last_bar_ts_ms, st.last_5m_bar_ts_ms)
+            last_ts = st.last_bar_ts_ms
             if last_ts <= 0 or now_ms - last_ts > ttl_ms:
                 self.reset_phase(st)
                 self._reset_pump_observation(st)
                 reset_symbols.append(sym)
         return reset_symbols
-
-    @staticmethod
-    def seed_local_invalidation(st: SymbolPumpDumpState, closed_bars: Sequence[Candle], cfg: PumpDumpConfig) -> bool:
-        return False
 
     @staticmethod
     def reset_phase(st: SymbolPumpDumpState) -> None:
@@ -1270,7 +1211,6 @@ class PumpDumpEngine:
             "impulse_high", "impulse_high_ts_ms", "bse_l1", "bse_l1_ts_ms",
             "bse_lh", "bse_lh_ts_ms", "bse_peak_basis", "last_protected_hl",
             "macro_invalidation", "local_invalidation", "local_invalidation_ts_ms",
-            "local_hl_5m", "backside_short_plan", "continuation_long_plan",
             "pump_trade_plan", "cum_pv", "cum_v", "imp_vwap", "imp_poc",
             "dump_bars", "last_dump_signal_id", "peak_oi_coin", "tags",
             "impulse_origin_price", "impulse_low", "impulse_low_ts_ms", "dump_peak_volume",
@@ -1308,9 +1248,7 @@ class PumpDumpEngine:
         base = st.base_price or entry
         pump_pct = ((st.impulse_high or entry) / base - 1.0) * 100.0 if base > 0 else 0.0
         vwap_dist = ((entry - st.imp_vwap) / st.imp_vwap * 100.0) if st.imp_vwap and st.imp_vwap > 0 else None
-        if signal_type == "BSE_SHORT" and feat.last_closed_5m is not None:
-            bar_close = feat.last_closed_5m.ts_ms + TIMEFRAME_MS["5m"]
-        elif feat.last_closed_15m is not None:
+        if feat.last_closed_15m is not None:
             bar_close = feat.last_closed_15m.ts_ms + TIMEFRAME_MS["15m"]
         else:
             bar_close = feat.as_of_ms
@@ -1367,13 +1305,11 @@ class PumpDumpEngine:
             bar_close_ms=bar_close,
             oi_to_adv_24h=feat.oi_to_adv_24h,
             oi_adv_available=feat.oi_to_adv_24h is not None,
-            observation_kind={"BSE_SHORT": "SHADOW_BSE_SHORT", "MARKET_DUMP_BREAKDOWN": "MARKET_DUMP"}.get(
+            observation_kind={"MARKET_DUMP_BREAKDOWN": "MARKET_DUMP"}.get(
                 signal_type, signal_type,
             ),
             is_trade_entry=False,
             send_to_telegram=signal_type in SHADOW_SIGNAL_TYPES and plan is not None,
-            local_hl_5m=st.local_hl_5m,
-            backside_short_plan=plan if signal_type == "BSE_SHORT" else None,
             pump_trade_plan=plan,
             drawdown_from_high_pct=st.drawdown_from_high_pct,
         )
@@ -1510,7 +1446,7 @@ def evaluate_outcome_horizon(
     level_exit = tag in {"SL_FIRST", "AMBIGUOUS_SL_TP1", "TP1_FIRST", "BE_AFTER_1R"}
     partial_entry = entry_bar is not None and entry_bar.open != entry_price
     highs, lows = [entry_price], [entry_price]
-    if partial_entry and (exit_idx > 0 or not level_exit):
+    if partial_entry and entry_bar is not None and (exit_idx > 0 or not level_exit):
         highs.append(entry_bar.close)
         lows.append(entry_bar.close)
     metric_bars = window[int(partial_entry):exit_idx + int(not level_exit)]

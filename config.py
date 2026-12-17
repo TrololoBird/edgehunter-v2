@@ -7,7 +7,7 @@ import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Any, Mapping, Optional
 
 try:
     import tomllib
@@ -38,8 +38,6 @@ class RuntimeConfig:
     telegram_system_chat_id: Optional[str] = None
     telegram_system_topic_id: Optional[int] = None
     telegram_trade_followup_enabled: bool = True
-    tg_send_late_overextended_pump: bool = False
-    reversal_short_oi_gate: bool = True
     course_stop_buffer_fraction: float = 0.15
     course_adverse_flush_oi_pct: float = 1.5
     send_minute_alerts_to_main: bool = True
@@ -166,12 +164,10 @@ def load_runtime_config(
         course_adverse_flush_oi_pct=_positive_float(
             env.get("EDGEHUNTER_COURSE_ADVERSE_FLUSH_OI_PCT"), 1.5, allow_zero=False,
         ),
-        reversal_short_oi_gate=_boolean(env.get("EDGEHUNTER_COURSE_REVERSAL_SHORT_OI_GATE"), True),
         telegram_trade_followup_enabled=_boolean(env.get("EDGEHUNTER_TG_TRADE_FOLLOWUP_ENABLED"), True),
         parquet_in_app_compaction=_boolean(
             _env_or_toml(env, v2, "EDGEHUNTER_PARQUET_IN_APP_COMPACTION", "parquet_in_app_compaction"), False,
         ),
-        tg_send_late_overextended_pump=_boolean(env.get("EDGEHUNTER_TG_SEND_LATE_OVEREXTENDED_PUMP"), False),
         send_minute_alerts_to_main=_boolean(env.get("SEND_MINUTE_ALERTS_TO_MAIN"), True),
         tg_send_raw_zone_alerts=_boolean(
             _env_or_toml(env, notify, "EDGEHUNTER_TG_SEND_RAW_ZONE_ALERTS", "send_raw_zone_alerts"), False,
@@ -266,7 +262,7 @@ def _boolean(value: object, default: bool) -> bool:
     raise ValueError(f"Ожидалось булево значение, получено {value!r}")
 
 
-def _integer(value: object, default: int) -> int:
+def _integer(value: Any, default: int) -> int:
     if value is None:
         return default
     try:
@@ -289,7 +285,7 @@ def _non_negative_integer(value: object, default: int) -> int:
     return result
 
 
-def _positive_float(value: object, default: float, *, allow_zero: bool) -> float:
+def _positive_float(value: Any, default: float, *, allow_zero: bool) -> float:
     if value is None:
         return default
     try:

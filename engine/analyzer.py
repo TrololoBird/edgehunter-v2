@@ -164,13 +164,13 @@ def _compute_analysis_stage1(
         data_gaps=data_gaps,
         hl_wallet_coverage=hl_wallet_coverage,
     )
-    # The limit-entry embargo applies only to market-moving USD calendar events.
+    # Course v26: macro embargo applies only to High-impact USD events in [-15m before event, +10m after event].
     macro_window = any(
         isinstance(row, dict)
         and row.get("currency") == "USD"
-        and row.get("impact") in ("High", "Medium")
+        and row.get("impact") == "High"
         and isinstance(row.get("ts_ms"), (int, float))
-        and -30 * 60_000 <= row["ts_ms"] - snapshot_with_zones.as_of_ms <= 30 * 60_000
+        and -15 * 60_000 <= snapshot_with_zones.as_of_ms - row["ts_ms"] <= 10 * 60_000
         for row in macro_events
     )
     weekend, cme_closed = cme_weekend(snapshot_with_zones.as_of_ms)
@@ -336,8 +336,6 @@ def _build_coin_snapshot_payload(
             "oi": has_oi,
         },
         "universe": {"symbol_contour": state.universe},
-        "backside_short_plan": (phase_copy or {}).get("backside_short_plan"),
-        "continuation_long_plan": (phase_copy or {}).get("continuation_long_plan"),
         "pump_trade_plan": (phase_copy or {}).get("pump_trade_plan"),
     }
     market["coin_state"] = {
@@ -345,9 +343,6 @@ def _build_coin_snapshot_payload(
         **({
             "macro_invalidation": phase_copy.get("macro_invalidation"),
             "local_invalidation": phase_copy.get("local_invalidation"),
-            "local_hl_5m": phase_copy.get("local_hl_5m"),
-            "backside_short_plan": phase_copy.get("backside_short_plan"),
-            "continuation_long_plan": phase_copy.get("continuation_long_plan"),
             "pump_trade_plan": phase_copy.get("pump_trade_plan"),
         } if isinstance(phase_copy, dict) else {}),
     }

@@ -206,7 +206,7 @@ def render_macro_rebound_card(event) -> str:
     f_high = get("flush_high")
     f_low = get("flush_low")
     bounce = get("bounce_pct")
-    reclaim = get("reclaim_ratio")
+    reclaim = float(get("reclaim_ratio") or 0.0)
     line_price = (
         f"Цена: {entry_px:,.1f} · Flush {f_high:,.1f}→{f_low:,.1f} · "
         f"Отскок {_signed_pct(bounce)} · Reclaim {reclaim * 100:.0f}%"
@@ -352,8 +352,6 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
         else:
             header = f"🔻 <b>{symbol} · Самостоятельный слив 15m · Наблюдение</b>"
             action_line = "Самостоятельный 15m-слив без предшествующего пампа"
-    elif sig_type == "BSE_SHORT":
-        header = f"🔻 <b>{symbol} · BSE-SHORT · SHADOW · наблюдение</b>"
     elif sig_type == "MARKET_DUMP_BREAKDOWN":
         header = f"🔻 <b>{symbol} · Самостоятельный слив 15m · Наблюдение</b>"
         action_line = "Самостоятельный пробой вниз на закрытии 15m"
@@ -401,7 +399,6 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
     ]
     mss_lvl = getattr(pd_sig, "macro_invalidation", None) or getattr(pd_sig, "mss_level", None)
     local_lvl = getattr(pd_sig, "local_invalidation", None)
-    hl_5m = getattr(pd_sig, "local_hl_5m", None) or (getattr(state, "local_hl_5m", None) if state is not None else None)
     def _valid_plan(candidate):
         return (
             candidate
@@ -415,15 +412,8 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
     if sig_type != "DUMP_START":
         plan = (
             _valid_plan(getattr(pd_sig, "pump_trade_plan", None))
-            or _valid_plan(getattr(pd_sig, "backside_short_plan", None))
             or _valid_plan(getattr(state, "pump_trade_plan", None))
-            or _valid_plan(getattr(state, "backside_short_plan", None))
         )
-    if sig_type == "BSE_SHORT" and plan and plan.get("shadow") is True:
-        entry, stop, target = (plan.get(key) for key in ("entry_price", "sl_price", "tp1_price"))
-        if all(isinstance(value, (int, float)) and isfinite(value) and value > 0
-               for value in (entry, stop, target)):
-            lines.append(f"Виртуальные уровни · Entry {_px(entry)} · SL {_px(stop)} · TP {_px(target)}")
     if sig_type == "IGNITION":
         base_lvl = getattr(state, "base_price", None) if state is not None else mss_lvl
         high_lvl = getattr(state, "impulse_high", None) if state is not None else None
@@ -434,13 +424,10 @@ def render_pump_dump_card(pd_sig, state=None, *, tick_size=None) -> str:
     if sig_type in {"LOCAL_IMPULSE_INVALIDATION", "PUMP_EXHAUSTION", "CLIMAX_WARNING", "CLIMAX_SHORT_WATCH", "DUMP_CONFIRMATION", "DUMP_START", "CONTINUATION_LONG"}:
         mss_txt = _px(mss_lvl) if (mss_lvl is not None and isfinite(mss_lvl) and mss_lvl > 0) else None
         local_txt = _px(local_lvl) if (local_lvl is not None and isfinite(local_lvl) and local_lvl > 0) else None
-        hl5_txt = _px(hl_5m) if (hl_5m is not None and isfinite(hl_5m) and hl_5m > 0) else None
-        if sig_type in {"DUMP_START", "PUMP_EXHAUSTION"} and hl5_txt is not None:
-            lines.append(f"Слом 5m HL: {hl5_txt}")
-        elif sig_type != "CONTINUATION_LONG" and local_txt is not None and local_txt != mss_txt and price_last > 0:
+        if sig_type != "CONTINUATION_LONG" and local_lvl is not None and local_txt is not None and local_txt != mss_txt and price_last > 0:
             dist_local = (local_lvl - price_last) / price_last * 100.0
             lines.append(f"Локальная отмена импульса: {local_txt} ({_signed_pct(dist_local, decimals=1)})")
-        if mss_txt is not None and price_last > 0 and sig_type not in {"DUMP_START", "CONTINUATION_LONG"}:
+        if mss_lvl is not None and mss_txt is not None and price_last > 0 and sig_type not in {"DUMP_START", "CONTINUATION_LONG"}:
             dist_mss = (mss_lvl - price_last) / price_last * 100.0
             lines.append(f"Слом старшей структуры: {mss_txt} ({_signed_pct(dist_mss, decimals=1)})")
         if sig_type in {"DUMP_START", "PUMP_EXHAUSTION", "CONTINUATION_LONG"} and isinstance(plan, dict) and plan.get("sl_price"):

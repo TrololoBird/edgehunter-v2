@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 import csv
 import io
 import json
+import logging
 import math
 import os
 import time
@@ -26,6 +27,8 @@ import aiohttp
 
 from data.feed_values import now_ms as _exchange_now_ms
 from engine.liq_map import HyperliquidPosition
+
+logger = logging.getLogger(__name__)
 
 
 MACRO_KEYS = ("US10Y", "DXY", "USDJPY", "Gold", "Oil", "Nasdaq", "SPY", "VIX", "ETF_flows", "macro_calendar")
@@ -159,7 +162,8 @@ class HyperliquidFeed:
             await asyncio.sleep(remaining)
         async with semaphore:
             try:
-                positions = await self.transport.positions(wallet)
+                transport: Any = self.transport
+                positions = await transport.positions(wallet)
                 received_mono = time.monotonic()
                 received_ms = _exchange_now_ms()
                 payload = {"assetPositions": [
@@ -236,6 +240,7 @@ class MacroFeed(_SessionOwner):
         self.error_count += 1
         self.errors_by_source[key] += 1
         self.last_error_by_source[key] = reason
+        logger.warning("Macro feed error source=%s reason=%s", key, reason)
 
     async def fetch(self) -> dict[str, Optional[Any]]:
         result: dict[str, Optional[Any]] = dict.fromkeys(MACRO_KEYS)

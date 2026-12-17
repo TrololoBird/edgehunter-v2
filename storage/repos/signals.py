@@ -5,7 +5,7 @@ import json
 import sqlite3
 import time
 from dataclasses import asdict
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from core.types import OUTCOME_POLICY_ID, SignalPlan, Zone
 from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
 from snapshot.store import TIMEFRAME_MS
@@ -35,6 +35,9 @@ _ALLOWED_TRANSITIONS = {
 
 
 class SignalsRepository:
+
+    if TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Any: ...
     async def upsert_zone(self, zone: Zone) -> None:
         await self._run_write(self._upsert_zone_sync, zone)
 
@@ -172,7 +175,7 @@ class SignalsRepository:
     def _signal_blocker(connection, zone: Zone, plan: SignalPlan) -> Optional[str]:
         if connection.execute("SELECT 1 FROM signals WHERE signal_id=?", (plan.signal_id,)).fetchone():
             return "SIGNAL_ALREADY_EXISTS"
-        if plan.setup_kind:
+        if plan.setup_kind and plan.structure_tf is not None:
             width = TIMEFRAME_MS.get(plan.structure_tf)
             if plan.structure_atr and width and connection.execute("""
                 SELECT 1 FROM signals
@@ -351,7 +354,7 @@ class SignalsRepository:
                            COALESCE(json_extract(s.setup_json, '$.zone_bounds[1]'),z.high_price),s.entered_at_ms
                     FROM signals s JOIN zones z USING(zone_id)
                     WHERE s.signal_id=? AND s.entered_at_ms IS NOT NULL
-                      AND (s.setup_json IS NOT NULL OR s.strategy_id IN ('SFP_REVERSAL','TREND_BREAKOUT'))
+                      AND (s.setup_json IS NOT NULL OR s.strategy_id IN ('BREAKOUT_RETEST','SFP_REVERSAL','TREND_BREAKOUT'))
                 """, (signal_id,))
 
             trade_journal.sync_model(connection, signal_id, state_event=new_state != old_state, details=event_details)

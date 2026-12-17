@@ -12,7 +12,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import asynccontextmanager, suppress
-from dataclasses import asdict, is_dataclass, replace
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 from urllib.parse import urlencode
@@ -37,19 +37,17 @@ from delivery.working_trades import (
 )
 from data.external_feeds import MACRO_SOURCES
 from data.feed_values import now_ms as _shared_now_ms, set_clock_offset_ms
-from engine.coin_state import CoinStates, build_coin_state, liquidity_pools
-from engine.course_structure import STRUCTURE_TFS
-from engine.levels import LevelEngine, coalesce_chart_flips
+from engine.coin_state import CoinStates
+from engine.levels import coalesce_chart_flips
 from engine.detectors.pump_dump import daily_volume_reference
 from engine.liq_map import (
     LiquidationMapEngine, cex_input_from_binance_quantity, last_binance_oi_delta_usd, stop_liquidation_magnet,
 )
-from engine.market_diagnostics import primary_book_checklist, trajectory_metrics
+from engine.market_diagnostics import trajectory_metrics
 from engine.detectors.macro_rebound import MACRO_REBOUND_HORIZONS
 from engine.detectors.pump_dump import pump_round_trip_cost_pct
 from engine.microstructure import (
     OUTCOME_HORIZONS,
-    detect_market_anomalies,
     outcome_window,
 )
 from execution.episode_stats import episode_statistics
@@ -57,15 +55,11 @@ from execution.signal_book import OUTCOME_POLICY_ID
 from execution.signal_book import _replay_limits
 from snapshot.store import TIMEFRAME_MS
 from storage.repos import liquidation_history
-from storage.microstructure_events import RECENT as RECENT_MICROSTRUCTURE
-from strategies.course import DECISION_POLICY_ID, SIGNAL_LOGIC_VERSION, course_decisions, net_reward_risk
+from strategies.course import DECISION_POLICY_ID, SIGNAL_LOGIC_VERSION, net_reward_risk
 from strategies.course_context import session_tag_utc
 from strategies.course_context import cme_weekend
-from strategies.course import STRATEGIES as COURSE_STRATEGIES
-from strategies.course_context import course_admission_context, indicator_context, market_indicator_context
 from strategies.fsm import REJECT_REASONS_RU
 from strategies.market_context import flow_confirmation
-from strategies.post_impulse import snapshot_post_impulse
 
 logger = logging.getLogger(__name__)
 PUMP_DUMP_STATE_SQL = "SELECT state_json FROM pump_dump_state WHERE symbol=?"
@@ -87,7 +81,7 @@ SCALP_SIGNAL_SELECT = """
            z.sources_json,z.is_active,z.structure_json
     FROM signals s JOIN zones z ON z.zone_id=s.zone_id AND z.symbol=s.symbol
 """
-STRATEGIES = ("SFP_REVERSAL", "TREND_BREAKOUT", "ABSORPTION_BOUNCE", "PATTERN_EXPANSION")
+STRATEGIES = ("BREAKOUT_RETEST", "TREND_BREAKOUT", "ABSORPTION_BOUNCE", "PATTERN_EXPANSION")
 TIMEFRAME_NAMES = {"1m": "candles_1m", "5m": "candles_5m", "15m": "candles_15m",
                    "1h": "candles_1h", "4h": "candles_4h", "1d": "candles_1d", "1w": "candles_1w"}
 
@@ -267,7 +261,6 @@ def create_app(
     integrations: Optional[dict[str, Any]] = None,
     pump_dump_engine: Any = None,
     initialize_db: bool = True,
-    projections_only: bool = False,
     archive_status: Optional[Callable[[], dict]] = None,
     coin_states: CoinStates | None = None,
 ) -> FastAPI:
@@ -275,7 +268,8 @@ def create_app(
 
     repository = SQLiteRepo(db_path)
     coin_states = coin_states if coin_states is not None else CoinStates()
-    pool = ReadOnlySQLitePool(db_path, size=2)
+    pool = ReadOnlySQLitePool(db_path, size=4)
+    parquet_sem = asyncio.Semaphore(2)
     started = time.monotonic()
     parquet_root = Path(parquet_dir if parquet_dir is not None else os.getenv("EDGEHUNTER_PARQUET_DIR", "data/parquet"))
     history = CandleHistoryProvider(parquet_root)
@@ -325,6 +319,7 @@ def create_app(
         app.state.scalp_cache = None
         app.state.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5.0))
         app.state.on_demand_sem = asyncio.Semaphore(2)
+        app.state.parquet_sem = parquet_sem
         app.state.on_demand_inflight = {}
         try:
             app.state.health_journal = await pool.pragma("PRAGMA journal_mode")
@@ -444,7 +439,9 @@ def create_app(
 
     def fill_rr(row, setup):
         price = row["entry_fill_px"]
-        target = row["tp1_price"] if (setup or {}).get("counter_trend") else row["tp2_price"]
+        policy = ((setup or {}).get("geometry") or {}).get("exit_policy") or {}
+        tp1_full = policy.get("mode") == "tp1_full" or bool((setup or {}).get("counter_trend"))
+        target = row["tp1_price"] if tp1_full else row["tp2_price"]
         if not price or price <= 0 or not target or not row["sl_price"] or row["cost_pct"] is None:
             return None
         sign = 1 if row["direction"] == "LONG" else -1
@@ -458,151 +455,71 @@ def create_app(
         poll_errors = poll_counter() if poll_counter is not None else None
         worker_status = {name: dict(state) for name, state in app.state.delivery_workers.items()}
         workers_degraded = any(state.get("state") == "degraded" for state in worker_status.values())
-        if projections_only:
-            payload = await read_snapshot(pool, "system", "health") or {}
-            set_clock_offset_ms(
-                payload.get("clock_offset_ms")
-                if payload.get("clock_offset_ms") is not None
-                else (payload.get("market_coverage") or {}).get("clock_offset_ms")
-            )
-            healthy = _projection_is_fresh(payload.get("as_of_ms"), _now_ms()) and payload.get("ok") is True
-            fresh_tickers = payload.get("fresh_tickers")
-            if fresh_tickers is None:
-                fresh_tickers = payload.get("ready_core_count", 0)
-            ws_lag_ms = payload.get("ws_lag_ms")
-            if ws_lag_ms is None:
-                ws_lag_ms = payload.get("latest_ws_delay_ms")
-            ws_decode_errors = payload.get("ws_decode_errors")
-            if ws_decode_errors is None:
-                ws_decode_errors = payload.get("decode_errors")
-            delivery_rss = app.state.health_resources["rss_bytes"] or _rss_bytes()
-            engine_rss = payload.get("engine_rss_bytes")
-            integration_status = dict(payload.get("integrations") or {})
-            integration_status["telegram"] = {**(integration_status.get("telegram") or {}), "poll_errors": poll_errors}
-            return health_fields({
-                **payload, "status": "ok" if healthy else "degraded", "ok": healthy,
-                "liquidation_history": True,
-                "lifecycle_state": payload.get("lifecycle_state") or ("READY" if healthy else "BOOTING"),
-                "warmup_elapsed_s": payload.get("warmup_elapsed_s"),
-                "data_quality_ok": healthy,
-                "rss_bytes": engine_rss if engine_rss is not None else delivery_rss,
-                "engine_rss_bytes": engine_rss,
-                "engine_pss_bytes": payload.get("engine_pss_bytes"),
-                "engine_threads": payload.get("engine_threads"),
-                "engine_cpu_pct": payload.get("engine_cpu_pct"),
-                "engine_main_thread_cpu_pct": payload.get("engine_main_thread_cpu_pct"),
-                "delivery_rss_bytes": delivery_rss,
-                "delivery_pss_bytes": app.state.health_resources["pss_bytes"],
-                "tg_poll_errors": poll_errors,
-                "delivery_workers": worker_status, "delivery_degraded": workers_degraded,
-                "integrations": integration_status,
-                "delivery_pid": os.getpid(),
-                "uptime_sec": round(time.monotonic() - started, 3),
-                "fresh_tickers": fresh_tickers,
-                "ws_lag_ms": ws_lag_ms,
-                "ws_decode_errors": ws_decode_errors,
-                "sqlite_wal": {"mode": app.state.health_journal, "wal_bytes": app.state.health_resources["wal_bytes"]},
-                "parquet": {**app.state.health_parquet, "writer": payload.get("parquet_writer")},
-            })
-        stats = _feed_stats(app.state.feed)
-        journal = app.state.health_journal
-        wal_status = str(journal).lower() == "wal"
-        resources = app.state.health_resources
-        feed_running = app.state.feed is not None
-        external = app.state.external_snapshot
-        now_ms = _now_ms()
-        quality, fresh_tickers, trade_age = _market_health(app.state.feed, stats, now_ms)
-        coverage = app.state.feed.flow_coverage(now_ms) if hasattr(app.state.feed, "flow_coverage") else None
-        minute_integrity_ok = None
-        if coverage is not None:
-            expected = stats.get("symbols_loaded") or 0
-            incomplete = coverage.get("minute_history_incomplete")
-            if incomplete is not None:
-                minute_integrity_ok = not incomplete
-                quality = bool(quality and len(incomplete) * 10 <= expected)
-            spot_expected = coverage["spot_expected"]
-            quality = bool(quality and len(coverage["futures_missing"]) * 10 <= expected
-                           and len(coverage["minute_candles_missing"]) * 10 <= expected
-                           and len(coverage["spot_missing"]) * 10 <= spot_expected
-                           and len(coverage.get("futures_trade_stale", ())) * 10 <= expected
-                           and len(coverage.get("spot_feed_stale", ())) * 10 <= spot_expected
-                           and len(coverage.get("binance_oi_stale", ())) * 10 <= expected)
-        writer = archive_status() if archive_status is not None else None
-        writer_ok = writer is None or (writer["worker_running"] and not writer["retrying"])
-        status = "ok" if wal_status and writer_ok and (not feed_running or quality) else "degraded"
-        store = getattr(app.state.feed, "store", None)
-        reference = store.build_snapshot("BTCUSDT", as_of_ms=now_ms) if store is not None else None
-        coin = coin_states.get("BTCUSDT", now_ms, max_age_ms=180_000)
-        universe = getattr(app.state.feed, "universe_status", lambda: {})()
-        return _safe(health_fields({
-            "queue_drops_total": getattr(app.state.feed, "queue_drops_total", None),
-            "queue_drops": dict(getattr(app.state.feed, "queue_drops", {}) or {}),
-            "queue_drops_by_queue": getattr(app.state.feed, "queue_drops_by_queue", None),
-            "bingx_books": getattr(app.state.feed, "bingx_book_health", lambda _: None)(now_ms),
-            "reference_symbol": "BTCUSDT" if reference is not None else None,
-            "spot_cvd_15m": reference.spot_cvd_15m if reference is not None else None,
-            "futures_cvd_15m": reference.futures_cvd_15m if reference is not None else None,
-            "live_candle_1d": reference.live_candle_1d if reference is not None else None,
-            "structure_trends": coin.structure_trends if coin is not None else {},
-            "status": status,
-            "ok": status == "ok",
-            "lifecycle_state": "READY" if status == "ok" else "WARMING_UP",
-            "warmup_elapsed_s": round(time.monotonic() - app.state.started_monotonic, 1),
+        payload = await read_snapshot(pool, "system", "health") or {}
+        set_clock_offset_ms(
+            payload.get("clock_offset_ms")
+            if payload.get("clock_offset_ms") is not None
+            else (payload.get("market_coverage") or {}).get("clock_offset_ms")
+        )
+        healthy = _projection_is_fresh(payload.get("as_of_ms"), _now_ms()) and payload.get("ok") is True
+        fresh_tickers = payload.get("fresh_tickers")
+        if fresh_tickers is None:
+            fresh_tickers = payload.get("ready_core_count", 0)
+        ws_lag_ms = payload.get("ws_lag_ms")
+        if ws_lag_ms is None:
+            ws_lag_ms = payload.get("latest_ws_delay_ms")
+        ws_decode_errors = payload.get("ws_decode_errors")
+        if ws_decode_errors is None:
+            ws_decode_errors = payload.get("decode_errors")
+        delivery_rss = app.state.health_resources["rss_bytes"] or _rss_bytes()
+        engine_rss = payload.get("engine_rss_bytes")
+        integration_status = dict(payload.get("integrations") or {})
+        integration_status["telegram"] = {**(integration_status.get("telegram") or {}), "poll_errors": poll_errors}
+        return health_fields({
+            **payload, "status": "ok" if healthy else "degraded", "ok": healthy,
+            "liquidation_history": True,
+            "lifecycle_state": payload.get("lifecycle_state") or ("READY" if healthy else "BOOTING"),
+            "warmup_elapsed_s": payload.get("warmup_elapsed_s"),
+            "data_quality_ok": healthy,
+            "rss_bytes": engine_rss if engine_rss is not None else delivery_rss,
+            "engine_rss_bytes": engine_rss,
+            "engine_pss_bytes": payload.get("engine_pss_bytes"),
+            "engine_threads": payload.get("engine_threads"),
+            "engine_cpu_pct": payload.get("engine_cpu_pct"),
+            "engine_main_thread_cpu_pct": payload.get("engine_main_thread_cpu_pct"),
+            "delivery_rss_bytes": delivery_rss,
+            "delivery_pss_bytes": app.state.health_resources["pss_bytes"],
+            "tg_poll_errors": poll_errors,
+            "delivery_workers": worker_status, "delivery_degraded": workers_degraded,
+            "integrations": integration_status,
+            "delivery_pid": os.getpid(),
+            "uptime_sec": round(time.monotonic() - started, 3),
             "fresh_tickers": fresh_tickers,
-            "binance_trade_age_ms": trade_age,
-            "data_quality_ok": quality,
-            "minute_integrity_ok": minute_integrity_ok,
-            "market_coverage": coverage,
-            "universe": universe,
-            "course_core_count": universe.get("course_core_count"),
-            "started_at_ms": app.state.started_at_ms,
-            "rss_bytes": resources["rss_bytes"],
-            "uptime_sec": round(time.monotonic() - app.state.started_monotonic, 3),
-            "picows_uptime_seconds": stats.get("ws_uptime_s"),
-            "ws_reconnects": stats.get("ws_reconnects"),
-            "external_feed_errors": getattr(external, "external_feed_errors", None),
-            "ws_lag_ms": stats.get("latest_ws_delay_ms"),
-            "ws_connections": stats.get("ws_connections"),
-            "ws_decode_errors": stats.get("decode_errors"),
-            "ws_stream_errors": stats.get("ws_stream_errors", 0),
-            "rest_poll_errors": stats.get("rest_poll_errors", 0),
-            "runtime_errors": dict(app.state.runtime_errors),
-            "symbols_loaded": stats.get("symbols_loaded"),
-            "spot_symbols_loaded": stats.get("spot_symbols_loaded"),
-            "spot_symbols_missing": stats.get("spot_symbols_missing"),
-            "integrations": dict(app.state.integrations),
-            "sqlite_wal": {"mode": journal, "ok": wal_status,
-                           "wal_bytes": resources["wal_bytes"]},
-            "parquet": {**app.state.health_parquet, "writer": writer},
-        }))
+            "ws_lag_ms": ws_lag_ms,
+            "ws_decode_errors": ws_decode_errors,
+            "sqlite_wal": {"mode": app.state.health_journal, "wal_bytes": app.state.health_resources["wal_bytes"]},
+            "parquet": {**app.state.health_parquet, "writer": payload.get("parquet_writer")},
+        })
 
     @app.get("/api/market-venues")
     async def market_venues() -> dict[str, Any]:
-        if projections_only:
-            snapshot = await read_snapshot(pool, "system", "health") or {}
-            return {"venues": snapshot.get("venues", {})}
-        venue_stats = getattr(app.state.feed, "venue_stats", None)
-        return {"venues": venue_stats() if venue_stats else {}}
+        snapshot = await read_snapshot(pool, "system", "health") or {}
+        return {"venues": snapshot.get("venues", {})}
 
     @app.get("/api/market-derivatives", responses={422: DOMAIN_VALIDATION_RESPONSE})
     async def market_derivatives(symbol: str = "BTCUSDT") -> dict[str, Any]:
         symbol = _normalize_symbol(symbol)
-        if projections_only:
-            rows = await pool.fetch_all(
-                "SELECT json_extract(payload_json,'$.derivatives') AS data FROM runtime_snapshots "
-                "WHERE kind='coin' AND snapshot_key=?", (symbol,),
-            )
-            data = json.loads(rows[0]["data"]) if rows and rows[0]["data"] else None
-        else:
-            store = getattr(app.state.feed, "store", None)
-            data = store.derivatives(symbol, as_of_ms=_now_ms()) if store is not None else None
+        rows = await pool.fetch_all(
+            "SELECT json_extract(payload_json,'$.derivatives') AS data FROM runtime_snapshots "
+            "WHERE kind='coin' AND snapshot_key=?", (symbol,),
+        )
+        data = json.loads(rows[0]["data"]) if rows and rows[0]["data"] else None
         return _safe({"symbol": symbol, "aggregate": data})
 
     @app.get("/api/macro")
     async def macro() -> dict[str, Any]:
-        snap = app.state.external_snapshot
-        projection = await read_snapshot(pool, "system", "macro") if projections_only else None
-        data = dict(projection["metrics"] if projection else getattr(snap, "macro", {}) or {})
+        projection = await read_snapshot(pool, "system", "macro")
+        data = dict(projection["metrics"] if projection else {})
         for key in ("US10Y", "DXY", "USDJPY", "Gold", "Oil", "Nasdaq", "SPY", "VIX", "ETF_flows"):
             data.setdefault(key, None)
         now_ms = _now_ms()
@@ -616,12 +533,10 @@ def create_app(
         upcoming = events[0] if events else None
         in_window = bool(upcoming and upcoming["ts_ms"] - 30 * 60_000 <= now_ms <= upcoming["ts_ms"] + 15 * 60_000)
         return _safe({"metrics": data, "sources": MACRO_SOURCES, "calendar": upcoming, "macro_window": in_window,
-                      "as_of_ms": projection["as_of_ms"] if projection else getattr(snap, "as_of_ms", None),
-                      "freshness": projection["freshness"] if projection else getattr(snap, "macro_freshness", {})})
+                      "as_of_ms": projection["as_of_ms"] if projection else None,
+                      "freshness": projection["freshness"] if projection else {}})
 
-    level_cache: dict[tuple[Any, ...], Any] = {}
     coin_cache: dict[tuple[str, str, str, str | None], tuple[float, dict[str, Any]]] = {}
-    on_demand_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
     def _live_contour_status(health_snap: Mapping[str, Any], symbol: str) -> tuple[bool, str, str]:
         uni = health_snap.get("universe") or {}
@@ -677,441 +592,188 @@ def create_app(
             if inflight.get(key) is task and task.done():
                 inflight.pop(key, None)
 
-    async def make_coin(symbol: str, timeframe: str, direction: str, signal_id: str | None = None) -> dict[str, Any]:
+    async def _fetch_pump_state(symbol: str) -> dict[str, Any]:
+        rows = await pool.fetch_all(PUMP_DUMP_STATE_SQL, (symbol,))
+        return json.loads(rows[0]["state_json"]) if rows else {}
+
+    async def make_coin(symbol: str, timeframe: str, direction: str, signal_id: str | None = None, *,
+                        pump_state: dict[str, Any] | None = None) -> dict[str, Any]:
         symbol = _normalize_symbol(symbol)
         if timeframe not in TIMEFRAME_MS:
             raise HTTPException(422, detail="Неизвестный таймфрейм")
-        if projections_only:
-            ttl_s = 30.0 if timeframe in {"1h", "4h", "1d", "1w"} else 10.0
-            now_cur = _now_ms()
-            width = TIMEFRAME_MS[timeframe]
-            origin = 4 * TIMEFRAME_MS["1d"] if timeframe == "1w" else 0
-            seconds_to_close = (width - (now_cur - origin) % width) / 1000
-            started = time.monotonic()
-            close_deadline = started + seconds_to_close
-            projection_key = (symbol, timeframe, direction, signal_id)
-            cached = coin_cache.get(projection_key)
-            if cached is not None and started < cached[0] and cached[1].get("bar_completeness") == "complete":
-                cached_payload = dict(cached[1])
-                now_c = _now_ms()
-                age_c = max(0, now_c - cached_payload["as_of_ms"])
-                fresh_c = "FRESH" if cached_payload["as_of_ms"] >= recent_snapshot_cutoff(now_c) else "STALE"
-                cached_payload.update(age_ms=age_c, freshness_status=fresh_c, stale=(fresh_c == "STALE"))
-                return cached_payload
-            linked_rows = []
-            if signal_id is not None:
-                linked_rows = await pool.fetch_all(
-                    SCALP_SIGNAL_SELECT + " WHERE s.signal_id=? AND s.symbol=? AND s.logic_version=?",
-                    (signal_id, symbol, SIGNAL_LOGIC_VERSION),
-                )
-                if not linked_rows:
-                    raise HTTPException(404, detail="Связанный сетап не найден для этой пары")
-            payload = await coin_view(pool, history, symbol, timeframe, now_ms=now_cur)
-            if payload is None:
-                linked = _scalp_setup(linked_rows[0]) if linked_rows else None
-                selected = {"scenario": linked, "scenario_direction": linked["direction"] if linked else direction}
-                cached = on_demand_cache.get((symbol, timeframe))
-                if cached is not None and started < cached[0] and cached[1].get("bar_completeness") == "complete":
-                    return {**cached[1], **selected}
-                fallback = await _singleflight_fallback(symbol, timeframe, direction)
-                if fallback is None:
-                    raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
-                if len(on_demand_cache) >= 128:
-                    on_demand_cache.clear()
-                if fallback.get("bar_completeness") == "complete":
-                    on_demand_cache[(symbol, timeframe)] = (min(started + 45.0, close_deadline), fallback)
-                return {**fallback, **selected}
-            history_zones = await pool.fetch_all("""
-                SELECT zone_id,low_price AS low,high_price AS high,side,score,sources_json,
-                       confirmed_at,structure_json FROM zones
-                WHERE symbol=? AND json_valid(structure_json)
-                  AND json_extract(structure_json,'$.kind') IN ('TRIANGLE','FLAG','WEDGE')
-                ORDER BY confirmed_at DESC,zone_id LIMIT 24
-            """, (symbol,))
-            existing = {zone["zone_id"] for zone in payload["zones"]}
-            for zone in history_zones:
-                if zone["zone_id"] not in existing:
-                    zone["structure"] = json.loads(zone.pop("structure_json"))
-                    zone["sources"] = json.loads(zone.pop("sources_json"))
-                    zone["legacy"] = True
-                    payload["zones"].append(zone)
-            if linked_rows:
-                rows = linked_rows
-            else:
-                rows = await pool.fetch_all(SCALP_SIGNAL_SELECT + """
-                    WHERE s.symbol=? AND s.direction=? AND s.logic_version=?
-                      AND s.state IN ('PENDING','IN_TRADE')
-                    ORDER BY s.logic_version DESC,s.formed_at_ms DESC LIMIT 1
-                """, (symbol, direction, SIGNAL_LOGIC_VERSION))
-            trends_map = payload.get("structure_trends") or {}
+        health_clock = await read_snapshot(pool, "system", "health") or {}
+        clock_off = health_clock.get("clock_offset_ms")
+        if clock_off is None:
+            clock_off = (health_clock.get("market_coverage") or {}).get("clock_offset_ms")
+        if clock_off is not None:
+            set_clock_offset_ms(clock_off)
+        ttl_s = 30.0 if timeframe in {"1h", "4h", "1d", "1w"} else 10.0
+        now_cur = _now_ms()
+        width = TIMEFRAME_MS[timeframe]
+        origin = 4 * TIMEFRAME_MS["1d"] if timeframe == "1w" else 0
+        seconds_to_close = (width - (now_cur - origin) % width) / 1000
+        started = time.monotonic()
+        close_deadline = started + seconds_to_close
+        projection_key = (symbol, timeframe, direction, signal_id)
+        cached = coin_cache.get(projection_key)
+        if cached is not None and started < cached[0] and cached[1].get("bar_completeness") == "complete":
+            cached_payload = dict(cached[1])
+            now_c = _now_ms()
+            age_c = max(0, now_c - cached_payload["as_of_ms"])
+            fresh_c = "FRESH" if cached_payload["as_of_ms"] >= recent_snapshot_cutoff(now_c) else "STALE"
+            cached_payload.update(age_ms=age_c, freshness_status=fresh_c, stale=(fresh_c == "STALE"))
+            return cached_payload
+        linked_rows = []
+        if signal_id is not None:
+            linked_rows = await pool.fetch_all(
+                SCALP_SIGNAL_SELECT + " WHERE s.signal_id=? AND s.symbol=? AND s.logic_version=?",
+                (signal_id, symbol, SIGNAL_LOGIC_VERSION),
+            )
+            if not linked_rows:
+                raise HTTPException(404, detail="Связанный сетап не найден для этой пары")
+        payload = await coin_view(pool, history, symbol, timeframe, now_ms=now_cur, parquet_sem=parquet_sem)
+        if payload is None:
+            raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
+        history_zones = await pool.fetch_all("""
+            SELECT zone_id,low_price AS low,high_price AS high,side,score,sources_json,
+                   confirmed_at,structure_json FROM zones
+            WHERE symbol=? AND json_valid(structure_json)
+              AND json_extract(structure_json,'$.kind') IN ('TRIANGLE','FLAG','WEDGE')
+            ORDER BY confirmed_at DESC,zone_id LIMIT 24
+        """, (symbol,))
+        existing = {zone["zone_id"] for zone in payload["zones"]}
+        for zone in history_zones:
+            if zone["zone_id"] not in existing:
+                zone["structure"] = json.loads(zone.pop("structure_json"))
+                zone["sources"] = json.loads(zone.pop("sources_json"))
+                zone["legacy"] = True
+                payload["zones"].append(zone)
+        if linked_rows:
+            rows = linked_rows
+        else:
+            rows = await pool.fetch_all(SCALP_SIGNAL_SELECT + """
+                WHERE s.symbol=? AND s.direction=? AND s.logic_version=?
+                  AND s.state IN ('PENDING','IN_TRADE')
+                ORDER BY s.logic_version DESC,s.formed_at_ms DESC LIMIT 1
+            """, (symbol, direction, SIGNAL_LOGIC_VERSION))
+        trends_map = payload.get("structure_trends") or {}
 
-            def _reject_ru(item: dict[str, Any]) -> str:
-                code = item.get("reject_reason")
-                if not code:
-                    return ""
-                if code == "COURSE_HTF_CONFLICT" and item.get("tf") == "15m":
-                    htf_list = (item.get("geometry") or {}).get("htf_contexts") or ()
-                    htf_1h = next((h for h in htf_list if h.get("tf") == "1h"), None)
-                    if htf_1h is not None:
-                        if htf_1h.get("direction") is None:
-                            return "Нет подтверждения тренда 1h"
-                    elif not trends_map.get("1h"):
+        def _reject_ru(item: dict[str, Any]) -> str:
+            code = item.get("reject_reason")
+            if not code:
+                return ""
+            if code == "COURSE_HTF_CONFLICT" and item.get("tf") == "15m":
+                htf_list = (item.get("geometry") or {}).get("htf_contexts") or ()
+                htf_1h = next((h for h in htf_list if h.get("tf") == "1h"), None)
+                if htf_1h is not None:
+                    if htf_1h.get("direction") is None:
                         return "Нет подтверждения тренда 1h"
-                return REJECT_REASONS_RU.get(code, code)
+                elif not trends_map.get("1h"):
+                    return "Нет подтверждения тренда 1h"
+            return REJECT_REASONS_RU.get(code, code)
 
-            scenario = _scalp_setup(rows[0]) if rows else None
-            if scenario is None:
-                rejected = (item for item in payload["structure_decisions"]
-                            if item["direction"] == direction and item["reject_reason"])
-                zones_by_id = {zone["zone_id"]: zone for zone in payload.get("zones", ())}
-                decision = min(rejected, key=lambda item: _watch_priority(
-                    item, zones_by_id.get(item.get("zone_id"), {}), payload.get("price"),
-                ), default=None)
-                if decision:
-                    linked_zone = next((z for z in payload.get("zones", ()) if z.get("zone_id") == decision.get("zone_id")), None)
-                    scenario = {**decision, "zone": linked_zone, "reject_reason_ru": _reject_ru(decision)}
-            for item in payload.get("structure_decisions") or ():
-                if item.get("reject_reason"):
-                    item["reject_reason_ru"] = _reject_ru(item)
-            plan = (scenario or {}).get("plan") or {}
-            if scenario and scenario.get("state") in {"PENDING", "IN_TRADE"}:
-                magnet = (payload.get("stop_liquidation_magnets") or {}).get(scenario["signal_id"])
-                if magnet is None:
-                    magnet = stop_liquidation_magnet(
-                        scenario["direction"], plan.get("sl"), plan.get("structure_atr"),
-                        (payload.get("liquidation") or {}).get("bins", ()),
-                    )
-                if magnet is not None:
-                    payload["sl_before_liq_magnet"] = magnet
-                    payload["risk_tags"] = [*payload.get("risk_tags", ()), magnet["tag"]]
-            saved = plan.get("context_snapshot") or {}
-            if "rsi14" in saved:
-                payload["indicator_context"] = {
-                    key: value for key, value in saved.items()
-                    if key.startswith(("rsi", "macd", "bb_", "ema", "sma", "ma200"))
-                } | {"timeframe": plan.get("structure_tf"), "anchor": "entry"}
-            working = (await read_working_trades(pool, signal_id=scenario["signal_id"], limit=1)
-                       if scenario and scenario.get("signal_id") else [])
-            vst_events = working[0]["sources"].get("bingx_vst", {}).get("events", []) if working else []
-            model_events = working[0]["sources"].get("candle_simulation", {}).get("events", []) if working else []
+        scenario = _scalp_setup(rows[0]) if rows else None
+        if scenario is None:
+            rejected = (item for item in payload["structure_decisions"]
+                        if item["direction"] == direction and item["reject_reason"])
+            zones_by_id = {zone["zone_id"]: zone for zone in payload.get("zones", ())}
+            decision = min(rejected, key=lambda item: _watch_priority(
+                item, zones_by_id.get(item.get("zone_id"), {}), payload.get("price"),
+            ), default=None)
+            if decision:
+                linked_zone = next((z for z in payload.get("zones", ()) if z.get("zone_id") == decision.get("zone_id")), None)
+                scenario = {**decision, "zone": linked_zone, "reject_reason_ru": _reject_ru(decision)}
+        for item in payload.get("structure_decisions") or ():
+            if item.get("reject_reason"):
+                item["reject_reason_ru"] = _reject_ru(item)
+        plan = (scenario or {}).get("plan") or {}
+        if scenario and scenario.get("state") in {"PENDING", "IN_TRADE"}:
+            magnet = (payload.get("stop_liquidation_magnets") or {}).get(scenario["signal_id"])
+            if magnet is None:
+                magnet = stop_liquidation_magnet(
+                    scenario["direction"], plan.get("sl"), plan.get("structure_atr"),
+                    (payload.get("liquidation") or {}).get("bins", ()),
+                )
+            if magnet is not None:
+                payload["sl_before_liq_magnet"] = magnet
+                payload["risk_tags"] = [*payload.get("risk_tags", ()), magnet["tag"]]
+        saved = plan.get("context_snapshot") or {}
+        if "rsi14" in saved:
+            payload["indicator_context"] = {
+                key: value for key, value in saved.items()
+                if key.startswith(("rsi", "macd", "bb_", "ema", "sma", "ma200"))
+            } | {"timeframe": plan.get("structure_tf"), "anchor": "entry"}
+        working = (await read_working_trades(pool, signal_id=scenario["signal_id"], limit=1)
+                   if scenario and scenario.get("signal_id") else [])
+        vst_events = working[0]["sources"].get("bingx_vst", {}).get("events", []) if working else []
+        model_events = working[0]["sources"].get("candle_simulation", {}).get("events", []) if working else []
+        now_cur = _now_ms()
+        age_ms = max(0, now_cur - payload["as_of_ms"])
+        freshness_status = "FRESH" if payload["as_of_ms"] >= recent_snapshot_cutoff(now_cur) else "STALE"
+        health_snap = await read_snapshot(pool, "system", "health") or {}
+        offset = health_snap.get("clock_offset_ms")
+        if offset is None:
+            offset = (health_snap.get("market_coverage") or {}).get("clock_offset_ms")
+        if offset is not None:
+            set_clock_offset_ms(offset)
             now_cur = _now_ms()
             age_ms = max(0, now_cur - payload["as_of_ms"])
             freshness_status = "FRESH" if payload["as_of_ms"] >= recent_snapshot_cutoff(now_cur) else "STALE"
-            health_snap = await read_snapshot(pool, "system", "health") or {}
-            offset = health_snap.get("clock_offset_ms")
-            if offset is None:
-                offset = (health_snap.get("market_coverage") or {}).get("clock_offset_ms")
-            if offset is not None:
-                set_clock_offset_ms(offset)
-                now_cur = _now_ms()
-                age_ms = max(0, now_cur - payload["as_of_ms"])
-                freshness_status = "FRESH" if payload["as_of_ms"] >= recent_snapshot_cutoff(now_cur) else "STALE"
-            in_core_now, tracking_status, current_contour = _live_contour_status(health_snap, symbol)
-            if not in_core_now:
-                width = TIMEFRAME_MS[timeframe]
-                bars = payload.get("candles") or []
-                tail = contiguous_candle_tail(bars, timeframe)
-                flows = payload.get("flows") or []
-                earliest_flow = min((flow["ts_ms"] for flow in flows), default=now_cur)
-                if len(tail) < 200 or tail[0]["ts_ms"] > earliest_flow or now_cur - tail[-1]["ts_ms"] >= 2 * width:
-                    fallback = await _singleflight_fallback(symbol, timeframe, direction)
-                    if fallback:
-                        by_ts = {bar["ts_ms"]: bar for bar in fallback["candles"]}
-                        for bar in bars:
-                            prior = by_ts.get(bar["ts_ms"])
-                            if prior is None or (bar["bar_status"] == "final" and prior["bar_status"] != "final"):
-                                by_ts[bar["ts_ms"]] = bar
-                        bars = [by_ts[ts] for ts in sorted(by_ts)[-500:]]
-                payload["candles"] = bars
-                if payload["candles"]:
-                    first, last = payload["candles"][0]["ts_ms"], payload["candles"][-1]["ts_ms"]
-                    payload["flows"] = [flow for flow in flows if first <= flow["ts_ms"] < last + width]
-            bars_now = payload.get("candles") or []
-            bars_now = [bar for bar in bars_now if bar["bar_status"] == "final"
-                        or bar["ts_ms"] <= now_cur < bar["ts_ms"] + width]
-            payload.update(candles=bars_now, **candle_metadata(bars_now, timeframe, now_cur))
-            payload["price_source"] = "binance_ticker" if payload.get("price_ts_ms") is not None else None
-            if bars_now:
-                candles_as_of = min(now_cur, bars_now[-1]["ts_ms"] + TIMEFRAME_MS[timeframe])
-                payload["candles_as_of_ms"] = candles_as_of
-                if payload.get("price") is None or payload.get("price_ts_ms") is None or freshness_status == "STALE":
-                    payload["price"] = bars_now[-1]["close"]
-                    live_bar = bars_now[-1]["bar_status"] == "provisional"
-                    payload["price_ts_ms"] = payload["as_of_ms"] if live_bar else candles_as_of
-                    payload["price_source"] = "provisional_candle" if live_bar else "final_candle"
-            payload["universe"] = {**(payload.get("universe") or {}), "symbol_contour": current_contour}
-            payload["in_core"] = in_core_now
-            pd_rows = await pool.fetch_all(PUMP_DUMP_STATE_SQL, (symbol,))
-            if pd_rows:
-                pd_st = json.loads(pd_rows[0]["state_json"])
-                payload["backside_short_plan"] = pd_st.get("backside_short_plan")
-                payload["continuation_long_plan"] = pd_st.get("continuation_long_plan")
-                payload["pump_trade_plan"] = pd_st.get("pump_trade_plan") or pd_st.get("backside_short_plan") or pd_st.get("continuation_long_plan")
-                if isinstance(payload.get("coin_state"), dict):
-                    payload["coin_state"]["macro_invalidation"] = pd_st.get("macro_invalidation") or pd_st.get("last_protected_hl")
-                    payload["coin_state"]["local_invalidation"] = pd_st.get("local_invalidation")
-                    payload["coin_state"]["local_hl_5m"] = pd_st.get("local_hl_5m")
-                    payload["coin_state"]["local_invalidation_ts_ms"] = pd_st.get("local_invalidation_ts_ms")
-                    payload["coin_state"]["backside_short_plan"] = pd_st.get("backside_short_plan")
-                    payload["coin_state"]["continuation_long_plan"] = pd_st.get("continuation_long_plan")
-                    payload["coin_state"]["pump_trade_plan"] = payload["pump_trade_plan"]
-                    _round_invalidations(payload["coin_state"], payload.get("tick_size"))
-            payload.update(
-                scenario=scenario, scenario_direction=scenario.get("direction", direction) if scenario else direction,
-                vst_events=vst_events, model_events=model_events,
-                age_ms=age_ms, tracking_status=tracking_status, freshness_status=freshness_status,
-                stale=(freshness_status == "STALE"),
-            )
-            if len(coin_cache) >= 128:
-                coin_cache.clear()
-            if payload.get("bar_completeness") == "complete":
-                coin_cache[projection_key] = (min(started + ttl_s, close_deadline), payload)
-            return payload
-        feed_obj = app.state.feed
-        provider = app.state.snapshot_provider
-        if provider is not None:
-            snapshot = provider(symbol)
-            if asyncio.iscoroutine(snapshot):
-                snapshot = await snapshot
-        elif feed_obj is not None:
-            try:
-                symbol = feed_obj.resolve_symbol(symbol)
-                cached = coin_cache.get((symbol, timeframe, direction, signal_id))
-                if cached is not None and time.monotonic() - cached[0] < 2.0:
-                    return dict(cached[1])
-                if feed_obj.needs_on_demand_refresh(symbol, as_of_ms=_now_ms()):
-                    snapshot = await feed_obj.on_demand_rest(symbol)
-                else:
-                    snapshot = feed_obj.store.build_snapshot(symbol, as_of_ms=_now_ms())
-            except ValueError as exc:
-                raise HTTPException(404, detail=str(exc)) from exc
-            except Exception as exc:
-                logger.warning("On-demand market data unavailable for %s: %s: %s", symbol, type(exc).__name__, exc)
-                raise HTTPException(503, detail="Рыночные данные временно недоступны. Повторите запрос позже.") from exc
-        else:
-            raise HTTPException(503, detail="Рыночный feed пока не запущен")
-        if not isinstance(snapshot, MarketSnapshot):
-            raise HTTPException(503, detail="Нет валидного MarketSnapshot")
-        # Check mutable feed cursors before offloading work on this snapshot.
-        check = getattr(feed_obj, "incomplete_signal_data", None)
-        data_gaps = check(symbol, snapshot.as_of_ms, allow_hot=True) if check else ("feed_unavailable",)
-        is_fallback = snapshot.source_venue != "binanceusdm"
-        series_key = tuple((len(bars), bars[0].ts_ms, bars[-1].ts_ms) if bars else (0, 0, 0)
-                           for bars in (getattr(snapshot, TIMEFRAME_NAMES[tf]) for tf in ("1m", *STRUCTURE_TFS)))
-        cache_key = (symbol, snapshot.source_venue, series_key)
-        selection = level_cache.get(cache_key)
-        if selection is None:
-            selection = await asyncio.to_thread(LevelEngine().build, snapshot)
-            if len(level_cache) >= 256:
-                level_cache.clear()
-            level_cache[cache_key] = selection
-        zones = selection.zones
-        chart_zones = await asyncio.to_thread(
-            LevelEngine.course_chart_zones, snapshot, selection.structure_levels, timeframe,
+        in_core_now, tracking_status, current_contour = _live_contour_status(health_snap, symbol)
+        if not in_core_now:
+            width = TIMEFRAME_MS[timeframe]
+            bars = payload.get("candles") or []
+            tail = contiguous_candle_tail(bars, timeframe)
+            flows = payload.get("flows") or []
+            earliest_flow = min((flow["ts_ms"] for flow in flows), default=now_cur)
+            if len(tail) < 200 or tail[0]["ts_ms"] > earliest_flow or now_cur - tail[-1]["ts_ms"] >= 2 * width:
+                fallback = await _singleflight_fallback(symbol, timeframe, direction)
+                if fallback:
+                    by_ts = {bar["ts_ms"]: bar for bar in fallback["candles"]}
+                    for bar in bars:
+                        prior = by_ts.get(bar["ts_ms"])
+                        if prior is None or (bar["bar_status"] == "final" and prior["bar_status"] != "final"):
+                            by_ts[bar["ts_ms"]] = bar
+                    bars = [by_ts[ts] for ts in sorted(by_ts)[-500:]]
+            payload["candles"] = bars
+            if payload["candles"]:
+                first, last = payload["candles"][0]["ts_ms"], payload["candles"][-1]["ts_ms"]
+                payload["flows"] = [flow for flow in flows if first <= flow["ts_ms"] < last + width]
+        bars_now = payload.get("candles") or []
+        bars_now = [bar for bar in bars_now if bar["bar_status"] == "final"
+                    or bar["ts_ms"] <= now_cur < bar["ts_ms"] + width]
+        payload.update(candles=bars_now, **candle_metadata(bars_now, timeframe, now_cur))
+        payload["price_source"] = "binance_ticker" if payload.get("price_ts_ms") is not None else None
+        if bars_now:
+            candles_as_of = min(now_cur, bars_now[-1]["ts_ms"] + TIMEFRAME_MS[timeframe])
+            payload["candles_as_of_ms"] = candles_as_of
+            if payload.get("price") is None or payload.get("price_ts_ms") is None or freshness_status == "STALE":
+                payload["price"] = bars_now[-1]["close"]
+                live_bar = bars_now[-1]["bar_status"] == "provisional"
+                payload["price_ts_ms"] = payload["as_of_ms"] if live_bar else candles_as_of
+                payload["price_source"] = "provisional_candle" if live_bar else "final_candle"
+        payload["universe"] = {**(payload.get("universe") or {}), "symbol_contour": current_contour}
+        payload["in_core"] = in_core_now
+        pd_st = pump_state if pump_state is not None else await _fetch_pump_state(symbol)
+        if pd_st:
+            payload["pump_trade_plan"] = pd_st.get("pump_trade_plan")
+            if isinstance(payload.get("coin_state"), dict):
+                payload["coin_state"]["macro_invalidation"] = pd_st.get("macro_invalidation") or pd_st.get("last_protected_hl")
+                payload["coin_state"]["local_invalidation"] = pd_st.get("local_invalidation")
+                payload["coin_state"]["local_invalidation_ts_ms"] = pd_st.get("local_invalidation_ts_ms")
+                payload["coin_state"]["pump_trade_plan"] = payload["pump_trade_plan"]
+                _round_invalidations(payload["coin_state"], payload.get("tick_size"))
+        payload.update(
+            scenario=scenario, scenario_direction=scenario.get("direction", direction) if scenario else direction,
+            vst_events=vst_events, model_events=model_events,
+            age_ms=age_ms, tracking_status=tracking_status, freshness_status=freshness_status,
+            stale=(freshness_status == "STALE"),
         )
-        snapshot = replace(snapshot, zones=zones)
-        flows = ()
-        if feed_obj is not None and not is_fallback:
-            flows = feed_obj.store.flow_points(symbol, as_of_ms=snapshot.as_of_ms)
-        samples = feed_obj.pump_dump_oi(symbol) if not is_fallback and hasattr(feed_obj, "pump_dump_oi") else ()
-        derivatives = feed_obj.store.derivatives(symbol, as_of_ms=snapshot.as_of_ms) if feed_obj and not is_fallback else None
-        anomaly_rows = detect_market_anomalies(snapshot, zones, samples)
-        bid = snapshot.bids[0][0] if snapshot.bids else None
-        ask = snapshot.asks[0][0] if snapshot.asks else None
-        spread_bps = 20_000 * (ask - bid) / (ask + bid) if bid is not None and ask is not None and 0 < bid <= ask else None
-        external = app.state.external_snapshot
-        positions = getattr(external, "hyperliquid_positions", None)
-        phase_state = pump_dump_engine.states.get(symbol) if pump_dump_engine else None
-        phase = {
-            "phase": phase_state.phase,
-            "pump_pct": phase_state.move_pct,
-            "macro_invalidation": phase_state.macro_invalidation or phase_state.last_protected_hl,
-            "local_invalidation": phase_state.local_invalidation,
-            "local_hl_5m": phase_state.local_hl_5m,
-            "backside_short_plan": phase_state.backside_short_plan,
-            "continuation_long_plan": phase_state.continuation_long_plan,
-            "pump_trade_plan": phase_state.pump_trade_plan,
-        } if phase_state else None
-        market = build_coin_state(snapshot, feed=feed_obj, samples=samples, positions=positions,
-                                  phase=phase, trends=selection.structure_trends, zones=zones,
-                                  coin_states=coin_states if not is_fallback and provider is None else None,
-                                  data_gaps=data_gaps,
-                                  hl_wallet_coverage=getattr(external, "hl_wallet_coverage", None))
-        recent_events = await pool.fetch_all(RECENT_MICROSTRUCTURE, (
-            symbol, snapshot.as_of_ms - 3_600_000, snapshot.as_of_ms, snapshot.as_of_ms,
-        ))
-        if not is_fallback and provider is None:
-            coin_states.publish(market)
-        liq = market.liquidation
-        decisions = []
-        store = getattr(feed_obj, "store", None) if not is_fallback else None
-        oi_history = store.oi_points(symbol, as_of_ms=snapshot.as_of_ms) if store else ()
-        flow = flow_confirmation(snapshot, flows, oi_qty_samples=samples, tolerance_ms=180_000)
-        factors = None
-        factor_tf, factor_anchor = timeframe, "market"
-        if signal_id is not None:
-            rows = await pool.fetch_all(
-                SCALP_SIGNAL_SELECT + " WHERE s.signal_id=? AND s.symbol=? AND s.logic_version=?",
-                    (signal_id, symbol, SIGNAL_LOGIC_VERSION),
-            )
-            if not rows:
-                raise HTTPException(404, detail="Связанный сетап не найден для этой пары")
-            scenario = _scalp_setup(rows[0])
-            direction = scenario["direction"]
-        elif is_fallback:
-            scenario = {"reject_reason_ru": "Сценарий Binance недоступен. Показан резервный график."}
-        else:
-            diagnostics = {}
-            plans = {}
-            phase_context = {**(phase or {}), **getattr(feed_obj, "pump_regime", lambda _: {})(symbol)}
-            in_core = feed_obj is None or (symbol in feed_obj.symbols and snapshot.has_spot_market is True)
-            can_calculate = in_core and (feed_obj is None or not market.data_gaps)
-            evaluation = []
-            if can_calculate:
-                admission_context = await course_admission_context(snapshot, store, market, repository)
-                evaluation = await asyncio.to_thread(
-                    course_decisions, snapshot, list(selection.structure_levels),
-                    selection.structure_trends or {}, diagnostics=diagnostics, phase_context=phase_context,
-                    **admission_context,
-                )
-            for zone, plan, reason in evaluation:
-                meta = zone.structure
-                if meta.direction != direction:
-                    continue
-                if plan and not reason:
-                    reason = await repository.signal_blocker(zone, plan)
-                    if not reason:
-                        plans[zone.zone_id] = (plan, meta)
-                decisions.append({"strategy_id": COURSE_STRATEGIES[meta.kind], "direction": meta.direction,
-                                  "zone_id": zone.zone_id, "structure": asdict(meta),
-                                  "matched": not reason, "plan": ({**asdict(plan),
-                                      "price_rr": diagnostics[zone.zone_id]["rr_gross"],
-                                      "geometry": diagnostics[zone.zone_id]["geometry"]}
-                                      if plan and not reason else None),
-                                  "reject_reason": reason, "reject_reason_ru": REJECT_REASONS_RU.get(reason),
-                                  "zone_tier": diagnostics.get(zone.zone_id, {}).get("zone_tier"),
-                                  "geometry": diagnostics.get(zone.zone_id, {}).get("geometry"),
-                                  "missing_fields": []})
-            active = await pool.fetch_all(
-                SCALP_SIGNAL_SELECT + """
-                    WHERE s.symbol=? AND s.direction=? AND s.logic_version=?
-                      AND s.state IN ('PENDING','IN_TRADE')
-                    ORDER BY s.logic_version DESC,s.formed_at_ms DESC LIMIT 1
-                """, (symbol, direction, SIGNAL_LOGIC_VERSION),
-            )
-            if active:
-                scenario = _scalp_setup(active[0])
-            else:
-                scenario = next((row for row in decisions if row["plan"] is not None), None)
-                if scenario is not None:
-                    plan, meta = plans[scenario["zone_id"]]
-                    factors = await asyncio.to_thread(indicator_context, snapshot, plan, meta)
-                    factor_tf, factor_anchor = meta.timeframe, "entry"
-                else:
-                    scenario = next((row for row in decisions if row["reject_reason_ru"]), None)
-                    if scenario is None and in_core and market.data_gaps:
-                        scenario = {"reject_reason": "DATA_DEGRADED", "reject_reason_ru": REJECT_REASONS_RU["DATA_DEGRADED"],
-                                    "missing_fields": market.data_gaps}
-        if scenario and scenario.get("signal_id"):
-            plan = scenario["plan"]
-            saved = plan.get("context_snapshot") or {}
-            if "rsi14" in saved:
-                factors = {key: saved.get(key) for key in (
-                    "rsi14", "rsi_divergence", "macd_line_divergence", "macd_hist_divergence",
-                    "bb_squeeze", "bb_width_percentile", "ma200_confluence",
-                    "ema200_entry_atr", "sma200_entry_atr", "ema200_tp1_atr", "sma200_tp1_atr",
-                    "ema200_tp2_atr", "sma200_tp2_atr",
-                    "ema200_dist_atr", "sma200_dist_atr",
-                )}
-                factor_tf, factor_anchor = plan.get("structure_tf") or timeframe, "entry"
-        if factors is None:
-            factors = await asyncio.to_thread(market_indicator_context, snapshot, timeframe, direction)
-        series = getattr(snapshot, TIMEFRAME_NAMES[timeframe]) or ()
-        candles_out = [asdict(candle) for candle in series]
-        live = feed_obj.live_candle(symbol, timeframe) if feed_obj is not None and hasattr(feed_obj, "live_candle") else None
-        if live is not None and (not series or live.ts_ms > series[-1].ts_ms):
-            candles_out.append(asdict(live))
-        post_impulse = snapshot_post_impulse(snapshot)
-        events = store.liquidation_points(symbol, as_of_ms=snapshot.as_of_ms) if store else ()
-        working = (await read_working_trades(pool, signal_id=scenario["signal_id"], limit=1)
-                   if scenario and scenario.get("signal_id") else [])
-        universe = getattr(feed_obj, "universe_status", lambda _: {})(symbol)
-        universe = {key: value for key, value in universe.items()
-                    if key.endswith("_count") or key == "symbol_contour"}
-        now_cur = _now_ms()
-        age_ms = max(0, now_cur - snapshot.as_of_ms)
-        freshness_status = "FRESH" if snapshot.as_of_ms >= recent_snapshot_cutoff(now_cur) else "STALE"
-        tracking_status = "TRACKED" if universe.get("symbol_contour") in {"COURSE_CORE", "PINNED", "RADAR", "HOT_RADAR"} else "EVICTED"
-        vst_events = (working[0]["sources"].get("bingx_vst", {}).get("events", []) if working else [])
-        atr_val = getattr(snapshot, f"atr_{timeframe}", snapshot.atr_15m) if timeframe in ("15m", "1h", "4h") else snapshot.atr_15m
-        atr_ok = atr_val is not None
-        if atr_ok and store is not None and timeframe in ("1m", "5m", "15m", "1h", "4h"):
-            atr_ok = store.has_continuous_candles(symbol, timeframe, as_of_ms=snapshot.as_of_ms, min_bars=14)
-        book_ok = snapshot.bids is not None and snapshot.asks is not None
-        orderbook_status: bool | str = "wide_spread" if (book_ok and spread_bps is not None and spread_bps > 8) else book_ok
-        payload_out = _safe({
-            "universe": universe, "spot_cvd_15m": snapshot.spot_cvd_15m,
-            "futures_cvd_15m": snapshot.futures_cvd_15m, "live_candle_1d": snapshot.live_candle_1d,
-            "vst_events": vst_events,
-            "model_events": working[0]["sources"].get("candle_simulation", {}).get("events", []) if working else [],
-            "symbol": symbol, "timeframe": timeframe, "as_of_ms": snapshot.as_of_ms,
-            "age_ms": age_ms, "tracking_status": tracking_status, "freshness_status": freshness_status,
-            "stale": freshness_status == "STALE",
-            "source_venue": snapshot.source_venue,
-            "price": snapshot.price, "tick_size": snapshot.tick_size,
-            "has_spot_market": snapshot.has_spot_market,
-            "is_hot": symbol in (getattr(feed, "hot_symbols", None) or {}),
-            "candles": candles_out,
-            "zones": [asdict(zone) for zone in chart_zones], "zone_diagnostics": asdict(selection),
-            "scenario": scenario, "scenario_direction": direction, "course_htf": selection.structure_trends,
-            "indicator_context": {**factors, "timeframe": factor_tf, "anchor": factor_anchor},
-            "signal_logic_version": SIGNAL_LOGIC_VERSION, "structure_decisions": decisions,
-            "structure_price_source": snapshot.source_venue,
-            "structure_trends": selection.structure_trends,
-            "coin_state": {**market.market_context(), "structure_trends": market.structure_trends,
-                           "active_zone_ids": [z.zone_id for z in market.active_zones],
-                           "orderbook_walls": market.orderbook_walls,
-                           "liquidity_pools": liquidity_pools(snapshot, timeframe),
-                           "minute_impulses": [item for item in recent_events if item["family"] == "minute"],
-                           "microstructure_events": recent_events,
-                           "macro_invalidation": phase.get("macro_invalidation") if phase else None,
-                           "local_invalidation": phase.get("local_invalidation") if phase else None,
-                           "local_hl_5m": phase.get("local_hl_5m") if phase else None,
-                           "backside_short_plan": phase.get("backside_short_plan") if phase else None,
-                           "continuation_long_plan": phase.get("continuation_long_plan") if phase else None,
-                           "pump_trade_plan": phase.get("pump_trade_plan") if phase else None},
-            "backside_short_plan": phase.get("backside_short_plan") if phase else None,
-            "continuation_long_plan": phase.get("continuation_long_plan") if phase else None,
-            "pump_trade_plan": phase.get("pump_trade_plan") if phase else None,
-            "spread_bps": spread_bps,
-            "checklist": {"price": snapshot.price is not None, "atr": atr_ok,
-                          "orderbook": orderbook_status,
-                          "oi": ((derivatives or {}).get("oi_usd") is not None
-                   or bool(samples)
-                   or any(r.oi_usd is not None or r.oi_agg_usd is not None for r in flows[-10:]))},
-            "orderbook_wide_spread": primary_book_checklist(snapshot.bids, snapshot.asks)[1],
-            "derivatives": derivatives, "flow_anchor_issues": flow.anchor_issues,
-            "secondary_market": getattr(feed_obj, "secondary_market", lambda _: {})(symbol),
-            "liquidation": {**asdict(liq), "observed_events": [
-                {"ts_ms": event.ts_ms, "venue": event.venue, "side": event.side,
-                 "price": event.price, "notional_usd": event.notional_usd}
-                for event in events if event.venue
-            ]},
-            "flows": [{"ts_ms": row.ts_ms, "oi_usd": row.oi_usd, "oi_binance_usd": row.oi_usd,
-                       "oi_agg_usd": row.oi_agg_usd, "oi_venues_mask": row.oi_venues_mask,
-                       "spot_cvd": row.spot_cvd, "futures_cvd": row.futures_cvd} for row in flows[-500:]],
-            "oi_history": [{"ts_ms": row.ts_ms, "oi_usd": row.oi_usd}
-                           for row in oi_history],
-            "oi_quantity_history": [{"ts_ms": stamp, "quantity": quantity} for stamp, quantity in samples],
-            "anomalies": [asdict(event) for event in anomaly_rows],
-            "post_impulse": asdict(post_impulse) if post_impulse is not None else None,
-        })
-        _round_invalidations(payload_out["coin_state"], snapshot.tick_size)
-        if provider is None:
-            if len(coin_cache) >= 128:
-                coin_cache.clear()
-            coin_cache[(symbol, timeframe, direction, signal_id)] = (time.monotonic(), payload_out)
-        return payload_out
+        if len(coin_cache) >= 128:
+            coin_cache.clear()
+        if payload.get("bar_completeness") == "complete":
+            coin_cache[projection_key] = (min(started + ttl_s, close_deadline), payload)
+        return payload
 
     @app.get("/api/chart", responses={
         404: {"description": "Instrument snapshot or selected setup not found"},
@@ -1125,19 +787,17 @@ def create_app(
 
     references_cache: dict[tuple[str, int], tuple[float, dict[str, float]]] = {}
 
-    async def chart_references(payload: dict[str, Any], symbol: str) -> dict[str, Any]:
-        rows = await pool.fetch_all(PUMP_DUMP_STATE_SQL, (symbol,))
-        state = json.loads(rows[0]["state_json"]) if rows else {}
+    async def chart_references(payload: dict[str, Any], symbol: str, *,
+                               pump_state: dict[str, Any] | None = None) -> dict[str, Any]:
+        state = pump_state if pump_state is not None else await _fetch_pump_state(symbol)
         now = _now_ms()
         result = {**payload, "zones": coalesce_chart_flips(payload.get("zones") or (), payload.get("tick_size"))}
         if (state.get("phase") not in {"NEUTRAL", "COMPRESSION", None}
-                and max(state.get("last_bar_ts_ms", 0), state.get("last_5m_bar_ts_ms", 0)) >= now - 30 * 60_000):
+                and state.get("last_bar_ts_ms", 0) >= now - 30 * 60_000):
             result.update(imp_vwap=state.get("imp_vwap"), imp_poc=state.get("imp_poc"), impulse_phase=state["phase"])
         elif state.get("observation_start_ms") and state.get("last_bar_ts_ms", 0) >= now - 30 * 60_000:
             result.update(imp_vwap=state.get("observation_vwap"), imp_poc=state.get("observation_poc"))
 
-        if not projections_only:
-            return result
         market = result.get("coin_state") or {}
         tags = dict(market.get("context_tags") or {})
         if tags.get("btc_change_15m") is None:
@@ -1145,7 +805,8 @@ def create_app(
             btc_tags = (btc.get("coin_state") or {}).get("context_tags") or {}
             btc_move = btc_tags.get("btc_change_15m")
             if btc_move is None and symbol != "BTCUSDT":
-                minute = await asyncio.to_thread(history.candles, "BTCUSDT", "1m", as_of_ms=now, max_items=16)
+                async with parquet_sem:
+                    minute = await asyncio.to_thread(history.candles, "BTCUSDT", "1m", as_of_ms=now, max_items=16)
                 if len(minute) == 16 and minute[-1].ts_ms - minute[0].ts_ms == 900_000 and minute[0].close > 0:
                     btc_move = (minute[-1].close / minute[0].close - 1) * 100
             tags["btc_change_15m"] = btc_move
@@ -1161,9 +822,10 @@ def create_app(
             if cached_ref and time.monotonic() - cached_ref[0] < 90:
                 daily = cached_ref[1]
             else:
-                daily = await asyncio.to_thread(
-                    load_daily_reference, history, symbol, now, result["timeframe"], result.get("candles") or (),
-                )
+                async with parquet_sem:
+                    daily = await asyncio.to_thread(
+                        load_daily_reference, history, symbol, now, result["timeframe"], result.get("candles") or (),
+                    )
                 if not daily.get("ppoc_1d") and not result.get("in_core") and result["timeframe"] != "15m":
                     fetched = await _fetch_binance_klines(
                         symbol, "15m", session=app.state.http_session, sem=app.state.on_demand_sem,
@@ -1204,10 +866,15 @@ def create_app(
                 event = dict(rows[0])
                 context = json.loads(event.pop("context_json") or "{}") or {}
                 event["plan"] = context.get("plan")
-                event["local_hl_5m"] = context.get("local_hl_5m")
-                payload = await make_coin(norm_symbol, tf, direction, None)
-                return {**await chart_references(payload, norm_symbol), "selected_pump_event": event}
-        return await chart_references(await make_coin(norm_symbol, tf, direction, signal_id), norm_symbol)
+                pump_state = await _fetch_pump_state(norm_symbol)
+                payload = await make_coin(norm_symbol, tf, direction, None, pump_state=pump_state)
+                return {**await chart_references(payload, norm_symbol, pump_state=pump_state), "selected_pump_event": event}
+        pump_state = await _fetch_pump_state(norm_symbol)
+        return await chart_references(
+            await make_coin(norm_symbol, tf, direction, signal_id, pump_state=pump_state),
+            norm_symbol,
+            pump_state=pump_state,
+        )
 
     @app.get("/api/funnel")
     async def funnel(
@@ -1297,59 +964,38 @@ def create_app(
 
     @app.get("/api/scalp-map")
     async def scalp_map() -> dict[str, Any]:
-        if projections_only:
-            cached = await read_snapshot(pool, "system", "scalp")
-            if cached is not None:
-                return cached
+        cached = await read_snapshot(pool, "system", "scalp")
+        if cached is not None:
+            return cached
         return app.state.scalp_cache or {"items": []}
 
     @app.get("/api/pump-dump")
     async def pump_dump() -> dict[str, Any]:
-        engine = app.state.pump_dump_engine
         phases = []
-        config_hash = engine.config.config_hash if engine else None
+        config_hash = None
         now_ms = _now_ms()
-        if engine is not None:
-            for sym, st in sorted(engine.states.items()):
-                if st.phase != "NEUTRAL" and (
-                    not st.last_bar_ts_ms or now_ms - st.last_bar_ts_ms < 2 * TIMEFRAME_MS["15m"]
-                ):
-                    phases.append({
-                        "symbol": sym, "phase": st.phase, "base_price": st.base_price,
-                        "range_low": st.range_low, "range_high": st.range_high,
-                        "impulse_high": st.impulse_high, "imp_vwap": st.imp_vwap,
-                        "imp_poc": st.imp_poc,
-                        "mss_level": st.macro_invalidation or st.last_protected_hl,
-                        "macro_invalidation": st.macro_invalidation or st.last_protected_hl,
-                        "local_invalidation": st.local_invalidation,
-                        "local_invalidation_ts_ms": st.local_invalidation_ts_ms,
-                        "pump_pct": st.move_pct, "last_bar_ts_ms": st.last_bar_ts_ms,
-                        "tags": list(st.tags), "fuel_state": st.fuel_state,
-                        "pump_character": st.pump_character,
-                    })
-        if projections_only:
-            rows = await pool.fetch_all("""
-                SELECT symbol,config_hash,state_json FROM pump_dump_state
-                WHERE json_extract(state_json,'$.last_bar_ts_ms') >= ?
-                ORDER BY symbol
-            """, (now_ms - 2 * TIMEFRAME_MS["15m"],))
-            for row in rows:
-                state = json.loads(row["state_json"])
-                if state["phase"] != "NEUTRAL":
-                    phases.append({
-                        "symbol": row["symbol"], **{key: state.get(key) for key in (
-                            "phase", "base_price", "range_low", "range_high", "impulse_high",
-                            "imp_vwap", "imp_poc", "last_bar_ts_ms", "fuel_state", "pump_character",
-                            "last_bse_reject_reason", "last_bse_reject_ts_ms",
-                        )}, "tags": state.get("tags") or [],
-                        "pump_pct": _pump_move_pct(state),
-                        "mss_level": state.get("macro_invalidation") or state.get("last_protected_hl"),
-                        "macro_invalidation": state.get("macro_invalidation") or state.get("last_protected_hl"),
-                        "local_invalidation": state.get("local_invalidation"),
-                        "local_invalidation_ts_ms": state.get("local_invalidation_ts_ms"),
-                    })
-            if rows and len({row["config_hash"] for row in rows}) == 1:
-                config_hash = rows[0]["config_hash"]
+        rows = await pool.fetch_all("""
+            SELECT symbol,config_hash,state_json FROM pump_dump_state
+            WHERE json_extract(state_json,'$.last_bar_ts_ms') >= ?
+            ORDER BY symbol
+        """, (now_ms - 2 * TIMEFRAME_MS["15m"],))
+        for row in rows:
+            state = json.loads(row["state_json"])
+            if state["phase"] != "NEUTRAL":
+                phases.append({
+                    "symbol": row["symbol"], **{key: state.get(key) for key in (
+                        "phase", "base_price", "range_low", "range_high", "impulse_high",
+                        "imp_vwap", "imp_poc", "last_bar_ts_ms", "fuel_state", "pump_character",
+                        "last_bse_reject_reason", "last_bse_reject_ts_ms",
+                    )}, "tags": state.get("tags") or [],
+                    "pump_pct": _pump_move_pct(state),
+                    "mss_level": state.get("macro_invalidation") or state.get("last_protected_hl"),
+                    "macro_invalidation": state.get("macro_invalidation") or state.get("last_protected_hl"),
+                    "local_invalidation": state.get("local_invalidation"),
+                    "local_invalidation_ts_ms": state.get("local_invalidation_ts_ms"),
+                })
+        if rows and len({row["config_hash"] for row in rows}) == 1:
+            config_hash = rows[0]["config_hash"]
         epoch = await statistics_since()
         signals = await app.state.read_pool.fetch_all(
             "SELECT s.*, m.context_json AS saved_context FROM pump_dump_signals s                JOIN microstructure_events m ON m.family='phase' AND m.signal_id=s.signal_id WHERE s.ts_ms>=? ORDER BY s.ts_ms DESC, s.signal_id DESC LIMIT 100", (epoch,)
@@ -1484,12 +1130,10 @@ def create_app(
         )
         for row in breakout_updates:
             row["evidence"] = json.loads(row.pop("evidence_json"))
-        health_snap = (await read_snapshot(pool, "system", "health") or {}) if projections_only else {}
-        minute_status = (health_snap.get("minute_status", {})
-                         if projections_only else getattr(app.state.feed, "minute_status", lambda: {})())
-        universe = (health_snap.get("universe", {})
-                    if projections_only else getattr(app.state.feed, "universe_status", lambda: {})())
-        health_as_of = health_snap.get("as_of_ms") if projections_only else now_ms
+        health_snap = await read_snapshot(pool, "system", "health") or {}
+        minute_status = health_snap.get("minute_status", {})
+        universe = health_snap.get("universe", {})
+        health_as_of = health_snap.get("as_of_ms")
         age_ms = max(0, now_ms - health_as_of) if health_as_of else 0
         freshness_status = "FRESH" if (health_as_of and health_as_of >= recent_snapshot_cutoff(now_ms)) else "STALE"
         active_waves = await app.state.read_pool.fetch_all(
@@ -1642,17 +1286,13 @@ def create_app(
     })
     async def liquidations(symbol: str = "BTCUSDT") -> dict[str, Any]:
         symbol = _normalize_symbol(symbol)
-        if not projections_only:
-            market = coin_states.get(symbol, _now_ms(), max_age_ms=180_000)
-            if market is not None:
-                return _safe({"symbol": symbol, "as_of_ms": market.as_of_ms, **asdict(market.liquidation)})
         rows = await pool.fetch_all("""
             SELECT as_of_ms,json_extract(payload_json,'$.liquidation') AS data
             FROM runtime_snapshots WHERE kind='coin' AND snapshot_key=?
         """, (symbol,))
         if not rows or not rows[0]["data"]:
-            health = await read_snapshot(pool, "system", "health") if projections_only else None
-            core = (health or {}).get("core_symbols", ()) if projections_only else getattr(app.state.feed, "symbols", ())
+            health = await read_snapshot(pool, "system", "health")
+            core = (health or {}).get("core_symbols", ())
             if symbol in core:
                 raise HTTPException(404, detail="Снимок инструмента ещё недоступен")
             return {"symbol": symbol, "available": False, "clusters": [],
@@ -1920,92 +1560,58 @@ def create_app(
         except Exception:
             app.state.ws_clients.discard(websocket)
             raise
-        previous_messages = -1
-        previous_candle = None
         previous_context_ms = 0
         try:
             while True:
-                feed_obj = app.state.feed
-                stats = _feed_stats(feed_obj)
-                count = stats.get("ws_messages", 0)
                 now_ms = _now_ms()
-                market_ok, _, _ = _market_health(feed_obj, stats, now_ms)
                 payload: dict[str, Any] = {"type": "heartbeat", "as_of_ms": now_ms,
-                                           "market_data_ok": market_ok,
-                                           "ws_messages": count, "ws_lag_ms": stats.get("latest_ws_delay_ms")}
-                if projections_only:
-                    mono = time.monotonic()
-                    cached_health = app.state.ws_health_cache
-                    if cached_health is None or mono - cached_health[0] >= 0.9:
-                        projection = await read_snapshot(pool, "system", "health") or {}
-                        app.state.ws_health_cache = (mono, projection)
-                    else:
-                        projection = cached_health[1]
-                    market_stamp = projection.get("as_of_ms")
-                    market_fresh = _projection_is_fresh(market_stamp, now_ms)
-                    payload.update(market_as_of_ms=market_stamp, market_data_fresh=market_fresh,
-                                   market_data_ok=market_fresh and projection.get("ok") is True,
-                                   ws_messages=projection.get("ws_messages"),
-                                   ws_lag_ms=projection.get("ws_lag_ms", projection.get("latest_ws_delay_ms")))
-                    cache = getattr(app.state, "ws_proj_cache", None)
-                    if cache is None:
-                        cache = {}
-                        app.state.ws_proj_cache = cache
-                    cache_key = (symbol, timeframe)
-                    cached = cache.get(cache_key)
-                    if cached is not None and now_ms - cached[0] < 900:
-                        coin = cached[1]
-                    else:
-                        rows = await pool.fetch_all("""
-                            SELECT as_of_ms,json_extract(payload_json,'$.price') AS price,
-                                   json_extract(payload_json,'$.price_ts_ms') AS price_ts_ms,
-                                   json_extract(payload_json,'$.live_candles.' || ?) AS candle
-                            FROM runtime_snapshots WHERE kind='coin' AND snapshot_key=?
-                        """, (timeframe, symbol))
-                        coin = rows[0] if rows else None
-                        cache[cache_key] = (now_ms, coin)
-                        if len(cache) > 512:
-                            cache.clear()
-                    symbol_fresh = coin is not None and _projection_is_fresh(coin["as_of_ms"], now_ms)
-                    payload["symbol_data_fresh"] = symbol_fresh
-                    if coin is not None and symbol_fresh and coin["as_of_ms"] > previous_context_ms:
-                        previous_context_ms = coin["as_of_ms"]
-                        payload.update(type="market_update", prices=[{
-                            "symbol": symbol, "price": coin["price"], "price_ts_ms": coin["price_ts_ms"],
-                        }], candles=[])
-                        if coin["candle"]:
-                            live_row = json.loads(coin["candle"])
-                            if live_row["ts_ms"] <= now_ms < live_row["ts_ms"] + TIMEFRAME_MS[timeframe]:
-                                payload["candles"].append({
-                                    "symbol": symbol, "timeframe": timeframe, **live_row, "bar_status": "provisional",
-                                })
-                elif feed_obj is not None and count != previous_messages:
-                    payload["type"] = "market_update"
-                    payload["candles"] = []
-                    if symbol in feed_obj.symbols or symbol in getattr(feed_obj, "hot_symbols", ()):
-                        market = feed_obj.store.latest_market(symbol)
-                        live = feed_obj.live_candle(symbol, timeframe) if hasattr(feed_obj, "live_candle") else None
-                        candle = live or feed_obj.store.latest_candle(symbol, timeframe, as_of_ms=now_ms)
-                        if candle is not None and candle != previous_candle:
-                            previous_candle = candle
+                                           "market_data_ok": False,
+                                           "ws_messages": 0, "ws_lag_ms": None}
+                mono = time.monotonic()
+                cached_health = app.state.ws_health_cache
+                if cached_health is None or mono - cached_health[0] >= 0.9:
+                    projection = await read_snapshot(pool, "system", "health") or {}
+                    app.state.ws_health_cache = (mono, projection)
+                else:
+                    projection = cached_health[1]
+                market_stamp = projection.get("as_of_ms")
+                market_fresh = _projection_is_fresh(market_stamp, now_ms)
+                payload.update(market_as_of_ms=market_stamp, market_data_fresh=market_fresh,
+                               market_data_ok=market_fresh and projection.get("ok") is True,
+                               ws_messages=projection.get("ws_messages"),
+                               ws_lag_ms=projection.get("ws_lag_ms", projection.get("latest_ws_delay_ms")))
+                cache = getattr(app.state, "ws_proj_cache", None)
+                if cache is None:
+                    cache = {}
+                    app.state.ws_proj_cache = cache
+                cache_key = (symbol, timeframe)
+                cached = cache.get(cache_key)
+                if cached is not None and now_ms - cached[0] < 900:
+                    coin = cached[1]
+                else:
+                    rows = await pool.fetch_all("""
+                        SELECT as_of_ms,json_extract(payload_json,'$.price') AS price,
+                               json_extract(payload_json,'$.price_ts_ms') AS price_ts_ms,
+                               json_extract(payload_json,'$.live_candles.' || ?) AS candle
+                        FROM runtime_snapshots WHERE kind='coin' AND snapshot_key=?
+                    """, (timeframe, symbol))
+                    coin = rows[0] if rows else None
+                    cache[cache_key] = (now_ms, coin)
+                    if len(cache) > 512:
+                        cache.clear()
+                symbol_fresh = coin is not None and _projection_is_fresh(coin["as_of_ms"], now_ms)
+                payload["symbol_data_fresh"] = symbol_fresh
+                if coin is not None and symbol_fresh and coin["as_of_ms"] > previous_context_ms:
+                    previous_context_ms = coin["as_of_ms"]
+                    payload.update(type="market_update", prices=[{
+                        "symbol": symbol, "price": coin["price"], "price_ts_ms": coin["price_ts_ms"],
+                    }], candles=[])
+                    if coin["candle"]:
+                        live_row = json.loads(coin["candle"])
+                        if live_row["ts_ms"] <= now_ms < live_row["ts_ms"] + TIMEFRAME_MS[timeframe]:
                             payload["candles"].append({
-                                "symbol": symbol, "timeframe": timeframe, **asdict(candle),
-                                "bar_status": "provisional" if live is not None else "final",
+                                "symbol": symbol, "timeframe": timeframe, **live_row, "bar_status": "provisional",
                             })
-                        if now_ms - previous_context_ms >= 5000:
-                            snapshot = feed_obj.store.build_snapshot(symbol, as_of_ms=now_ms)
-                            state = coin_states.get(symbol, now_ms, max_age_ms=180_000)
-                            payload["timeframe_context"] = {
-                                "live_candle_1d": snapshot.live_candle_1d,
-                                "spot_cvd_15m": snapshot.spot_cvd_15m, "futures_cvd_15m": snapshot.futures_cvd_15m,
-                                "structure_trends": state.structure_trends if state else {},
-                                "universe": {"symbol_contour": feed_obj.universe_status(symbol)["symbol_contour"]},
-                            }
-                            previous_context_ms = now_ms
-                        payload["prices"] = [{"symbol": symbol, "price": market[1] if market else None,
-                            "price_ts_ms": feed_obj.ticker_updated_at(symbol)
-                            if hasattr(feed_obj, "ticker_updated_at") else None}]
-                    previous_messages = count
                 await asyncio.wait_for(websocket.send_json(_safe(payload)), timeout=5.0)
                 await asyncio.sleep(1)
         except (WebSocketDisconnect, asyncio.TimeoutError):
@@ -2205,7 +1811,7 @@ def _feed_stats(feed: Any) -> dict[str, Any]:
     if feed is None:
         return {}
     stats = getattr(feed, "stats", None)
-    return asdict(stats) if is_dataclass(stats) else dict(stats or {})
+    return asdict(stats) if is_dataclass(stats) and not isinstance(stats, type) else (dict(stats) if isinstance(stats, Mapping) else {})
 
 
 def _rss_bytes() -> Optional[int]:
@@ -2261,7 +1867,7 @@ def _mean(values: Any) -> Optional[float]:
 
 
 def _safe(value: Any) -> Any:
-    if is_dataclass(value):
+    if is_dataclass(value) and not isinstance(value, type):
         return _safe(asdict(value))
     if isinstance(value, Mapping):
         return {str(key): _safe(item) for key, item in value.items()}

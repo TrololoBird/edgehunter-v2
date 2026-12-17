@@ -185,7 +185,7 @@ class _BudgetedClient:
                  extra_budgets: dict[str, VenueBudget] | None = None) -> None:
         self.budget = budget
         self.extra_budgets = extra_budgets or {}
-        super().__init__(config)
+        super().__init__(config)  # type: ignore[call-arg]
 
     def _pool_for_url(self, url: str) -> VenueBudget:
         low = str(url).lower()
@@ -250,15 +250,18 @@ def aggregate_derivatives(
              and p.oi_usd is not None and math.isfinite(p.oi_usd) and p.oi_usd > 0}
     matched = {venue: previous[venue] for venue in fresh if venue in previous
                and 0 <= previous_as_of_ms - previous[venue].ts_ms <= max_age_ms
-               and previous[venue].oi_usd is not None and math.isfinite(previous[venue].oi_usd)
-               and previous[venue].oi_usd > 0}
-    baseline = sum(p.oi_usd for p in matched.values())
-    change = (sum(fresh[key].oi_usd for key in matched) / baseline - 1) * 100 if baseline else None
+               and (prev_oi := previous[venue].oi_usd) is not None and math.isfinite(prev_oi)
+               and prev_oi > 0}
+    baseline = sum(float(p.oi_usd or 0.0) for p in matched.values())
+    change = (sum(float(fresh[key].oi_usd or 0.0) for key in matched) / baseline - 1) * 100 if baseline else None
     funded = [p for p in fresh.values() if p.funding_rate is not None and math.isfinite(p.funding_rate)
-              and p.funding_hours and math.isfinite(p.funding_hours) and p.funding_hours > 0]
-    weight = sum(p.oi_usd for p in funded)
-    funding = sum(p.funding_rate * 8 / p.funding_hours * p.oi_usd for p in funded) / weight if weight else None
-    return sum(p.oi_usd for p in fresh.values()) if fresh else None, change, funding
+              and p.funding_hours is not None and math.isfinite(p.funding_hours) and p.funding_hours > 0]
+    weight = sum(float(p.oi_usd or 0.0) for p in funded)
+    funding = sum(
+        float(p.funding_rate or 0.0) * 8 / float(p.funding_hours or 8.0) * float(p.oi_usd or 0.0)
+        for p in funded
+    ) / weight if weight else None
+    return sum(float(p.oi_usd or 0.0) for p in fresh.values()) if fresh else None, change, funding
 
 
 @dataclass(frozen=True, slots=True)
@@ -612,9 +615,9 @@ class MultiExchangeTransport:
 
     @staticmethod
     def _is_rest_network_failure(exc: Exception) -> bool:
-        return isinstance(exc, NetworkError) or (
-            isinstance(exc, TimeoutError) and not isinstance(exc, RestStageTimeout)
-        )
+        if isinstance(exc, RestStageTimeout):
+            return exc.stage in ("http", "network")
+        return isinstance(exc, (NetworkError, TimeoutError))
 
     async def binance_klines(self, symbol: str, timeframe: str, limit: int,
                              *, interactive: bool = False, start_ms: int | None = None,
@@ -913,7 +916,8 @@ class MultiExchangeTransport:
         result = []
         occurrences: Counter[tuple] = Counter()
         for row in rows:
-            instrument = by_symbol.get(row.get("symbol"))
+            sym_key = row.get("symbol")
+            instrument = by_symbol.get(sym_key) if isinstance(sym_key, str) else None
             if instrument is None:
                 continue
             event = normalize_liquidation(instrument, row)

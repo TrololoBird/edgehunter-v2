@@ -3,13 +3,11 @@ import sqlite3
 from dataclasses import replace
 
 import pytest
-from fastapi.testclient import TestClient
 
 from core.types import Candle, SignalPlan, Zone
-from delivery.web_api import create_app
 from engine.detectors.pump_dump import evaluate_outcome_horizon
 from engine.market_diagnostics import trajectory_metrics
-from execution.signal_book import SignalBook, course_markouts, funding_carry, signal_replay_window
+from execution.signal_book import SignalBook, funding_carry, signal_replay_window
 
 
 def test_model_cannot_fill_before_admission_and_censors_after_entry_gap(repo):
@@ -77,72 +75,6 @@ def test_funding_carry_uses_remaining_notional_at_each_settlement():
     assert funding_carry(1, 500, 4000, legs, rates) == pytest.approx(expected)
     assert funding_carry(-1, 500, 4000, legs, rates) == pytest.approx(-expected)
     assert funding_carry(1, 500, 4000, legs, []) is None
-
-
-def test_stats_exposes_markouts_and_filters_policy_cohorts(tmp_path, repo):
-    async def exercise():
-        symbol = "BTCUSDT"
-        stamp = 3_600_000
-        zone = Zone("z", symbol, 99, 100, "support", 1, (), (), 0, None, None, True)
-        plan = SignalPlan("wave4", symbol, "SFP_REVERSAL", "LONG", "PENDING", stamp, None,
-                          100, 99, 104, 107, .001, 5, zone.zone_id, None, setup_kind="PP_TRUE",
-                          structure_tf="1h", trigger_tf="1h", entry_mode="limit")
-        assert await repo.admit_signal(zone, plan, stamp, lambda: {"data_complete": True}) is None
-        await repo.update_signal_state(plan.signal_id, "IN_TRADE", entered_at_ms=stamp + 1, entry_fill_px=100,
-                                       event_details={"fill_evidence": "trade_through_2ticks", "entry_at_open": False})
-        # Entry is 1ms inside its minute. At +1m/+5m/+15m, the latest closed bars
-        # opened 0/4/14 minutes after stamp, not 1/5/15.
-        bars = [Candle(stamp + i * 60_000, 100, 102, 99, 100 + px, 1) for i, px in [(0, .3), (4, .5), (14, .1)]]
-        markouts = course_markouts("LONG", stamp + 1, 100, bars)
-        later = [Candle(stamp + i * 60_000, 100, 102, 99, 101, 1) for i in (1, 5, 15)]
-        assert course_markouts("LONG", stamp + 1, 100, bars + later) == markouts
-        await repo.store_course_markouts(plan.signal_id, markouts)
-        outcome = {"exit_ts_ms": stamp + 960_000, "exit_price": 101, "exit_reason": "TIME_STOP",
-                   "outcome_policy_id": "signal_book_w4", "pnl_r_net": .5, "funding_carry_r": -.05,
-                   "pnl_r_net_with_carry": .45}
-        legacy = {**outcome, "outcome_policy_id": None, "exit_reason": "SL", "pnl_r_net": -1}
-        with pytest.raises(ValueError, match="Outcome policy mismatch"):
-            await repo.record_ab_outcomes(signal_id=plan.signal_id, track_a=outcome, track_b=outcome,
-                                          track_c=legacy, close_signal=True)
-        assert (await repo.get_signal(plan.signal_id))["state"] == "IN_TRADE"
-        with sqlite3.connect(repo.db_path) as db:
-            assert db.execute("SELECT COUNT(*) FROM trades_outcomes").fetchone() == (0,)
-            db.execute("UPDATE signals SET model_outcome_policy_id=NULL WHERE signal_id=?", (plan.signal_id,))
-        await repo.record_ab_outcomes(signal_id=plan.signal_id, track_a=outcome, track_b=outcome,
-                                      track_c=legacy, close_signal=True)
-        conflict = {**outcome, "exit_reason": "TP2", "exit_ts_ms": stamp + 1_020_000}
-        await repo.record_ab_outcomes(signal_id=plan.signal_id, track_a=None, track_b=None, track_c=conflict, close_signal=False, events=[{
-            "kind": "TRACK_CLOSED", "track": "TRACK_C_BE_1R", "event_ts_ms": conflict["exit_ts_ms"],
-            "price": conflict["exit_price"], "reason": conflict["exit_reason"],
-        }])
-        with sqlite3.connect(repo.db_path) as db:
-            assert db.execute("SELECT reason FROM trade_events WHERE track='TRACK_C_BE_1R' "
-                              "AND kind='TRACK_CLOSED'").fetchall() == [("SL",)]
-        other_zone = replace(zone, zone_id="z2", symbol="ETHUSDT")
-        other = replace(plan, signal_id="open", zone_id=other_zone.zone_id, symbol=other_zone.symbol)
-        assert await repo.admit_signal(other_zone, other, stamp, lambda: {"data_complete": True}) is None
-
-    asyncio.run(exercise())
-    app = create_app(db_path=repo.db_path, parquet_dir=tmp_path, initialize_db=False, projections_only=True)
-    with TestClient(app) as client:
-        data = client.get("/api/stats?outcome_policy_id=signal_book_w4").json()
-        assert data["track_c_be_1r"]["n"] == 0
-        legacy = client.get("/api/stats?outcome_policy_id=legacy").json()
-        assert legacy["track_c_be_1r"]["n"] == 0
-        assert legacy["recent_trades"] == data["recent_trades"]
-        assert legacy["equity_curve"] == data["equity_curve"]
-        all_policies = client.get("/api/stats?outcome_policy_id=all").json()
-        assert all_policies["track_c_be_1r"]["n"] == 0
-        assert {x["lifecycle_counts"]["admitted"] for x in (data, legacy, all_policies)} == {2}
-        assert {x["lifecycle_counts"]["vst_filled"] for x in (data, legacy, all_policies)} == {0}
-        assert any(row["signal_id"] == "open" and row["model_pnl_r"] is None for row in data["recent_trades"])
-        row = next(row for row in data["recent_trades"] if row["signal_id"] == "wave4")
-        assert row["decision_policy_id"] == "course_v25_w4"
-        assert row["outcome_policy_id"] == "signal_book_w4"
-        assert row["fill_evidence"] == "trade_through_2ticks"
-        assert [row[f"markout_{n}m_bps"] for n in (1, 5, 15)] == pytest.approx([30, 50, 10])
-        assert row["pnl_r_net_with_carry"] == .45
-        assert client.get("/api/stats?decision_policy_id=legacy").json()["recent_trades"] == data["recent_trades"]
 
 
 def test_alert_replay_counts_target_before_available_entry(tmp_path):

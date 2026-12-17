@@ -75,7 +75,7 @@ def _decode_post_response(data, status, retry_header, payload) -> dict[str, Any]
     code = data.get("error_code", status)
     if status == 429 or code == 429:
         try:
-            retry = float(params.get("retry_after") or retry_header or 1.0)
+            retry = float((params or {}).get("retry_after") or retry_header or 1.0)
         except (ValueError, TypeError):
             retry = 1.0
         raise TelegramRetryAfter(max(1.0, retry) if math.isfinite(retry) else 1.0)
@@ -509,7 +509,7 @@ class TelegramBot:
         updates = payload.get("result", [])
         for update in sorted(updates, key=lambda item: int(item["update_id"])):
             await self._handle_poll_update(update)
-            next_offset = max(self._update_offset, int(update["update_id"]) + 1)
+            next_offset = max(self._update_offset or 0, int(update["update_id"]) + 1)
             if self.repository:
                 await self.repository.save_telegram_update_offset(next_offset)
             self._update_offset = next_offset

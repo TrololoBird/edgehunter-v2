@@ -93,10 +93,10 @@ async def lifecycle_summary(pool, where, params):
                ) THEN s.signal_id END) AS unknown,
                COUNT(DISTINCT CASE WHEN s.entered_at_ms IS NOT NULL THEN s.signal_id END) AS model_filled,
                {evidence_columns},
-               COUNT(DISTINCT CASE WHEN o.order_id IS NOT NULL THEN s.signal_id END) AS vst_accepted,
-               COUNT(DISTINCT CASE WHEN (o.filled_qty>0 AND o.fill_price>0) OR (w.filled_qty>0 AND w.vst_fill_px>0)
-                    OR EXISTS (SELECT 1 FROM vst_fills f WHERE f.signal_id=s.signal_id AND f.quantity>0
-                               AND f.order_id=COALESCE(o.order_id,w.entry_order_id))
+               COUNT(DISTINCT CASE WHEN vo.exchange_order_id IS NOT NULL THEN s.signal_id END) AS vst_accepted,
+               COUNT(DISTINCT CASE WHEN (vo.filled_qty>0 AND vo.avg_fill_price>0)
+                    OR vo.state IN ('FILLED','CLOSED','EMERGENCY_CLOSED')
+                    OR EXISTS (SELECT 1 FROM vst_fills_v2 f WHERE f.intent_id=vo.intent_id AND f.qty>0)
                     THEN s.signal_id END) AS vst_filled
         FROM (
             SELECT *, CASE WHEN json_extract(setup_json,'$.entry_mode')='next_open'
@@ -104,8 +104,7 @@ async def lifecycle_summary(pool, where, params):
                       CASE WHEN json_extract(setup_json,'$.entry_mode')='next_open'
                            THEN 'model_open' ELSE first_touch_source END AS timing_source
             FROM signals
-        ) s LEFT JOIN vst_demo_orders o USING(signal_id)
-        LEFT JOIN working_trades w ON w.signal_id=s.signal_id AND w.source='bingx_vst'
+        ) s LEFT JOIN vst_orders vo ON vo.signal_id=s.signal_id
         WHERE {where}
         GROUP BY s.logic_version,s.strategy_id,tf,profile_method,entry_mode
         ORDER BY s.logic_version DESC,s.strategy_id,tf,profile_method,entry_mode
@@ -150,6 +149,15 @@ async def read_working_trades(pool, *, signal_id=None, source=None, limit=100, o
         SELECT * FROM working_trades WHERE signal_id IN (SELECT value FROM json_each(?))
         AND (? IS NULL OR source=?) ORDER BY source
     """, (ids, source, source))
+    vst_orders = []
+    if source in (None, "bingx_vst"):
+        vst_orders = await pool.fetch_all("""
+            SELECT vo.*, vp.qty AS live_position_qty, vp.unrealized_pnl_usdt, vp.has_exchange_sl
+            FROM vst_orders vo
+            LEFT JOIN vst_positions vp ON vp.intent_id = vo.intent_id
+            WHERE vo.signal_id IN (SELECT value FROM json_each(?))
+            ORDER BY vo.updated_at_ms DESC
+        """, (ids,))
     events = await pool.fetch_all("""
         SELECT * FROM trade_events WHERE signal_id IN (SELECT value FROM json_each(?))
         AND (? IS NULL OR source=?) ORDER BY event_ts_ms,id
@@ -162,6 +170,24 @@ async def read_working_trades(pool, *, signal_id=None, source=None, limit=100, o
         ORDER BY track_type
     """, (ids, source, source))
     timeline, executions = _trade_timeline(rows, events, outcomes)
+    for vo in vst_orders:
+        executions[vo["signal_id"]]["bingx_vst"] = {
+            "signal_id": vo["signal_id"],
+            "source": "bingx_vst",
+            "state": vo["state"],
+            "reason": vo["reason"],
+            "exchange_symbol": vo["exchange_symbol"],
+            "client_order_id": vo["client_order_id"],
+            "entry_order_id": vo["exchange_order_id"],
+            "filled_qty": vo["filled_qty"],
+            "vst_fill_px": vo["avg_fill_price"],
+            "target_price": vo["target_price"] if vo["target_price"] is not None else vo["tp1_price"],
+            "realized_pnl_usdt": vo["realized_pnl_usdt"],
+            "unrealized_pnl_usdt": vo["unrealized_pnl_usdt"],
+            "has_exchange_sl": bool(vo["has_exchange_sl"]) if vo["has_exchange_sl"] is not None else None,
+            "updated_at_ms": vo["updated_at_ms"],
+            "events": timeline[vo["signal_id"], "bingx_vst"],
+        }
     for plan in plans:
         _enrich_trade_plan(plan, timeline, executions)
     return plans

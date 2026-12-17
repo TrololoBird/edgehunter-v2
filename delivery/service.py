@@ -27,7 +27,7 @@ from engine.sd_notify import sd_notify, watchdog_loop
 from delivery.outbox import dispatch_outbox
 from delivery.runtime_view import _rollup_from_1m, read_snapshot, recent_snapshot_cutoff
 from delivery.tg_bot import TelegramBot
-from delivery.web_api import ReadOnlySQLitePool, _fetch_binance_klines, _normalize_symbol, create_app
+from delivery.web_api import ReadOnlySQLitePool, _normalize_symbol, create_app
 from snapshot.history_provider import CandleHistoryProvider
 from snapshot.store import TIMEFRAME_MS
 from storage.sqlite_repo import SQLiteRepo
@@ -131,18 +131,6 @@ class TelegramDelivery:
         rolled = await asyncio.to_thread(_rollup_from_1m, self.history, symbol, tf, start_ms, as_of_ms)
         if rolled:
             bars = self._merge_closed_candles(bars, rolled, width, as_of_ms)
-            snapshot = replace(snapshot, **{f"candles_{tf}": bars})
-            if closed_series(snapshot, tf, lookback=90):
-                return snapshot
-        # Parquet flushes lag newly closed 1h/4h bars by seconds right at bar close or restart.
-        await asyncio.sleep(1.5)
-        retried = await asyncio.to_thread(self.history.candles, symbol, tf, as_of_ms=as_of_ms, max_items=100)
-        snapshot = replace(snapshot, **{f"candles_{tf}": retried or bars})
-        if closed_series(snapshot, tf, lookback=90):
-            return snapshot
-        fetched = await _fetch_binance_klines(symbol, tf, limit=100)
-        if fetched:
-            bars = self._merge_closed_candles(retried or bars, fetched, width, as_of_ms)
             snapshot = replace(snapshot, **{f"candles_{tf}": bars})
         return snapshot
 
@@ -291,10 +279,11 @@ class _DeliveryServer(uvicorn.Server):
 async def serve_delivery(db_path, parquet_path, port):
     settings = load_runtime_config()
     repo = SQLiteRepo(db_path)
+    await repo.initialize()
     pool = ReadOnlySQLitePool(db_path, size=2)
     renderer = CardRenderer(workers=4)
     app = create_app(db_path=db_path, parquet_dir=parquet_path,
-                     initialize_db=False, projections_only=True)
+                     initialize_db=False)
     stop_event = asyncio.Event()
     server = _DeliveryServer(uvicorn.Config(
         app, host="127.0.0.1", port=port,

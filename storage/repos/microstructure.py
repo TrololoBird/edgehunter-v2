@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from dataclasses import asdict
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from core.types import AnomalyEvent
 from engine.detectors.minute_impulse import TIER1_MINUTE_KINDS
 from engine.detectors.pump_dump import HorizonOutcome, OUTCOME_HORIZONS, SHADOW_SIGNAL_TYPES
@@ -14,6 +14,9 @@ from storage.repos.json_values import _json_value
 
 
 class MicrostructureRepository:
+
+    if TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Any: ...
     async def major_move_cooldowns(self) -> dict[tuple[str, str], int]:
         rows = await asyncio.to_thread(self._read_rows, """
             SELECT key,value FROM service_state WHERE key GLOB 'major_move:*'
@@ -335,10 +338,7 @@ class MicrostructureRepository:
                        WHERE config_hash NOT IN (?, ?)
                           OR (
                               COALESCE(json_extract(state_json, '$.phase'), 'NEUTRAL') != 'NEUTRAL'
-                              AND MAX(
-                                  COALESCE(json_extract(state_json, '$.last_bar_ts_ms'), 0),
-                                  COALESCE(json_extract(state_json, '$.last_5m_bar_ts_ms'), 0)
-                              ) < ?
+                              AND COALESCE(json_extract(state_json, '$.last_bar_ts_ms'), 0) < ?
                           )""",
                     (config_hash, legacy_config_hash or config_hash, int(cutoff_ms)),
                 )
@@ -415,7 +415,6 @@ class MicrostructureRepository:
                 context_json = _json_value({
                     "outcome_method": outcome_method,
                     "plan": plan,
-                    "local_hl_5m": signal.local_hl_5m,
                     "spot_cvd_status": signal.spot_cvd_status,
                     "funding_source": signal.funding_source,
                     "binance_funding_8h": signal.funding_8h_norm,

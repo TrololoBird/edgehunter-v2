@@ -179,7 +179,10 @@ def accept_exchange_event(stamps: dict[str, int], symbol: str, event_ms: object)
 class MarketFeed(UniverseManager, GapRecovery):
     def __init__(self, *, transport: MultiExchangeTransport | None = None, top_n: int = 70,
                  on_demand: bool = False, minute_alert_config: MinuteAlertConfig | None = None) -> None:
-        self.transport = transport
+        self.transport: Any = transport
+        self.on_recovered_candles: Any = None
+        self.on_binance_oi_update: Any = None
+        self.on_phase_close_dropped: Any = None
         self._owns_transport = transport is None
         self.store = SnapshotStore()
         self.top_n = top_n
@@ -310,7 +313,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         if symbol not in self._bingx_book_symbols:
             return "not_subscribed"
         book = self._secondary_market.get(("bingx", symbol, "book"))
-        if book is None:
+        if not isinstance(book, dict):
             return "missing_book"
         if not book.get("bids") or not book.get("asks"):
             return "empty_side"
@@ -757,7 +760,7 @@ class MarketFeed(UniverseManager, GapRecovery):
     def pump_dump_oi(self, symbol: str) -> tuple[tuple[int, float], ...]:
         return tuple(sorted(self._binance_oi_qty.get(symbol, {}).items()))
 
-    @asynccontextmanager
+    @asynccontextmanager  # type: ignore[arg-type]
     async def _alert_oi_lock(self, symbol, *, fast=False):
         lock = self._alert_oi_locks.setdefault(symbol, asyncio.Lock())
         try:
@@ -1178,6 +1181,12 @@ class MarketFeed(UniverseManager, GapRecovery):
             ):
                 self._queue_macro_gap(symbol, tf, g_start, g_end)
 
+    def request_candle_repair(self, symbol: str, timeframe: str, start_ms: int, end_ms: int) -> None:
+        if timeframe == "1m":
+            self.request_minute_repair(symbol, start_ms, end_ms)
+        elif timeframe in ("5m", "15m", "1h", "4h", "1d", "1w"):
+            self._queue_macro_gap(symbol, timeframe, start_ms, end_ms)
+
     def _prime_history_limit(self, symbol: str, tf: str, stamp: int, limit: int) -> int | None:
         width = TIMEFRAME_MS[tf]
         existing = self.store.candles(symbol, tf, as_of_ms=stamp, max_items=limit, require_taker_buy_quote=False)
@@ -1329,7 +1338,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._merge_secondary_history(store, symbol, instrument, alt, results, stamp)
             snapshot = store.build_snapshot(symbol, as_of_ms=stamp)
             if snapshot.price and all(
-                len(bars or ()) >= 14 and 0 <= stamp - bars[-1].ts_ms - TIMEFRAME_MS[tf] < TIMEFRAME_MS[tf]
+                bars is not None and len(bars) >= 14 and 0 <= stamp - bars[-1].ts_ms - TIMEFRAME_MS[tf] < TIMEFRAME_MS[tf]
                 for tf, bars in (("15m", snapshot.candles_15m), ("1h", snapshot.candles_1h),
                                  ("4h", snapshot.candles_4h))
             ):
@@ -1864,8 +1873,8 @@ class MarketFeed(UniverseManager, GapRecovery):
                             c_high = max(b.high for b in prior)
                             c_low = min(b.low for b in prior)
                             c_vol = sum(b.volume for b in prior)
-                            c_quote = sum(b.quote_volume for b in prior) if all(b.quote_volume is not None for b in prior) else None
-                            c_buy = sum(b.taker_buy_quote for b in prior) if all(b.taker_buy_quote is not None for b in prior) else None
+                            c_quote = sum(float(b.quote_volume or 0.0) for b in prior) if all(b.quote_volume is not None for b in prior) else None
+                            c_buy = sum(float(b.taker_buy_quote or 0.0) for b in prior) if all(b.taker_buy_quote is not None for b in prior) else None
                             has_closed = True
                         else:
                             c_open = c_high = c_low = c_vol = 0.0
@@ -1942,7 +1951,10 @@ class MarketFeed(UniverseManager, GapRecovery):
         if timeframe == "1m":
             self._publish_minute_rollups(symbol, candle)
         else:
-            self._publish_structure_close(symbol, timeframe, ts + TIMEFRAME_MS[timeframe])
+            close_ms = ts + TIMEFRAME_MS[timeframe]
+            if timeframe == "15m":
+                self.enqueue_phase_close((symbol, close_ms))
+            self._publish_structure_close(symbol, timeframe, close_ms)
 
     def _publish_minute_rollups(self, symbol: str, candle: Candle) -> None:
         rolled = self.store.rollup_from_1m(symbol, candle)
@@ -1954,8 +1966,6 @@ class MarketFeed(UniverseManager, GapRecovery):
                 self._live_candles.pop((symbol, tf), None)
             if tf == "15m":
                 self.enqueue_phase_close((symbol, close_ms))
-            elif tf == "5m":
-                self.enqueue_phase_close((symbol, close_ms, "5m"))
         if rolled:
             self._put_event("structure_closes", self.structure_closes, symbol)
 
@@ -2098,10 +2108,10 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     async def _watch(self, venue, kind, key, method, args, consume):
         delay = 1.0
+        watch_timeout_s = 300.0 if kind == "liquidations" else 90.0
         while not self._stop.is_set():
             try:
-                # Sparse liquidation subscriptions can wait indefinitely for a trade.
-                result = await method(*args)
+                result = await asyncio.wait_for(method(*args), timeout=watch_timeout_s)
                 self._stream_keys.add(key)
                 stamp = now_ms()
                 if kind == "trades":
@@ -2115,6 +2125,16 @@ class MarketFeed(UniverseManager, GapRecovery):
             except asyncio.CancelledError:
                 self._stream_keys.discard(key)
                 raise
+            except TimeoutError:
+                if kind == "liquidations":
+                    # Quiet market without liquidations is normal; CCXT Pro keepAlive owns socket health.
+                    continue
+                self._stream_errors += 1
+                self._reconnects += 1
+                self._stream_keys.discard(key)
+                logger.warning("CCXT %s %s failed (TimeoutError): no update in %.0fs", venue, kind, watch_timeout_s)
+                await asyncio.sleep(delay * jitter_uniform(.85, 1.15))
+                delay = min(30, delay * 2)
             except Exception as exc:
                 self._stream_errors += 1
                 self._reconnects += 1
@@ -2151,9 +2171,9 @@ class MarketFeed(UniverseManager, GapRecovery):
                     break
         if frame is None:
             frame = self._secondary_market.get(("bingx", symbol, "book"))
-        if frame is None:
+        if not isinstance(frame, dict):
             return {"status": "missing_book"}
-        if not 0 <= stamp - frame["ts_ms"] <= 15_000:
+        if not 0 <= stamp - int(frame["ts_ms"]) <= 15_000:
             return {"status": "stale_book"}
         if not frame["bids"] or not frame["asks"]:
             return {"status": "empty_side"}
@@ -2213,7 +2233,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         self._messages += 1
         if row.get("x") is True:
             symbol, timeframe = row.get("s"), row.get("i")
-            if symbol and timeframe in ("1d", "1w"):
+            if symbol and timeframe in ("5m", "15m", "1h", "4h", "1d", "1w"):
                 stamp = int(row["t"])
                 width = TIMEFRAME_MS[timeframe]
                 previous = self.store.latest_candle(symbol, timeframe, as_of_ms=stamp, require_taker_buy_quote=False)
@@ -2232,6 +2252,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         if previous is not None and agg_id <= previous:
             return False
         if previous is not None and agg_id != previous + 1:
+            # Mark a local discontinuity and schedule minute re-anchoring without wiping RAM CVD history.
             self._cvd_reseed_after[key] = (stamp // MINUTE_MS + 1) * MINUTE_MS
             self.minute_counts[f"agg_trade_gap:{venue}"] += 1
             previous_stamp = self._trade_cursors.get(key, (stamp, None))[0]
@@ -2239,18 +2260,6 @@ class MarketFeed(UniverseManager, GapRecovery):
             for minute in tuple(buckets):
                 if minute >= previous_stamp // MINUTE_MS * MINUTE_MS:
                     del buckets[minute]
-            if venue == BINANCE:
-                self._cvd_seed_cutoffs.pop(symbol, None)
-                self._futures_cvd.pop(symbol, None)
-                self._unseeded_trade_minutes.pop(symbol, None)
-                self.store.reset_cvd(symbol, "futures_cvd")
-            else:
-                self._spot_seed_cutoffs.pop(symbol, None)
-                self._spot_cvd.pop(symbol, None)
-                self._spot_turnover.pop(symbol, None)
-                self._spot_flow.pop(symbol, None)
-                self._unseeded_spot_minutes.pop(symbol, None)
-                self.store.reset_cvd(symbol, "spot_cvd")
         self._agg_trade_ids[key] = agg_id
         self._agg_trade_waiting.discard(key)
         return True
@@ -2450,10 +2459,11 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     def _on_global_tickers(self, rows: list[dict], received_ms: int) -> None:
         for row in rows:
-            name, stamp = row.get("s"), row.get("E")
-            if (not name or (name not in self.minute_symbols and name not in self.symbols and name not in self.hot_symbols)
-                    or not accept_exchange_event(self._ticker_events, name, stamp)):
+            name, raw_stamp = row.get("s"), row.get("E")
+            if (not name or raw_stamp is None or (name not in self.minute_symbols and name not in self.symbols and name not in self.hot_symbols)
+                    or not accept_exchange_event(self._ticker_events, name, raw_stamp)):
                 continue
+            stamp = int(raw_stamp)
             self._global_ingest["ticker"] = (stamp, received_ms)
             quote = number(row.get("q"))
             if name in self.minute_symbols:
@@ -2476,10 +2486,11 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     def _on_global_marks(self, rows: list[dict], received_ms: int) -> None:
         for row in rows:
-            name, stamp = row.get("s"), row.get("E")
-            if (not name or (name not in self.symbols and name not in self.hot_symbols)
-                    or not accept_exchange_event(self._mark_events, name, stamp)):
+            name, raw_stamp = row.get("s"), row.get("E")
+            if (not name or raw_stamp is None or (name not in self.symbols and name not in self.hot_symbols)
+                    or not accept_exchange_event(self._mark_events, name, raw_stamp)):
                 continue
+            stamp = int(raw_stamp)
             self._global_ingest["mark"] = (stamp, received_ms)
             funding = number(row.get("r"))
             mark, index = number(row.get("p")), number(row.get("i"))
@@ -2878,8 +2889,8 @@ class MarketFeed(UniverseManager, GapRecovery):
     async def _reconcile_trade_shards(self) -> None:
         spot_codes = self.spot_market_symbols.copy()
         spot = await self.transport.binance_spot() if spot_codes else None
-        spot_symbols = {symbol: str(spot.market(code)["id"]).upper()
-                        for symbol, code in spot_codes.items()}
+        spot_symbols = ({symbol: str(spot.market(code)["id"]).upper()
+                         for symbol, code in spot_codes.items()} if spot is not None else {})
         for venue, prefix, desired, routes in (
             (BINANCE, "binanceusdm:hot", {symbol: symbol for symbol in self.symbols}, self._futures_trade_streams),
             ("binance-spot", "binance-spot:trades", spot_symbols, self._spot_trade_streams),
@@ -3099,14 +3110,15 @@ class MarketFeed(UniverseManager, GapRecovery):
                         for chunk in chunks:
                             start(venue, "liquidations", client.watch_liquidations_for_symbols, (chunk,),
                                   lambda rows, v=venue, n=names: self._liquidations(v, rows, n))
-                    if client.has.get("watchTickers"):
-                        if venue == "hyperliquid":
-                            chunk_size = len(symbols)
-                        else:
-                            chunk_size = 10 if venue == "bybit" else 25
-                        chunks = _symbol_chunks(symbols, max(1, chunk_size))
-                        logger.info("WS batched watch_tickers venue=%s chunks=%d symbols=%d",
-                                    venue, len(chunks), len(symbols))
+                    # Canary subscriptions bound the cost of secondary CCXT Pro feeds; prioritize anchors.
+                    anchor_rank = {"BTCUSDT": 0, "ETHUSDT": 1, "SOLUSDT": 2}
+                    ordered_syms = sorted(
+                        symbols,
+                        key=lambda s, rank=anchor_rank, symbol_names=names: rank.get(symbol_names[s], 3),
+                    )
+                    canary_syms = ordered_syms[:3]
+                    if client.has.get("watchTickers") and canary_syms:
+                        logger.info("WS canary watch_tickers venue=%s symbols=%d", venue, len(canary_syms))
                         def put_tickers(rows, v=venue, n=names):
                             if isinstance(rows, dict):
                                 if "symbol" in rows:
@@ -3117,15 +3129,8 @@ class MarketFeed(UniverseManager, GapRecovery):
                                     for sym, item in rows.items():
                                         if sym in n:
                                             self._secondary_market[v, n[sym], "ticker"] = item
-                        for chunk in chunks:
-                            start(venue, "ticker", client.watch_tickers, (chunk,), put_tickers)
-                    # Canary subscriptions bound the cost of four secondary feeds; prioritize anchors.
-                    anchor_rank = {"BTCUSDT": 0, "ETHUSDT": 1, "SOLUSDT": 2}
-                    ordered_syms = sorted(
-                        symbols,
-                        key=lambda s, rank=anchor_rank, symbol_names=names: rank.get(symbol_names[s], 3),
-                    )
-                    self._start_secondary(start, venue, client, ordered_syms[:3], names)
+                        start(venue, "ticker", client.watch_tickers, (canary_syms,), put_tickers)
+                    self._start_secondary(start, venue, client, canary_syms, names)
             if bingx_specs:
                 jobs.append(self._start_task(self._run_bingx_generation(
                     self.transport.clients["bingx"], bingx_specs, spawn,
@@ -3167,7 +3172,7 @@ class MarketFeed(UniverseManager, GapRecovery):
                 on_connected=lambda k: self._picows_connected(k),
                 on_disconnected=self._picows_disconnected,
                 on_data_frame=self._picows_data_frame,
-                chunk_size=90,
+                chunk_size=30,
             )
             for key in macro_klines.shard_keys:
                 self._scheduled_stream_keys.add(key)

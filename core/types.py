@@ -5,7 +5,7 @@ from typing import Literal, Optional, TypedDict
 
 OUTCOME_POLICY_ID = "signal_book_w4"
 FLAT_R_EPS = 0.005
-BE_EXIT_REASONS = ("BE", "TRAP_BE_EXIT", "STRUCTURE_BE", "AMBIGUOUS_BE")
+BE_EXIT_REASONS = ("BE", "AMBIGUOUS_BE")
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +87,7 @@ class AnomalyEvent:
 
 
 class ExitPolicy(TypedDict):
-    mode: Literal["tp1_full", "split_50_50"]
+    mode: Literal["tp1_full", "tp2_full"]
     tp1_weight: float
     tp2_weight: float
 
@@ -95,7 +95,7 @@ class ExitPolicy(TypedDict):
 def course_exit_policy(tp1_full: bool) -> ExitPolicy:
     if tp1_full:
         return {"mode": "tp1_full", "tp1_weight": 1.0, "tp2_weight": 0.0}
-    return {"mode": "split_50_50", "tp1_weight": 0.5, "tp2_weight": 0.5}
+    return {"mode": "tp2_full", "tp1_weight": 0.0, "tp2_weight": 1.0}
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +128,12 @@ class SignalPlan:
     @property
     def tp1_full(self) -> bool:
         return self.exit_policy["mode"] == "tp1_full" if self.exit_policy else self.counter_trend
+
+    @property
+    def target_price(self) -> Optional[float]:
+        if self.tp1_full:
+            return self.tp1
+        return self.tp2 if self.tp2 is not None else self.tp1
 
 
 @dataclass(frozen=True, slots=True)

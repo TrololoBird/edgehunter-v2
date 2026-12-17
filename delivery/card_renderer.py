@@ -91,9 +91,9 @@ class CardRenderer:
         derived = structures is None
         if derived:
             structures, _ = course_levels(snapshot)
-        zones = [zone for zone in structures if TF_RANK[zone.structure.timeframe] >= TF_RANK[tf]
+        zones = [zone for zone in structures if zone.structure is not None and TF_RANK[zone.structure.timeframe] >= TF_RANK[tf]
                  and on_active_side(zone, snapshot.price)]
-        present = {(zone.structure.timeframe, zone.side) for zone in zones}
+        present = {(zone.structure.timeframe, zone.side) for zone in zones if zone.structure is not None}
         for senior in SENIOR_CHART_TFS if derived else ():
             if TF_RANK[senior] < TF_RANK[tf]:
                 continue
