@@ -355,7 +355,7 @@ class SignalsRepository:
                            COALESCE(json_extract(s.setup_json, '$.zone_bounds[1]'),z.high_price),s.entered_at_ms
                     FROM signals s JOIN zones z USING(zone_id)
                     WHERE s.signal_id=? AND s.entered_at_ms IS NOT NULL
-                      AND (s.setup_json IS NOT NULL OR s.strategy_id IN ('SFP_REVERSAL','TREND_BREAKOUT'))
+                      AND (s.setup_json IS NOT NULL OR s.strategy_id IN ('BREAKOUT_RETEST','SFP_REVERSAL','TREND_BREAKOUT'))
                 """, (signal_id,))
 
             trade_journal.sync_model(connection, signal_id, state_event=new_state != old_state, details=event_details)

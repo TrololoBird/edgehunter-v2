@@ -17,7 +17,7 @@ from strategies.course import SIGNAL_LOGIC_VERSION
 from strategies.fsm import REJECT_REASONS_RU
 
 
-SETUPS = {"PP_EARLY": "Ранний ПП", "PP_TRUE": "Истинный ПП", "STOP_VOLUME": "Стоповый объём",
+SETUPS = {"PP_EARLY": "Ранний пробой и ретест (S/R Flip)", "PP_TRUE": "Пробой и ретест уровня (S/R Flip)", "STOP_VOLUME": "Стоповый объём",
           "FLIP_POC": "Зеркальный POC", "RANGE": "Структурный отбой от границы диапазона", "POC": "POC"}
 SOURCES = {"structure": "структура", "range_boundary": "граница диапазона", "pivot_wick": "тень ПП",
            "fixed_ohlcv_profile": "профиль", "atr_capped_parent": "база ATR", "local_break_swing": "свинг слома",

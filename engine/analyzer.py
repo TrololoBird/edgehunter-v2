@@ -164,13 +164,13 @@ def _compute_analysis_stage1(
         data_gaps=data_gaps,
         hl_wallet_coverage=hl_wallet_coverage,
     )
-    # Course v26: macro embargo applies only to High-impact USD events in a tight [-10m, +15m] window.
+    # Course v26: macro embargo applies only to High-impact USD events in [-15m before event, +10m after event].
     macro_window = any(
         isinstance(row, dict)
         and row.get("currency") == "USD"
         and row.get("impact") == "High"
         and isinstance(row.get("ts_ms"), (int, float))
-        and -10 * 60_000 <= row["ts_ms"] - snapshot_with_zones.as_of_ms <= 15 * 60_000
+        and -15 * 60_000 <= snapshot_with_zones.as_of_ms - row["ts_ms"] <= 10 * 60_000
         for row in macro_events
     )
     weekend, cme_closed = cme_weekend(snapshot_with_zones.as_of_ms)

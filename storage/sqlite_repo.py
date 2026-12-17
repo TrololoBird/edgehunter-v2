@@ -821,7 +821,7 @@ class SQLiteRepo(SignalsRepository, JournalRepository, VstRepository, Microstruc
             SELECT s.signal_id, s.symbol, s.zone_id, z.low_price, z.high_price,
                    s.entered_at_ms
             FROM signals s JOIN zones z USING(zone_id)
-            WHERE s.strategy_id IN ('SFP_REVERSAL','TREND_BREAKOUT')
+            WHERE s.strategy_id IN ('BREAKOUT_RETEST','SFP_REVERSAL','TREND_BREAKOUT')
               AND s.entered_at_ms IS NOT NULL
         """)
         trade_journal.backfill_model(connection)

@@ -87,7 +87,7 @@ SCALP_SIGNAL_SELECT = """
            z.sources_json,z.is_active,z.structure_json
     FROM signals s JOIN zones z ON z.zone_id=s.zone_id AND z.symbol=s.symbol
 """
-STRATEGIES = ("SFP_REVERSAL", "TREND_BREAKOUT", "ABSORPTION_BOUNCE", "PATTERN_EXPANSION")
+STRATEGIES = ("BREAKOUT_RETEST", "TREND_BREAKOUT", "ABSORPTION_BOUNCE", "PATTERN_EXPANSION")
 TIMEFRAME_NAMES = {"1m": "candles_1m", "5m": "candles_5m", "15m": "candles_15m",
                    "1h": "candles_1h", "4h": "candles_4h", "1d": "candles_1d", "1w": "candles_1w"}
 

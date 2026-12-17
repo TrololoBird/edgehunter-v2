@@ -52,7 +52,7 @@
   const strategyLabels = {
     TREND_BREAKOUT: 'Структурный пробой',
     ABSORPTION_BOUNCE: 'Структурный отбой от границы диапазона',
-    SFP_REVERSAL: 'Разворот после ложного пробоя',
+    BREAKOUT_RETEST: 'Пробой и ретест уровня (S/R Flip)',
   };
   const strategyLabel = id => strategyLabels[id] ?? id;
   const setupLabel = (kind, strategy) => kind === 'RANGE' ?

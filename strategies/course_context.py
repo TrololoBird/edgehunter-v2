@@ -6,7 +6,7 @@ from statistics import pstdev
 from zoneinfo import ZoneInfo
 
 from core.types import MarketSnapshot, SignalPlan, StructureLevel
-from engine.course_structure import PIVOT_RIGHT, atr14, closed_series, confirmed_pivots
+from engine.course_structure import atr14, closed_series, confirmed_pivots
 from snapshot.store import TIMEFRAME_MS
 
 MA_CONFLUENCE_ATR = .5
@@ -209,11 +209,9 @@ def _breakout_avwap_distance(bars, kind, anchor, width, price):
 
 
 def _indicator_pivots(bars, tf, structure, side):
-    width = TIMEFRAME_MS[tf]
-    # Pivots and their right confirmation bars must precede admission.
-    pivots = [p for p in confirmed_pivots(bars) if p.side == side and
-              (structure is None or (p.bar.ts_ms < structure.started_at_ms
-               and p.bar.ts_ms + (PIVOT_RIGHT + 1) * width <= structure.breakout_at_ms))]
+    # All confirmed_pivots(bars) are strictly causal (bars are closed and require PIVOT_RIGHT bars to the right).
+    # Include pivots formed within the active structure / approach window instead of restricting to < started_at_ms.
+    pivots = [p for p in confirmed_pivots(bars) if p.side == side]
     if structure is not None and tf == "15m" and len(pivots) >= 2:
         first, last = pivots[-2:]
         if all(structure.base_low <= p.price <= structure.base_high for p in (first, last)):
