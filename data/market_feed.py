@@ -179,7 +179,10 @@ def accept_exchange_event(stamps: dict[str, int], symbol: str, event_ms: object)
 class MarketFeed(UniverseManager, GapRecovery):
     def __init__(self, *, transport: MultiExchangeTransport | None = None, top_n: int = 70,
                  on_demand: bool = False, minute_alert_config: MinuteAlertConfig | None = None) -> None:
-        self.transport = transport
+        self.transport: Any = transport
+        self.on_recovered_candles: Any = None
+        self.on_binance_oi_update: Any = None
+        self.on_phase_close_dropped: Any = None
         self._owns_transport = transport is None
         self.store = SnapshotStore()
         self.top_n = top_n
@@ -310,7 +313,7 @@ class MarketFeed(UniverseManager, GapRecovery):
         if symbol not in self._bingx_book_symbols:
             return "not_subscribed"
         book = self._secondary_market.get(("bingx", symbol, "book"))
-        if book is None:
+        if not isinstance(book, dict):
             return "missing_book"
         if not book.get("bids") or not book.get("asks"):
             return "empty_side"
@@ -757,7 +760,7 @@ class MarketFeed(UniverseManager, GapRecovery):
     def pump_dump_oi(self, symbol: str) -> tuple[tuple[int, float], ...]:
         return tuple(sorted(self._binance_oi_qty.get(symbol, {}).items()))
 
-    @asynccontextmanager
+    @asynccontextmanager  # type: ignore[arg-type]
     async def _alert_oi_lock(self, symbol, *, fast=False):
         lock = self._alert_oi_locks.setdefault(symbol, asyncio.Lock())
         try:
@@ -1335,7 +1338,7 @@ class MarketFeed(UniverseManager, GapRecovery):
             self._merge_secondary_history(store, symbol, instrument, alt, results, stamp)
             snapshot = store.build_snapshot(symbol, as_of_ms=stamp)
             if snapshot.price and all(
-                len(bars or ()) >= 14 and 0 <= stamp - bars[-1].ts_ms - TIMEFRAME_MS[tf] < TIMEFRAME_MS[tf]
+                bars is not None and len(bars) >= 14 and 0 <= stamp - bars[-1].ts_ms - TIMEFRAME_MS[tf] < TIMEFRAME_MS[tf]
                 for tf, bars in (("15m", snapshot.candles_15m), ("1h", snapshot.candles_1h),
                                  ("4h", snapshot.candles_4h))
             ):
@@ -1870,8 +1873,8 @@ class MarketFeed(UniverseManager, GapRecovery):
                             c_high = max(b.high for b in prior)
                             c_low = min(b.low for b in prior)
                             c_vol = sum(b.volume for b in prior)
-                            c_quote = sum(b.quote_volume for b in prior) if all(b.quote_volume is not None for b in prior) else None
-                            c_buy = sum(b.taker_buy_quote for b in prior) if all(b.taker_buy_quote is not None for b in prior) else None
+                            c_quote = sum(float(b.quote_volume or 0.0) for b in prior) if all(b.quote_volume is not None for b in prior) else None
+                            c_buy = sum(float(b.taker_buy_quote or 0.0) for b in prior) if all(b.taker_buy_quote is not None for b in prior) else None
                             has_closed = True
                         else:
                             c_open = c_high = c_low = c_vol = 0.0
@@ -2158,9 +2161,9 @@ class MarketFeed(UniverseManager, GapRecovery):
                     break
         if frame is None:
             frame = self._secondary_market.get(("bingx", symbol, "book"))
-        if frame is None:
+        if not isinstance(frame, dict):
             return {"status": "missing_book"}
-        if not 0 <= stamp - frame["ts_ms"] <= 15_000:
+        if not 0 <= stamp - int(frame["ts_ms"]) <= 15_000:
             return {"status": "stale_book"}
         if not frame["bids"] or not frame["asks"]:
             return {"status": "empty_side"}
@@ -2446,10 +2449,11 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     def _on_global_tickers(self, rows: list[dict], received_ms: int) -> None:
         for row in rows:
-            name, stamp = row.get("s"), row.get("E")
-            if (not name or (name not in self.minute_symbols and name not in self.symbols and name not in self.hot_symbols)
-                    or not accept_exchange_event(self._ticker_events, name, stamp)):
+            name, raw_stamp = row.get("s"), row.get("E")
+            if (not name or raw_stamp is None or (name not in self.minute_symbols and name not in self.symbols and name not in self.hot_symbols)
+                    or not accept_exchange_event(self._ticker_events, name, raw_stamp)):
                 continue
+            stamp = int(raw_stamp)
             self._global_ingest["ticker"] = (stamp, received_ms)
             quote = number(row.get("q"))
             if name in self.minute_symbols:
@@ -2472,10 +2476,11 @@ class MarketFeed(UniverseManager, GapRecovery):
 
     def _on_global_marks(self, rows: list[dict], received_ms: int) -> None:
         for row in rows:
-            name, stamp = row.get("s"), row.get("E")
-            if (not name or (name not in self.symbols and name not in self.hot_symbols)
-                    or not accept_exchange_event(self._mark_events, name, stamp)):
+            name, raw_stamp = row.get("s"), row.get("E")
+            if (not name or raw_stamp is None or (name not in self.symbols and name not in self.hot_symbols)
+                    or not accept_exchange_event(self._mark_events, name, raw_stamp)):
                 continue
+            stamp = int(raw_stamp)
             self._global_ingest["mark"] = (stamp, received_ms)
             funding = number(row.get("r"))
             mark, index = number(row.get("p")), number(row.get("i"))
@@ -2874,8 +2879,8 @@ class MarketFeed(UniverseManager, GapRecovery):
     async def _reconcile_trade_shards(self) -> None:
         spot_codes = self.spot_market_symbols.copy()
         spot = await self.transport.binance_spot() if spot_codes else None
-        spot_symbols = {symbol: str(spot.market(code)["id"]).upper()
-                        for symbol, code in spot_codes.items()}
+        spot_symbols = ({symbol: str(spot.market(code)["id"]).upper()
+                         for symbol, code in spot_codes.items()} if spot is not None else {})
         for venue, prefix, desired, routes in (
             (BINANCE, "binanceusdm:hot", {symbol: symbol for symbol in self.symbols}, self._futures_trade_streams),
             ("binance-spot", "binance-spot:trades", spot_symbols, self._spot_trade_streams),

@@ -159,7 +159,8 @@ class HyperliquidFeed:
             await asyncio.sleep(remaining)
         async with semaphore:
             try:
-                positions = await self.transport.positions(wallet)
+                transport: Any = self.transport
+                positions = await transport.positions(wallet)
                 received_mono = time.monotonic()
                 received_ms = _exchange_now_ms()
                 payload = {"assetPositions": [

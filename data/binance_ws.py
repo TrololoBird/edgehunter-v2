@@ -271,7 +271,7 @@ async def _run_socket(
                     if not task.done():
                         task.cancel()
                 if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    await asyncio.gather(*tasks, return_exceptions=True)  # type: ignore[call-overload]
             if transport is not None or not tasks:
                 if asyncio.get_running_loop().time() - started >= 60:
                     delay = 1.0
@@ -357,6 +357,9 @@ class BinanceShardedWS:
     async def _run_shard(self, shard_key: str, shard: Sequence[str]) -> None:
         params = self._build_params(shard)
         url = binance_ws_url(params[0], market=self._market)
+        on_df = self._on_data_frame
+        on_conn = self._on_connected
+        on_disc = self._on_disconnected
         await _run_socket(
             self,
             params,
@@ -364,9 +367,9 @@ class BinanceShardedWS:
             url=url,
             shard_key=shard_key,
             on_message=lambda msg, k=shard_key: self._dispatch_message(k, msg),
-            on_data_frame=(lambda k=shard_key: self._on_data_frame(k)) if self._on_data_frame is not None else None,
-            on_connected=(lambda k=shard_key: self._on_connected(k)) if self._on_connected is not None else None,
-            on_disconnected=(lambda k=shard_key: self._on_disconnected(k)) if self._on_disconnected is not None else None,
+            on_data_frame=(lambda k=shard_key: on_df(k)) if on_df is not None else None,
+            on_connected=(lambda k=shard_key: on_conn(k)) if on_conn is not None else None,
+            on_disconnected=(lambda k=shard_key: on_disc(k)) if on_disc is not None else None,
         )
 
     async def run(self) -> None:
@@ -407,7 +410,11 @@ class BinanceMinuteFirehose(BinanceShardedWS):
         ts = int(opened)
         if self._seen_closed.get(symbol, -1) >= ts:
             return
-        self._on_kline(row, data.get("E"), msg.get("_edgehunter_received_ms"))
+        self._on_kline(
+            row,
+            data.get("E") if isinstance(data, dict) else None,
+            msg.get("_edgehunter_received_ms") if isinstance(msg, dict) else None,
+        )
         if row.get("x") is True:
             self._seen_closed[symbol] = ts
         self.messages += 1
@@ -539,7 +546,7 @@ class BinanceMacroKlinesStream(BinanceShardedWS):
         key = (symbol, tf)
         if self._seen_closed.get(key, -1) >= ts:
             return
-        self._on_kline(row, data.get("E"))
+        self._on_kline(row, data.get("E") if isinstance(data, dict) else None)
         if row.get("x") is True:
             self._seen_closed[key] = ts
         self.messages += 1

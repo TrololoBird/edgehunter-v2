@@ -14,6 +14,7 @@ import signal
 import time
 from bisect import bisect_right
 from collections import Counter, deque
+from collections.abc import AsyncIterator
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from html import escape
@@ -186,7 +187,7 @@ class DataPipelineMixin:
 
         symbols = tuple(self.feed.symbols)
 
-        async def archive_rows(read_many, read_one, label, *window, symbol_batch=8):
+        async def archive_rows(read_many, read_one, label, *window, symbol_batch=8) -> AsyncIterator[tuple[str, Any]]:
             # Bound Polars' sort/dedup working set during startup while WS keeps ingesting.
             for offset in range(0, len(symbols), symbol_batch):
                 batch = symbols[offset:offset + symbol_batch]
@@ -649,6 +650,7 @@ class DataPipelineMixin:
             self._strategy_pending.clear()
             scheduled = time.monotonic() - self._last_analyzed >= 60
             if self._history_ready.is_set() and (scheduled or self._priority_symbols):
+                assert self.feed is not None
                 pending = dict.fromkeys(self.feed.symbols if scheduled else ())
                 if scheduled:
                     self._last_analyzed = time.monotonic()

@@ -386,6 +386,8 @@ class LiquidationMapEngine:
             ages.append(as_of_ms - position.source_as_of_ms)
             # Convert prices into the Binance contract's units before checking the sweep.
             liq_price = position.liquidation_price
+            if liq_price is None:
+                continue
             if target_coin is not None:
                 liq_price *= target_multiplier / multiplier
             bins.append(_fact_bin(position, liq_price, reference_price, closed_minutes))
@@ -487,7 +489,7 @@ class LiquidationMapEngine:
 
     @staticmethod
     def _basket_burned(source: CexEstimateInput, side: str, liq_price: float) -> bool:
-        if source.price_history is None:
+        if source.price_history is None or source.oi_delta_started_at_ms is None:
             return False
         for candle in source.price_history:
             if candle.ts_ms < source.oi_delta_started_at_ms:

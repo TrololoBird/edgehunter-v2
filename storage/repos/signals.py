@@ -1,3 +1,4 @@
+from typing import Any, TYPE_CHECKING
 """SQLite signals repository operations."""
 
 import asyncio
@@ -35,6 +36,9 @@ _ALLOWED_TRANSITIONS = {
 
 
 class SignalsRepository:
+
+    if TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Any: ...
     async def upsert_zone(self, zone: Zone) -> None:
         await self._run_write(self._upsert_zone_sync, zone)
 
@@ -172,7 +176,7 @@ class SignalsRepository:
     def _signal_blocker(connection, zone: Zone, plan: SignalPlan) -> Optional[str]:
         if connection.execute("SELECT 1 FROM signals WHERE signal_id=?", (plan.signal_id,)).fetchone():
             return "SIGNAL_ALREADY_EXISTS"
-        if plan.setup_kind:
+        if plan.setup_kind and plan.structure_tf is not None:
             width = TIMEFRAME_MS.get(plan.structure_tf)
             if plan.structure_atr and width and connection.execute("""
                 SELECT 1 FROM signals

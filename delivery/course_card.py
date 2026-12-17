@@ -183,7 +183,7 @@ def _context_event_names(ctx, key) -> str:
              "CREEPING_PUMP": "Плавный рост", "CREEPING_DUMP": "Плавное снижение"}
     distinct = dict.fromkeys(names.get(item["kind"], item["kind"])
                              for item in ctx.get(key, ()) if item.get("kind") not in (None, "WATCH"))
-    return ", ".join(escape(label) for label in list(distinct)[:3])
+    return ", ".join(escape(str(label)) for label in list(distinct)[:3] if label is not None)
 
 
 def _anomaly_label(item, ref_ts) -> str | None:
@@ -514,7 +514,7 @@ def render_course_card(
     symbol = str(row["symbol"])[:32]
     tf = setup.get("structure_tf")
     tf = tf if tf in {"15m", "1h", "4h", "5m"} else "15m"
-    name = SETUPS.get(setup.get("setup_kind"), "Сценарий")
+    name = SETUPS.get(str(setup.get("setup_kind") or ""), "Сценарий")
     mode = "Вход по рынку / на открытии (next_open)" if setup.get("entry_mode") == "next_open" else "Лимит"
     in_trade = row.get("state") == "IN_TRADE"
     verdict = f"⚠️ УЖЕ В РАБОТЕ / НАБЛЮДЕНИЕ · {mode}" if in_trade else mode
@@ -532,7 +532,7 @@ def render_course_card(
     rr_text = f"{rr:.2f}" if rr is not None and isfinite(rr) else "—"
     risk_line = f"Риск {_percent(risk)} · RR_net {rr_text}"
     htf = _card_htf_text(tags, geometry)
-    freshness = {"WEAKENED": "WATCH", "FRESH": "FRESH", "DOUBLE_TRAP": "DOUBLE_TRAP"}.get(geometry.get("freshness"))
+    freshness = {"WEAKENED": "WATCH", "FRESH": "FRESH", "DOUBLE_TRAP": "DOUBLE_TRAP"}.get(str(geometry.get("freshness") or ""))
     verdict = " · ".join(filter(None, (verdict, freshness, "SNIPER" if geometry.get("sniper_confluence") else None)))
     refined, backup, alternative = _card_alternatives(geometry, level)
     context_line = _card_context_line(context, tags, geometry, htf, direction)

@@ -1446,7 +1446,7 @@ def evaluate_outcome_horizon(
     level_exit = tag in {"SL_FIRST", "AMBIGUOUS_SL_TP1", "TP1_FIRST", "BE_AFTER_1R"}
     partial_entry = entry_bar is not None and entry_bar.open != entry_price
     highs, lows = [entry_price], [entry_price]
-    if partial_entry and (exit_idx > 0 or not level_exit):
+    if partial_entry and entry_bar is not None and (exit_idx > 0 or not level_exit):
         highs.append(entry_bar.close)
         lows.append(entry_bar.close)
     metric_bars = window[int(partial_entry):exit_idx + int(not level_exit)]

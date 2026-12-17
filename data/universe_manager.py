@@ -1,6 +1,7 @@
 """Market feed universe manager operations."""
 
 from __future__ import annotations
+from typing import Any, TYPE_CHECKING
 import asyncio
 import logging
 import time
@@ -25,6 +26,9 @@ _HOT_DEMOTION_LOG = "HOT_TRANSITION symbol=%s action=demote reason=%s"
 
 
 class UniverseManager:
+
+    if TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Any: ...
     @staticmethod
     def _tradable_core_contract(name, market, stamp):
         info = market["info"]

@@ -1,6 +1,7 @@
 """Market feed gap recovery operations."""
 
 from __future__ import annotations
+from typing import Any, TYPE_CHECKING
 import asyncio
 import logging
 import math
@@ -19,6 +20,9 @@ logger = logging.getLogger(__name__)
 
 
 class GapRecovery:
+
+    if TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Any: ...
     async def signal_candles(self, symbol: str, *, start_ms: int, end_ms: int, history) -> SignalCandleWindow:
         async def fetch(symbol, timeframe, start, end):
             cutoff_ms = min(end, now_ms())

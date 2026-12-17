@@ -7,7 +7,7 @@ import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Any, Mapping, Optional
 
 try:
     import tomllib
@@ -262,7 +262,7 @@ def _boolean(value: object, default: bool) -> bool:
     raise ValueError(f"Ожидалось булево значение, получено {value!r}")
 
 
-def _integer(value: object, default: int) -> int:
+def _integer(value: Any, default: int) -> int:
     if value is None:
         return default
     try:
@@ -285,7 +285,7 @@ def _non_negative_integer(value: object, default: int) -> int:
     return result
 
 
-def _positive_float(value: object, default: float, *, allow_zero: bool) -> float:
+def _positive_float(value: Any, default: float, *, allow_zero: bool) -> float:
     if value is None:
         return default
     try:

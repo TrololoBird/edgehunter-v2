@@ -701,7 +701,7 @@ class DetectorPipelineMixin:
                 if minute is None:
                     volume, oi_qty, cvd_outlier = False, None, False
                 else:
-                    if stamp not in evidence:
+                    if stamp not in evidence and index is not None:
                         evidence[stamp] = breakout_evidence(minute, minutes[max(0, index - 60):index], samples)
                     volume, oi_qty, cvd_outlier = evidence[stamp]
                 state, terminal = observe_breakout(

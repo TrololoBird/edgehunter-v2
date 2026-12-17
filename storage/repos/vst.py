@@ -1,3 +1,4 @@
+from typing import Any, TYPE_CHECKING
 """SQLite vst repository operations."""
 
 import asyncio
@@ -36,6 +37,9 @@ def _snapshot_digest(positions, open_orders):
 
 
 class VstRepository:
+
+    if TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Any: ...
     async def get_or_init_vst_watermark(self, now_ms: int) -> int:
         def write():
             with self._connection() as db:
@@ -186,7 +190,7 @@ class VstRepository:
                     SELECT fill_ts_ms,SUM(quantity) OVER (ORDER BY fill_ts_ms,fill_id) AS cum_qty
                     FROM vst_fills WHERE signal_id=? AND order_id=?
                 ) WHERE cum_qty>=?
-            """, (signal_id, order_id, expected * (1 - 1e-9))).fetchone()[0]
+            """, (signal_id, order_id, float(expected or 0.0) * (1 - 1e-9))).fetchone()[0]
         db.execute("""
             UPDATE signals
             SET vst_first_fill_ms=MIN(COALESCE(vst_first_fill_ms,?),?),

@@ -198,7 +198,7 @@ class LevelEngine:
             atr = getattr(snapshot, f"atr_{tf}", None) or atr14(closed_series(snapshot, tf)) or 0.0
             vicinity = 0.35 * atr
             for side in ("support", "resistance"):
-                active = [zone for zone in visible if zone.structure.timeframe == tf and zone.side == side]
+                active = [zone for zone in visible if zone.structure is not None and zone.structure.timeframe == tf and zone.side == side]
                 ranked = sorted(active, key=lambda zone, vicinity=vicinity: LevelEngine._chart_zone_rank(
                     zone, price, vicinity, key_kinds, active_ranges,
                 ))

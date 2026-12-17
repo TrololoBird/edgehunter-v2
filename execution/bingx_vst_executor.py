@@ -39,8 +39,8 @@ VST_HOST = "open-api-vst.bingx.com"
 VST_WS_HOST = "vst-open-api-ws.bingx.com"
 VST_WS_BASE = f"wss://{VST_WS_HOST}/swap-market"
 
-RETRYABLE_VST_CODES = frozenset({109500, 106551, 100410, 100421, 109400})
-TIMESTAMP_VST_CODES = frozenset({109400, 100421})
+RETRYABLE_VST_CODES = frozenset({109500, 106551, 100410, 100421})
+TIMESTAMP_VST_CODES = frozenset({100421})
 RETRY_BACKOFFS_S = (0.5, 1.5, 3.0)
 
 DEFAULT_TAKER_FEE_PCT = 0.0005
@@ -374,13 +374,15 @@ class BingXVSTClient:
         filtered = {k: v for k, v in params.items() if v is not None}
         filtered.setdefault("recvWindow", 10_000)
         filtered["timestamp"] = int(time.time() * 1000) + self._server_offset_ms
-        query = urlencode(sorted(filtered.items()))
+        ordered = sorted(filtered.items())
+        # BingX Swap V2 signs the raw unencoded key=value pairs, then sends URL-encoded query params.
+        sign_payload = "&".join(f"{k}={v}" for k, v in ordered)
         sig = hmac.new(
             self._api_secret.encode("utf-8"),
-            query.encode("utf-8"),
+            sign_payload.encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
-        return f"{query}&signature={sig}"
+        return f"{urlencode(ordered)}&signature={sig}"
 
     async def request(
         self,
@@ -426,10 +428,10 @@ class BingXVSTClient:
 
             code = int(payload.get("code", 0) or 0)
             if code == 0:
-                return payload.get("data")
+                return payload["data"] if "data" in payload else payload
             msg = str(payload.get("msg") or payload.get("message") or "")
             err = BingXVSTError(path, code, msg)
-            if code in TIMESTAMP_VST_CODES and attempt < retries:
+            if (code in TIMESTAMP_VST_CODES or (code == 109400 and "timestamp" in msg.lower())) and attempt < retries:
                 try:
                     await self.sync_server_time()
                 except Exception:
@@ -494,12 +496,13 @@ class BingXVSTClient:
 
     async def detect_position_mode(self) -> bool:
         try:
-            data = await self.request("GET", "/openApi/swap/v2/positionSide/dual", signed=True)
+            data = await self.request("GET", "/openApi/swap/v1/positionSide/dual", signed=True)
             if isinstance(data, dict) and "dualSidePosition" in data:
                 val = data["dualSidePosition"]
                 self._dual_side_position = str(val).lower() == "true" if not isinstance(val, bool) else val
         except Exception as exc:
-            logger.warning("BingX VST positionSide/dual query failed (%s), defaulting dual=True", exc)
+            logger.warning("BingX VST positionSide/dual query failed (%s), defaulting dual=False (One-way)", exc)
+            self._dual_side_position = False
         return self._dual_side_position
 
     async def get_balance(self) -> dict[str, Any]:
@@ -528,13 +531,24 @@ class BingXVSTClient:
         data = await self.request("GET", "/openApi/swap/v2/user/positions", params, signed=True)
         if not isinstance(data, list):
             return []
-        return [p for p in data if isinstance(p, dict) and abs(float(p.get("positionAmt") or 0.0)) > 0]
+        target = exchange_symbol.upper() if exchange_symbol else None
+        return [
+            p for p in data
+            if isinstance(p, dict)
+            and abs(float(p.get("positionAmt") or 0.0)) > 0
+            and (target is None or str(p.get("symbol", "")).upper() == target)
+        ]
 
     async def get_open_orders(self, exchange_symbol: str | None = None) -> list[dict[str, Any]]:
         params = {"symbol": exchange_symbol} if exchange_symbol else {}
         data = await self.request("GET", "/openApi/swap/v2/trade/openOrders", params, signed=True)
         orders = data.get("orders") if isinstance(data, dict) else data
-        return [o for o in (orders or []) if isinstance(o, dict)]
+        target = exchange_symbol.upper() if exchange_symbol else None
+        return [
+            o for o in (orders or [])
+            if isinstance(o, dict)
+            and (target is None or str(o.get("symbol", "")).upper() == target)
+        ]
 
     async def set_leverage(self, exchange_symbol: str, direction: str, leverage: int) -> None:
         side = direction if self._dual_side_position else "BOTH"

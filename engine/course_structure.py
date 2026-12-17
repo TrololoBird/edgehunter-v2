@@ -439,7 +439,7 @@ def _refine_poc_flip(symbol, mirror, post, sign, swing, original):
 def _poc_zones(symbol: str, meta: StructureLevel, bars: tuple[Candle, ...], sign: int,
                history: tuple[Candle, ...] = ()) -> list[Zone]:
     parent = _zone(symbol, meta, bars, sign)
-    broken_at = parent.structure.invalidated_at_ms
+    broken_at = parent.structure.invalidated_at_ms if parent.structure is not None else None
     if broken_at is None:
         return [parent]
     post = tuple(bar for bar in bars if bar.ts_ms >= broken_at)

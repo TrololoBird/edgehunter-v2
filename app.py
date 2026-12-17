@@ -7,13 +7,14 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import signal
 import time
 from collections import Counter, deque
 from dataclasses import asdict
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 os.environ.setdefault("POLARS_MAX_THREADS", "2")
 os.environ.setdefault("MALLOC_ARENA_MAX", "2")
@@ -25,6 +26,7 @@ from data.external_feeds import DEFAULT_MACRO_ENDPOINTS, ExternalFeeds, MacroFee
 from data.feed_values import now_ms as _exchange_now_ms
 from data.market_feed import MarketFeed
 from delivery.outbox import TelegramOutbox
+from delivery.tg_bot import TelegramBot
 from engine.coin_state import CoinStates
 from engine.detectors.macro_rebound import MacroReboundEngine
 from engine.levels import LevelEngine
@@ -35,6 +37,7 @@ from engine.microstructure import (
     PumpDumpConfig,
     PumpDumpEngine,
     SymbolPumpDumpState,
+    ZoneWatch,
 )
 from engine.pipeline_data import DataPipelineMixin
 from engine.pipeline_detectors import DetectorPipelineMixin

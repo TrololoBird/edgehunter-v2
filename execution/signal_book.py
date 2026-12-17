@@ -242,7 +242,7 @@ class SignalBook:
     """Track A (partial + cost-adjusted BE) and B (hold) on the same closed bars."""
 
     def __init__(self, repository: SignalJournal | None = None) -> None:
-        self.repository = repository
+        self.repository: Any = repository
         self._trades: dict[str, _Trade] = {}
 
     async def replay_active(
@@ -323,10 +323,12 @@ class SignalBook:
                         elif hit_target:
                             reason = "MISSED_TP1_BEFORE_ENTRY"
                     if at_open and reason is None:
-                        if candle.open <= 0:
+                        if candle.open <= 0 or plan.cost_pct is None:
                             return
                         risk = sign * (candle.open - plan.sl) / candle.open + plan.cost_pct
                         target_px = plan.tp1 if plan.tp1_full else plan.tp2
+                        if target_px is None:
+                            return
                         reward = sign * (target_px - candle.open) / candle.open - plan.cost_pct
                         required_rr = min_target_net_r(
                             counter_trend=plan.tp1_full,
@@ -402,7 +404,7 @@ class SignalBook:
                             details.update(fill_evidence=evidence, touch_only_fill=evidence == "touch_only_ohlc")
                         if details:
                             kwargs["event_details"] = details
-                        await self.repository.update_signal_state(plan.signal_id, "IN_TRADE", entered_at_ms=entered, **kwargs)
+                        await self.repository.update_signal_state(plan.signal_id, "IN_TRADE", entered_at_ms=entered, **kwargs)  # type: ignore[arg-type]
                 elif plan.signal_id not in self._trades:
                     self._open_replayed_trade(
                         plan, entered, fill, ttl,
@@ -602,12 +604,12 @@ class SignalBook:
                 for t in trade.tracks.values()
             )
         )
-        active_end = (max(track.outcome.exit_ts_ms for track in trade.tracks.values()) if closed else close_ts)
+        active_end = (max(track.outcome.exit_ts_ms for track in trade.tracks.values() if track.outcome is not None) if closed else close_ts)
         targets = [("TP1", trade.plan.tp1)]
         if trade.plan.tp1 != trade.plan.tp2 and not (trade.plan.setup_kind and trade.plan.tp1_full):
             targets.append(("TP2", trade.plan.tp2))
         for target, price in targets:
-            if target in trade.touched_targets or stopped_all_on_bar:
+            if target in trade.touched_targets or stopped_all_on_bar or price is None:
                 continue
             if trade_path:
                 first = next((instant for instant, touch in trade_path
@@ -684,17 +686,19 @@ class SignalBook:
         )
         adverse_px = candle.low if sign > 0 else candle.high
         sl_crossed = sl is not None and sign * (adverse_px - sl) <= 0
-        if sl_crossed:
+        if sl_crossed and sl is not None:
             adverse_px = sl if sign * (candle.open - sl) > 0 else candle.open
         adverse = (trade.entry - adverse_px) if sign > 0 else (adverse_px - trade.entry)
         mae_candidate = -adverse / trade.entry / trade.risk_pct
-        if sl_crossed and sign * (candle.open - sl) > 0:
+        if sl_crossed and sl is not None and sign * (candle.open - sl) > 0:
             mae_candidate = max(-1.0, mae_candidate)
         trade.mfe_r = max(trade.mfe_r, favorable / trade.entry / trade.risk_pct)
         trade.mae_r = min(trade.mae_r, mae_candidate)
 
     @staticmethod
     def _update_structure(trade: _Trade, candle: Candle, close_ts: int) -> None:
+        if trade.plan.structure_tf is None:
+            return
         width = TIMEFRAME_MS[trade.plan.structure_tf]
         if candle.ts_ms % width == 0 and candle.ts_ms >= trade.entry_ms:
             trade.origin_open = candle.open
@@ -710,6 +714,8 @@ class SignalBook:
     def _check_structure_invalidation(trade: _Trade, close: float, close_ts: int) -> None:
         plan, sign, opened = trade.plan, trade.direction_sign, trade.origin_open
         boundary = plan.invalidation_low if sign > 0 else plan.invalidation_high
+        if opened is None or boundary is None:
+            return
         outside = max(opened, close) < boundary if sign > 0 else min(opened, close) > boundary
         trade.adverse_bodies = trade.adverse_bodies + 1 if outside else 0
         if trade.adverse_bodies >= 2:

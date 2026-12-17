@@ -649,6 +649,8 @@ def price_admission(snapshot: MarketSnapshot, plan: SignalPlan, *, min_rr: float
         if (plan.entry is None or plan.sl is None or plan.tp1 is None or plan.cost_pct is None
                 or net_reward_risk(plan.entry, plan.sl, plan.tp1, sign, plan.cost_pct) < required):
             return "COURSE_RR_BELOW_MINIMUM"
+    if plan.sl is None or plan.tp1 is None:
+        return "COURSE_INVALID_GEOMETRY"
     if sign * (price - plan.sl) <= 0:
         return "STOP_ALREADY_REACHED"
     if sign * (price - plan.tp1) >= 0:
@@ -1329,6 +1331,8 @@ def course_decisions(snapshot: MarketSnapshot, levels: list[Zone], trends: dict[
                 "passed" if reason is None else "rejected",
             ))
     return sorted(decisions, key=lambda item: (
-        item.final_reason is not None, -TF_RANK[item.zone.structure.timeframe],
-        abs((price or 0) - item.zone.structure.poc), -item.zone.structure.breakout_at_ms,
+        item.final_reason is not None,
+        -TF_RANK[item.zone.structure.timeframe] if item.zone.structure is not None else 0,
+        abs((price or 0) - item.zone.structure.poc) if item.zone.structure is not None else 0.0,
+        -item.zone.structure.breakout_at_ms if item.zone.structure is not None else 0,
     ))

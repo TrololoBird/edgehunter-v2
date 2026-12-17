@@ -537,8 +537,8 @@ def create_app(
         upcoming = events[0] if events else None
         in_window = bool(upcoming and upcoming["ts_ms"] - 30 * 60_000 <= now_ms <= upcoming["ts_ms"] + 15 * 60_000)
         return _safe({"metrics": data, "sources": MACRO_SOURCES, "calendar": upcoming, "macro_window": in_window,
-                      "as_of_ms": projection["as_of_ms"] if projection else getattr(snap, "as_of_ms", None),
-                      "freshness": projection["freshness"] if projection else getattr(snap, "macro_freshness", {})})
+                      "as_of_ms": projection["as_of_ms"] if projection else None,
+                      "freshness": projection["freshness"] if projection else {}})
 
     level_cache: dict[tuple[Any, ...], Any] = {}
     coin_cache: dict[tuple[str, str, str, str | None], tuple[float, dict[str, Any]]] = {}
@@ -1822,7 +1822,7 @@ def _feed_stats(feed: Any) -> dict[str, Any]:
     if feed is None:
         return {}
     stats = getattr(feed, "stats", None)
-    return asdict(stats) if is_dataclass(stats) else dict(stats or {})
+    return asdict(stats) if is_dataclass(stats) and not isinstance(stats, type) else (dict(stats) if isinstance(stats, Mapping) else {})
 
 
 def _rss_bytes() -> Optional[int]:
@@ -1878,7 +1878,7 @@ def _mean(values: Any) -> Optional[float]:
 
 
 def _safe(value: Any) -> Any:
-    if is_dataclass(value):
+    if is_dataclass(value) and not isinstance(value, type):
         return _safe(asdict(value))
     if isinstance(value, Mapping):
         return {str(key): _safe(item) for key, item in value.items()}

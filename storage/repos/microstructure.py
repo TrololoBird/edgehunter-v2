@@ -1,3 +1,4 @@
+from typing import Any, TYPE_CHECKING
 """SQLite microstructure repository operations."""
 
 import asyncio
@@ -14,6 +15,9 @@ from storage.repos.json_values import _json_value
 
 
 class MicrostructureRepository:
+
+    if TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Any: ...
     async def major_move_cooldowns(self) -> dict[tuple[str, str], int]:
         rows = await asyncio.to_thread(self._read_rows, """
             SELECT key,value FROM service_state WHERE key GLOB 'major_move:*'

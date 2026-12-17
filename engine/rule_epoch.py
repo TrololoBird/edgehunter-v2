@@ -21,7 +21,7 @@ def rule_fingerprint(parameters: dict) -> str:
             methods = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                        and any(token in node.name for token in
                                ("course", "minute", "phase", "pump", "macro_rebound", "signal", "zone", "analy", "strateg", "data_pipeline", "market_dump"))]
-            tree.body = methods
+            tree.body = list(methods)  # type: ignore[assignment]
         # Comments, formatting and documentation do not change trading decisions.
         for node in ast.walk(tree):
             if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):

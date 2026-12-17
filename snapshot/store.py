@@ -175,8 +175,8 @@ class CandleRingBuffer:
             self._count = min(self._count + 1, self.capacity)
         quote_valid = candle.quote_volume is not None and math.isfinite(candle.quote_volume)
         taker_valid = candle.taker_buy_quote is not None and math.isfinite(candle.taker_buy_quote)
-        qv = float(candle.quote_volume) if quote_valid else np.nan
-        tv = float(candle.taker_buy_quote) if taker_valid else np.nan
+        qv = float(candle.quote_volume) if (candle.quote_volume is not None and quote_valid) else np.nan
+        tv = float(candle.taker_buy_quote) if (candle.taker_buy_quote is not None and taker_valid) else np.nan
         self._rows[index] = (
             int(candle.ts_ms), float(candle.open), float(candle.high), float(candle.low),
             float(candle.close), float(candle.volume), qv, tv, quote_valid, taker_valid,
@@ -536,8 +536,8 @@ class _ChartFlowHistory:
             if visible:
                 points.append(FlowPoint(
                     max(stamp for stamp, _ in visible.values()),
-                    *(visible[field][1] if field in visible else None for field in FLOW_VALID),
-                    self.bucket_masks.get(bucket, 0) if "oi_agg_usd" in visible else 0,
+                    *(visible[field][1] if field in visible else None for field in FLOW_VALID),  # type: ignore[misc]
+                    oi_venues_mask=self.bucket_masks.get(bucket, 0) if "oi_agg_usd" in visible else 0,
                 ))
         return tuple(points)
 
@@ -929,7 +929,7 @@ class SnapshotStore:
         return FlowPoint(
             point.ts_ms, spot, futures, binance[1] if binance else None,
             aggregated if aggregated is not None else point.oi_agg_usd,
-            derivatives.get("oi_venues_mask", 0) if aggregated is not None else point.oi_venues_mask,
+            (derivatives or {}).get("oi_venues_mask", 0) if aggregated is not None else point.oi_venues_mask,
             funding_rate=funding_rate,
             funding_interval_h=funding_interval_h,
             basis_pct=basis_pct,
@@ -1177,7 +1177,7 @@ class SnapshotStore:
             asks=asks,
             orderbook_ts_ms=book_ts,
             has_spot_market=meta.has_spot_market if meta else None,
-            **self._snapshot_flow_fields(symbol, as_of_ms, meta),
+            **self._snapshot_flow_fields(symbol, as_of_ms, meta),  # type: ignore[arg-type]
         )
 
     def _snapshot_market_values(self, symbol, as_of_ms, minute_bars):

@@ -1,3 +1,4 @@
+from typing import Any, TYPE_CHECKING
 """SQLite journal repository operations."""
 
 import asyncio
@@ -9,6 +10,9 @@ from storage import trade_journal
 
 
 class JournalRepository:
+
+    if TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Any: ...
     async def activate_rules(self, fingerprint: str, now_ms: int) -> int:
         def write():
             with self._connection() as db:
